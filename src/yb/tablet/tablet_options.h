@@ -49,6 +49,7 @@ struct RocksDBPriorityThreadPoolMetrics;
 namespace yb {
 
 class AutoFlagsManagerBase;
+class Cgroup;
 class Env;
 class MemTracker;
 class MetricRegistry;
@@ -76,24 +77,24 @@ struct MutableTabletOptions {
 using TransactionManagerProvider = std::function<client::TransactionManager&()>;
 
 YB_DEFINE_ENUM(VectorIndexThreadPoolType, (kBackground)(kBackfill)(kInsert));
-YB_DEFINE_ENUM(VectorIndexPriorityThreadPoolType, (kCompaction));
 
 using VectorIndexThreadPoolProvider = std::function<rpc::ThreadPool*(VectorIndexThreadPoolType)>;
-using VectorIndexPriorityThreadPoolProvider =
-    std::function<PriorityThreadPool*(VectorIndexPriorityThreadPoolType)>;
+using VectorIndexCompactionTokenProvider = std::function<PriorityThreadPoolTokenPtr()>;
 
 struct TabletInitData {
   RaftGroupMetadataPtr metadata;
   std::shared_future<client::YBClient*> client_future;
   scoped_refptr<server::Clock> clock;
   std::shared_ptr<MemTracker> parent_mem_tracker;
-  std::shared_ptr<MemTracker> block_based_table_mem_tracker;
+  std::shared_ptr<MemTracker> parent_block_based_table_mem_tracker;
+  std::shared_ptr<MemTracker> parent_block_based_table_builder_mem_tracker;
   std::shared_ptr<MemTracker> read_wal_mem_tracker;
   MetricRegistry* metric_registry = nullptr;
   log::LogAnchorRegistryPtr log_anchor_registry;
   TabletOptions tablet_options;
   MutableTabletOptions mutable_tablet_options;
   std::string log_prefix_suffix;
+  TabletContext* tablet_context = nullptr;
   TransactionParticipantContext* transaction_participant_context = nullptr;
   client::LocalTabletFilter local_tablet_filter;
   TransactionCoordinatorContext* transaction_coordinator_context = nullptr;
@@ -105,17 +106,26 @@ struct TabletInitData {
   TransactionManagerProvider transaction_manager_provider;
   docdb::LocalWaitingTxnRegistry* waiting_txn_registry = nullptr;
   ThreadPool* wait_queue_pool = nullptr;
+  // Per-DB cgroup for wait-queue tasks. Set at construction time when QoS is active and the
+  // tablet belongs to a user database; null otherwise.
+  Cgroup* wait_queue_cgroup = nullptr;
   AutoFlagsManagerBase* auto_flags_manager = nullptr;
   ThreadPool* full_compaction_pool;
   ThreadPool* admin_triggered_compaction_pool;
+  // Backs the tablet's serial token for intent SST file cleanup and for the regular DB flushes
+  // requested by the intents DB flush filter. Required when the tablet has a transaction
+  // participant.
+  ThreadPool* intent_cleanup_pool = nullptr;
   scoped_refptr<yb::AtomicGauge<uint64_t>> post_split_compaction_added;
+  std::shared_ptr<TierMigrationHooks> tier_migration_hooks;
   client::YBMetaDataCache* metadata_cache;
   std::function<SchemaVersion(const TableId&, const ColocationId&)>
       get_min_xcluster_schema_version = nullptr;
   rpc::Messenger* messenger = nullptr;
   VectorIndexThreadPoolProvider vector_index_thread_pool_provider = {};
-  VectorIndexPriorityThreadPoolProvider vector_index_priority_thread_pool_provider = {};
+  VectorIndexCompactionTokenProvider vector_index_compaction_token_provider = {};
   hnsw::BlockCachePtr vector_index_block_cache = {};
+  std::function<void(const RaftGroupMetadata&)> schedule_tablet_metadata_validation = nullptr;
 };
 
 } // namespace tablet

@@ -273,19 +273,31 @@ class StackableDB : public DB {
     db_->GetLiveFilesMetaData(metadata);
   }
 
-  UserFrontierPtr GetFlushedFrontier() override {
-    return db_->GetFlushedFrontier();
+  void GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out) override {
+    db_->GetLiveFileNumbersNotOnPath(path_id, out);
+  }
+
+  size_t EvictTableReaders() override {
+    return db_->EvictTableReaders();
+  }
+
+  yb::storage::FrontierInfo GetFrontiers(yb::storage::FrontierKinds kinds) override {
+    return db_->GetFrontiers(kinds);
   }
 
   Status ModifyFlushedFrontier(
-      UserFrontierPtr values,
+      yb::storage::UserFrontierPtr values,
       FrontierModificationMode mode) override {
     return db_->ModifyFlushedFrontier(std::move(values), mode);
   }
 
-  yb::Result<std::string> GetMiddleKey() override {
-    return db_->GetMiddleKey();
-  };
+  yb::Result<std::string> GetMiddleKey(Slice lower_bound_key) override {
+    return db_->GetMiddleKey(lower_bound_key);
+  }
+
+  std::unique_ptr<PinnedVersion> PinCurrentVersion() override {
+    return db_->PinCurrentVersion();
+  }
 
   virtual void GetColumnFamilyMetaData(
       ColumnFamilyHandle *column_family,
@@ -299,10 +311,10 @@ class StackableDB : public DB {
     db_->GetColumnFamiliesOptions(column_family_names, column_family_options);
   }
 
-
-  virtual Status GetLiveFiles(std::vector<std::string>& vec, uint64_t* mfs,
-                              bool flush_memtable = true) override {
-      return db_->GetLiveFiles(vec, mfs, flush_memtable);
+  virtual Status GetLiveFiles(
+      std::vector<std::string>& vec, uint64_t* mfs, bool flush_memtable,
+      FlushReason flush_reason) override {
+    return db_->GetLiveFiles(vec, mfs, flush_memtable, flush_reason);
   }
 
   virtual SequenceNumber GetLatestSequenceNumber() const override {
@@ -335,8 +347,9 @@ class StackableDB : public DB {
   using DB::GetPropertiesOfAllTables;
   virtual Status GetPropertiesOfAllTables(
       ColumnFamilyHandle* column_family,
-      TablePropertiesCollection* props) override {
-    return db_->GetPropertiesOfAllTables(column_family, props);
+      TablePropertiesCollection* props,
+      TablePropertiesErrorHandling error_handling = TablePropertiesErrorHandling::kFail) override {
+    return db_->GetPropertiesOfAllTables(column_family, props, error_handling);
   }
 
   using DB::GetPropertiesOfTablesInRange;

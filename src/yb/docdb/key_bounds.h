@@ -21,6 +21,12 @@
 
 #include "yb/tablet/tablet_fwd.h"
 
+namespace yb {
+
+class AbortSource;
+
+}
+
 namespace yb::docdb {
 
 class HistoryRetentionPolicy;
@@ -59,21 +65,30 @@ struct DocDB {
   const KeyBounds* key_bounds = nullptr;
   HistoryRetentionPolicy* retention_policy = nullptr;
   tablet::TabletMetrics* metrics = nullptr;
+  // When set, long-running reads over this DocDB poll it and abort when requested. Each such
+  // read holds a pending tablet operation, and aborting it lets truncate, restore and shutdown
+  // drain pending operations quickly.
+  const AbortSource* abort_source = nullptr;
 
-  static DocDB FromRegularUnbounded(rocksdb::DB* regular) {
+  DocDB WithoutIntents() const {
+    auto result = *this;
+    result.intents = nullptr;
+    return result;
+  }
+
+  DocDB FromRegularUnbounded() const {
+    return FromRegularUnbounded(regular, metrics);
+  }
+
+  static DocDB FromRegularUnbounded(
+      rocksdb::DB* regular, tablet::TabletMetrics* metrics = nullptr) {
     return {
       .regular = regular,
       .intents = nullptr,
       .key_bounds = &KeyBounds::kNoBounds,
       .retention_policy = nullptr,
-      .metrics = nullptr,
+      .metrics = metrics,
     };
-  }
-
-  DocDB WithoutIntents() {
-    auto result = *this;
-    result.intents = nullptr;
-    return result;
   }
 };
 

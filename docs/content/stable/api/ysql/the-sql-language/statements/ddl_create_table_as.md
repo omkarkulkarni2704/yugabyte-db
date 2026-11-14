@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_create_table_as
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_create_table_as/
 type: docs
 ---
 
@@ -68,4 +70,5 @@ yugabyte=# SELECT * FROM selective_sample ORDER BY k1;
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
+- [CREATE TABLE](../ddl_create_table)
+- [Faster writes to new tables](../../../../../explore/transactions/new-table-writes/)

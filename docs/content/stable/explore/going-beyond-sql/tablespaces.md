@@ -16,6 +16,8 @@ YugabyteDB extends the concept of PostgreSQL tablespaces for a distributed datab
 
 YSQL tablespaces re-purpose this concept for a geo-distributed deployment by allowing you to specify the number of replicas for a table or index, and how they can be distributed across a set of clouds, regions, and zones. Replicating and pinning tables in specific regions can lower read latency, improve resilience, and achieve compliance with data residency laws. For example, you can create duplicate indexes on the same column of a table and place these indexes close to users in different regions for fast access. Similarly, you can partition a master table and associate the partitions with different tablespaces to pin the data geographically.
 
+Placement options are defined in [CREATE TABLESPACE](../../../api/ysql/the-sql-language/statements/ddl_create_tablespace/).
+
 The ability to control the placement of tables in a fine-grained manner provides the following advantages:
 
 - Tables with critical information can have higher replication factor and increased fault tolerance compared to the rest of the data.
@@ -253,6 +255,10 @@ CREATE TABLE aws_wildcard_table (id INTEGER, field text)
   TABLESPACE aws_wildcard_tablespace;
 ```
 
+{{< note title="Tablet distribution" >}}
+There is no guarantee that tablets are uniformly distributed over independent AZs in this case. Comment on issue {{<issue 19862>}} if this is a feature that you are interested in.
+{{</note>}}
+
 ## Leader preference
 
 {{< note title=" " >}}
@@ -260,23 +266,23 @@ CREATE TABLE aws_wildcard_table (id INTEGER, field text)
 The example below expects the following servers to be added to the cluster:
 
 ```sh
-./bin/yugabyted start                           \
-  --base_dir=/home/yugabyte/<IP8>/yugabyte-data \
-  --advertise_address=<IP8>                     \
-  --join=<IP1>                                  \
-  --cloud_location=aws.us-east-1.us-east-1b     \
+./bin/yugabyted start                               \
+  --base_dir=/home/yugabyte/127.0.0.8/yugabyte-data \
+  --advertise_address=127.0.0.8                     \
+  --join=127.0.0.1                                  \
+  --cloud_location=aws.us-east-1.us-east-1b
 
-./bin/yugabyted start                           \
-  --base_dir=/home/yugabyte/<IP9>/yugabyte-data \
-  --advertise_address=<IP9>                     \
-  --join=<IP1>                                  \
-  --cloud_location=aws.us-east-2.us-east-2a     \
+./bin/yugabyted start                               \
+  --base_dir=/home/yugabyte/127.0.0.9/yugabyte-data \
+  --advertise_address=127.0.0.9                     \
+  --join=127.0.0.1                                  \
+  --cloud_location=aws.us-east-2.us-east-2a
 
-  ./bin/yugabyted start                           \
-  --base_dir=/home/yugabyte/<IP10>/yugabyte-data \
-  --advertise_address=<IP10>                     \
-  --join=<IP1>                                  \
-  --cloud_location=aws.us-west-1.us-west-1a      \
+  ./bin/yugabyted start                              \
+  --base_dir=/home/yugabyte/127.0.0.10/yugabyte-data \
+  --advertise_address=127.0.0.10                     \
+  --join=127.0.0.1                                   \
+  --cloud_location=aws.us-west-1.us-west-1a
 ```
 
 {{< /note >}}
@@ -289,7 +295,7 @@ In the following example, the tablespace is set up to have replicas in us-east-1
 
 ![Multi Region Table](/images/explore/tablespaces/multi_region_latency.png)
 
-However, setting `leader_preference` of us-east-1b to 1 (most preferred) informs the YugabyteDB load balancer to place all associated tablet leaders in this zone, dropping the latency to less than 1ms. If all the nodes in us-east-1a are unavailable, they fall back to the next preferred zone us-east-2a, which has a 12ms latency. The following example creates the tablespace with leader preferences specified:
+However, setting `leader_preference` of us-east-1b to 1 (most preferred) informs the YugabyteDB load balancer to place all associated tablet leaders in this zone, dropping the latency to less than 1ms. If all the nodes in us-east-1b are unavailable, they fall back to the next preferred zone us-east-2a, which has a 12ms latency. The following example creates the tablespace with leader preferences specified:
 
 ```sql
 CREATE TABLESPACE us_east1_region_tablespace
@@ -325,11 +331,43 @@ yugabyte=# SELECT * FROM preferred_leader_table;
 Time: 1.052 ms
 ```
 
-You can specify non-zero contiguous integer values for each zone. When multiple zones have the same preference, the leaders are evenly spread across them. Zones without any values are least preferred.
+`leader_preference` is defined in [CREATE TABLESPACE](../../../api/ysql/the-sql-language/statements/ddl_create_tablespace/#replica-placement).
 
 You can check the overall leader distribution and [cluster level leader preference](../../../admin/yb-admin/#set-preferred-zones) on the [tablet-servers page](http://127.0.0.1:7000/tablet-servers).
 
 ![Multi Region Table](/images/explore/tablespaces/leader_preference_admin_ui.png)
+
+## Read replicas
+
+{{<tags/feature/ea idea="2006">}}[Read replica](../../multi-region-deployments/read-replicas-ysql/) clusters in YugabyteDB are a set of follower nodes that maintain asynchronously replicated copies of tablets in the primary cluster. These TServers are configured using their own [placement_uuid](../../../reference/configuration/yb-tserver/#placement-uuid) flag that is different from that of the primary cluster.
+
+You configure tablespaces with read replica nodes using the [read_replica_placement](../../../api/ysql/the-sql-language/statements/ddl_create_tablespace/#read-replica-placement) option of CREATE TABLESPACE. Tables that you add to the tablespace automatically have copies of their tablets placed on the read replica nodes.
+
+For example, the following commands create a tablespace with a read replica, and then create a table with 3 copies in us-east-1a (the primary cluster) and 2 copies on the read replica in us-east-2a. Note that this assumes that read replica TServers have already been started, as described in [Read replica deployment](../../../deploy/multi-dc/read-replica-clusters/).
+
+```sql
+CREATE TABLESPACE us_east_1_with_rr_tablespace WITH (
+  replica_placement='{
+    "num_replicas": 3,
+    "placement_blocks": [
+      {"cloud": "aws", "region": "us-east-1", "zone": "us-east-1a", "min_num_replicas": 3}
+    ]
+  }',
+  read_replica_placement='{
+    "num_replicas": 2,
+    "placement_uuid": "9d8f5715-2e7c-4e64-8e34-35f510c12e66",
+    "placement_blocks": [
+      {"cloud": "aws", "region": "us-east-2", "zone": "us-east-2a", "min_num_replicas": 2}
+    ]
+  }');
+
+CREATE TABLE single_zone_table_with_read_replica (id INTEGER, field text)
+  TABLESPACE us_east_1_with_rr_tablespace;
+```
+
+`placement_uuid` is the [placement ID of the read replica cluster](../../../admin/yb-admin/#add-read-replica-placement-info). Obtain it with [get-universe-config](../../../admin/yb-admin/#get-universe-config).
+
+You can also use the [wildcard](#use-wildcards-for-zones) `*` when specifying placement in read replicas.
 
 ## Indexes
 
@@ -426,10 +464,3 @@ You can see the replication info for our table has changed:
 The RaftConfig has also changed to match the new tablespace:
 
 ![YB-Master UI: critical_table raft configuration](/images/explore/tablespaces/5_critical_table_raft_config_final.png)
-
-## What's next?
-
-The following features will be supported in upcoming releases:
-
-- Support for `ALTER TABLESPACE`.
-- Setting read replica placements using tablespaces.

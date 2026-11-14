@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -23,7 +24,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -47,6 +50,15 @@ func randomString(length int) string {
 
 func taskUUID() string {
 	return util.NewUUID().String()
+}
+
+func newTestClient(t *testing.T) *grpc.ClientConn {
+	t.Helper()
+	conn, err := grpc.NewClient(serverAddr, dialOpts...)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	return conn
 }
 
 // TestMain is invoked before the tests.
@@ -82,10 +94,7 @@ func TestMain(m *testing.M) {
 
 // Server test starts here.
 func TestPing(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	req := pb.PingRequest{}
@@ -98,13 +107,13 @@ func TestPing(t *testing.T) {
 	if res.ServerInfo == nil {
 		t.Fatalf("ServerInfo must be set")
 	}
+	if res.ServerInfo.FipsEnabled != fips140.Enabled() {
+		t.Fatalf("FipsEnabled = %t, want the process FIPS mode", res.ServerInfo.FipsEnabled)
+	}
 }
 
 func TestExecuteInvalidCommand(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -134,10 +143,7 @@ func TestExecuteInvalidCommand(t *testing.T) {
 }
 
 func TestExecuteCommand(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -171,10 +177,7 @@ func TestExecuteCommand(t *testing.T) {
 }
 
 func TestSubmitTask(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -188,7 +191,7 @@ func TestSubmitTask(t *testing.T) {
 		},
 	}}
 	t.Logf("Submitting task %s and command %s", taskID, cmd)
-	_, err = client.SubmitTask(ctx, &req)
+	_, err := client.SubmitTask(ctx, &req)
 	if err != nil {
 		t.Fatalf("Failed to submit task - %s", err.Error())
 	}
@@ -248,10 +251,7 @@ outer:
 }
 
 func TestSubmitTaskTimeout(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -265,7 +265,7 @@ func TestSubmitTaskTimeout(t *testing.T) {
 		},
 	}}
 	t.Logf("Submitting task %s and command %s", taskID, cmd)
-	_, err = client.SubmitTask(ctx, &req)
+	_, err := client.SubmitTask(ctx, &req)
 	if err != nil {
 		t.Fatalf("Failed to submit task - %s", err.Error())
 	}
@@ -314,10 +314,7 @@ outer:
 }
 
 func TestUploadFile(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		t.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -384,10 +381,7 @@ func TestUploadFile(t *testing.T) {
 }
 
 func TestDownloadFile(t *testing.T) {
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		log.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -426,10 +420,7 @@ func TestRunPreflightCheck(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping preflight-check as it is platform dependent")
 	}
-	conn, err := grpc.Dial(serverAddr, dialOpts...)
-	if err != nil {
-		log.Fatalf("Failed to dial: %v", err)
-	}
+	conn := newTestClient(t)
 	defer conn.Close()
 	client := pb.NewNodeAgentClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -445,7 +436,7 @@ func TestRunPreflightCheck(t *testing.T) {
 			MountPaths:          []string{"/mnt/d0"},
 		},
 	}}
-	_, err = client.SubmitTask(ctx, &req)
+	_, err := client.SubmitTask(ctx, &req)
 	if err != nil {
 		t.Fatalf("Failed to submit task - %s", err.Error())
 	}
@@ -512,4 +503,17 @@ func TestMetric(t *testing.T) {
 		log.Fatal("No nodeagent metric found")
 	}
 	t.Log(output)
+}
+
+func TestErrorType(t *testing.T) {
+	err := status.New(codes.DeadlineExceeded, "Client deadline exceeded").Err()
+	st, ok := status.FromError(err)
+	if ok {
+		t.Logf("It is a grpc error. code: %v, message: %s", st.Code(), st.Message())
+		if st.Code() != codes.DeadlineExceeded {
+			t.Fatalf("Expected code %v, found %v", codes.DeadlineExceeded, st.Code())
+		}
+	} else {
+		t.Fatalf("It is not a grpc error. error: %v", err)
+	}
 }

@@ -21,7 +21,6 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.CustomerTask;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
@@ -76,9 +75,10 @@ public class ThirdpartySoftwareUpgradeTest extends UpgradeTaskTest {
         details -> {
           UniverseDefinitionTaskParams.UserIntent userIntent =
               details.getUniverseDetails().getPrimaryCluster().userIntent;
-          userIntent.provider = onPremProvider.getUuid().toString();
-          userIntent.providerType = Common.CloudType.onprem;
-          userIntent.accessKeyCode = ApiUtils.DEFAULT_ACCESS_KEY_CODE;
+          TestUtils.existingProviderInitializer(userIntent)
+              .setProviderUUID(onPremProvider.getUuid())
+              .setProviderType(Common.CloudType.onprem)
+              .setAccessCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE);
         });
     expectedUniverseVersion++;
     ThirdpartySoftwareUpgradeParams taskParams = new ThirdpartySoftwareUpgradeParams();
@@ -97,9 +97,10 @@ public class ThirdpartySoftwareUpgradeTest extends UpgradeTaskTest {
         details -> {
           UniverseDefinitionTaskParams.UserIntent userIntent =
               details.getUniverseDetails().getPrimaryCluster().userIntent;
-          userIntent.provider = onPremProvider.getUuid().toString();
-          userIntent.providerType = Common.CloudType.onprem;
-          userIntent.accessKeyCode = ApiUtils.DEFAULT_ACCESS_KEY_CODE;
+          TestUtils.existingProviderInitializer(userIntent)
+              .setProviderUUID(onPremProvider.getUuid())
+              .setProviderType(Common.CloudType.onprem)
+              .setAccessCode(ApiUtils.DEFAULT_ACCESS_KEY_CODE);
         });
     expectedUniverseVersion++;
     testInstanceReprovision(true);
@@ -121,7 +122,7 @@ public class ThirdpartySoftwareUpgradeTest extends UpgradeTaskTest {
     TaskInfo taskInfo = submitTask(taskParams, expectedUniverseVersion);
 
     int nodeCnt = getRollingUpgradeNodeOrder(MASTER).size();
-    verify(mockNodeManager, times(12 * nodeCnt)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(6 * nodeCnt)).nodeCommand(any(), any());
 
     MockUpgrade mockUpgrade = initMockUpgrade();
     mockUpgrade
@@ -140,7 +141,7 @@ public class ThirdpartySoftwareUpgradeTest extends UpgradeTaskTest {
 
   @Test
   public void testInstanceReprovisionRetries() {
-    RuntimeConfigEntry.upsertGlobal("yb.checks.leaderless_tablets.enabled", "false");
+    factory.globalRuntimeConf().setValue("yb.checks.leaderless_tablets.enabled", "false");
     ThirdpartySoftwareUpgradeParams taskParams = new ThirdpartySoftwareUpgradeParams();
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;

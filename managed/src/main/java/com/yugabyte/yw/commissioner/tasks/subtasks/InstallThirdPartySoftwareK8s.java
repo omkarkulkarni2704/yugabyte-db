@@ -5,14 +5,14 @@ import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
-import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
-import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.forms.AbstractTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.File;
@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -36,25 +37,19 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
 
   private final long UPLOAD_PACKAGE_TIMEOUT_SEC = 60;
   private final String PACKAGE_PERMISSIONS = "755";
-  private NodeUniverseManager nodeUniverseManager;
-  private RuntimeConfGetter confGetter;
+  private final String JWKS_FILE_PERMISSIONS = "644";
   private Config appConfig;
 
   @Inject
-  public InstallThirdPartySoftwareK8s(
-      BaseTaskDependencies baseTaskDependencies,
-      NodeUniverseManager nodeUniverseManager,
-      Config appConfig,
-      RuntimeConfGetter confGetter) {
+  public InstallThirdPartySoftwareK8s(BaseTaskDependencies baseTaskDependencies, Config appConfig) {
     super(baseTaskDependencies);
-    this.nodeUniverseManager = nodeUniverseManager;
     this.appConfig = appConfig;
-    this.confGetter = confGetter;
   }
 
   public static class Params extends AbstractTaskParams {
     public UUID universeUUID;
     public SoftwareUpgradeType softwareType;
+    @Nullable public UniverseDefinitionTaskParams universeParams;
   }
 
   @Override
@@ -75,6 +70,12 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().universeUUID);
+    // Set universe details clusters as task params clusters
+    // Required for tasks like EditKubernetesUniverse where new AZs are added
+    // and haven't been saved yet. Node details are saved.
+    if (taskParams().universeParams != null) {
+      universe.getUniverseDetails().clusters = taskParams().universeParams.clusters;
+    }
     SoftwareUpgradeType softwareType = taskParams().softwareType;
     switch (softwareType) {
       case XXHSUM:
@@ -115,28 +116,31 @@ public class InstallThirdPartySoftwareK8s extends AbstractTaskBase {
               FileUtils.getOrCreateTmpDirectory(
                   confGetter.getGlobalConf(GlobalConfKeys.ybTmpDirectoryPath));
           Path localGflagFilePath = tmpDirectoryPath.resolve(cluster.uuid.toString());
-          String providerUUID = cluster.userIntent.provider;
-
-          if (providerUUID == null) {
-            log.warn("Cluster is not associated with provider. Can't continue.");
+          File[] jwksFiles = localGflagFilePath.toFile().listFiles();
+          if (jwksFiles == null) {
+            log.warn("No JWKS files generated at {}, skipping", localGflagFilePath);
             continue;
           }
-
-          String ybHomeDir = GFlagsUtil.getYbHomeDir(providerUUID);
-          String remoteGFlagPath = ybHomeDir + GFlagsUtil.GFLAG_REMOTE_FILES_PATH;
-          List<NodeDetails> activeNodes =
+          Provider provider = Util.getSingleProvider(cluster);
+          String remoteGFlagPath = GFlagsUtil.getRemoteGFlagFilesPath(provider);
+          // Only the tserver flags reference the JWKS files.
+          List<NodeDetails> tserverNodes =
               universe.getUniverseDetails().getNodesInCluster(cluster.uuid).stream()
-                  .filter(NodeDetails::isActive)
+                  .filter(n -> n.isActive() && n.isTserver)
                   .collect(Collectors.toList());
 
-          for (NodeDetails node : activeNodes) {
-            nodeUniverseManager.uploadFileToNode(
-                node,
-                universe,
-                localGflagFilePath.toString(),
-                remoteGFlagPath,
-                PACKAGE_PERMISSIONS,
-                context);
+          for (NodeDetails node : tserverNodes) {
+            // Upload file by file: kubectl cp of a directory nests it inside the target when the
+            // target already exists, and the target persists on the PV across tasks.
+            for (File jwksFile : jwksFiles) {
+              nodeUniverseManager.uploadFileToNode(
+                  node,
+                  universe,
+                  jwksFile.getAbsolutePath(),
+                  remoteGFlagPath + jwksFile.getName(),
+                  JWKS_FILE_PERMISSIONS,
+                  context);
+            }
           }
 
           // Delete the local directory.

@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_aggregate
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_aggregate/
 type: docs
 ---
 
@@ -72,6 +74,7 @@ yugabyte=# DROP AGGREGATE newcnt(*) CASCADE;
 
 ## See also
 
+- [ALTER AGGREGATE](../ddl_alter_aggregate)
 - [CREATE AGGREGATE](../ddl_create_aggregate)
 
 [postgresql-docs-drop-aggregate]: https://www.postgresql.org/docs/15/sql-dropaggregate.html

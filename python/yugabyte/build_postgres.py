@@ -45,6 +45,7 @@ from yugabyte_pycommon import (  # type: ignore
 from yugabyte.tool_base import YbBuildToolBase
 from yugabyte.common_util import (
     YB_SRC_ROOT,
+    build_machine_dirs_to_strip,
     get_build_type_from_build_root,
     get_bool_env_var,
     get_absolute_path_aliases,
@@ -66,6 +67,7 @@ from yugabyte.file_util import mkdir_p
 from yugabyte.string_util import compute_sha256
 from yugabyte.timestamp_saver import TimestampSaver
 from yugabyte.common_util import get_target_arch
+from yugabyte.sanitize_pg_compiler_config import assert_sanitized
 
 
 ALLOW_REMOTE_COMPILATION = True
@@ -362,7 +364,6 @@ class PostgresBuilder(YbBuildToolBase):
         install_cmd_line_prefix = 'INSTALL = '
 
         new_makefile_lines = []
-        install_script_updated = False
 
         with open(makefile_global_path) as makefile_global_input_f:
             for line in makefile_global_input_f:
@@ -375,29 +376,10 @@ class PostgresBuilder(YbBuildToolBase):
                             new_cflags + ' $(YB_APPEND_CFLAGS)'
                         replaced_cflags = True
 
-                if line.startswith(install_cmd_line_prefix):
-                    new_makefile_lines.extend([
-                        '# The following line was modified by the build_postgres.py script to use',
-                        '# our install_wrapper.py script to customize installation path of',
-                        '# executables and libraries, needed in case of LTO.'
-                    ])
-                    line = ''.join([
-                        install_cmd_line_prefix,
-                        os.path.join('$(YB_SRC_ROOT)', 'python', 'yugabyte', 'install_wrapper.py'),
-                        ' ',
-                        line[len(install_cmd_line_prefix):]
-                    ])
-                    install_script_updated = True
-
                 new_makefile_lines.append(line)
 
         if not found_cflags:
             raise RuntimeError("Could not find a CFLAGS line in %s" % makefile_global_path)
-
-        if not install_script_updated:
-            raise RuntimeError(
-                f"Could not find and update a line starting with '{install_cmd_line_prefix}' in "
-                f"{makefile_global_path}.")
 
         if replaced_cflags:
             logging.info("Replaced cflags in %s", makefile_global_path)
@@ -431,6 +413,22 @@ class PostgresBuilder(YbBuildToolBase):
         self.set_env_var('YB_THIRDPARTY_DIR', self.thirdparty_dir)
         self.set_env_var('YB_SRC_ROOT', YB_SRC_ROOT)
 
+        # src/common/Makefile uses this command to strip build-machine-private switches from the
+        # flags it bakes into the pg_config binary so that an installed package does not hand them
+        # to external extension builds.  The --build-machine-dir arguments are the absolute
+        # directory prefixes that exist only on the build machine, so the sanitizer drops includes
+        # under them.
+        sanitize_pg_compiler_config_script = os.path.join(
+            YB_SRC_ROOT, 'python', 'yugabyte', 'sanitize_pg_compiler_config.py')
+        build_machine_dirs = build_machine_dirs_to_strip(
+            self.thirdparty_dir, self.build_root)
+        build_machine_dir_args = ' '.join(
+            f'--build-machine-dir {build_machine_dir}'
+            for build_machine_dir in build_machine_dirs)
+        self.set_env_var(
+            'YB_PG_COMPILER_CONFIG_SANITIZER',
+            f'{sys.executable} {sanitize_pg_compiler_config_script} {build_machine_dir_args}')
+
         env_var_to_cmake_cache_mapping = {
             'CFLAGS': 'POSTGRES_FINAL_C_FLAGS',
             'CXXFLAGS': 'POSTGRES_FINAL_CXX_FLAGS',
@@ -456,7 +454,6 @@ class PostgresBuilder(YbBuildToolBase):
 
         additional_c_cxx_flags = [
             '-Wimplicit-function-declaration',
-            '-Wno-error=unused-function',
             '-DHAVE__BUILTIN_CONSTANT_P=1',
             '-Werror=implicit-function-declaration',
             '-Werror=int-conversion',
@@ -464,25 +461,15 @@ class PostgresBuilder(YbBuildToolBase):
 
         if self.is_clang():
             additional_c_cxx_flags += [
-                '-Wno-builtin-requires-header',
                 '-Wno-shorten-64-to-32',
+                '-Wno-gnu-folding-constant',
             ]
 
         if is_make_step:
             additional_c_cxx_flags += [
                 '-Wall',
                 '-Werror',
-                '-Wno-error=unused-function'
             ]
-
-            if self.build_type in ['release', 'prof_gen', 'prof_use']:
-                if self.is_clang():
-                    additional_c_cxx_flags += [
-                        '-Wno-error=array-bounds',
-                        '-Wno-error=gnu-designator',
-                    ]
-                if self.is_gcc():
-                    additional_c_cxx_flags += ['-Wno-error=strict-overflow']
 
             if self.build_type in ['asan', 'asan_release']:
                 additional_c_cxx_flags += [
@@ -498,9 +485,6 @@ class PostgresBuilder(YbBuildToolBase):
             for build_path in get_absolute_path_aliases(self.pg_build_root)
             for source_path in get_absolute_path_aliases(self.postgres_src_dir)
         ]
-
-        if self.is_gcc():
-            additional_c_cxx_flags.append('-Wno-error=maybe-uninitialized')
 
         for var_name in COMPILER_AND_LINKER_FLAG_ENV_VAR_NAMES:
             os.environ[var_name] = adjust_compiler_or_linker_flags(
@@ -624,6 +608,7 @@ class PostgresBuilder(YbBuildToolBase):
                 '--with-ldap',
                 '--with-openssl',
                 '--with-gssapi',
+                '--with-libxml',
                 # Options are ossp (original/old implementation), bsd (BSD) and e2fs
                 # (libuuid-based for Unix/Mac).
                 '--with-uuid=e2fs',
@@ -645,7 +630,7 @@ class PostgresBuilder(YbBuildToolBase):
             configure_cmd_line += ['--without-readline']
 
         if self.build_type not in \
-                ['asan_release', 'tsan_release', 'release', 'prof_gen', 'prof_use']:
+                ['asan_release', 'tsan_release', 'release', 'prof_gen']:
             configure_cmd_line += ['--enable-cassert']
         # Unset YB_SHOW_COMPILER_COMMAND_LINE when configuring postgres to avoid unintended side
         # effects from additional compiler output.
@@ -712,30 +697,29 @@ class PostgresBuilder(YbBuildToolBase):
         with WorkDirContext(YB_SRC_ROOT):
             # Postgres files.
             pathspec = [
+                'CMakeLists.txt',
+                'build-support/build_postgres',
+                'python/yugabyte/build_postgres.py',
                 'src/postgres',
                 'src/yb/yql/pggate',
-                'python/yugabyte/build_postgres.py',
-                'build-support/build_postgres',
-                'CMakeLists.txt',
             ]
             git_version = self.get_git_version()
             if git_version and git_version >= semantic_version.Version('1.9.0'):
                 # Git version 1.8.5 allows specifying glob pathspec, and Git version 1.9.0 allows
                 # specifying negative pathspec.  Use them to exclude changes to regress test files
                 # not needed for build.
-                pathspec.extend([
-                    ':(glob,exclude)src/postgres/**/*_schedule',
-                    ':(glob,exclude)src/postgres/**/data/*.csv',
-                    ':(glob,exclude)src/postgres/**/data/*.data',
-                    ':(glob,exclude)src/postgres/**/expected/*.out',
-                    ':(glob,exclude)src/postgres/**/input/*.source',
-                    ':(glob,exclude)src/postgres/**/output/*.source',
-                    ':(glob,exclude)src/postgres/**/specs/*.spec',
-                    ':(glob,exclude)src/postgres/**/sql/*.sql',
-                    ':(glob,exclude)src/postgres/.clang-format',
-                    ':(glob,exclude)src/postgres/src/test/regress/README',
-                    ':(glob,exclude)src/postgres/src/test/regress/yb_lint_regress_schedule.sh',
-                ])
+                pathspec.extend(map(lambda path: ':(glob,exclude)' + path, [
+                    'src/postgres/**/*_schedule',
+                    'src/postgres/**/README',
+                    'src/postgres/**/data/*.csv',
+                    'src/postgres/**/data/*.data',
+                    'src/postgres/**/expected/*.out',
+                    'src/postgres/**/specs/*.spec',
+                    'src/postgres/**/sql/*.sql',
+                    'src/postgres/**/yb_commands/*.sql',
+                    'src/postgres/.clang-format',
+                    'src/yb/yql/pggate/**/README',
+                ]))
             # Get the most recent commit that touched postgres files.
             git_hash = subprocess.check_output(
                 ['git', '--no-pager', 'log', '-n', '1', '--format=%H', '--'] + pathspec
@@ -819,6 +803,7 @@ class PostgresBuilder(YbBuildToolBase):
             self.pg_build_root,
             os.path.join(self.pg_build_root, 'contrib'),
             os.path.join(self.pg_build_root, 'src/test/modules/dummy_seclabel'),
+            os.path.join(self.pg_build_root, 'src/test/modules/test_rls_hooks'),
             os.path.join(self.pg_build_root, 'src/tools/pg_bsd_indent'),
         ] + external_extension_dirs
 
@@ -1048,6 +1033,28 @@ class PostgresBuilder(YbBuildToolBase):
             return "all steps in {}".format(BUILD_STEPS)
         return "the '%s' step" % (self.args.step)
 
+    def verify_pg_config_sanitized(self) -> None:
+        # End-to-end guard that the compiler-flag sanitizer actually produced a clean pg_config:
+        # that the YB_PG_COMPILER_CONFIG_SANITIZER wiring did not silently regress (e.g. the env-var
+        # gate in src/common/Makefile breaking), which would otherwise pass the build with
+        # unsanitized flags.  It lives here, run on every build, because build_postgres.py already
+        # has the pg_config path and the exact build-machine-dir set (no context to duplicate) and
+        # it then also fires in dev builds: the cost is one pg_config call.  TODO(jason): it might
+        # be worth converting this to a unit test once jenkins supports Python testing.
+        build_machine_dirs = build_machine_dirs_to_strip(self.thirdparty_dir, self.build_root)
+
+        def pg_config(key: str) -> str:
+            return run_program([self.pg_config_path, '--' + key]).stdout.strip()
+
+        # pg_config exposes only --cc, not --cxx (true in upstream PostgreSQL too), so CC is the
+        # only compiler command checkable on this surface; the installed Makefile.global's CXX line
+        # is verified separately in library_packager.
+        assert_sanitized(
+            'pg_config',
+            {'--cc': pg_config('cc')},
+            {f'--{key}': pg_config(key) for key in ('cflags', 'cppflags')},
+            build_machine_dirs)
+
     def build_postgres(self) -> None:
         start_time_sec = time.time()
         if self.args.clean:
@@ -1101,6 +1108,8 @@ class PostgresBuilder(YbBuildToolBase):
                              time.time() - make_start_time_sec)
 
         if self.should_make:
+            if os.path.exists(self.pg_config_path):
+                self.verify_pg_config_sanitized()
             # Guard against the code having changed while we were building it.
             final_build_stamp_no_env = self.get_build_stamp(include_env_vars=False)
             if final_build_stamp_no_env == initial_build_stamp_no_env:

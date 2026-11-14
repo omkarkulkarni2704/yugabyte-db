@@ -4,12 +4,16 @@ import static com.yugabyte.yw.common.Util.isIpAddress;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
+import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseDefinitionTaskBase;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.ShellProcessContext;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.gflags.GFlagDetails;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.services.YBClientService;
@@ -17,33 +21,35 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams.UpgradeTaskType;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.yb.client.YBClient;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.yb.client.YBClientApi;
 
 @Slf4j
 public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
   private final YBClientService ybClientService;
-  private final GFlagsValidation gFlagsValidation;
 
   @Inject
   protected ValidateGFlags(
-      BaseTaskDependencies baseTaskDependencies,
-      YBClientService ybClientService,
-      GFlagsValidation gFlagsValidation) {
+      BaseTaskDependencies baseTaskDependencies, YBClientService ybClientService) {
     super(baseTaskDependencies);
     this.ybClientService = ybClientService;
-    this.gFlagsValidation = gFlagsValidation;
   }
 
   public static class Params extends UniverseDefinitionTaskParams {
@@ -70,6 +76,61 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     GFlagsValidation.GFlagsValidationErrors gFlagsValidationErrors =
         new GFlagsValidation.GFlagsValidationErrors();
 
+    // Get primary cluster's validator nodes (one master, one tserver)
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    if (primaryCluster == null) {
+      log.warn("No primary cluster found for validating gflags.");
+      return;
+    }
+    List<NodeDetails> primaryNodes =
+        universe.getNodes().stream()
+            .filter(n -> n.placementUuid.equals(primaryCluster.uuid))
+            .filter(n -> n.cloudInfo != null && n.cloudInfo.private_ip != null)
+            .collect(Collectors.toList());
+    if (primaryNodes.isEmpty()) {
+      log.warn("No primary cluster nodes found for validating gflags.");
+      return;
+    }
+
+    NodeDetails validatorMaster =
+        primaryNodes.stream().filter(n -> n.isMaster).findFirst().orElse(null);
+
+    NodeDetails validatorTserver = null;
+    if (validatorMaster != null) {
+      // Try to find tserver validator node in same AZ
+      if (validatorMaster.azUuid != null) {
+        validatorTserver =
+            primaryNodes.stream()
+                .filter(n -> n.isTserver && validatorMaster.azUuid.equals(n.azUuid))
+                .findFirst()
+                .orElse(null);
+      }
+      // Try to find tserver validator node in same region
+      if (validatorTserver == null
+          && validatorMaster.cloudInfo != null
+          && validatorMaster.cloudInfo.region != null) {
+        validatorTserver =
+            primaryNodes.stream()
+                .filter(
+                    n ->
+                        n.isTserver
+                            && n.cloudInfo != null
+                            && validatorMaster.cloudInfo.region.equals(n.cloudInfo.region))
+                .findFirst()
+                .orElse(null);
+      }
+    }
+    // Fallback: Get any tserver validator node from primary cluster
+    if (validatorTserver == null) {
+      validatorTserver = primaryNodes.stream().filter(n -> n.isTserver).findFirst().orElse(null);
+    }
+
+    if (validatorMaster == null && validatorTserver == null) {
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR, "Master or tserver node not found for dynamic gflag validation");
+    }
+
     for (UniverseDefinitionTaskParams.Cluster cluster : clusters) {
       List<NodeDetails> nodes =
           universe.getNodes().stream()
@@ -93,14 +154,22 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
                 .orElse(null);
       }
       validateClusterGFlags(
-          cluster, newCluster, universe, nodesGroupedByAZs, gFlagsValidationErrors);
+          cluster,
+          newCluster,
+          universe,
+          nodesGroupedByAZs,
+          validatorMaster,
+          validatorTserver,
+          gFlagsValidationErrors);
     }
     for (GFlagsValidation.GFlagsValidationErrorsPerAZ gFlagsValidationErrorsPerAZ :
         gFlagsValidationErrors.gFlagsValidationErrorsPerAZs) {
       if (!gFlagsValidationErrorsPerAZ.masterGFlagsErrors.isEmpty()
           || !gFlagsValidationErrorsPerAZ.tserverGFlagsErrors.isEmpty()) {
-        throw new PlatformServiceException(
-            BAD_REQUEST, String.format("GFlags validation failed %s", gFlagsValidationErrors));
+        String errorMsg =
+            String.format("GFlags validation failed %s", gFlagsValidationErrors.toString());
+        log.error(errorMsg);
+        throw new PlatformServiceException(BAD_REQUEST, errorMsg);
       }
     }
   }
@@ -110,7 +179,22 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       UniverseDefinitionTaskParams.Cluster newCluster,
       Universe universe,
       Map<UUID, List<NodeDetails>> nodesGroupedByAZs,
+      NodeDetails validatorMaster,
+      NodeDetails validatorTserver,
       GFlagsValidation.GFlagsValidationErrors gFlagsValidationErrors) {
+
+    // Load metadata once per server type for the whole cluster - it only depends on
+    // ybSoftwareVersion and serverType, not on AZ or node, so there is no reason to
+    // re-fetch it inside every per-AZ call to validateGFlagsWithYBServerBinary.
+    Map<String, GFlagDetails> masterGflagMeta = Collections.emptyMap();
+    Map<String, GFlagDetails> tserverGflagMeta = Collections.emptyMap();
+    // We only needed GFlags metadata for CLI binary approach to check if flag is bool
+    if (taskParams().useCLIBinary) {
+      masterGflagMeta = loadGflagMeta(ServerType.MASTER);
+      tserverGflagMeta = loadGflagMeta(ServerType.TSERVER);
+    }
+
+    boolean hasAnyFailure = false;
 
     for (Map.Entry<UUID, List<NodeDetails>> nodesMappedWithAZ : nodesGroupedByAZs.entrySet()) {
       UUID azUuid = nodesMappedWithAZ.getKey();
@@ -118,15 +202,30 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
       try {
         validateGFlagsForAZ(
-            azUuid, nodesInAZ, cluster, newCluster, universe, gFlagsValidationErrors);
+            azUuid,
+            nodesInAZ,
+            cluster,
+            newCluster,
+            universe,
+            validatorMaster,
+            validatorTserver,
+            gFlagsValidationErrors,
+            masterGflagMeta,
+            tserverGflagMeta);
         log.info("Completed gflags validation for AZ {}", azUuid);
-        return;
       } catch (Exception e) {
-        log.warn("Failed to validate gflags in AZ {} (will retry on next AZ)", azUuid, e);
+        log.warn("Failed to validate gflags in AZ {} (going to next AZ)", azUuid, e);
+        hasAnyFailure = true;
       }
     }
-    throw new PlatformServiceException(
-        BAD_REQUEST, "Failed to validate gflags on all AZs in cluster " + cluster.uuid);
+
+    // If any AZ failed validation, throw exception
+    if (hasAnyFailure) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Failed to validate gflags in one or more AZs in cluster " + cluster.uuid);
+    }
+
+    log.info(String.format("Completed gflags validation for all AZs in cluster %s", cluster.uuid));
   }
 
   private void validateGFlagsForAZ(
@@ -135,7 +234,11 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       UniverseDefinitionTaskParams.Cluster cluster,
       UniverseDefinitionTaskParams.Cluster newCluster,
       Universe universe,
-      GFlagsValidation.GFlagsValidationErrors gFlagsValidationErrors) {
+      NodeDetails validatorMaster,
+      NodeDetails validatorTserver,
+      GFlagsValidation.GFlagsValidationErrors gFlagsValidationErrors,
+      Map<String, GFlagDetails> masterGflagMeta,
+      Map<String, GFlagDetails> tserverGflagMeta) {
 
     Map<String, String> masterGFlagsForAZ = new HashMap<>();
     Map<String, String> tserverGFlagsForAZ = new HashMap<>();
@@ -147,10 +250,19 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     Map<String, String> masterGFlagsValidationErrors = new HashMap<>();
     Map<String, String> tserverGFlagsValidationErrors = new HashMap<>();
 
+    // Used for building gflags
     NodeDetails masterNode =
-        nodesInAZ.stream().filter(node -> node.isMaster).findFirst().orElse(null);
+        nodesInAZ.stream()
+            .filter(node -> node.isMaster)
+            .filter(node -> node.cloudInfo != null && node.cloudInfo.private_ip != null)
+            .findFirst()
+            .orElse(null);
     NodeDetails tserverNode =
-        nodesInAZ.stream().filter(node -> node.isTserver).findFirst().orElse(null);
+        nodesInAZ.stream()
+            .filter(node -> node.isTserver)
+            .filter(node -> node.cloudInfo != null && node.cloudInfo.private_ip != null)
+            .findFirst()
+            .orElse(null);
 
     if (masterNode != null) {
       try {
@@ -158,16 +270,16 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
             buildGFlagsForValidation(
                 masterNode, cluster, newCluster, universe, ServerType.MASTER, azUuid);
       } catch (Exception e) {
-        log.error("Error in collecting master gflags from node: {}", e);
+        log.error(
+            "Error in collecting master gflags from node {} in AZ {}",
+            masterNode.nodeName,
+            azUuid,
+            e);
         throw new PlatformServiceException(
             BAD_REQUEST,
             String.format(
-                "Failed to collect master gflags from node"
-                    + masterNode.nodeName
-                    + "in AZ"
-                    + azUuid
-                    + ": "
-                    + e));
+                "Failed to collect master gflags from node '%s' in AZ '%s': %s",
+                masterNode.nodeName, azUuid, e.getMessage()));
       }
     }
 
@@ -177,34 +289,38 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
             buildGFlagsForValidation(
                 tserverNode, cluster, newCluster, universe, ServerType.TSERVER, azUuid);
       } catch (Exception e) {
-        log.error("Error in collecting tserver gflags from node: {}", e);
+        log.error(
+            "Error in collecting tserver gflags from node {} in AZ {}",
+            tserverNode.nodeName,
+            azUuid,
+            e);
         throw new PlatformServiceException(
             BAD_REQUEST,
             String.format(
-                "Failed to collect tserver gflags from node"
-                    + tserverNode.nodeName
-                    + "in AZ"
-                    + azUuid
-                    + ": "
-                    + e));
+                "Failed to collect tserver gflags from node '%s' in AZ '%s': %s",
+                tserverNode.nodeName, azUuid, e.getMessage()));
       }
     }
+
+    masterGFlagsForAZ = filterUndefokFlags(masterGFlagsForAZ);
+    tserverGFlagsForAZ = filterUndefokFlags(tserverGFlagsForAZ);
 
     if (taskParams().useCLIBinary) {
       if (!masterGFlagsForAZ.isEmpty()) {
         masterGFlagsValidationErrors.putAll(
             validateGFlagsWithYBServerBinary(
-                masterGFlagsForAZ, universe, ServerType.MASTER, masterNode));
+                masterGFlagsForAZ, universe, ServerType.MASTER, masterNode, masterGflagMeta));
       }
       if (!tserverGFlagsForAZ.isEmpty()) {
         tserverGFlagsValidationErrors.putAll(
             validateGFlagsWithYBServerBinary(
-                tserverGFlagsForAZ, universe, ServerType.TSERVER, tserverNode));
+                tserverGFlagsForAZ, universe, ServerType.TSERVER, tserverNode, tserverGflagMeta));
       }
     } else {
       if (!masterGFlagsForAZ.isEmpty()) {
         masterGFlagsValidationErrors.putAll(
-            validateGFlagsWithYBClient(masterGFlagsForAZ, universe, ServerType.MASTER));
+            validateGFlagsWithYBClient(
+                masterGFlagsForAZ, universe, ServerType.MASTER, validatorMaster));
         log.info(
             "Completed validation for all master gflags for AZ {}: {}",
             azUuid,
@@ -213,7 +329,8 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
       if (!tserverGFlagsForAZ.isEmpty()) {
         tserverGFlagsValidationErrors.putAll(
-            validateGFlagsWithYBClient(tserverGFlagsForAZ, universe, ServerType.TSERVER));
+            validateGFlagsWithYBClient(
+                tserverGFlagsForAZ, universe, ServerType.TSERVER, validatorTserver));
         log.info(
             "Completed validation for all tserver gflags for AZ {}: {}",
             azUuid,
@@ -248,7 +365,9 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
 
     boolean useHostname =
         universe.getUniverseDetails().getPrimaryCluster().userIntent.useHostname
-            || !isIpAddress(node.cloudInfo.private_ip);
+            || (node.cloudInfo != null
+                && node.cloudInfo.private_ip != null
+                && !isIpAddress(node.cloudInfo.private_ip));
 
     // GFlags set by platform
     Map<String, String> gflags =
@@ -282,52 +401,157 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
       }
     }
 
-    nodeManager.processGFlags(
-        config,
-        universe,
-        node,
-        getAnsibleConfigureServerParams(
-            node, serverType, UpgradeTaskType.GFlags, UpgradeTaskParams.UpgradeTaskSubType.None),
-        gflags,
-        useHostname);
+    try {
+      nodeManager.processGFlags(
+          config,
+          universe,
+          node,
+          getAnsibleConfigureServerParams(
+              node, serverType, UpgradeTaskType.GFlags, UpgradeTaskParams.UpgradeTaskSubType.None),
+          gflags,
+          useHostname);
+    } catch (Exception e) {
+      // At this point - already caught an exception, now checking if CSV related.
+      if (e.getMessage() != null && e.getMessage().contains("CSV")) {
+        List<String> csvGflags =
+            gflags.keySet().stream()
+                .filter(key -> key.endsWith("_csv"))
+                .collect(Collectors.toList());
+
+        if (!csvGflags.isEmpty()) {
+          Map<String, String> redactedGFlags =
+              RedactingService.redactGFlags(
+                  gflags, taskParams().ybSoftwareVersion, gFlagsValidation);
+          String csvGflagDetails =
+              csvGflags.stream()
+                  .map(key -> key + "='" + redactedGFlags.get(key) + "'")
+                  .collect(Collectors.joining(", "));
+
+          log.error(
+              "Failed to process CSV gflag(s) for {} on node {} in AZ {}. CSV gflags: [{}]",
+              serverType,
+              node.nodeName,
+              azUuid,
+              csvGflagDetails,
+              e);
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              String.format(
+                  "Failed to process CSV gflag(s) for %s on node '%s': %s. CSV gflag(s) present:"
+                      + " [%s]. Please check for malformed CSV values (e.g., unclosed quotes,"
+                      + " invalid format).",
+                  serverType, node.nodeName, e.getMessage(), csvGflagDetails));
+        }
+      }
+      log.error(
+          "Failed to process gflags for {} on node {} in AZ {}",
+          serverType,
+          node.nodeName,
+          azUuid,
+          e);
+      throw e;
+    }
 
     log.info(
         "Combined gflags for server type {} on node {} in AZ {}: {}",
         serverType,
         node.nodeName,
         azUuid,
-        RedactingService.redactSensitiveInfoInString(
-            gflags.toString(), taskParams().ybSoftwareVersion, gFlagsValidation));
+        RedactingService.redactGFlags(gflags, taskParams().ybSoftwareVersion, gFlagsValidation));
 
     return gflags;
   }
 
-  private Map<String, String> validateGFlagsWithYBClient(
-      Map<String, String> gflags, Universe universe, ServerType serverType) {
-    Map<String, String> serverGFlagsValidationErrors = new HashMap<String, String>();
-    try (YBClient client = ybClientService.getUniverseClient(universe)) {
-      serverGFlagsValidationErrors = gFlagsValidation.validateGFlags(client, gflags, serverType);
-      return serverGFlagsValidationErrors;
+  private Map<String, String> filterUndefokFlags(Map<String, String> gflags) {
+    Set<String> undefokFlags = GFlagsUtil.extractUndefokFlags(gflags);
+
+    if (undefokFlags.isEmpty()) {
+      return gflags;
+    }
+
+    Map<String, String> filteredGFlags = new HashMap<>(gflags);
+    for (String undefokFlag : undefokFlags) {
+      if (filteredGFlags.containsKey(undefokFlag)) {
+        filteredGFlags.remove(undefokFlag);
+      }
+    }
+
+    return filteredGFlags;
+  }
+
+  private Map<String, GFlagDetails> loadGflagMeta(ServerType serverType) {
+    Map<String, GFlagDetails> meta = new HashMap<>();
+    try {
+      for (GFlagDetails d :
+          gFlagsValidation.extractGFlags(
+              taskParams().ybSoftwareVersion, serverType.name(), false)) {
+        meta.put(d.name, d);
+      }
     } catch (Exception e) {
-      log.error("Error in validating gflags with YBClient: {}", e);
+      log.error(
+          "Got error while fetching gflags metadata {} {}: {}",
+          serverType,
+          taskParams().ybSoftwareVersion,
+          e);
       throw new PlatformServiceException(
-          BAD_REQUEST, String.format("Failed to validate gflags with YBClient: {}", e));
+          INTERNAL_SERVER_ERROR,
+          String.format(
+              "Failed to fetch gflags metadata for %s %s: %s",
+              serverType, taskParams().ybSoftwareVersion, e.getMessage()));
+    }
+    return meta;
+  }
+
+  private Map<String, String> validateGFlagsWithYBClient(
+      Map<String, String> gflags, Universe universe, ServerType serverType, NodeDetails node) {
+    try (YBClientApi client = ybClientService.getUniverseClient(universe)) {
+      int rpcPort = serverType == ServerType.TSERVER ? node.tserverRpcPort : node.masterRpcPort;
+      HostAndPort hp = HostAndPort.fromParts(node.cloudInfo.private_ip, rpcPort);
+      log.info(
+          "Validating {} gflags via RPC against {} ({}:{})",
+          serverType,
+          node.nodeName,
+          node.cloudInfo.private_ip,
+          rpcPort);
+      return gFlagsValidation.validateGFlagsViaRpc(client, hp, gflags, serverType);
+    } catch (Exception e) {
+      log.error("Error in validating gflags with YBClient", e);
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format("Failed to validate gflags with YBClient: %s", e.getMessage()));
     }
   }
 
   private Map<String, String> validateGFlagsWithYBServerBinary(
-      Map<String, String> gflags, Universe universe, ServerType serverType, NodeDetails node) {
+      Map<String, String> gflags,
+      Universe universe,
+      ServerType serverType,
+      NodeDetails node,
+      Map<String, GFlagDetails> gflagMeta) {
     Map<String, String> serverGFlagsValidationErrors = new HashMap<>();
 
-    String ybHomeDir = nodeUniverseManager.getYbHomeDir(node, universe);
-    String cliPath = ybHomeDir;
+    Provider provider = Util.getProviderForNode(node, universe);
 
-    if (serverType == ServerType.MASTER) {
-      cliPath = cliPath + "/master/bin/yb-master";
-    } else if (serverType == ServerType.TSERVER) {
-      cliPath = cliPath + "/tserver/bin/yb-tserver";
+    String cliPath;
+    if (provider.getCloudCode() == CloudType.local) {
+      LocalCloudInfo localCloudInfo = CloudInfoInterface.get(provider);
+      String yugabyteBinDir = localCloudInfo.getYugabyteBinDir();
+      if (serverType == ServerType.MASTER) {
+        cliPath = yugabyteBinDir + "/yb-master";
+      } else if (serverType == ServerType.TSERVER) {
+        cliPath = yugabyteBinDir + "/yb-tserver";
+      } else {
+        return serverGFlagsValidationErrors;
+      }
     } else {
-      return serverGFlagsValidationErrors;
+      String ybHomeDir = nodeUniverseManager.getYbHomeDir(node, universe);
+      if (serverType == ServerType.MASTER) {
+        cliPath = ybHomeDir + "/master/bin/yb-master";
+      } else if (serverType == ServerType.TSERVER) {
+        cliPath = ybHomeDir + "/tserver/bin/yb-tserver";
+      } else {
+        return serverGFlagsValidationErrors;
+      }
     }
 
     ShellProcessContext shellContext =
@@ -340,34 +564,28 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
     List<String> command = new ArrayList<>();
     command.add(cliPath);
     command.add("--version");
-    for (Map.Entry<String, String> gflag : gflags.entrySet()) {
-      String flagName = gflag.getKey();
-      String flagValue = gflag.getValue();
-      if (StringUtils.isBlank(flagValue)) {
-        flagValue = "\"\"";
-      }
 
-      command.add("--" + flagName);
-      command.add(flagValue);
+    for (Map.Entry<String, String> gflag : gflags.entrySet()) {
+      appendGflagCliArg(command, gflag.getKey(), gflag.getValue(), gflagMeta.get(gflag.getKey()));
     }
 
     log.debug(
         "About to run command: {} using yb-server binary.",
-        RedactingService.redactSensitiveInfoInString(
-            command.toString(), taskParams().ybSoftwareVersion, gFlagsValidation));
+        RedactingService.redactGFlagCommand(
+            command, taskParams().ybSoftwareVersion, gFlagsValidation));
 
     try {
+      // Not using bash since some gflag values may have complicated escaping needed for bash case
       ShellResponse response =
-          nodeUniverseManager.runCommand(node, universe, command, shellContext);
+          nodeUniverseManager.runCommand(
+              node, universe, command, shellContext, false /* use bash */);
       if (response.code != 0) {
         log.warn(
             "Shell response returned with non-zero exit code with message: {}",
             RedactingService.redactSensitiveInfoInString(
                 response.message, taskParams().ybSoftwareVersion, gFlagsValidation));
-        // An existing flag's value was invalid or a flag not recognised by the yb-server binary was
-        // sent (unknown command line flag)
-        if ((response.message.contains("Invalid value") && response.message.contains("for flag"))
-            || response.message.contains("unknown command line flag")) {
+        // All gflag validation errors from the binary start with "ERROR" prefix.
+        if (response.message.contains("ERROR")) {
           serverGFlagsValidationErrors.put(
               serverType.toString(),
               "Invalid gflags detected. "
@@ -382,17 +600,46 @@ public class ValidateGFlags extends UniverseDefinitionTaskBase {
         }
       }
     } catch (Exception e) {
-      log.warn(
-          "Error while validating gflags on node: {} using yb-server CLI. {}",
-          node.nodeName,
+      String fullExceptionString = ExceptionUtils.getStackTrace(e);
+      String redactedFullException =
           RedactingService.redactSensitiveInfoInString(
-              e.toString(), taskParams().ybSoftwareVersion, gFlagsValidation));
+              fullExceptionString, taskParams().ybSoftwareVersion, gFlagsValidation);
+
+      log.warn(
+          "Error while validating gflags on node {} using yb-server CLI:\n{}",
+          node.nodeName,
+          redactedFullException);
       throw new PlatformServiceException(
           INTERNAL_SERVER_ERROR,
-          "Error validating flags "
+          "Error validating flags on node '"
+              + node.nodeName
+              + "': "
               + RedactingService.redactSensitiveInfoInString(
                   e.getMessage(), taskParams().ybSoftwareVersion, gFlagsValidation));
     }
     return serverGFlagsValidationErrors;
+  }
+
+  /**
+   * Non-bool: {@code --name=value}. Bool: {@code --name} / {@code --noname} or else {@code
+   * --name=value}.
+   */
+  static void appendGflagCliArg(
+      List<String> command, String name, String value, GFlagDetails meta) {
+    boolean isBool = meta != null && meta.type != null && "bool".equalsIgnoreCase(meta.type.trim());
+    // All incoming flags (YBA-set and user-set) are merged upstream in buildGFlagsForValidation
+    // and every entry reaches this point.
+    if (!isBool) {
+      command.add("--" + name + "=" + StringUtils.defaultString(value));
+      return;
+    }
+    String v = StringUtils.trimToEmpty(value);
+    if (v.isEmpty() || v.equalsIgnoreCase("false") || v.equals("0")) {
+      command.add("--no" + name);
+    } else if (v.equalsIgnoreCase("true") || v.equals("1")) {
+      command.add("--" + name);
+    } else {
+      command.add("--" + name + "=" + v);
+    }
   }
 }

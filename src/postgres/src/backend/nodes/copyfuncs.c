@@ -113,6 +113,7 @@ _copyPlannedStmt(const PlannedStmt *from)
 	COPY_SCALAR_FIELD(stmt_len);
 
 	COPY_SCALAR_FIELD(yb_num_referenced_relations);
+	COPY_SCALAR_FIELD(ybPlanId);
 
 	return newnode;
 }
@@ -146,6 +147,7 @@ CopyPlanFields(const Plan *from, Plan *newnode)
 	COPY_STRING_FIELD(ybInheritedHintAlias);
 	COPY_SCALAR_FIELD(ybIsHinted);
 	COPY_SCALAR_FIELD(ybHasHintedUid);
+	COPY_SCALAR_FIELD(ybReadAheadCapable);
 }
 
 /*
@@ -246,6 +248,7 @@ _copyModifyTable(const ModifyTable *from)
 	COPY_NODE_FIELD(yb_skip_entities);
 	COPY_NODE_FIELD(yb_update_affected_entities);
 	COPY_SCALAR_FIELD(no_row_trigger);
+	COPY_SCALAR_FIELD(ybInsertOnConflictPushdownPossible);
 
 	return newnode;
 }
@@ -437,6 +440,10 @@ CopyScanFields(const Scan *from, Scan *newnode)
 	CopyPlanFields((const Plan *) from, (Plan *) newnode);
 
 	COPY_SCALAR_FIELD(scanrelid);
+
+	/* YB */
+	COPY_STRING_FIELD(ybScannedObjectName);
+	COPY_NODE_FIELD(ybOptions);
 }
 
 /*
@@ -540,6 +547,7 @@ _copyIndexScan(const IndexScan *from)
 	COPY_NODE_FIELD(yb_rel_pushdown.quals);
 	COPY_NODE_FIELD(yb_rel_pushdown.colrefs);
 	COPY_SCALAR_FIELD(yb_distinct_prefixlen);
+	COPY_NODE_FIELD(yb_merge_scan_info);
 	COPY_SCALAR_FIELD(yb_lock_mechanism);
 
 	return newnode;
@@ -570,6 +578,8 @@ _copyIndexOnlyScan(const IndexOnlyScan *from)
 	COPY_NODE_FIELD(yb_pushdown.quals);
 	COPY_NODE_FIELD(yb_pushdown.colrefs);
 	COPY_SCALAR_FIELD(yb_distinct_prefixlen);
+	COPY_NODE_FIELD(yb_merge_scan_info);
+	COPY_SCALAR_FIELD(yb_num_decoded_pk_cols);
 
 	return newnode;
 }
@@ -1006,12 +1016,17 @@ _copyYbBatchedNestLoop(const YbBatchedNestLoop *from)
 	/*
 	 * copy remainder of node
 	 */
+	COPY_SCALAR_FIELD(first_batch_size);
 	COPY_SCALAR_FIELD(num_hashClauseInfos);
 
 	if (from->num_hashClauseInfos > 0)
 		COPY_POINTER_FIELD(hashClauseInfos,
 						   (from->num_hashClauseInfos *
 							sizeof(YbBNLHashClauseInfo)));
+
+	for (int i = 0; i < from->num_hashClauseInfos; i++)
+		newnode->hashClauseInfos[i].innerHashExpr = (Expr *)
+			copyObject(from->hashClauseInfos[i].innerHashExpr);
 
 	for (int i = 0; i < from->num_hashClauseInfos; i++)
 		newnode->hashClauseInfos[i].outerParamExpr = (Expr *)
@@ -1309,6 +1324,9 @@ _copyHash(const Hash *from)
 	COPY_SCALAR_FIELD(skewColumn);
 	COPY_SCALAR_FIELD(skewInherit);
 	COPY_SCALAR_FIELD(rows_total);
+
+	/* YB */
+	COPY_STRING_FIELD(ybSkewTableName);
 
 	return newnode;
 }
@@ -2661,6 +2679,10 @@ _copyRangeTblEntry(const RangeTblEntry *from)
 	COPY_BITMAPSET_FIELD(extraUpdatedCols);
 	COPY_NODE_FIELD(securityQuals);
 
+	/* YB */
+	COPY_STRING_FIELD(ybScannedObjectName);
+	COPY_STRING_FIELD(ybSchemaName);
+
 	return newnode;
 }
 
@@ -3904,6 +3926,7 @@ _copyIndexStmt(const IndexStmt *from)
 	COPY_SCALAR_FIELD(if_not_exists);
 	COPY_SCALAR_FIELD(reset_default_tblspc);
 	COPY_NODE_FIELD(split_options);
+	COPY_SCALAR_FIELD(yb_index_old_relfilenode);
 
 	return newnode;
 }
@@ -5361,6 +5384,44 @@ _copyYbSkippableEntities(const YbSkippableEntities *from)
 	return newnode;
 }
 
+static YbMergeScanInfo *
+_copyYbMergeScanInfo(const YbMergeScanInfo *from)
+{
+	YbMergeScanInfo *newnode = makeNode(YbMergeScanInfo);
+
+	COPY_NODE_FIELD(stream_cols);
+	COPY_NODE_FIELD(sort_cols);
+
+	return newnode;
+}
+
+static YbMergeScanStreamColInfo *
+_copyYbMergeScanStreamColInfo(const YbMergeScanStreamColInfo *from)
+{
+	YbMergeScanStreamColInfo *newnode = makeNode(YbMergeScanStreamColInfo);
+
+	COPY_NODE_FIELD(clause);
+	COPY_SCALAR_FIELD(indexcol);
+	COPY_SCALAR_FIELD(num_elems);
+	COPY_SCALAR_FIELD(derived);
+
+	return newnode;
+}
+
+static YbSortInfo *
+_copyYbSortInfo(const YbSortInfo *from)
+{
+	YbSortInfo *newnode = makeNode(YbSortInfo);
+
+	COPY_SCALAR_FIELD(numCols);
+	COPY_POINTER_FIELD(sortColIdx, from->numCols * sizeof(AttrNumber));
+	COPY_POINTER_FIELD(sortOperators, from->numCols * sizeof(Oid));
+	COPY_POINTER_FIELD(collations, from->numCols * sizeof(Oid));
+	COPY_POINTER_FIELD(nullsFirst, from->numCols * sizeof(bool));
+
+	return newnode;
+}
+
 /*
  * copyObjectImpl -- implementation of copyObject(); see nodes/nodes.h
  *
@@ -6333,6 +6394,13 @@ copyObjectImpl(const void *from)
 			retval = _copyForeignKeyCacheInfo(from);
 			break;
 
+			/*
+			 * YB NODES
+			 */
+		case T_YbPartitionPruneStepFuncOp:
+			retval = _copyYbPartitionPruneStepFuncOp(from);
+			break;
+
 		case T_YbBackfillIndexStmt:
 			retval = _copyYbBackfillIndexStmt(from);
 			break;
@@ -6359,6 +6427,18 @@ copyObjectImpl(const void *from)
 
 		case T_YbUpdateAffectedEntities:
 			retval = _copyYbUpdateAffectedEntities(from);
+			break;
+
+		case T_YbMergeScanInfo:
+			retval = _copyYbMergeScanInfo(from);
+			break;
+
+		case T_YbMergeScanStreamColInfo:
+			retval = _copyYbMergeScanStreamColInfo(from);
+			break;
+
+		case T_YbSortInfo:
+			retval = _copyYbSortInfo(from);
 			break;
 
 		default:

@@ -128,6 +128,19 @@ function(ADD_LINKER_FLAGS FLAGS)
   _ADD_LINKER_FLAGS_MACRO("${FLAGS}")
 endfunction()
 
+# Opt a single shared library into macOS flat-namespace dynamic lookup, so that symbols it does not
+# resolve at link time are deferred to runtime. This is needed only for libraries that are loaded
+# into another binary which provides those symbols (the PostgreSQL-plugin family loaded into the
+# Postgres backend). It is a no-op off macOS, where shared libraries may have undefined symbols by
+# default. Note: flat dynamic lookup is incompatible with chained fixups, so such a library stays on
+# the legacy bind format and does not get the faster launch.
+function(yb_allow_flat_namespace_lookup TARGET_NAME)
+  if(APPLE)
+    target_link_options("${TARGET_NAME}" PRIVATE
+                        "SHELL:-undefined dynamic_lookup" "LINKER:-no_fixup_chains")
+  endif()
+endfunction()
+
 macro(_ADD_RPATH_ENTRY_MACRO RPATH_ENTRY)
   _ADD_LINKER_FLAGS_MACRO("-Wl,-rpath,${RPATH_ENTRY}")
 endmacro()
@@ -245,62 +258,6 @@ function(ENFORCE_OUT_OF_SOURCE_BUILD)
       "Also, delete 'CMakeCache.txt' and 'CMakeFiles' from the top-level source "
       "directory, otherwise future builds will not work.")
   endif()
-endfunction()
-
-function(DETECT_BREW)
-  EXPECT_COMPILER_TYPE_TO_BE_SET()
-  if(NOT DEFINED IS_CLANG)
-    message(FATAL_ERROR "IS_CLANG undefined")
-  endif()
-  if(NOT DEFINED IS_GCC)
-    message(FATAL_ERROR "IS_GCC undefined")
-  endif()
-  if(NOT DEFINED COMPILER_VERSION)
-    message(FATAL_ERROR "COMPILER_VERSION undefined")
-  endif()
-  if(NOT DEFINED COMPILER_FAMILY)
-    message(FATAL_ERROR "COMPILER_FAMILY undefined")
-  endif()
-
-  # Detect Linuxbrew.
-  #
-  # TODO: consolidate Linuxbrew detection logic between here and detect_brew in common-build-env.sh.
-  # As of 10/2020 we only check the compiler version here but not in detect_brew.
-  set(USING_LINUXBREW FALSE)
-  if(NOT APPLE)
-    set(LINUXBREW_DIR "$ENV{YB_LINUXBREW_DIR}")
-    message("Trying to detect whether we should use Linuxbrew. "
-            "IS_CLANG=${IS_CLANG}, "
-            "IS_GCC=${IS_GCC}, "
-            "COMPILER_VERSION=${COMPILER_VERSION}, "
-            "LINUXBREW_DIR=${LINUXBREW_DIR}")
-
-    if("${LINUXBREW_DIR}" STREQUAL "" AND
-       EXISTS "${CMAKE_CURRENT_BINARY_DIR}/linuxbrew_path.txt")
-      file(STRINGS "${CMAKE_CURRENT_BINARY_DIR}/linuxbrew_path.txt" LINUXBREW_DIR)
-    endif()
-    if("${LINUXBREW_DIR}" STREQUAL "")
-      set(USING_LINUXBREW FALSE)
-      message("Not using Linuxbrew")
-    else()
-      if(EXISTS "${LINUXBREW_DIR}/bin" AND EXISTS "${LINUXBREW_DIR}/lib")
-        message("Linuxbrew found at ${LINUXBREW_DIR}")
-        set(ENV{YB_LINUXBREW_DIR} "${LINUXBREW_DIR}")
-        set(USING_LINUXBREW TRUE)
-      else()
-        message(FATAL_ERROR
-                "Linuxbrew is enabled but ${LINUXBREW_DIR} is not a valid Linuxbrew directory")
-      endif()
-    endif()
-  endif()
-
-  if(NOT USING_LINUXBREW)
-    set(LINUXBREW_DIR "/tmp/not-using-linuxbrew")
-  endif()
-
-  set(USING_LINUXBREW "${USING_LINUXBREW}" PARENT_SCOPE)
-  set(LINUXBREW_DIR "${LINUXBREW_DIR}" PARENT_SCOPE)
-  set(LINUXBREW_LIB_DIR "${LINUXBREW_DIR}/lib" PARENT_SCOPE)
 endfunction()
 
 # Makes sure that we are using a supported compiler family.
@@ -441,8 +398,14 @@ function(add_executable name)
     # libraries that need it.
     #
     # We need to ensure that all symbols from the tcmalloc library are retained. This is done
-    # differently depending on the OS.
-    target_link_libraries(${name} "${TCMALLOC_STATIC_LIB_LD_FLAGS}")
+    # differently depending on the OS. On macOS tcmalloc is a shared library that installs a malloc
+    # zone at load time, so we link it normally (TCMALLOC_STATIC_LIB_LD_FLAGS is empty there); on
+    # other platforms we force the whole static archive to be retained.
+    if(APPLE)
+      target_link_libraries(${name} tcmalloc)
+    else()
+      target_link_libraries(${name} "${TCMALLOC_STATIC_LIB_LD_FLAGS}")
+    endif()
     if("${YB_GOOGLE_TCMALLOC}" STREQUAL "1")
       target_link_libraries("${name}" absl)
     else()
@@ -471,32 +434,39 @@ macro(YB_SETUP_CLANG)
   # so that the annotations in the header actually take effect.
   ADD_CXX_FLAGS("-D_GLIBCXX_EXTERN_TEMPLATE=0")
 
-  if(NOT APPLE)
-    set(LIBCXX_DIR "${YB_THIRDPARTY_INSTALLED_DIR}/${THIRDPARTY_INSTRUMENTATION_TYPE}/libcxx")
-    if(NOT EXISTS "${LIBCXX_DIR}")
-      message(FATAL_ERROR "libc++ directory does not exist: '${LIBCXX_DIR}'")
-    endif()
-    set(LIBCXX_INCLUDE_DIR "${LIBCXX_DIR}/include/c++/v1")
-    if(NOT EXISTS "${LIBCXX_INCLUDE_DIR}")
-      message(FATAL_ERROR "libc++ include directory does not exist: '${LIBCXX_INCLUDE_DIR}'")
-    endif()
-    if(NOT EXISTS "${LIBCXX_DIR}/lib")
-      message(FATAL_ERROR "libc++ library directory does not exist: '${LIBCXX_DIR}/lib'")
-    endif()
-    ADD_GLOBAL_RPATH_ENTRY_AND_LIB_DIR("${LIBCXX_DIR}/lib")
+  set(LIBCXX_DIR "${YB_THIRDPARTY_INSTALLED_DIR}/${THIRDPARTY_INSTRUMENTATION_TYPE}/libcxx")
+  if(NOT EXISTS "${LIBCXX_DIR}")
+    message(FATAL_ERROR "libc++ directory does not exist: '${LIBCXX_DIR}'")
+  endif()
+  set(LIBCXX_INCLUDE_DIR "${LIBCXX_DIR}/include/c++/v1")
+  if(NOT EXISTS "${LIBCXX_INCLUDE_DIR}")
+    message(FATAL_ERROR "libc++ include directory does not exist: '${LIBCXX_INCLUDE_DIR}'")
+  endif()
+  if(NOT EXISTS "${LIBCXX_DIR}/lib")
+    message(FATAL_ERROR "libc++ library directory does not exist: '${LIBCXX_DIR}/lib'")
+  endif()
+  ADD_GLOBAL_RPATH_ENTRY_AND_LIB_DIR("${LIBCXX_DIR}/lib")
 
-    # This needs to appear before adding third-party dependencies that have their headers in the
-    # Linuxbrew include directory, because otherwise we'll pick up the standard library headers from
-    # the Linuxbrew include directory too.
-    include_directories(SYSTEM "${LIBCXX_INCLUDE_DIR}")
+  # This needs to appear before adding third-party dependencies that have their headers in the
+  # Linuxbrew include directory, because otherwise we'll pick up the standard library headers from
+  # the Linuxbrew include directory too.
+  include_directories(SYSTEM "${LIBCXX_INCLUDE_DIR}")
 
-    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-search-dirs
-                    OUTPUT_VARIABLE CLANG_PRINT_SEARCH_DIRS_OUTPUT)
+  execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-search-dirs
+                  OUTPUT_VARIABLE CLANG_PRINT_SEARCH_DIRS_OUTPUT)
 
-    if ("${CLANG_PRINT_SEARCH_DIRS_OUTPUT}" MATCHES ".*libraries: =([^:]+)(:.*|$)" )
-      # We get a directory like this:
-      # .../yb-llvm-v12.0.1-yb-1-1639783720-bdb147e6-almalinux8-x86_64/lib/clang/12.0.1
-      set(CLANG_LIB_DIR "${CMAKE_MATCH_1}")
+  if ("${CLANG_PRINT_SEARCH_DIRS_OUTPUT}" MATCHES ".*libraries: =([^:\r\n]+)(:.*|[\r\n]*$)" )
+    # We get a directory like this:
+    # .../yb-llvm-v12.0.1-yb-1-1639783720-bdb147e6-almalinux8-x86_64/lib/clang/12.0.1
+    set(CLANG_LIB_DIR "${CMAKE_MATCH_1}")
+    if(APPLE)
+      set(CLANG_RUNTIME_LIB_DIR "${CLANG_LIB_DIR}/lib/darwin")
+      if(NOT EXISTS "${CLANG_RUNTIME_LIB_DIR}")
+        message(FATAL_ERROR
+                "Failed to determine Clang runtime library directory inside of "
+                "${CLANG_RUNTIME_LIB_DIR}")
+      endif()
+    else()
       set(CLANG_RUNTIME_LIB_DIR "${CLANG_LIB_DIR}/lib/linux")
       if(NOT EXISTS "${CLANG_RUNTIME_LIB_DIR}")
         set(CLANG_RUNTIME_LIB_DIR
@@ -504,32 +474,22 @@ macro(YB_SETUP_CLANG)
         if(NOT EXISTS "${CLANG_RUNTIME_LIB_DIR}")
           message(FATAL_ERROR
                   "Failed to determine Clang runtime library directory inside of "
-                  "${CLANG_RUNTIME_LIB_DIR}/lib")
+                  "${CLANG_RUNTIME_LIB_DIR}")
         endif()
       endif()
-    else()
-      message(FATAL_ERROR
-              "Could not parse the output of 'clang -print-search-dirs': "
-              "${CLANG_PRINT_SEARCH_DIRS_OUTPUT}")
     endif()
-    if(USING_LINUXBREW)
-      set(CLANG_INCLUDE_DIR "${CLANG_LIB_DIR}/include")
-      if(NOT EXISTS "${CLANG_INCLUDE_DIR}")
-        message(FATAL_ERROR "Clang include directory '${CLANG_INCLUDE_DIR}' does not exist")
-      endif()
-      ADD_CXX_FLAGS("-isystem ${CLANG_INCLUDE_DIR}")
-    endif()
-
-    if ("${COMPILER_VERSION}" VERSION_GREATER_EQUAL "12.0.0")
-      ADD_LINKER_FLAGS("-fuse-ld=lld")
-      ADD_LINKER_FLAGS("-lunwind")
-    endif()
-
-    ADD_CXX_FLAGS("-nostdinc++")
-    if(USING_LINUXBREW)
-      ADD_CXX_FLAGS("-nostdinc")
-    endif()
+  else()
+    message(FATAL_ERROR
+            "Could not parse the output of 'clang -print-search-dirs': "
+            "${CLANG_PRINT_SEARCH_DIRS_OUTPUT}")
   endif()
+
+  if ("${COMPILER_VERSION}" VERSION_GREATER_EQUAL "12.0.0")
+    ADD_LINKER_FLAGS("-fuse-ld=lld")
+    ADD_LINKER_FLAGS("-lunwind")
+  endif()
+
+  ADD_CXX_FLAGS("-nostdinc++")
 endmacro()
 
 # This is a macro because we need to call functions that set flags on the parent scope.
@@ -801,27 +761,10 @@ function(parse_build_root_basename)
   set(ENV{YB_COMPILER_TYPE} "${YB_COMPILER_TYPE_FROM_BUILD_ROOT_BASENAME}")
 
   # -----------------------------------------------------------------------------------------------
-  # YB_USING_LINUXBREW_FROM_BUILD_ROOT
-  # -----------------------------------------------------------------------------------------------
-
-  if (NOT "${CMAKE_MATCH_3}" STREQUAL "-linuxbrew" AND
-      NOT "${CMAKE_MATCH_3}" STREQUAL "")
-    message(FATAL_ERROR
-            "Invalid value of the 3rd capture group for build root basename"
-            "'${YB_BUILD_ROOT_BASENAME}': either '-linuxbrew' or an empty string.")
-  endif()
-
-  if ("${CMAKE_MATCH_3}" STREQUAL "-linuxbrew")
-    set(YB_USING_LINUXBREW_FROM_BUILD_ROOT ON PARENT_SCOPE)
-  else()
-    set(YB_USING_LINUXBREW_FROM_BUILD_ROOT OFF PARENT_SCOPE)
-  endif()
-
-  # -----------------------------------------------------------------------------------------------
   # YB_LINKING_TYPE
   # -----------------------------------------------------------------------------------------------
 
-  set(YB_LINKING_TYPE "${CMAKE_MATCH_5}")
+  set(YB_LINKING_TYPE "${CMAKE_MATCH_4}")
   if(NOT "${YB_LINKING_TYPE}" MATCHES "^(dynamic|thin-lto|full-lto)$")
     message(
         FATAL_ERROR
@@ -831,15 +774,15 @@ function(parse_build_root_basename)
   set(YB_LINKING_TYPE "${YB_LINKING_TYPE}" PARENT_SCOPE)
   detect_lto_type_from_linking_type()
 
-  set(OPTIONAL_DASH_NINJA "${CMAKE_MATCH_8}")
+  set(OPTIONAL_DASH_NINJA "${CMAKE_MATCH_7}")
   if(NOT "${OPTIONAL_DASH_NINJA}" STREQUAL "" AND
      NOT "${OPTIONAL_DASH_NINJA}" STREQUAL "-ninja")
     message(FATAL_ERROR
-            "Invalid value of the 8th capture group for build root basename"
+            "Invalid value of the 7th capture group for build root basename"
             "'${YB_BUILD_ROOT_BASENAME}': either '-ninja' or an empty string.")
   endif()
 
-  set(YB_TARGET_ARCH_FROM_BUILD_ROOT "${CMAKE_MATCH_7}")
+  set(YB_TARGET_ARCH_FROM_BUILD_ROOT "${CMAKE_MATCH_6}")
   if (NOT "${YB_TARGET_ARCH_FROM_BUILD_ROOT}" STREQUAL "" AND
       NOT "${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "${YB_TARGET_ARCH_FROM_BUILD_ROOT}")
     message(
@@ -853,6 +796,10 @@ macro(configure_macos_sdk)
   # If the build type is e.g. "clang15", we consider this not to be Apple Clang but custom-built
   # LLVM on macOS.
   if(APPLE AND NOT IS_APPLE_CLANG)
+    if (NOT CMAKE_OSX_SYSROOT)
+      execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE CMAKE_OSX_SYSROOT
+                      OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
     ADD_LINKER_FLAGS("-L${CMAKE_OSX_SYSROOT}/usr/lib")
   endif()
 endmacro()
@@ -890,28 +837,13 @@ function(enable_lto_if_needed)
   if(NOT DEFINED COMPILER_FAMILY)
     message(FATAL_ERROR "COMPILER_FAMILY not defined")
   endif()
-  if(NOT DEFINED USING_LINUXBREW)
-    message(FATAL_ERROR "USING_LINUXBREW not defined")
-  endif()
   if(NOT DEFINED YB_BUILD_TYPE)
     message(FATAL_ERROR "YB_BUILD_TYPE not defined")
   endif()
 
   detect_lto_type_from_linking_type()
   if(YB_LTO_ENABLED)
-    if(YB_BUILD_TYPE STREQUAL "prof_gen")
-      # We need a "mostly static" build (one big binary and few libs)
-      # for tserver in order to dump all the counters. Our linking type "lto"
-      # does it, but it also turns on link-time optimizations (LTO) for clang.
-      # LTO and profile generation together produce incorrect counters for
-      # inlined functions in clang15. That's why we need to remove
-      # -lto=${YB_LTO_TYPE} from out "lto" linking type when building for prof_gen.
-      # TODO: remove after we switch to clang16 (the problem is fixed in current llvm main).
-      # https://github.com/yugabyte/yugabyte-db/issues/15093
-      ADD_CXX_FLAGS("-fuse-ld=lld")
-    else()
-      ADD_CXX_FLAGS("-flto=${YB_LTO_TYPE} -fuse-ld=lld")
-    endif()
+    ADD_CXX_FLAGS("-flto=${YB_LTO_TYPE} -fuse-ld=lld")
     # In LTO mode, yb-master / yb-tserver executables are generated with LTO, but we first generate
     # yb-master-dynamic and yb-tserver-dynamic binaries that are dynamically linked.
     set_in_current_and_parent_scope(YB_DYNAMICALLY_LINKED_EXE_SUFFIX "-dynamic" PARENT_SCOPE)
@@ -920,7 +852,6 @@ function(enable_lto_if_needed)
             "YB_BUILD_TYPE=${YB_BUILD_TYPE}, "
             "YB_LINKING_TYPE=${YB_LINKING_TYPE}, "
             "COMPILER_FAMILY=${COMPILER_FAMILY}, "
-            "USING_LINUXBREW=${USING_LINUXBREW}, "
             "APPLE=${APPLE}")
     # In non-LTO builds, yb-master / yb-tserver executables themselves are dynamically linked to
     # other YB libraries.
@@ -932,7 +863,15 @@ function(enable_lto_if_needed)
   set(YB_TSERVER_DYNAMIC_EXE_NAME "yb-tserver${YB_DYNAMICALLY_LINKED_EXE_SUFFIX}" PARENT_SCOPE)
 endfunction()
 
+# Adds a target that links original_exe_name's whole object closure into one statically linked,
+# LTO-optimized executable, output_exe_name. Does nothing in a non-LTO build. The output goes next
+# to the original executable when that has a RUNTIME_OUTPUT_DIRECTORY, else to the bin directory.
+# With EXCLUDE_FROM_ALL, the target is only built when requested by name.
 function(yb_add_lto_target original_exe_name output_exe_name symlink_as_names)
+  cmake_parse_arguments(ARG "EXCLUDE_FROM_ALL" "" "" ${ARGN})
+  if(ARG_UNPARSED_ARGUMENTS)
+    message(SEND_ERROR "Error: unrecognized arguments: ${ARG_UNPARSED_ARGUMENTS}")
+  endif()
   assert_vars_defined(YB_LTO_ENABLED YB_DYNAMICALLY_LINKED_EXE_SUFFIX)
   if(NOT YB_LTO_ENABLED)
     return()
@@ -947,7 +886,11 @@ function(yb_add_lto_target original_exe_name output_exe_name symlink_as_names)
   set(dynamic_exe_name "${original_exe_name}")
   message("Adding LTO target: ${output_exe_name} "
           "(LTO equivalent of ${dynamic_exe_name})")
-  set(output_executable_path "${EXECUTABLE_OUTPUT_PATH}/${output_exe_name}")
+  get_target_property(output_dir "${dynamic_exe_name}" RUNTIME_OUTPUT_DIRECTORY)
+  if(NOT output_dir)
+    set(output_dir "${EXECUTABLE_OUTPUT_PATH}")
+  endif()
+  set(output_executable_path "${output_dir}/${output_exe_name}")
 
   set(cmd_args
       "${BUILD_SUPPORT_DIR}/dependency_graph"
@@ -968,10 +911,15 @@ function(yb_add_lto_target original_exe_name output_exe_name symlink_as_names)
   add_custom_command(
     OUTPUT "${output_executable_path}"
     COMMAND ${cmd_args}
+    COMMAND "${BUILD_SUPPORT_DIR}/check_lto_dependencies.sh" "${output_executable_path}"
     DEPENDS "${dynamic_exe_name}"
   )
 
-  add_custom_target("${output_exe_name}" ALL DEPENDS "${output_executable_path}")
+  if(ARG_EXCLUDE_FROM_ALL)
+    add_custom_target("${output_exe_name}" DEPENDS "${output_executable_path}")
+  else()
+    add_custom_target("${output_exe_name}" ALL DEPENDS "${output_executable_path}")
+  endif()
   foreach(symlink_name IN LISTS symlink_as_names)
     # For each symlinked executable name (yb-master, yb-tserver) create an alias target that will
     # cause the LTO executable to be built.
@@ -986,8 +934,10 @@ endfunction()
 
 macro(yb_setup_odyssey)
   # Flags common to C and C++.
+  # TODO: Add -Werror=strict-prototypes
   set(OD_EXTRA_COMPILER_FLAGS
-      -Wno-implicit-fallthrough
+      -Werror=enum-conversion
+      -Wformat-nonliteral
       -Wno-missing-field-initializers
       -Wno-unused-but-set-variable
       -Wno-unused-function
@@ -995,14 +945,9 @@ macro(yb_setup_odyssey)
       -Wno-unused-variable
       # This is needed to e.g. have access to pthread_setname_np when including pthread.h.
       -D_GNU_SOURCE
-      # This is needed so that compiler can throw warnings instead of errors
-      # for the uninitialized variables throughout the odyssey code base.
-      -Wno-uninitialized
      )
   set(OD_EXTRA_C_FLAGS
       -Wno-strict-prototypes
-      # https://gist.githubusercontent.com/mbautin/323dd6fe9c6685377288397d4adf826c/raw
-      -Wno-incompatible-pointer-types
      )
 
   if(IS_CLANG)
@@ -1012,6 +957,11 @@ macro(yb_setup_odyssey)
          -Wno-static-in-inline
          -Wno-pointer-bool-conversion
          -Wno-newline-eof
+        )
+  else()
+    # https://gist.githubusercontent.com/mbautin/323dd6fe9c6685377288397d4adf826c/raw
+    list(APPEND OD_EXTRA_C_FLAGS
+         -Wno-incompatible-pointer-types
         )
   endif()
   if(IS_GCC)

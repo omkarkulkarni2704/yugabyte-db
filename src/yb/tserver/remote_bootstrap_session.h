@@ -32,7 +32,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -138,14 +140,14 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
 
   const log::SegmentSequence& log_segments() const { return log_segments_; }
 
+  const std::optional<log::QuiescentMarkerPB>& quiescent_marker() const {
+    return quiescent_marker_;
+  }
+
   void SetSuccess() EXCLUDES(mutex_);
 
-  bool Succeeded() EXCLUDES(mutex_);
-
-  bool ShouldChangeRole() EXCLUDES(mutex_);
-
-  // Change the peer's role to VOTER.
-  Status ChangeRole();
+  // Lock-free read; writers always update succeeded_ under mutex_ (full barrier).
+  bool Succeeded() const { return succeeded_.load(); }
 
   void InitRateLimiter();
 
@@ -225,6 +227,8 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
 
   Result<OpId> CreateSnapshot(int retry);
 
+  void RemoveCheckpointDir();
+
   // When a follower peer is serving as the rbs source, try registering a log anchor
   // at remote_log_anchor_index_ on the leader peer.
   Status RegisterRemoteLogAnchorUnlocked() REQUIRES(mutex_);
@@ -252,19 +256,19 @@ class RemoteBootstrapSession : public RefCountedThreadSafe<RemoteBootstrapSessio
   // session.
   log::SegmentSequence log_segments_;
 
+  // Taken before the RocksDB checkpoint, so the checkpoint has all ops up to the marker.
+  std::optional<log::QuiescentMarkerPB> quiescent_marker_;
+
   log::LogAnchor log_anchor_;
   int64_t log_anchor_index_ GUARDED_BY(mutex_) = 0;
+  uint64_t snapshot_max_wal_segment_seqno_ GUARDED_BY(mutex_) = 0;
   // When a follower peer is serving as the rbs source, the field stores the index at which the
   // leader peer needs to anchor its log at.
   int64_t remote_log_anchor_index_ GUARDED_BY(mutex_) = 0;
 
-  // We need to know whether this ended succesfully before changing the peer's member type from
-  // PRE_VOTER to VOTER.
-  bool succeeded_ GUARDED_BY(mutex_) = false;
-
-  // Only RemoteBootstraps should try changing the peer's member type. Snapshot transfers should not
-  // and should skip that step.
-  bool should_try_change_role_ GUARDED_BY(mutex_) = true;
+  // Monotonic false -> true, only written in SetSuccess() under mutex_. Atomic for lock-free
+  // Succeeded() reads (e.g. prune while InitBootstrapSession holds mutex_).
+  std::atomic<bool> succeeded_{false};
 
   // Directory where the checkpoint files are stored for this session (only for rocksdb).
   std::string checkpoint_dir_;

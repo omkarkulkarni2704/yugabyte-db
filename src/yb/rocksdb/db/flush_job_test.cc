@@ -19,6 +19,7 @@
 //
 
 #include <algorithm>
+#include <future>
 #include <map>
 #include <string>
 
@@ -34,8 +35,11 @@
 #include "yb/rocksdb/util/testharness.h"
 #include "yb/rocksdb/util/testutil.h"
 
+#include "yb/storage/storage_test_util.h"
+
 #include "yb/util/string_util.h"
 #include "yb/util/test_macros.h"
+#include "yb/util/test_thread_holder.h"
 
 using std::unique_ptr;
 
@@ -91,6 +95,33 @@ class FlushJobTest : public RocksDBTest {
     s = SetCurrentFile(env_, dbname_, 1, nullptr, db_options_.disableDataSync);
   }
 
+  void TestBackgroundFilterFailure(const Status& failure) {
+    Options options;
+    options.create_if_missing = true;
+    options.paranoid_checks = false;
+    options.mem_table_flush_filter_factory = std::make_shared<std::function<MemTableFilter()>>(
+        [failure] {
+          return [failure](const MemTable&, bool) -> yb::Result<bool> { return failure; };
+        });
+    auto db = ASSERT_RESULT(DB::Open(options, dbname_ + "/filtered"));
+    ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+    std::promise<Status> result;
+    auto future = result.get_future();
+    yb::TestThreadHolder threads;
+    threads.AddThreadFunctor([&] {
+      result.set_value(db->Flush(FlushOptions(FlushReason::kTestOnly)));
+    });
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto status = future.get();
+    ASSERT_EQ(status.code(), failure.code());
+    ASSERT_STR_CONTAINS(status.ToString(), failure.message().ToBuffer());
+    threads.JoinAll();
+    ASSERT_TRUE(db->GetLiveFilesMetaData().empty());
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+    ASSERT_EQ(value, "value");
+  }
+
   Env* env_;
   std::string dbname_;
   EnvOptions env_options_;
@@ -115,7 +146,8 @@ TEST_F(FlushJobTest, Empty) {
       dbname_, versions_->GetColumnFamilySet()->GetDefault(), db_options_,
       *cfd->GetLatestMutableCFOptions(), env_options_, versions_.get(), &mutex_, &shutting_down_,
       &disable_flush_on_shutdown_, {}, kMaxSequenceNumber, MemTableFilter(), &file_numbers_provider,
-      &job_context, nullptr, nullptr, nullptr, kNoCompression, nullptr, &event_logger);
+      &job_context, nullptr, nullptr, nullptr, kNoCompression, nullptr, FlushReason::kTestOnly,
+      &event_logger);
   {
     InstrumentedMutexLock l(&mutex_);
     ASSERT_OK(yb::ResultToStatus(flush_job.Run()));
@@ -152,7 +184,7 @@ TEST_F(FlushJobTest, NonEmpty) {
     inserted_keys.emplace(internal_key.Encode().ToBuffer(), value);
     values.Feed(key);
   }
-  test::TestUserFrontiers frontiers(1, 12345);
+  yb::storage::TestUserFrontiers frontiers(1, 12345);
   new_mem->UpdateFrontiers(frontiers);
 
   autovector<MemTable*> to_delete;
@@ -167,7 +199,8 @@ TEST_F(FlushJobTest, NonEmpty) {
       dbname_, versions_->GetColumnFamilySet()->GetDefault(), db_options_,
       *cfd->GetLatestMutableCFOptions(), env_options_, versions_.get(), &mutex_, &shutting_down_,
       &disable_flush_on_shutdown_, {}, kMaxSequenceNumber, MemTableFilter(), &file_numbers_provider,
-      &job_context, nullptr, nullptr, nullptr, kNoCompression, nullptr, &event_logger);
+      &job_context, nullptr, nullptr, nullptr, kNoCompression, nullptr, FlushReason::kTestOnly,
+      &event_logger);
   FileMetaData fd;
   {
     InstrumentedMutexLock l(&mutex_);
@@ -182,6 +215,53 @@ TEST_F(FlushJobTest, NonEmpty) {
   values.Check(fd.smallest, fd.largest);
   mock_table_factory_->AssertSingleFile(inserted_keys);
   job_context.Clean();
+}
+
+TEST_F(FlushJobTest, FilterFailureRollsBackSelection) {
+  auto cfd = versions_->GetColumnFamilySet()->GetDefault();
+  auto* imm = cfd->imm();
+  autovector<MemTable*> to_delete;
+  autovector<MemTable*> expected;
+  for (SequenceNumber seq = 1; seq != 3; ++seq) {
+    auto* mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(), kMaxSequenceNumber);
+    mem->Ref();
+    const auto key = ToString(seq);
+    Slice key_slice(key), value_slice("value");
+    mem->Add(seq, kTypeValue, SliceParts(&key_slice, 1), SliceParts(&value_slice, 1));
+    imm->Add(mem, &to_delete);
+    expected.push_back(mem);
+  }
+  ASSERT_TRUE(to_delete.empty());
+  autovector<MemTable*> selected;
+  size_t checks = 0;
+  auto status = imm->PickMemtablesToFlush(
+      &selected, [&](const MemTable&, bool) -> yb::Result<bool> {
+    if (++checks == 2) {
+      return STATUS(IOError, "injected flush dependency failure");
+    }
+    return true;
+  });
+  ASSERT_TRUE(status.IsIOError()) << status;
+  ASSERT_EQ(checks, 2);
+  ASSERT_TRUE(selected.empty());
+  ASSERT_EQ(imm->NumNotFlushed(), 2);
+  ASSERT_TRUE(imm->IsFlushPending());
+
+  ASSERT_OK(imm->PickMemtablesToFlush(&selected, [](const MemTable&, bool) { return false; }));
+  ASSERT_TRUE(selected.empty());
+  ASSERT_OK(imm->PickMemtablesToFlush(&selected));
+  ASSERT_EQ(selected.size(), 2);
+  ASSERT_EQ(selected[0], expected[0]);
+  ASSERT_EQ(selected[1], expected[1]);
+  imm->RollbackMemtableFlush(selected, 0);
+}
+
+TEST_F(FlushJobTest, FilterErrorStopsBackgroundFlush) {
+  TestBackgroundFilterFailure(STATUS(IOError, "failed flush dependency"));
+}
+
+TEST_F(FlushJobTest, DependencyShutdownStopsBackgroundFlush) {
+  TestBackgroundFilterFailure(STATUS(ShutdownInProgress, "flush dependency is shutting down"));
 }
 
 TEST_F(FlushJobTest, Snapshots) {
@@ -240,7 +320,7 @@ TEST_F(FlushJobTest, Snapshots) {
       *cfd->GetLatestMutableCFOptions(), env_options_, versions_.get(), &mutex_, &shutting_down_,
       &disable_flush_on_shutdown_, snapshots, kMaxSequenceNumber, MemTableFilter(),
       &file_numbers_provider, &job_context, nullptr, nullptr, nullptr, kNoCompression, nullptr,
-      &event_logger);
+      FlushReason::kTestOnly, &event_logger);
   {
     InstrumentedMutexLock l(&mutex_);
     ASSERT_OK(yb::ResultToStatus(flush_job.Run()));

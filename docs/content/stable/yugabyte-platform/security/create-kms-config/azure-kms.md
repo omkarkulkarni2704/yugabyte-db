@@ -35,6 +35,13 @@ Encryption at rest uses a master key to encrypt and decrypt universe keys. The m
   </li>
 
   <li >
+    <a href="../oci-kms/" class="nav-link">
+      <i class="icon-oracle" aria-hidden="true"></i>
+      OCI
+    </a>
+  </li>
+
+  <li >
     <a href="../hashicorp-kms/" class="nav-link">
       HashiCorp
     </a>
@@ -68,6 +75,7 @@ Before defining a KMS configuration with YugabyteDB Anywhere, you need to create
 
 - Set the vault permission model as Vault access policy.
 - Add the application to the key vault access policies with the minimum key management operations permissions of Get and Create (unless you are pre-creating the key), as well as cryptographic operations permissions of Unwrap Key and Wrap Key.
+- If you [assigned a managed identity](../../../prepare/cloud-permissions/cloud-permissions-yba/) to the Azure VM hosting YugabyteDB Anywhere, choose the identity as the principal for the vault. Later when [creating the KMS configuration](../../../security/create-kms-config/azure-kms/), you can use the managed identity credentials to authenticate instead of using a client secret.
 
 ## Create a KMS configuration
 
@@ -82,6 +90,8 @@ You can create a KMS configuration that uses Azure Key Vault, as follows:
     - **Configuration Name** — Enter a meaningful name for your configuration.
     - **KMS Provider** — Select **Azure KMS**.
     - **Use Managed Identity** - Select this option to use the [managed identity](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/qs-configure-portal-windows-vm) of the Azure VM hosting YugabyteDB Anywhere to authenticate. This option is only available if YugabyteDB Anywhere is deployed on an Azure VM that has a managed identity assigned.
+
+      If you are using a proxy, make sure the [proxy settings](../../../install-yugabyte-platform/install-software/installer/#proxy) are set correctly for Azure, or this option will not be available.
     - **Client ID** — Enter the Azure Active Directory (AD) application client ID. Not required if you are using the managed identity.
     - **Client Secret** — Enter the Azure AD application client secret. Not required if you are using the managed identity.
     - **Tenant ID** — Enter the Azure AD application tenant ID.
@@ -115,7 +125,7 @@ You can modify an existing KMS configuration as follows:
 ## Delete a KMS configuration
 
 {{<note title="Note">}}
-Without a KMS configuration, you would longer be able to decrypt universe keys that were encrypted using the master key in the KMS configuration. Even after a key is rotated out of service, it may still be needed to decrypt data in backups and snapshots that were created while it was active. For this reason, you can only delete a KMS configuration if it has never been used by any universes.
+Without a KMS configuration, you would no longer be able to decrypt universe keys that were encrypted using the master key in the KMS configuration. Even after a key is rotated out of service, it may still be needed to decrypt data in backups and snapshots that were created while it was active. You can't delete a KMS configuration while any existing universe has used it. If you delete a universe, keep its KMS configuration for as long as you need to restore that universe's backups.
 {{</note>}}
 
 To delete a KMS configuration, click its corresponding **Actions > Delete Configuration**.

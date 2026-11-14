@@ -39,8 +39,10 @@
 
 #include <boost/functional/hash.hpp>
 #include <boost/range/adaptor/transformed.hpp>
+#include <google/protobuf/descriptor.h>
 
-#include "yb/gutil/strings/substitute.h"
+#include "opentelemetry/trace/span.h"
+
 #include "yb/gutil/walltime.h"
 
 #include "yb/rpc/connection.h"
@@ -55,6 +57,8 @@
 #include "yb/rpc/wait_state_if.h"
 
 #include "yb/util/crc.h"
+#include "yb/util/dist_trace.h"
+#include "yb/util/enums.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
@@ -99,6 +103,9 @@ DEFINE_test_flag(double, outbound_call_skip_callback_probability, 0.0,
     "Test flag for skipping an OutboundCall callback, to simulate a bug with a stuck "
     "OutboundCall.");
 
+DEFINE_RUNTIME_AUTO_bool(enable_rpc_pool_tags, kLocalVolatile, false, true,
+    "Enable support for tagging RPCs for specific servicer thread pools.");
+
 namespace yb {
 namespace rpc {
 
@@ -141,6 +148,24 @@ bool FinishedState(RpcCallState state) {
   }
   LOG(FATAL) << "Unknown call state: " << state;
   return false;
+}
+
+void SetSpanStatus(opentelemetry::trace::Span& span, RpcCallState state, const Status& status) {
+  switch (state) {
+    case TIMED_OUT:
+    case FINISHED_ERROR:
+      span.SetStatus(opentelemetry::trace::StatusCode::kError, status.ToUserMessage());
+      return;
+    case FINISHED_SUCCESS:
+      span.SetStatus(opentelemetry::trace::StatusCode::kOk);
+      return;
+    case READY:
+    case ON_OUTBOUND_QUEUE:
+    case SENT:
+      DCHECK(false);
+      break;
+  }
+  FATAL_INVALID_ENUM_VALUE(RpcCallState, state);
 }
 
 bool ValidStateTransition(RpcCallState old_state, RpcCallState new_state) {
@@ -250,6 +275,14 @@ OutboundCall::OutboundCall(const RemoteMethod& remote_method,
 
   IncrementCounter(rpc_metrics_->outbound_calls_created);
   IncrementGauge(rpc_metrics_->outbound_calls_alive);
+
+  if (dist_trace::HasActiveContext()) {
+    otel_span_ = dist_trace::StartClientSpan(Format("rpc $0", remote_method_.ToString()));
+    if (otel_span_) {
+      otel_span_->SetAttribute("rpc.system", "yb_rpc");
+      otel_span_->SetAttribute("rpc.call_id", call_id_);
+    }
+  }
 }
 
 OutboundCall::~OutboundCall() {
@@ -295,6 +328,11 @@ void OutboundCall::NotifyTransferred(const Status& status, const ConnectionPtr& 
       std::lock_guard lock(sent_on_connection_mutex_);
       sent_on_connection_ = conn;
     }
+    if (otel_span_ && conn) {
+      const auto& local = conn->local();
+      otel_span_->SetAttribute("network.local.address", local.address().to_string());
+      otel_span_->SetAttribute("network.local.port", static_cast<int64_t>(local.port()));
+    }
   } else {
     VLOG_WITH_PREFIX(1) << "Connection torn down: " << status;
     SetFailed(status);
@@ -323,6 +361,7 @@ Status OutboundCall::SetRequestParam(
   sidecars_ = std::move(sidecars);
   auto sidecars_size = sidecars_ ? sidecars_->size() : 0;
   size_t message_size = SerializedMessageSize(req_size, sidecars_size);
+  auto pool_tag = FLAGS_enable_rpc_pool_tags ? controller_->pool_tag() : 0;
 
   using Output = google::protobuf::io::CodedOutputStream;
   using google::protobuf::internal::WireFormatLite;
@@ -338,13 +377,44 @@ Status OutboundCall::SetRequestParam(
     metadata_size += 1; // add tag size of RequestHeader::kMetadataFieldNumber
   }
 
+  // Distributed-trace context: extract the outbound span's SpanContext (if any) and pre-compute the
+  // serialized size of the TraceContextPB submessage so it can be folded into the header length.
+  size_t trace_context_size = 0;
+  size_t trace_context_message_size = 0;
+  uint32_t version_and_flags = 0;
+  opentelemetry::trace::TraceId trace_id;
+  opentelemetry::trace::SpanId span_id;
+  if (otel_span_) {
+    auto span_context = otel_span_->GetContext();
+    if (span_context.IsValid()) {
+      trace_id = span_context.trace_id();
+      span_id = span_context.span_id();
+      auto trace_flags = span_context.trace_flags();
+      // TraceContextPB submessage layout:
+      // - trace_id_hi: 1 byte tag + 8 bytes fixed64
+      // - trace_id_lo: 1 byte tag + 8 bytes fixed64
+      // - span_id:     1 byte tag + 8 bytes fixed64
+      // - version_and_flags: 1 byte tag + varint (size depends on the combined value)
+      constexpr uint32_t kVersion = 0;
+      version_and_flags = (kVersion << 8) | trace_flags.flags();
+      size_t version_and_flags_varint_size = Output::VarintSize32(version_and_flags);
+      trace_context_message_size = 3 * 9 + 1 + version_and_flags_varint_size;
+      trace_context_size =
+          1 + Output::VarintSize64(trace_context_message_size) + trace_context_message_size;
+    }
+  }
+
   auto use_crc = FLAGS_rpc_enable_crc;
   size_t header_pb_len = 1 + call_id_size + // int32 call_id = 1
                          serialized_remote_method.size() + // RemoteMethodPB remote_method = 2
                          1 + timeout_ms_size + // uint32 timeout_millis = 3
                          metadata_size; // AshMetadataPB metadata = 5
+  if (pool_tag) {
+    header_pb_len += 1 + Output::VarintSize64(pool_tag); // uint64 pool_tag = 7
+  }
+  header_pb_len += trace_context_size; // TraceContext trace_context = 8
   if (use_crc) {
-    header_pb_len += 1 + sizeof(uint32_t); // fixed32 crc = 6;
+    header_pb_len += 1 + sizeof(uint32_t); // fixed32 crc = 15
   }
   const google::protobuf::RepeatedField<uint32_t>* sidecar_offsets = nullptr;
   size_t encoded_sidecars_len = 0;
@@ -389,6 +459,38 @@ Status OutboundCall::SetRequestParam(
     dst = metadata_serializer_->SerializeToArray(dst);
   }
 
+  if (pool_tag) {
+    dst = CodedOutputStream::WriteTagToArray(RequestHeader::kPoolTagFieldNumber << 3, dst);
+    dst = Output::WriteVarint64ToArray(pool_tag, dst);
+  }
+
+  if (trace_context_size > 0) {
+    // Write the TraceContextPB submessage. Field numbers match yb.rpc.TraceContextPB in
+    // rpc_header.proto.
+    // The 16-byte trace id splits into two big-endian 64-bit halves; the span id is one big-endian
+    // 64-bit.
+    dst = Output::WriteTagToArray(
+        (RequestHeader::kTraceContextFieldNumber << 3) | WireFormatLite::WIRETYPE_LENGTH_DELIMITED,
+        dst);
+    dst = Output::WriteVarint32ToArray(narrow_cast<uint32_t>(trace_context_message_size), dst);
+
+    dst = Output::WriteTagToArray(
+        (TraceContextPB::kTraceIdHiFieldNumber << 3) | WireFormatLite::WIRETYPE_FIXED64, dst);
+    dst = Output::WriteLittleEndian64ToArray(BigEndian::Load64(trace_id.Id().data()), dst);
+
+    dst = Output::WriteTagToArray(
+        (TraceContextPB::kTraceIdLoFieldNumber << 3) | WireFormatLite::WIRETYPE_FIXED64, dst);
+    dst = Output::WriteLittleEndian64ToArray(BigEndian::Load64(trace_id.Id().data() + 8), dst);
+
+    dst = Output::WriteTagToArray(
+        (TraceContextPB::kSpanIdFieldNumber << 3) | WireFormatLite::WIRETYPE_FIXED64, dst);
+    dst = Output::WriteLittleEndian64ToArray(BigEndian::Load64(span_id.Id().data()), dst);
+
+    dst = Output::WriteTagToArray(
+        (TraceContextPB::kVersionAndFlagsFieldNumber << 3) | WireFormatLite::WIRETYPE_VARINT, dst);
+    dst = Output::WriteVarint32ToArray(version_and_flags, dst);
+  }
+
   // CRC should be at the end of header, otherwise adjust CRC filling logic below.
   if (use_crc) {
     dst = Output::WriteTagToArray(
@@ -430,7 +532,7 @@ OutboundCall::State OutboundCall::state() const {
   return state_.load(std::memory_order_acquire);
 }
 
-bool OutboundCall::SetState(State new_state) {
+bool OutboundCall::SetState(State new_state, const Status& status) {
   auto old_state = state();
   // Sanity check state transitions.
   DVLOG(3) << "OutboundCall " << this << " (" << ToString() << ") switching from "
@@ -444,6 +546,10 @@ bool OutboundCall::SetState(State new_state) {
       return false;
     }
     if (state_.compare_exchange_weak(old_state, new_state, std::memory_order_acq_rel)) {
+      if (otel_span_ && FinishedState(new_state)) {
+        SetSpanStatus(*otel_span_, new_state, status);
+        otel_span_->End();
+      }
       return true;
     }
   }
@@ -511,7 +617,10 @@ void OutboundCall::InvokeCallbackSync(std::optional<CoarseTimePoint> now_optiona
   // TODO: consider removing the cycle-based mechanism of reporting slow callbacks below.
 
   int64_t start_cycles = CycleClock::Now();
-  callback_();
+  {
+    dist_trace::ScopedAdoptSpan parent_scope(trace_parent_);
+    callback_();
+  }
   // Clear the callback, since it may be holding onto reference counts
   // via bound parameters. We do this inside the timer because it's possible
   // the user has naughty destructors that block, and we want to account for that
@@ -646,7 +755,7 @@ void OutboundCall::SetFailed(const Status &status, std::unique_ptr<ErrorStatusPB
   bool invoke_callback;
   {
     std::lock_guard l(mtx_);
-    invoke_callback = SetState(RpcCallState::FINISHED_ERROR);
+    invoke_callback = SetState(RpcCallState::FINISHED_ERROR, status);
     if (invoke_callback) {
       status_ = status;
       if (status_.IsRemoteError()) {
@@ -673,19 +782,22 @@ void OutboundCall::SetFailed(const Status &status, std::unique_ptr<ErrorStatusPB
 }
 
 void OutboundCall::SetTimedOut() {
+  DoSetTimedOut(STATUS_FORMAT(
+      TimedOut,
+      "$0 RPC (request call id $3) to $1 timed out after $2",
+      remote_method_.method_name(),
+      conn_id_.remote(),
+      controller_->timeout(),
+      call_id_));
+}
+
+void OutboundCall::DoSetTimedOut(Status status) {
   TRACE_TO(trace_, "Call TimedOut.");
   bool invoke_callback;
   {
-    auto status = STATUS_FORMAT(
-        TimedOut,
-        "$0 RPC (request call id $3) to $1 timed out after $2",
-        remote_method_.method_name(),
-        conn_id_.remote(),
-        controller_->timeout(),
-        call_id_);
     std::lock_guard l(mtx_);
     status_ = std::move(status);
-    invoke_callback = SetState(RpcCallState::TIMED_OUT);
+    invoke_callback = SetState(RpcCallState::TIMED_OUT, status_);
   }
   if (invoke_callback) {
     InvokeCallback();
@@ -865,11 +977,6 @@ Status CallResponse::ParseFrom(CallData* call_data) {
   parsed_ = true;
   return Status::OK();
 }
-
-const std::string kRpcErrorCategoryName = "rpc error";
-
-StatusCategoryRegisterer rpc_error_category_registerer(
-    StatusCategoryDescription::Make<RpcErrorTag>(&kRpcErrorCategoryName));
 
 std::string OutboundCall::InvalidStateTransition::ToString() const {
   return YB_STRUCT_TO_STRING(

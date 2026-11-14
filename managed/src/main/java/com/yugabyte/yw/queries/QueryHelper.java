@@ -11,6 +11,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.typesafe.config.Config;
+import com.yugabyte.yw.common.ApiHelper;
 import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformServiceException;
@@ -20,6 +21,7 @@ import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.RunQueryFormData;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.CommonUtils;
@@ -39,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pekko.stream.Materializer;
 import org.yb.perf_advisor.Utils;
 import play.libs.Json;
 import play.libs.ws.WSClient;
@@ -101,6 +104,7 @@ public class QueryHelper {
   private final RuntimeConfGetter confGetter;
   private final ExecutorService threadPool;
   private final WSClient wsClient;
+  private final Materializer materializer;
 
   public enum QueryApi {
     YSQL,
@@ -117,18 +121,25 @@ public class QueryHelper {
   public QueryHelper(
       RuntimeConfGetter confGetter,
       PlatformExecutorFactory platformExecutorFactory,
-      CustomWsClientFactory customWsClientFactory) {
+      CustomWsClientFactory customWsClientFactory,
+      Materializer materializer) {
 
     this(
         confGetter,
         createExecutor(platformExecutorFactory),
-        createWsClient(customWsClientFactory, confGetter));
+        createWsClient(customWsClientFactory, confGetter),
+        materializer);
   }
 
-  public QueryHelper(RuntimeConfGetter confGetter, ExecutorService threadPool, WSClient wsClient) {
+  public QueryHelper(
+      RuntimeConfGetter confGetter,
+      ExecutorService threadPool,
+      WSClient wsClient,
+      Materializer materializer) {
     this.confGetter = confGetter;
     this.threadPool = threadPool;
     this.wsClient = wsClient;
+    this.materializer = materializer;
   }
 
   @Inject YsqlQueryExecutor ysqlQueryExecutor;
@@ -186,6 +197,10 @@ public class QueryHelper {
     }
     Boolean supportsLatencyHistogram = supportsLatencyHistogram(universe);
     boolean usePG15Fields = isPgVersionHigherThan11(universe);
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    boolean ysqlAuthEnabled = userIntent.isYSQLAuthEnabled();
+    boolean cpEnabled = userIntent.enableConnectionPooling;
     int ysqlErrorCount = 0;
     int ycqlErrorCount = 0;
     boolean fetchResetTimeSubmitted = false;
@@ -197,6 +212,8 @@ public class QueryHelper {
 
     ysqlJson.putArray("queries");
     ycqlJson.putArray("queries");
+    boolean slowQueryDisableCommandLogging =
+        confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryDisableCommandLogging);
     for (NodeDetails node : universe.getNodes()) {
       if (node.isActive() && node.isTserver) {
         String ip = null;
@@ -234,7 +251,10 @@ public class QueryHelper {
                           ysqlQuery,
                           node,
                           confGetter.getConfForScope(
-                              universe, UniverseConfKeys.slowQueryTimeoutSecs));
+                              universe, UniverseConfKeys.slowQueryTimeoutSecs),
+                          ysqlAuthEnabled,
+                          cpEnabled,
+                          !slowQueryDisableCommandLogging);
                     };
                 Future<JsonNode> future = threadPool.submit(callable);
                 futures.add(future);
@@ -250,8 +270,10 @@ public class QueryHelper {
                         universe,
                         ysqlQuery,
                         node,
-                        confGetter.getConfForScope(
-                            universe, UniverseConfKeys.slowQueryTimeoutSecs));
+                        confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryTimeoutSecs),
+                        ysqlAuthEnabled,
+                        cpEnabled,
+                        !slowQueryDisableCommandLogging);
                   };
 
               Future<JsonNode> future = threadPool.submit(callable);
@@ -262,14 +284,22 @@ public class QueryHelper {
             {
               callable =
                   new LiveQueryExecutor(
-                      node.nodeName, ip, node.ysqlServerHttpPort, QueryApi.YSQL, this.wsClient);
+                      node.nodeName,
+                      ip,
+                      node.ysqlServerHttpPort,
+                      QueryApi.YSQL,
+                      new ApiHelper(this.wsClient, materializer));
 
               Future<JsonNode> future = threadPool.submit(callable);
               futures.add(future);
 
               callable =
                   new LiveQueryExecutor(
-                      node.nodeName, ip, node.yqlServerHttpPort, QueryApi.YCQL, this.wsClient);
+                      node.nodeName,
+                      ip,
+                      node.yqlServerHttpPort,
+                      QueryApi.YCQL,
+                      new ApiHelper(this.wsClient, materializer));
               future = threadPool.submit(callable);
               futures.add(future);
               break;
@@ -281,7 +311,8 @@ public class QueryHelper {
                     RunQueryFormData ysqlQuery = new RunQueryFormData();
                     ysqlQuery.setQuery(RESET_QUERY_SQL);
                     ysqlQuery.setDbName("postgres");
-                    return ysqlQueryExecutor.executeQueryInNodeShell(universe, ysqlQuery, node);
+                    return ysqlQueryExecutor.executeQueryInNodeShell(
+                        universe, ysqlQuery, node, !slowQueryDisableCommandLogging);
                   };
               Future<JsonNode> future = threadPool.submit(callable);
               futures.add(future);
@@ -330,9 +361,13 @@ public class QueryHelper {
               if (usePG15Fields) {
                 renamePG15Fields(queryObject);
               }
-              String queryID = queryObject.get("queryid").asText();
-              String queryStatement = queryObject.get("query").asText();
-              String databaseName = queryObject.get("datname").asText();
+              ObjectNode queryRow = (ObjectNode) queryObject;
+              JsonNode queryFieldNode = queryRow.get("query");
+              String queryStatement =
+                  queryFieldNode == null || queryFieldNode.isNull() ? "" : queryFieldNode.asText();
+              queryRow.put("query", queryStatement);
+              String queryID = queryRow.get("queryid").asText();
+              String databaseName = queryRow.get("datname").asText();
               if (!isExcluded(queryStatement, config, databaseName)) {
                 if (queryMap.containsKey(queryID)) {
                   // Calculate new query stats

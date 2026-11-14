@@ -16,7 +16,7 @@ showRightNav: true
 {{< page-finder/head text="Encryption in transit" subtle="across different products">}}
   {{< page-finder/list icon="/icons/database-hover.svg" text="YugabyteDB" url="../../../secure/tls-encryption/" >}}
   {{< page-finder/list icon="/icons/server-hover.svg" text="YugabyteDB Anywhere" current="" >}}
-  {{< page-finder/list icon="/icons/cloud-hover.svg" text="YugabyteDB Aeon" url="/preview/yugabyte-cloud/cloud-secure-clusters/cloud-authentication/" >}}
+  {{< page-finder/list icon="/icons/cloud-hover.svg" text="YugabyteDB Aeon" url="/stable/yugabyte-cloud/cloud-secure-clusters/cloud-authentication/" >}}
 {{< /page-finder/head >}}
 
 YugabyteDB Anywhere allows you to protect data in transit by using the following:
@@ -32,7 +32,7 @@ YugabyteDB Anywhere supports the following certificates for encryption in transi
 - [Custom self-signed certificates](add-certificate-self/). Create and upload your own self-signed certificates for use with universes.
 - [CA certificates](add-certificate-ca/). For on-premises universes, you can upload your own CA certificates. You must manually copy the certificates to universe nodes.
 - [Hashicorp vault](add-certificate-hashicorp/).
-- [Kubernetes cert-manager](add-certificate-kubernetes/). Use cert-manager for securing Kubernetes universes.
+- [Kubernetes cert-manager](add-certificate-kubernetes/). You can use cert-manager to manage certificates for Kubernetes universes.
 
 ## Rotate certificates
 
@@ -46,12 +46,16 @@ For information on rotating certificates, refer to [Rotate certificates](rotate-
 
 ## Enable encryption in transit
 
-You enable Node-to-Node and Client-to-Node encryption in transit when you [create a universe](../../create-deployments/create-universe-multi-zone/).
+You enable Node-to-Node and Client-to-Node encryption in transit when you [create a universe](../../create-deployments/create-universes-wizard/).
 
-You can also enable and disable encryption in transit for an existing universe as follows:
+To enable and disable encryption in transit for an existing universe, navigate to the universe and do the following:
 
-1. Navigate to your universe.
-1. Click **Actions > More > Edit Security > Encryption in-Transit** to open the **Manage encryption in transit** dialog.
+1. {{<tags/ui/new>}} Click **Settings > Security**, and under **Encryption in Transit** click **Edit**.
+
+    {{<tags/ui/classic>}} Click **Actions > More > Edit Security > Encryption in-Transit**.
+
+    This displays the **Manage encryption in transit** dialog.
+
 1. Enable or disable the **Enable encryption in transit for this Universe** option.
 1. Click **Apply**.
 

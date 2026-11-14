@@ -16,12 +16,16 @@ import static com.yugabyte.yw.cloud.PublicCloudConstants.GP3_SIZE;
 import static com.yugabyte.yw.cloud.PublicCloudConstants.GP3_THROUGHPUT;
 import static com.yugabyte.yw.cloud.PublicCloudConstants.IO1_PIOPS;
 import static com.yugabyte.yw.cloud.PublicCloudConstants.IO1_SIZE;
+import static com.yugabyte.yw.cloud.PublicCloudConstants.IO2_PIOPS;
+import static com.yugabyte.yw.cloud.PublicCloudConstants.IO2_SIZE;
 
 import com.typesafe.config.Config;
+import com.yugabyte.yw.cloud.oci.OCIPriceUtil;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.AWSUtil;
 import com.yugabyte.yw.common.AZUtil;
 import com.yugabyte.yw.common.GCPUtil;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -133,19 +137,38 @@ public class UniverseResourceDetails {
     // Calculate price
     double hourlyPrice = 0.0;
     double hourlyEBSPrice = 0.0;
-    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(params);
     Map<Pair<String, String>, Double> spotPrices = new HashMap<>();
     for (NodeDetails nodeDetails : params.nodeDetailsSet) {
-      if (nodeDetails.placementUuid != null) {
-        userIntent = params.getClusterByUuid(nodeDetails.placementUuid).userIntent;
-      }
-      Provider provider = context.getProvider(UUID.fromString(userIntent.provider));
+      Cluster cluster = params.getClusterByUuid(nodeDetails.placementUuid);
+      UserIntent userIntent = cluster.userIntent;
+
+      Provider provider = providerGetter.apply(nodeDetails);
       Region region = context.getRegion(provider.getUuid(), nodeDetails.cloudInfo.region);
 
       if (region == null) {
         continue;
       }
       String instanceType = userIntent.getInstanceTypeForNode(nodeDetails);
+
+      // OCI prices are meter rates (OCPU/memory/block), not per-shape SKUs.
+      if (provider.getCloudCode().equals(Common.CloudType.oci)) {
+        if (!params.universePaused && !context.isNodeCounted(nodeDetails)) {
+          continue;
+        }
+        OciNodePrice ociNodePrice =
+            computeOciNodePrice(context, nodeDetails, userIntent, provider, region, instanceType);
+        if (!ociNodePrice.pricingKnown) {
+          setPricingKnown(false);
+        }
+        hourlyEBSPrice += ociNodePrice.storagePricePerHour;
+        if (!params.universePaused) {
+          hourlyPrice += ociNodePrice.instancePricePerHour;
+        }
+        continue;
+      }
+
       PriceComponent instancePrice =
           context.getPriceComponent(provider.getUuid(), region.getCode(), instanceType);
       if (instancePrice == null) {
@@ -154,16 +177,17 @@ public class UniverseResourceDetails {
       if (Math.abs(instancePrice.getPriceDetails().pricePerHour - 0) < EPSILON) {
         setPricingKnown(false);
       }
-      if (!context.isNodeCounted(nodeDetails)) {
+      // If the universe is paused, proceed to calculate the storage cost.
+      if (!params.universePaused && !context.isNodeCounted(nodeDetails)) {
         continue;
       }
 
-      DeviceInfo deviceInfo = userIntent.getDeviceInfoForNode(nodeDetails);
+      DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(nodeDetails);
 
       // Add price of volumes if necessary
       // TODO: Remove aws check once GCP volumes are decoupled from "EBS" designation
       // TODO(wesley): gcp options?
-      if (deviceInfo.storageType != null && userIntent.providerType.equals(Common.CloudType.aws)) {
+      if (deviceInfo.storageType != null && provider.getCloudCode().equals(Common.CloudType.aws)) {
         Integer numVolumes = deviceInfo.numVolumes;
         Integer diskIops = deviceInfo.diskIops;
         Integer volumeSize = deviceInfo.volumeSize;
@@ -177,6 +201,11 @@ public class UniverseResourceDetails {
           case IO1:
             piopsPrice = PriceComponent.get(provider.getUuid(), region.getCode(), IO1_PIOPS);
             sizePrice = PriceComponent.get(provider.getUuid(), region.getCode(), IO1_SIZE);
+            billedDiskIops = diskIops;
+            break;
+          case IO2:
+            piopsPrice = PriceComponent.get(provider.getUuid(), region.getCode(), IO2_PIOPS);
+            sizePrice = PriceComponent.get(provider.getUuid(), region.getCode(), IO2_SIZE);
             billedDiskIops = diskIops;
             break;
           case GP2:
@@ -217,10 +246,9 @@ public class UniverseResourceDetails {
           } else {
             Pair<String, String> spotPair;
             Double spotPrice;
-            switch (userIntent.providerType) {
+            switch (provider.getCloudCode()) {
               case aws:
                 spotPair = new Pair<String, String>(nodeDetails.getZone(), instanceType);
-                String providerUUID = userIntent.provider;
                 spotPrice =
                     spotPrices.computeIfAbsent(
                         spotPair,
@@ -228,7 +256,7 @@ public class UniverseResourceDetails {
                           return AWSUtil.getAwsSpotPrice(
                               pair.getFirst(),
                               pair.getSecond(),
-                              providerUUID,
+                              provider.getUuid().toString(),
                               nodeDetails.getRegion());
                         });
                 break;
@@ -268,6 +296,91 @@ public class UniverseResourceDetails {
     addEBSCostPerHour(Double.parseDouble(String.format("%.4f", hourlyEBSPrice)));
   }
 
+  private static OciNodePrice computeOciNodePrice(
+      Context context,
+      NodeDetails nodeDetails,
+      UserIntent userIntent,
+      Provider provider,
+      Region region,
+      String instanceTypeCode) {
+    OciNodePrice result = new OciNodePrice();
+    String family = OCIPriceUtil.familyFromShape(instanceTypeCode);
+    if (family == null) {
+      LOG.warn("No OCI pricing family mapping for shape {}", instanceTypeCode);
+      result.pricingKnown = false;
+      return result;
+    }
+
+    PriceComponent ocpuRate =
+        context.getPriceComponent(
+            provider.getUuid(), region.getCode(), OCIPriceUtil.ocpuComponentCode(family));
+    PriceComponent memoryRate =
+        context.getPriceComponent(
+            provider.getUuid(), region.getCode(), OCIPriceUtil.memoryComponentCode(family));
+    if (ocpuRate == null) {
+      LOG.warn(
+          "Missing OCI OCPU meter {} for region {}",
+          OCIPriceUtil.ocpuComponentCode(family),
+          region.getCode());
+      result.pricingKnown = false;
+      return result;
+    }
+
+    InstanceType instanceType = context.getInstanceType(provider.getUuid(), instanceTypeCode);
+    if (instanceType == null) {
+      result.pricingKnown = false;
+      return result;
+    }
+
+    double ocpus = instanceType.getNumCores() != null ? instanceType.getNumCores() : 0.0;
+    double memGb = instanceType.getMemSizeGB() != null ? instanceType.getMemSizeGB() : 0.0;
+    double memPricePerHour = memoryRate != null ? memoryRate.getPriceDetails().pricePerHour : 0.0;
+    result.instancePricePerHour =
+        ocpus * ocpuRate.getPriceDetails().pricePerHour + memGb * memPricePerHour;
+
+    // NVMe is a compute meter (stops with the instance). Families without the meter include the
+    // drives in the OCPU rate.
+    double nvmeTb = OCIPriceUtil.nvmeTerabytes(instanceType);
+    if (nvmeTb > 0) {
+      PriceComponent nvmeRate =
+          context.getPriceComponent(
+              provider.getUuid(), region.getCode(), OCIPriceUtil.nvmeComponentCode(family));
+      if (nvmeRate != null) {
+        result.instancePricePerHour += nvmeTb * nvmeRate.getPriceDetails().pricePerHour;
+      }
+    }
+
+    DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(nodeDetails);
+    if (deviceInfo != null
+        && deviceInfo.storageType != null
+        && deviceInfo.storageType.getCloudType() == Common.CloudType.oci) {
+      PriceComponent storageRate =
+          context.getPriceComponent(
+              provider.getUuid(), region.getCode(), OCIPriceUtil.blockStorageComponentCode());
+      PriceComponent vpuRate =
+          context.getPriceComponent(
+              provider.getUuid(), region.getCode(), OCIPriceUtil.blockVpuComponentCode());
+      if (storageRate == null || vpuRate == null) {
+        result.pricingKnown = false;
+      } else {
+        int numVolumes = deviceInfo.numVolumes != null ? deviceInfo.numVolumes : 0;
+        int volumeSize = deviceInfo.volumeSize != null ? deviceInfo.volumeSize : 0;
+        int vpusPerGb = OCIPriceUtil.vpusPerGb(deviceInfo.storageType);
+        result.storagePricePerHour +=
+            numVolumes * volumeSize * storageRate.getPriceDetails().pricePerHour;
+        result.storagePricePerHour +=
+            numVolumes * volumeSize * vpusPerGb * vpuRate.getPriceDetails().pricePerHour;
+      }
+    }
+    return result;
+  }
+
+  private static final class OciNodePrice {
+    double instancePricePerHour;
+    double storagePricePerHour;
+    boolean pricingKnown = true;
+  }
+
   public static UniverseResourceDetails create(
       UniverseDefinitionTaskParams params, Context context) {
     return create(params.nodeDetailsSet, params, context);
@@ -290,36 +403,22 @@ public class UniverseResourceDetails {
     for (Cluster cluster : params.clusters) {
       details.addNumNodes(cluster.userIntent.numNodes);
     }
-    UserIntent userIntent = params.getPrimaryCluster().userIntent;
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(params);
     for (NodeDetails node : nodes) {
+      Cluster cluster = params.getClusterByUuid(node.placementUuid);
+      UserIntent userIntent = cluster.userIntent;
+      Provider provider = providerGetter.apply(node);
       if (node.isActive()) {
-        if (node.placementUuid != null) {
-          userIntent = params.getClusterByUuid(node.placementUuid).userIntent;
-        }
-        if (userIntent.deviceInfo != null
-            && userIntent.deviceInfo.volumeSize != null
-            && userIntent.deviceInfo.numVolumes != null) {
-          details.addVolumeCount(userIntent.deviceInfo.numVolumes);
-          // Check correct volume size based of type of node
-          if (node.isTserver) {
-            details.addVolumeSizeGB(
-                userIntent.deviceInfo.volumeSize * userIntent.deviceInfo.numVolumes);
-          } else if (node.isMaster) {
-            // if populated masterDeviceInfo use that, else use deviceInfo.
-            if (userIntent.masterDeviceInfo != null) {
-              details.addVolumeSizeGB(
-                  userIntent.masterDeviceInfo.volumeSize * userIntent.masterDeviceInfo.numVolumes);
-            } else {
-              details.addVolumeSizeGB(
-                  userIntent.deviceInfo.volumeSize * userIntent.deviceInfo.numVolumes);
-            }
-          }
+        DeviceInfo deviceInfo = userIntent.evaluateDeviceInfoForNode(node);
+        if (deviceInfo != null && deviceInfo.volumeSize != null && deviceInfo.numVolumes != null) {
+          details.addVolumeCount(deviceInfo.numVolumes);
+          details.addVolumeSizeGB(deviceInfo.volumeSize * deviceInfo.numVolumes);
 
-          if (userIntent.deviceInfo.diskIops != null) {
-            details.gp3FreePiops = userIntent.deviceInfo.diskIops;
+          if (deviceInfo.diskIops != null) {
+            details.gp3FreePiops = deviceInfo.diskIops;
           }
-          if (userIntent.deviceInfo.throughput != null) {
-            details.gp3FreeThroughput = userIntent.deviceInfo.throughput;
+          if (deviceInfo.throughput != null) {
+            details.gp3FreeThroughput = deviceInfo.throughput;
           }
         }
         if (node.cloudInfo != null && node.cloudInfo.az != null) {
@@ -340,14 +439,13 @@ public class UniverseResourceDetails {
           } else {
             if (node.cloudInfo.instance_type != null) {
               InstanceType instanceType =
-                  context.getInstanceType(
-                      UUID.fromString(userIntent.provider), node.cloudInfo.instance_type);
+                  context.getInstanceType(provider.getUuid(), node.cloudInfo.instance_type);
               if (instanceType == null) {
                 LOG.error(
                     "Couldn't find instance type "
                         + node.cloudInfo.instance_type
                         + " for provider "
-                        + userIntent.providerType);
+                        + provider.getCloudCode());
               } else {
                 details.addMemSizeGB(instanceType.getMemSizeGB());
                 details.addNumCores(instanceType.getNumCores());
@@ -412,14 +510,14 @@ public class UniverseResourceDetails {
               .flatMap(
                   ud ->
                       ud.nodeDetailsSet.stream()
-                          .filter(this::isNodeCounted)
+                          .filter(nodeDetails -> ud.universePaused || isNodeCounted(nodeDetails))
                           .filter(nodeDetails -> nodeDetails.cloudInfo != null)
                           .filter(nodeDetails -> nodeDetails.cloudInfo.instance_type != null)
                           .map(
                               nodeDetails ->
                                   new InstanceTypeKey()
                                       .setProviderUuid(
-                                          getProviderByPlacementUUID(ud, nodeDetails.placementUuid))
+                                          ud.searchProviderUUIDByAz(nodeDetails.azUuid))
                                       .setInstanceTypeCode(nodeDetails.cloudInfo.instance_type)))
               .collect(Collectors.toSet());
 
@@ -433,13 +531,13 @@ public class UniverseResourceDetails {
               .flatMap(
                   ud ->
                       ud.nodeDetailsSet.stream()
-                          .filter(this::isNodeCounted)
+                          .filter(nodeDetails -> ud.universePaused || isNodeCounted(nodeDetails))
                           .filter(nodeDetails -> nodeDetails.cloudInfo != null)
                           .filter(nodeDetails -> nodeDetails.cloudInfo.region != null)
                           .map(
                               nodeDetails ->
                                   new ProviderAndRegion(
-                                      getProviderByPlacementUUID(ud, nodeDetails.placementUuid),
+                                      ud.searchProviderUUIDByAz(nodeDetails.azUuid),
                                       nodeDetails.getRegion())))
               .collect(Collectors.toSet());
 
@@ -450,17 +548,6 @@ public class UniverseResourceDetails {
       priceComponentMap =
           PriceComponent.findByProvidersAndRegions(providersAndRegions).stream()
               .collect(Collectors.toMap(PriceComponent::getIdKey, Function.identity()));
-    }
-
-    private UUID getProviderByPlacementUUID(UniverseDefinitionTaskParams ud, UUID placementUuid) {
-      String providerUUIDStr =
-          ud.clusters.stream()
-              .filter(c -> c.uuid.equals(placementUuid))
-              .findFirst()
-              .get()
-              .userIntent
-              .provider;
-      return UUID.fromString(providerUUIDStr);
     }
 
     public Provider getProvider(UUID uuid) {
@@ -482,6 +569,8 @@ public class UniverseResourceDetails {
           PriceComponentKey.create(providerUuid, regionCode, componentCode));
     }
 
+    // This method checks only the status of the node.
+    // If the universe is paused, it filters out the nodes.
     public boolean isNodeCounted(NodeDetails nodeDetails) {
       if (isCreateOrEdit) {
         // In case we calculate cost for 'to be' universe during create or edit - count nodes,

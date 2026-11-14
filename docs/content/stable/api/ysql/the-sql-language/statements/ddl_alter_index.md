@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_alter_index
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_alter_index/
 type: docs
 ---
 
@@ -85,5 +87,5 @@ ALTER INDEX
 
 ## See also
 
-- [`CREATE INDEX`](../ddl_create_index)
-- [`DROP INDEX`](../ddl_drop_index)
+- [CREATE INDEX](../ddl_create_index)
+- [DROP INDEX](../ddl_drop_index)

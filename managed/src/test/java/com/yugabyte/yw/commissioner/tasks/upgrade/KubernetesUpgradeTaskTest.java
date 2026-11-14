@@ -7,6 +7,7 @@ import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -22,10 +23,17 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType;
 import com.yugabyte.yw.common.ApiUtils;
+import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
@@ -33,7 +41,10 @@ import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
@@ -55,16 +66,17 @@ import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.RollbackAutoFlagsResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass;
 import org.yb.master.MasterClusterOuterClass.GetAutoFlagsConfigResponsePB;
 import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
+import play.libs.Json;
 
 public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
 
   protected Universe defaultUniverse;
-  protected YBClient mockClient;
+  protected YBClientApi mockClient;
   protected static final String NODE_PREFIX = "demo-universe";
   protected static final String YB_SOFTWARE_VERSION_OLD = "2.14.12.0-b1";
   protected static final String YB_SOFTWARE_VERSION_NEW = "2.18.2.0-b65";
@@ -72,7 +84,7 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
 
   @Before
   public void setUp() {
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     when(mockOperatorStatusUpdaterFactory.create()).thenReturn(mockOperatorStatusUpdater);
   }
 
@@ -95,9 +107,41 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
         defaultUniverse.getUniverseUUID(),
         ApiUtils.mockUniverseUpdater(userIntent, NODE_PREFIX, setMasters, false, placementInfo));
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    finishSetupUniverse(mockGetLeaderMaster, placementInfo);
+  }
+
+  protected void setupUniverse(
+      boolean setMasters,
+      UserIntent userIntent,
+      PlacementInfo placementInfo,
+      boolean mockGetLeaderMaster,
+      Universe.UniverseUpdater customUpdater) {
+    userIntent.replicationFactor = 3;
+    userIntent.masterGFlags = new HashMap<>();
+    userIntent.tserverGFlags = new HashMap<>();
+    userIntent.universeName = "demo-universe";
+    userIntent.ybSoftwareVersion = YB_SOFTWARE_VERSION_OLD;
+    defaultUniverse = createUniverse(defaultCustomer.getId());
+    config.put("KUBECONFIG", "test");
+    kubernetesProvider.setConfigMap(config);
+    kubernetesProvider.save();
+
+    Universe.saveDetails(defaultUniverse.getUniverseUUID(), customUpdater);
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+    finishSetupUniverse(
+        mockGetLeaderMaster,
+        defaultUniverse.getUniverseDetails().getPrimaryCluster().placementInfo);
+  }
+
+  private void finishSetupUniverse(boolean mockGetLeaderMaster, PlacementInfo placementInfo) {
     defaultUniverse.updateConfig(
         ImmutableMap.of(Universe.HELM2_LEGACY, Universe.HelmLegacy.V3.toString()));
     defaultUniverse.save();
+
+    // Speed up tests by removing the sleep time for auto flag updates.
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.autoFlagUpdateSleepTimeInMilliSeconds.getKey(), "0ms");
 
     CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
         CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);
@@ -159,6 +203,66 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
       when(mockClient.getLeaderBlacklistCompletion()).thenReturn(mockGetLoadMovePercentResponse);
     } catch (Exception ignored) {
     }
+  }
+
+  /**
+   * Sets up a universe with K8s-style node names (yb-tserver-0, etc.) and YSQL enabled so that
+   * upgrade tasks create WaitForServer(YSQLSERVER) when the node exists in the universe and
+   * isYsqlServer is true.
+   */
+  protected void setupUniverseK8sSingleAZWithYSQL(boolean setMasters, boolean mockGetLeaderMaster) {
+    Region r = Region.create(kubernetesProvider, "region-1", "PlacementRegion-1", "default-image");
+    AvailabilityZone az1 = AvailabilityZone.createOrThrow(r, "az-1", "PlacementAZ-1", "subnet-1");
+    InstanceType i =
+        InstanceType.upsert(
+            kubernetesProvider.getUuid(),
+            "c3.xlarge",
+            10,
+            5.5,
+            new InstanceType.InstanceTypeDetails());
+    UserIntent userIntent = getTestUserIntent(r, kubernetesProvider, i, 3);
+    userIntent.enableYSQL = true;
+    PlacementInfo placementInfo = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(az1.getUuid(), placementInfo, 3, 3, true);
+    setupUniverse(
+        setMasters,
+        userIntent,
+        placementInfo,
+        mockGetLeaderMaster,
+        ApiUtils.mockUniverseUpdaterForK8sEdit(userIntent, NODE_PREFIX, setMasters, false));
+    String podsString =
+        "{\"items\": [{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.1\"}, \"spec\": {\"hostname\": \"yb-master-0\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}},"
+            + "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.2\"}, \"spec\": {\"hostname\": \"yb-tserver-0\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}},"
+            + "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.3\"}, \"spec\": {\"hostname\": \"yb-master-1\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}},"
+            + "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.4\"}, \"spec\": {\"hostname\": \"yb-tserver-1\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}},"
+            + "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.5\"}, \"spec\": {\"hostname\": \"yb-master-2\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}},"
+            + "{\"status\": {\"startTime\": \"1234\", \"phase\": \"Running\", "
+            + "\"podIP\": \"1.2.3.6\"}, \"spec\": {\"hostname\": \"yb-tserver-2\"},"
+            + " \"metadata\": {\"namespace\": \""
+            + NODE_PREFIX
+            + "\"}}]}";
+    List<Pod> pods = TestUtils.deserialize(podsString, PodList.class).getItems();
+    when(mockKubernetesManager.getPodInfos(any(), any(), any())).thenReturn(pods);
   }
 
   protected void setupUniverseSingleAZ(boolean setMasters, boolean mockGetLeaderMaster) {
@@ -294,5 +398,115 @@ public abstract class KubernetesUpgradeTaskTest extends CommissionerBaseTest {
       assertNull(e.getMessage());
     }
     return null;
+  }
+
+  /**
+   * Whether the server at {@code ip} is in {@code azUuid}. Looks at the universe in the DB, as
+   * POD_INFO replaces the nodes while the upgrade runs.
+   */
+  protected boolean isNodeInAz(String ip, UUID azUuid) {
+    return Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().stream()
+        .anyMatch(node -> azUuid.equals(node.azUuid) && ip.equals(node.cloudInfo.private_ip));
+  }
+
+  /** Asserts one CheckSoftwareVersion per pod, counted from the universe POD_INFO left. */
+  protected void assertCheckSoftwareVersionRanForAllNodes(TaskInfo taskInfo) {
+    assertEquals(
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID()).getNodes().size(),
+        taskInfo.getSubTasks().stream()
+            .filter(task -> task.getTaskType() == TaskType.CheckSoftwareVersion)
+            .count());
+  }
+
+  /** Adds a one-node read replica cluster in the primary's zone. */
+  protected Cluster addReadReplicaCluster() {
+    Cluster primary = defaultUniverse.getUniverseDetails().getPrimaryCluster();
+    UserIntent rrIntent = primary.userIntent.clone();
+    rrIntent.numNodes = 1;
+    rrIntent.replicationFactor = 1;
+    PlacementAZ primaryAz = primary.placementInfo.cloudList.get(0).regionList.get(0).azList.get(0);
+    PlacementInfo rrPlacement = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(primaryAz.uuid, rrPlacement, 1, 1, false);
+    Cluster readReplica = new Cluster(ClusterType.ASYNC, rrIntent);
+    readReplica.placementInfo = rrPlacement;
+    AvailabilityZone zone = AvailabilityZone.getOrBadRequest(primaryAz.uuid);
+    NodeDetails node =
+        KubernetesUtil.getKubernetesNodeName(
+            0, zone.getCode(), ServerType.TSERVER, false, true /* isReadCluster */, 0);
+    node.nodeUuid = UUID.randomUUID();
+    node.placementUuid = readReplica.uuid;
+    node.azUuid = zone.getUuid();
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.cloud = zone.getProviderCloudCode().name();
+    node.cloudInfo.region = zone.getRegion().getCode();
+    node.cloudInfo.az = zone.getCode();
+    node.cloudInfo.private_ip = node.nodeName + ".svc.cluster.local";
+    node.isTserver = true;
+    node.isMaster = false;
+    node.isYsqlServer = true;
+    node.state = NodeDetails.NodeState.Live;
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.clusters.add(readReplica);
+              details.nodeDetailsSet.add(node);
+              u.setUniverseDetails(details);
+            });
+    return readReplica;
+  }
+
+  /**
+   * The read replica's POD_INFO and helm upgrade commands must target the read replica releases
+   * (PLAT-23200). POD_INFO carries the read replica placement. A helm upgrade carries a per-AZ
+   * placement, and in these test universes only the read replica's has no masters.
+   */
+  protected void assertReadReplicaCommandsTargetReadReplica(
+      TaskInfo taskInfo, Cluster readReplica) {
+    JsonNode readReplicaPlacement = Json.toJson(readReplica.getOverallPlacement());
+    List<JsonNode> readReplicaCommands =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.KubernetesCommandExecutor)
+            .map(TaskInfo::getTaskParams)
+            .filter(
+                p ->
+                    readReplicaPlacement.equals(p.get("placementInfo"))
+                        || (CommandType.HELM_UPGRADE.name().equals(p.path("commandType").asText())
+                            && p.path("placementInfo").findValues("replicationFactor").stream()
+                                .allMatch(rf -> rf.asInt() == 0)))
+            .collect(Collectors.toList());
+    String commands =
+        readReplicaCommands.stream()
+            .map(p -> p.path("commandType").asText() + "/" + p.path("isReadOnlyCluster"))
+            .collect(Collectors.toList())
+            .toString();
+    for (CommandType commandType : List.of(CommandType.POD_INFO, CommandType.HELM_UPGRADE)) {
+      assertTrue(
+          "No read replica " + commandType + " in " + commands,
+          readReplicaCommands.stream()
+              .anyMatch(p -> commandType.name().equals(p.path("commandType").asText())));
+    }
+    assertTrue(
+        "Read replica commands: " + commands,
+        readReplicaCommands.stream().allMatch(p -> p.path("isReadOnlyCluster").asBoolean()));
+  }
+
+  protected void setImmutableYbcUniverseState(
+      boolean useYbdbInbuiltYbc,
+      String ybSoftwareVersion,
+      UniverseDefinitionTaskParams.SoftwareUpgradeState softwareUpgradeState) {
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              UserIntent userIntent = details.getPrimaryCluster().userIntent;
+              userIntent.setUseYbdbInbuiltYbc(useYbdbInbuiltYbc);
+              userIntent.ybSoftwareVersion = ybSoftwareVersion;
+              details.softwareUpgradeState = softwareUpgradeState;
+              u.setUniverseDetails(details);
+            },
+            false);
   }
 }

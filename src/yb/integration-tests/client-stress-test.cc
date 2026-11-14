@@ -30,6 +30,7 @@
 // under the License.
 //
 
+#include <algorithm>
 #include <memory>
 #include <regex>
 #include <vector>
@@ -41,18 +42,13 @@
 #include "yb/client/table_handle.h"
 #include "yb/client/yb_op.h"
 
-#include "yb/common/schema.h"
-
 #include "yb/gutil/bind.h"
-#include "yb/gutil/mathlimits.h"
 #include "yb/gutil/strings/human_readable.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/external_mini_cluster.h"
 #include "yb/integration-tests/test_workload.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
-#include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/master_rpc.h"
 
 #include "yb/rpc/rpc.h"
@@ -72,9 +68,7 @@ DECLARE_int32(memory_limit_soft_percentage);
 
 METRIC_DECLARE_entity(tablet);
 METRIC_DECLARE_counter(leader_memory_pressure_rejections);
-METRIC_DECLARE_counter(follower_memory_pressure_rejections);
 
-using strings::Substitute;
 using std::vector;
 using namespace std::literals; // NOLINT
 using namespace std::placeholders;
@@ -112,7 +106,7 @@ class ClientStressTest : public YBMiniClusterTestBase<ExternalMiniCluster> {
 TEST_F(ClientStressTest, TestLookupTimeouts) {
   const int kSleepMillis = AllowSlowTests() ? 5000 : 100;
 
-  TestWorkload work(cluster_.get());
+  TestYcqlWorkload work(cluster_.get());
   work.set_num_write_threads(64);
   work.set_write_timeout_millis(10);
   work.set_timeout_allowed(true);
@@ -137,7 +131,7 @@ class ClientStressTest_MultiMaster : public ClientStressTest {
 // This is a regression test for KUDU-614 - it would cause a deadlock prior
 // to fixing that bug.
 TEST_F(ClientStressTest_MultiMaster, TestLeaderResolutionTimeout) {
-  TestWorkload work(cluster_.get());
+  TestYcqlWorkload work(cluster_.get());
   work.set_num_write_threads(RegularBuildVsSanitizers(64, 8));
 
   // This timeout gets applied to the master requests. It's lower than the
@@ -270,7 +264,7 @@ class ClientStressTest_LowMemory : public ClientStressTest {
     ExternalMiniClusterOptions opts;
 
     opts.extra_tserver_flags = {
-        Substitute("--memory_limit_hard_bytes=$0", kMemLimitBytes),
+        Format("--memory_limit_hard_bytes=$0", kMemLimitBytes),
         "--memory_limit_soft_percentage=0"s};
     // Turn off tablet guardrail otherwise we fail due to insufficient memory for tablets:
     opts.extra_master_flags = {"--tablet_replicas_per_gib_limit=0"s};
@@ -289,7 +283,7 @@ TEST_F(ClientStressTest_LowMemory, TestMemoryThrottling) {
 
   const MonoDelta kMaxWaitTime = MonoDelta::FromSeconds(60);
 
-  TestWorkload work(cluster_.get());
+  TestYcqlWorkload work(cluster_.get());
   work.set_write_batch_size(RegularBuildVsSanitizers(25, 5));
 
   work.Setup();
@@ -305,15 +299,13 @@ TEST_F(ClientStressTest_LowMemory, TestMemoryThrottling) {
     // we'll just treat the lack of a metric as non-fatal. If the entity
     // or metric is truly missing, we'll eventually timeout and fail.
     for (size_t i = 0; i < cluster_->num_tablet_servers(); i++) {
-      for (const auto* metric : { &METRIC_leader_memory_pressure_rejections,
-                                  &METRIC_follower_memory_pressure_rejections }) {
-        auto result = cluster_->tablet_server(i)->GetMetric<int64>(
-            &METRIC_ENTITY_tablet, nullptr, metric, "value");
-        if (result.ok()) {
-          total_num_rejections += *result;
-        } else {
-          ASSERT_TRUE(result.status().IsNotFound()) << result.status();
-        }
+      auto result = cluster_->tablet_server(i)->GetMetric<int64>(
+          &METRIC_ENTITY_tablet, /*entity_id=*/nullptr, &METRIC_leader_memory_pressure_rejections,
+          "value");
+      if (result.ok()) {
+        total_num_rejections += *result;
+      } else {
+        ASSERT_TRUE(result.status().IsNotFound()) << result.status();
       }
     }
     if (total_num_rejections >= kMinRejections) {
@@ -345,7 +337,7 @@ class ClientStressTestSmallQueueMultiMasterWithTServers : public ClientStressTes
 
 // Check behaviour of meta cache in case of server queue is full.
 TEST_F_EX(ClientStressTest, MasterQueueFull, ClientStressTestSmallQueueMultiMasterWithTServers) {
-  TestWorkload workload(cluster_.get());
+  TestYcqlWorkload workload(cluster_.get());
   workload.Setup();
 
   struct Item {
@@ -369,7 +361,7 @@ TEST_F_EX(ClientStressTest, MasterQueueFull, ClientStressTestSmallQueueMultiMast
   int32_t key = 0;
   const std::string kStringValue("string value");
   for (auto& item : items) {
-    auto op = item.table->NewInsertOp();
+    auto op = item.table->NewInsertOp(item.session->arena());
     auto req = op->mutable_request();
     QLAddInt32HashValue(req, ++key);
     item.table->AddInt32ColumnValue(req, item.table->schema().columns()[1].name(), -key);
@@ -421,7 +413,7 @@ class ThrottleLogCounter : public ExternalDaemon::StringListener {
     daemon_->SetLogListener(this);
   }
 
-  ~ThrottleLogCounter() {
+  ~ThrottleLogCounter() override {
     daemon_->RemoveLogListener(this);
   }
 
@@ -462,7 +454,11 @@ class ClientStressTest_FollowerOom : public ClientStressTest {
   }
 
   static constexpr size_t kHardLimitBytes = 100_MB * RegularBuildVsSanitizers(5, 1);
-  const size_t kConsensusMaxBatchSizeBytes = 32_MB;
+  // The batch has to stay small relative to the hard limit. Otherwise the follower parks at a
+  // consumption where the next read buffer allocation is already refused by the hard limit while
+  // consumption is still under the soft limit, so the soft limit is never crossed again and
+  // inbound RPC throttling stops.
+  const size_t kConsensusMaxBatchSizeBytes = std::min<size_t>(32_MB, kHardLimitBytes / 12);
 };
 
 } // namespace
@@ -481,7 +477,7 @@ class ClientStressTest_FollowerOom : public ClientStressTest {
 TEST_F_EX(ClientStressTest, PauseFollower, ClientStressTest_FollowerOom) {
   constexpr int kNumRows = 20000 * RegularBuildVsSanitizers(5, 1);
 
-  TestWorkload workload(cluster_.get());
+  TestYcqlWorkload workload(cluster_.get());
   workload.set_write_timeout_millis(30000);
   workload.set_num_tablets(1);
   workload.set_num_write_threads(4);
@@ -560,7 +556,7 @@ class RF1ClientStressTest : public ClientStressTest {
 
 // Test that config change works while running a workload.
 TEST_F_EX(ClientStressTest, IncreaseReplicationFactorUnderLoad, RF1ClientStressTest) {
-  TestWorkload work(cluster_.get());
+  TestYcqlWorkload work(cluster_.get());
   work.set_num_write_threads(1);
   work.set_num_tablets(6);
   work.Setup();

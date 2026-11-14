@@ -20,14 +20,18 @@
 #include "yb/yql/pggate/util/pg_wire.h"
 
 #include "yb/util/kv_util.h"
+#include "yb/util/result.h"
 
 namespace yb {
 namespace pggate {
 
 Status WriteColumn(const QLValuePB& col_value, WriteBuffer* buffer);
 Status WriteColumn(const QLValuePB& col_value, ValueBuffer* buffer);
+Status WriteColumn(const LWQLValuePB& col_value, WriteBuffer* buffer);
+Status WriteColumn(const LWQLValuePB& col_value, ValueBuffer* buffer);
 
 void WriteBinaryColumn(const Slice& col_value, WriteBuffer* buffer);
+void WriteNullColumn(WriteBuffer* buffer);
 
 class PgDocData : public PgWire {
  public:

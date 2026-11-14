@@ -66,6 +66,7 @@
 #include "yb/tablet/mvcc.h"
 #include "yb/tablet/operations/operation.h"
 #include "yb/tablet/operation_filter.h"
+#include "yb/tablet/tablet_context.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_options.h"
 #include "yb/tablet/transaction_intent_applier.h"
@@ -74,6 +75,7 @@
 #include "yb/tserver/tserver_fwd.h"
 
 #include "yb/util/status_fwd.h"
+#include "yb/util/abort_source.h"
 #include "yb/util/enums.h"
 #include "yb/util/locks.h"
 #include "yb/util/memory/arena_list.h"
@@ -88,6 +90,11 @@ DECLARE_bool(TEST_docdb_log_write_batches);
 
 namespace yb {
 
+class Cgroup;
+
+namespace rpc {
+class Scheduler;
+}
 class FsManager;
 class MetricEntity;
 
@@ -102,15 +109,23 @@ YB_STRONGLY_TYPED_BOOL(FlushOnShutdown);
 YB_STRONGLY_TYPED_BOOL(CheckRegularDB)
 YB_DEFINE_ENUM(Direction, (kForward)(kBackward));
 
-inline FlushFlags operator|(FlushFlags lhs, FlushFlags rhs) {
+constexpr inline FlushFlags operator|(FlushFlags lhs, FlushFlags rhs) {
   return static_cast<FlushFlags>(std::to_underlying(lhs) | std::to_underlying(rhs));
 }
 
-inline FlushFlags operator&(FlushFlags lhs, FlushFlags rhs) {
+constexpr inline FlushFlags operator&(FlushFlags lhs, FlushFlags rhs) {
   return static_cast<FlushFlags>(std::to_underlying(lhs) & std::to_underlying(rhs));
 }
 
-inline bool HasFlags(FlushFlags lhs, FlushFlags rhs) {
+constexpr inline FlushFlags operator~(FlushFlags a) {
+  return static_cast<FlushFlags>(~std::to_underlying(a));
+}
+
+constexpr inline FlushFlags operator-(FlushFlags a, FlushFlags b) {
+  return a & ~b;
+}
+
+constexpr inline bool HasFlags(FlushFlags lhs, FlushFlags rhs) {
   return (lhs & rhs) != FlushFlags::kNone;
 }
 
@@ -121,12 +136,131 @@ using AddTableListener = std::function<Status(const TableInfo&)>;
 YB_STRONGLY_TYPED_BOOL(AllowBootstrappingState);
 YB_STRONGLY_TYPED_BOOL(ResetSplit);
 
-struct AdminCompactionOptions {
+struct ManualCompactionOptions {
+  rocksdb::CompactionReason compaction_reason = rocksdb::CompactionReason::kUnknown;
   StdStatusCallback compaction_completion_callback;
   TableIdsPtr vector_index_ids;
   VectorIndexOnly vector_index_only = VectorIndexOnly::kTrue;
   rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe =
       rocksdb::SkipCorruptDataBlocksUnsafe::kFalse;
+};
+
+// Tiered storage: bookkeeping for one migration pass, from Tablet::StartTierMigrationPass to
+// Tablet::FinishTierMigrationPass.
+struct TierMigrationPass;
+struct TierPathInfo;
+
+// Where this replica stands relative to its persisted target tier
+// (RaftGroupMetadata::target_storage_tier() / target_tier_path_id()). In memory only: after a
+// restart the next migration pass rebuilds it from the persisted target and a scan of the live
+// SSTs.
+struct TierMigrationStatus {
+  enum class State {
+    kNone,        // Nothing has looked at this tablet since the process started.
+    kInProgress,  // A target is set; set by SetTierMigrationTarget and by every pass that
+                  // schedules a move.
+    // The two terminal states belong to the background reconciler: only its
+    // scans decide that a tablet has converged or that retrying is pointless.
+    kDone,        // A reconciler scan found every live SST under the target directory.
+    kFailed,      // Passes kept hitting hard errors without moving anything, so automatic
+                  // retries stopped. The next AlterTabletTier resets it.
+  };
+  State state = State::kNone;
+
+  // True while a migration pass still has moves outstanding. Independent of `state`: a tablet
+  // stays kInProgress between passes.
+  bool migration_pass_in_flight = false;
+
+  // Counters of the most recent pass.
+  uint32_t files_total = 0;     // live SSTs its scan found outside the target directory
+  uint32_t files_moved = 0;     // now under the target directory (moved, or already there)
+  uint32_t files_deferred = 0;  // busy with a compaction at the time; the next pass retries them
+  uint32_t files_failed = 0;    // hit an unrecoverable error; see last_error
+  uint32_t obsoleted = 0;       // gone before the move ran (rewritten by a compaction)
+
+  // Passes in a row that hit a hard error without moving a single file. Any progress resets it,
+  // as does any accepted AlterTabletTier or target write.
+  uint32_t consecutive_failed_passes = 0;
+  Status last_error;
+};
+
+// Tiered storage: a placement intent, (tier, path_id) as RaftGroupMetadata persists it.
+struct TierTarget {
+  std::string tier;
+  uint32_t path_id = 0;
+};
+
+// Policy for one reconciler pass (Tablet::RunTierReconcilePass). The values are tserver flags;
+// the tablet only applies them.
+struct TierReconcileOptions {
+  // consecutive_failed_passes at which the reconciler stops retrying (kFailed); 0 never stops.
+  uint32_t failed_pass_threshold = 0;
+};
+
+// Outcome of one Tablet::RunTierReconcilePass.
+struct TierReconcileResult {
+  // Status right after the pass was scheduled, or after the state changed.
+  TierMigrationStatus status;
+  // Live SSTs the scan found outside the target directory.
+  size_t candidates = 0;
+  // Moves this pass scheduled.
+  size_t scheduled = 0;
+  // status.state differs from what it was before the pass.
+  bool state_changed = false;
+  // A split child whose post-split compaction has not run yet: nothing scanned or scheduled.
+  bool awaiting_post_split_compaction = false;
+};
+
+// What a migration pass reports back to the tserver's TierMigrationReconciler, which owns this
+// and hands it to each Tablet through TabletInitData; null where tablets are built without a
+// tserver (tests, the sys catalog).
+struct TierMigrationHooks {
+  // Counters every pass feeds from FinishTierMigrationPass, whoever scheduled it.
+  scoped_refptr<Counter> files_moved;
+  scoped_refptr<Counter> files_failed;
+  // Runs a reconciler pass as soon as its thread is free. A pass that AlterTabletTier started
+  // calls it when it ends with nothing left to retry, so the verdict does not wait for the
+  // reconciler's interval. Must be safe to call from any thread, and after shutdown.
+  std::function<void()> wake_reconciler;
+};
+
+// Whether a migration pass runs on behalf of the background reconciler, the only caller allowed
+// to move a tablet into TierMigrationStatus::State::kDone or kFailed.
+YB_STRONGLY_TYPED_BOOL(ReconcilerPass);
+
+// Per-path_id entry of Tablet::GetTierInfo: how many live regular-DB SSTs (and how many bytes)
+// currently sit under this disk.
+struct TierPathStats {
+  uint32_t path_id = 0;
+  std::string tier;
+  std::string path;
+  bool is_home = false;
+  uint32_t sst_count = 0;
+  // Both physical files of each split SST (the base .sst and its .sblock data file), since they
+  // always live together under this same path.
+  uint64_t total_bytes = 0;
+};
+
+// Result of Tablet::GetTierInfo: where this tablet replica's data currently lives, without
+// moving anything.
+struct TabletTierInfo {
+  // One entry per RaftGroupMetadata::tier_paths() entry, in path_id order.
+  std::vector<TierPathStats> tier_paths;
+  // The tier all live regular-DB SSTs currently sit on. Defaults to the home tier (path_id 0)
+  // when there are zero live SSTs yet (e.g. never flushed) -- an empty tablet is trivially "on"
+  // its home tier. Empty only when the tablet straddles more than one tier (e.g. mid-migration).
+  std::string current_tier;
+  // The tier this tablet is supposed to end up on -- the persisted placement intent
+  // set at creation from the tablespace or later via AlterTabletTier. Empty means no preference.
+  std::string target_tier;
+  // The last resolved disk (path_id) for this tablet. Only meaningful together
+  // with target_tier; ignore if target_tier is empty.
+  uint32_t target_tier_path_id = 0;
+  std::string wal_dir;
+  // Live SSTs whose directory matched no tier_paths entry. Should always be 0.
+  uint32_t unmatched_sst_count = 0;
+  // Where this replica stands relative to target_tier; see TierMigrationStatus.
+  TierMigrationStatus migration;
 };
 
 struct TabletScopedRWOperationPauses {
@@ -176,15 +310,28 @@ class Tablet : public AbstractTablet,
   //    next API call can resume from where the backfill was left off.
   //    Note that <backfilled_until> only applies to the non-failing indexes.
   Status BackfillIndexesForYsql(
-      const std::vector<qlexpr::IndexInfo>& indexes,
+      const qlexpr::IndexInfo& index,
+      const std::string& backfill_from,
+      const CoarseTimePoint deadline,
+      const HybridTime read_time,
+      const HybridTime origination_ht,
+      const HostPort& pgsql_proxy_bind_address,
+      const std::string& database_name,
+      const uint64_t postgres_auth_key,
+      bool is_xcluster_target,
+      uint64_t* number_of_rows_processed,
+      double* num_rows_backfilled_in_index,
+      std::string* backfilled_until);
+
+  Status BackfillTableForYsql(
+      uint32_t src_oid, uint32_t dst_oid, uint32_t transform_oid,
       const std::string& backfill_from,
       const CoarseTimePoint deadline,
       const HybridTime read_time,
       const HostPort& pgsql_proxy_bind_address,
       const std::string& database_name,
       const uint64_t postgres_auth_key,
-      bool is_xcluster_target,
-      size_t* number_of_rows_processed,
+      uint64_t* number_of_rows_processed,
       std::string* backfilled_until);
 
   Status VerifyIndexTableConsistencyForCQL(
@@ -222,7 +369,8 @@ class Tablet : public AbstractTablet,
       const HybridTime read_time,
       const CoarseTimePoint deadline,
       const bool is_main_table,
-      std::vector<std::pair<const TableId, QLReadRequestPB>>* requests,
+      const ThreadSafeArenaPtr& arena,
+      std::vector<std::pair<const TableId, QLReadRequestMsg*>>* requests,
       CoarseTimePoint* last_flushed_at,
       std::unordered_set<TableId>* failed_indexes,
       std::unordered_map<TableId, uint64>* consistency_stats);
@@ -230,14 +378,16 @@ class Tablet : public AbstractTablet,
   Status FlushVerifyBatchIfRequired(
       const HybridTime read_time,
       const CoarseTimePoint deadline,
-      std::vector<std::pair<const TableId, QLReadRequestPB>>* requests,
+      const ThreadSafeArenaPtr& arena,
+      std::vector<std::pair<const TableId, QLReadRequestMsg*>>* requests,
       CoarseTimePoint* last_flushed_at,
       std::unordered_set<TableId>* failed_indexes,
       std::unordered_map<TableId, uint64>* index_consistency_states);
   Status FlushVerifyBatch(
       const HybridTime read_time,
       const CoarseTimePoint deadline,
-      std::vector<std::pair<const TableId, QLReadRequestPB>>* requests,
+      const ThreadSafeArenaPtr& arena,
+      std::vector<std::pair<const TableId, QLReadRequestMsg*>>* requests,
       CoarseTimePoint* last_flushed_at,
       std::unordered_set<TableId>* failed_indexes,
       std::unordered_map<TableId, uint64>* index_consistency_states);
@@ -256,7 +406,7 @@ class Tablet : public AbstractTablet,
       const std::string& backfill_from,
       const CoarseTimePoint deadline,
       const HybridTime read_time,
-      size_t* number_of_rows_processed,
+      uint64_t* number_of_rows_processed,
       std::string* backfilled_until,
       std::unordered_set<TableId>* failed_indexes);
 
@@ -265,6 +415,7 @@ class Tablet : public AbstractTablet,
       const std::vector<qlexpr::IndexInfo>& indexes,
       const HybridTime write_time,
       const CoarseTimePoint deadline,
+      ThreadSafeArenaPtr& arena,
       docdb::IndexRequests* index_requests,
       std::unordered_set<TableId>* failed_indexes);
 
@@ -274,11 +425,13 @@ class Tablet : public AbstractTablet,
   Status FlushWriteIndexBatchIfRequired(
       const HybridTime write_time,
       const CoarseTimePoint deadline,
+      ThreadSafeArenaPtr& arena,
       docdb::IndexRequests* index_requests,
       std::unordered_set<TableId>* failed_indexes);
   Status FlushWriteIndexBatch(
       const HybridTime write_time,
       const CoarseTimePoint deadline,
+      const ThreadSafeArenaPtr& arena,
       docdb::IndexRequests* index_requests,
       std::unordered_set<TableId>* failed_indexes);
 
@@ -293,23 +446,36 @@ class Tablet : public AbstractTablet,
   // This transitions from kBootstrapping to kOpen state.
   void MarkFinishedBootstrapping();
 
+  // Starts tablet subsystems that must not run until the tablet is fully created and published by
+  // its TabletPeer (in particular vector index backfill, which resolves transaction statuses and
+  // therefore needs the TabletPeer to be able to serve safe time). Called from TabletPeer::Start.
+  void Start();
+
   // This can be called to proactively prevent new operations from being handled, even before
   // Shutdown() is called.
   // Returns true if it was the first call to StartShutdown.
-  bool StartShutdown();
+  // On the first call this also starts shutting the RocksDB instances down (StartShutdownStorages),
+  // so that writers parked in a RocksDB write stall are released before the peer strand is drained.
+  // See issue #32211. The resulting operation pauses are kept in shutdown_op_pauses_ until the
+  // RocksDB instances are destroyed in CompleteShutdownStorages.
+  bool StartShutdown(DisableFlushOnShutdown disable_flush_on_shutdown, AbortOps abort_ops);
   bool IsShutdownRequested() const {
     return shutdown_requested_.load(std::memory_order::acquire);
   }
+
+  // Blocks until the WAL entry with op_id is durable, or WAL fsync failed, see WalAllowsPersist.
+  // Returns at once while the log is not open yet, e.g. during bootstrap.
+  // Log::Close appends the queued entries and fsyncs them, so the wait ends at shutdown too.
+  void WaitWalDurable(const OpId& op_id);
 
   // Complete the shutdown of this tablet. This includes shutdown of internal structures such as:
   // - transaction coordinator
   // - transaction participant
   // - RocksDB instances
   // - etc.
-  // By default, RocksDB shutdown flushes the memtable. This behavior is overriden depending on the
-  // provided value of disable_flush_on_shutdown.
-  // If abort_ops is specified, aborts pending RocksDB operations that are abortable.
-  void CompleteShutdown(DisableFlushOnShutdown disable_flush_on_shutdown, AbortOps abort_ops);
+  // StartShutdown (which controls flush-on-shutdown and pending-operation aborting) must have been
+  // called first; CompleteShutdown consumes the operation pauses it produced.
+  void CompleteShutdown();
 
   // Triggered by a corresponding tablet peer when it has been moved into RUNNING state.
   Status CompleteStartup();
@@ -329,28 +495,51 @@ class Tablet : public AbstractTablet,
 
   Status GetIntentsForCDC(
       const TransactionId& id,
+      const SubtxnSet& aborted,
       std::vector<docdb::IntentKeyValueForCDC>* keyValueIntents,
       docdb::ApplyTransactionState* stream_state);
 
   // Apply all of the row operations associated with this transaction.
+  //
+  // `apply_to_storages` selects which storages this write is materialized into -- the regular
+  // RocksDB (bit 0) and vector indexes (bits 1+); there is no intents-DB bit. It is honored only
+  // on the non-transactional (xCluster external-apply) path, where NonTransactionalBatchWriter
+  // skips applying to any storage whose bit is clear -- the regular-DB Put, and (via
+  // VectorIndexesUpdater) each vector index. Tablet-bootstrap replay narrows it -- clearing the
+  // bit for any storage a fused external WRITE_OP is already durably flushed to, so that storage
+  // is not written again (GH#31899); every other caller passes All(). The argument has no default,
+  // so each caller states its intent explicitly.
   Status ApplyRowOperations(
       WriteOperation* operation,
-      const docdb::StorageSet& apply_to_storages = {});
+      const docdb::StorageSet& apply_to_storages,
+      bool skip_opid_update = false);
 
+  Status UpdateOpIdForOperation(WriteOperation* operation);
+
+  Status WriteTransactionMetadataUpdate(
+      OpId op_id, HybridTime write_hybrid_time, Slice transaction_id,
+      const LWTransactionMetadataPB& metadata_update) override;
+
+  // `apply_to_storages`: see ApplyRowOperations.
   Status ApplyOperation(
       const Operation& operation, int64_t batch_idx,
       const docdb::LWKeyValueWriteBatchPB& write_batch,
-      const docdb::StorageSet& apply_to_storages = {});
+      const docdb::StorageSet& apply_to_storages,
+      bool skip_opid_update = false,
+      docdb::XClusterTargetApplied xcluster_target_applied = docdb::XClusterTargetApplied::kFalse);
 
   // Apply a set of RocksDB row operations.
   // If rocksdb_write_batch is specified it could contain preencoded RocksDB operations.
+  // `apply_to_storages`: see ApplyRowOperations.
   Status ApplyKeyValueRowOperations(
       int64_t batch_idx,  // index of this batch in its transaction
       const docdb::LWKeyValueWriteBatchPB& put_batch, docdb::ConsensusFrontiers& frontiers,
-      HybridTime write_hybrid_time, HybridTime local_hybrid_time);
+      HybridTime write_hybrid_time, HybridTime local_hybrid_time,
+      const docdb::StorageSet& apply_to_storages,
+      docdb::XClusterTargetApplied xcluster_target_applied);
 
   void WriteToRocksDB(
-      const rocksdb::UserFrontiers& frontiers,
+      const storage::UserFrontiers& frontiers,
       rocksdb::WriteBatch* write_batch,
       docdb::StorageDbType storage_db_type);
 
@@ -368,33 +557,30 @@ class Tablet : public AbstractTablet,
 
   Status HandleRedisReadRequest(
       const docdb::ReadOperationData& read_operation_data,
-      const RedisReadRequestPB& redis_read_request,
-      RedisResponsePB* response) override;
+      const RedisReadRequestMsg& redis_read_request,
+      RedisResponseMsg* response) override;
 
   //------------------------------------------------------------------------------------------------
   // CQL Request Processing.
   Status HandleQLReadRequest(
       const docdb::ReadOperationData& read_operation_data,
-      const QLReadRequestPB& ql_read_request,
-      const TransactionMetadataPB& transaction_metadata,
+      const QLReadRequestMsg& ql_read_request,
+      const TransactionMetadataMsg& transaction_metadata,
       QLReadRequestResult* result,
       WriteBuffer* rows_data) override;
 
   Status CreatePagingStateForRead(
-      const QLReadRequestPB& ql_read_request, const size_t row_count,
-      QLResponsePB* response) const override;
-
-  // The QL equivalent of KeyValueBatchFromRedisWriteBatch, works similarly.
-  void KeyValueBatchFromQLWriteBatch(std::unique_ptr<WriteQuery> query);
+      const QLReadRequestMsg& ql_read_request, const size_t row_count,
+      QLResponseMsg* response) const override;
 
   //------------------------------------------------------------------------------------------------
   // Postgres Request Processing.
   Status HandlePgsqlReadRequest(
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
-      const PgsqlReadRequestPB& pgsql_read_request,
-      const TransactionMetadataPB& transaction_metadata,
-      const SubTransactionMetadataPB& subtransaction_metadata,
+      const PgsqlReadRequestMsg& pgsql_read_request,
+      const TransactionMetadataMsg& transaction_metadata,
+      const SubTransactionMetadataMsg& subtransaction_metadata,
       PgsqlReadRequestResult* result) override;
 
   Status DoHandlePgsqlReadRequest(
@@ -402,14 +588,14 @@ class Tablet : public AbstractTablet,
       TabletMetrics* metrics,
       const docdb::ReadOperationData& read_operation_data,
       bool is_explicit_request_read_time,
-      const PgsqlReadRequestPB& pgsql_read_request,
-      const TransactionMetadataPB& transaction_metadata,
-      const SubTransactionMetadataPB& subtransaction_metadata,
+      const PgsqlReadRequestMsg& pgsql_read_request,
+      const TransactionMetadataMsg& transaction_metadata,
+      const SubTransactionMetadataMsg& subtransaction_metadata,
       PgsqlReadRequestResult* result);
 
   Status CreatePagingStateForRead(
-      const PgsqlReadRequestPB& pgsql_read_request, const size_t row_count,
-      PgsqlResponsePB* response) const override;
+      const PgsqlReadRequestMsg& pgsql_read_request, const size_t row_count,
+      PgsqlResponseMsg* response) const override;
 
   Status PreparePgsqlWriteOperations(WriteQuery* query);
   void KeyValueBatchFromPgsqlWriteBatch(std::unique_ptr<WriteQuery> query);
@@ -418,17 +604,20 @@ class Tablet : public AbstractTablet,
   // being removed while the object is alive. It is necessary to hold
   // a RequestScope when scanning with IntentAwareIterator to prevent missing entries
   // due to intent removal.
-  Result<RequestScope> CreateRequestScope();
+  Result<RequestScope> CreateRequestScope(bool allow_when_closing = false);
 
   // Create a new row iterator which yields the rows as of the current MVCC
   // state of this tablet.
   // The returned iterator is not initialized and should be initialized by the caller before usage.
+  // Without include_intents it reads the regular DB only, for a read time no running transaction
+  // could have written at.
   Result<docdb::DocRowwiseIteratorPtr> NewUninitializedDocRowIterator(
       const dockv::ReaderProjection& projection,
       const ReadHybridTime& read_hybrid_time = {},
       const TableId& table_id = "",
       CoarseTimePoint deadline = CoarseTimePoint::max(),
-      AllowBootstrappingState allow_bootstrapping_state = AllowBootstrappingState::kFalse) const;
+      AllowBootstrappingState allow_bootstrapping_state = AllowBootstrappingState::kFalse,
+      docdb::IncludeIntents include_intents = docdb::IncludeIntents::kTrue) const;
 
   // The following functions create new row iterator that is already initialized.
   Result<std::unique_ptr<docdb::YQLRowwiseIteratorIf>> NewRowIterator(
@@ -445,9 +634,13 @@ class Tablet : public AbstractTablet,
       const TableId& table_id = "");
   //------------------------------------------------------------------------------------------------
   // Makes RocksDB Flush.
-  Status Flush(FlushMode mode,
-               FlushFlags flags = FlushFlags::kAllDbs,
-               int64_t ignore_if_flushed_after_tick = rocksdb::FlushOptions::kNeverIgnore);
+  Status Flush(
+      FlushMode mode, FlushFlags flags, int64_t ignore_if_flushed_after_tick,
+      rocksdb::FlushReason rocksdb_flush_reason);
+
+  Status Flush(FlushMode mode, FlushFlags flags, rocksdb::FlushReason rocksdb_flush_reason);
+
+  Status Flush(FlushMode mode, rocksdb::FlushReason rocksdb_flush_reason);
 
   Status WaitForFlush();
 
@@ -471,7 +664,8 @@ class Tablet : public AbstractTablet,
 
   // Used to update the tablets on the index table that the index has been backfilled.
   // This means that full compactions can now garbage collect delete markers.
-  Status MarkBackfillDone(const OpId& op_id, const TableId& table_id = "");
+  Status MarkBackfillDone(
+      const OpId& op_id, const TableId& table_id = "", uint64_t birth_time = 0);
 
   // Change wal_retention_secs in the metadata.
   Status AlterWalRetentionSecs(ChangeMetadataOperation* operation);
@@ -484,6 +678,10 @@ class Tablet : public AbstractTablet,
 
   // Apply replicated remove table operation.
   Status RemoveTable(const std::string& table_id, const OpId& op_id);
+
+  // Writes the vector reverse mapping entries a colocated table owns for the rows that reached the
+  // tablet before the table did, with op_id as their frontier, see TabletVectorIndexes.
+  Status WriteMissingVectorReverseMappings(const TableInfo& table_info, const OpId& op_id);
 
   // Truncate this tablet by resetting the content of RocksDB.
   Status Truncate(TruncateOperation* operation);
@@ -511,6 +709,10 @@ class Tablet : public AbstractTablet,
 
   const RaftGroupMetadata *metadata() const { return metadata_.get(); }
   RaftGroupMetadata *metadata() { return metadata_.get(); }
+
+  Env& env() const {
+    return *tablet_options_.env;
+  }
 
   rocksdb::Env& rocksdb_env() const;
 
@@ -541,11 +743,11 @@ class Tablet : public AbstractTablet,
   // Returns true if a RocksDB-backed tablet has any SSTables.
   Result<bool> HasSSTables() const;
 
-  // Returns the maximum persistent op id from all SSTables in RocksDB.
-  // First for regular records and second for intents.
+  // Returns the maximum persistent op ids of the regular DB, the intents DB and each vector index,
+  // plus the hybrid time of each vector index.
   // When invalid_if_no_new_data is true then function would return invalid op id when no new
   // data is present in corresponding db.
-  Result<DocDbOpIds> MaxPersistentOpId(bool invalid_if_no_new_data = false) const;
+  Result<DocDbPersistentState> GetPersistentState(bool invalid_if_no_new_data = false) const;
 
   // Returns the maximum persistent hybrid_time across all SSTables in RocksDB.
   Result<HybridTime> MaxPersistentHybridTime() const;
@@ -558,7 +760,7 @@ class Tablet : public AbstractTablet,
   // request in state. Due to acquiring locks it can block the thread.
   void AcquireLocksAndPerformDocOperations(std::unique_ptr<WriteQuery> query);
 
-  // Given a propopsed "history cutoff" timestamp, returns either that value, if possible, or a
+  // Given a proposed "history cutoff" timestamp, returns either that value, if possible, or a
   // smaller value corresponding to the oldest active reader, whichever is smaller. This ensures
   // that data needed by active read operations is not compacted away.
   //
@@ -574,7 +776,7 @@ class Tablet : public AbstractTablet,
   docdb::DocReadContextPtr GetDocReadContext() const override;
   Result<docdb::DocReadContextPtr> GetDocReadContext(const std::string& table_id) const override;
 
-  Schema GetKeySchema(const std::string& table_id = "") const;
+  Result<Schema> GetKeySchema(const std::string& table_id = "") const;
 
 
   // Provide a way for write operations to wait when tablet schema is
@@ -609,15 +811,67 @@ class Tablet : public AbstractTablet,
 
   // If true, we should report, in our heartbeat to the master, that loadbalancer moves should be
   // disabled. We do so, for example, when StillHasOrphanedPostSplitData() returns true.
+  // Same policy as the split check: vector-index leftover is ignored when
+  // vector_index_require_parent_data_compacted_before_split is false.
   bool ShouldDisableLbMove();
 
   Status ForceManualRocksDBCompact(docdb::SkipFlush skip_flush = docdb::SkipFlush::kFalse);
+
+  // Closes the open table readers of the regular and intents DBs; see
+  // rocksdb::DB::EvictTableReaders.
+  // Returns the number of readers evicted.
+  Result<size_t> EvictTableReaders();
 
   Status ForceRocksDBCompact(
       rocksdb::CompactionReason compaction_reason,
       docdb::SkipFlush skip_flush = docdb::SkipFlush::kFalse,
       rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe =
           rocksdb::SkipCorruptDataBlocksUnsafe::kFalse);
+
+  // Tiered storage. Records (target_tier, target_path_id) as this tablet's placement intent:
+  // persists it to the superblock (RaftGroupMetadata::SetTargetTier) and points new flushes and
+  // compaction outputs of the regular DB at that disk. Re-asserting an unchanged intent skips
+  // the superblock write but still re-points the DB and resets the migration status.
+  // target_path_id must be a tier_paths slot the caller already resolved within target_tier
+  // (TSTabletManager::SelectPathIdForTier). A different target is refused with ServiceUnavailable
+  // while a migration pass is in flight: nothing changes the target under a running pass. The
+  // same target is accepted then too, as the re-assert above.
+  Status SetTierMigrationTarget(const std::string& target_tier, uint32_t target_path_id);
+
+  // Tiered storage. Starts one migration pass toward the persisted target: schedules a DB path
+  // move for every live regular-DB SST outside the target directory and returns without waiting
+  // for them. The moves run on the compaction/flush thread pool and the pass ends in
+  // FinishTierMigrationPass once the last one reports; whatever it leaves behind (files busy
+  // with a compaction, hard errors, files a concurrent flush/compaction landed on the old disk)
+  // is for the next pass. Returns ServiceUnavailable while a pass is already in flight, or, with
+  // expected_target (AlterTabletTier passes the target it just wrote), when a concurrent request
+  // replaced the persisted target before this pass could claim the tablet.
+  Result<TierMigrationStatus> StartTierMigrationPass(
+      const std::optional<TierTarget>& expected_target = std::nullopt);
+
+  // Tiered storage. The background reconciler's pass: StartTierMigrationPass plus the terminal
+  // states. A scan that finds nothing outside the target directory marks the tablet kDone. A
+  // tablet whose consecutive_failed_passes reached options.failed_pass_threshold is marked
+  // kFailed and left alone until the next AlterTabletTier. Otherwise moves are scheduled as in
+  // StartTierMigrationPass.
+  Result<TierReconcileResult> RunTierReconcilePass(const TierReconcileOptions& options);
+
+  // Tiered storage. Snapshot of the migration status; no DB scan.
+  TierMigrationStatus tier_migration_status() const;
+
+  // SetTierMigrationTarget followed by StartTierMigrationPass. Backs the AlterTabletTier RPC.
+  // While a pass is in flight, the same target is not an error (a re-delivered request, or an
+  // operator restarting a failing migration): the intent is re-asserted as for any accepted
+  // request, and the result describes that pass. A different target is refused with
+  // ServiceUnavailable and nothing is persisted: the moves cannot be cancelled, so accepting it
+  // would leave the pass copying to a disk that is no longer the target and booking its outcome
+  // against the new one. Also refused when a concurrent request replaced the target before this
+  // one's pass could start.
+  Result<TierMigrationStatus> AlterTabletTier(
+      const std::string& target_tier, uint32_t target_path_id);
+
+  // Reports which tier(s) and directories this tablet replica's live SSTs currently occupy.
+  Result<TabletTierInfo> GetTierInfo() const;
 
   rocksdb::DB* regular_db() const {
     return regular_db_.get();
@@ -626,6 +880,9 @@ class Tablet : public AbstractTablet,
   rocksdb::DB* intents_db() const {
     return intents_db_.get();
   }
+
+  // Set per-task cgroup on both regular and intents RocksDB instances for per-DB compaction mode.
+  void SetRocksDbTaskCgroup(Cgroup* cgroup);
 
   // The only way to make any conclusion that a tablet is a product of a split is to check its key
   // bounds are initialized as it is supposed that these key bounds are setup during tablet split.
@@ -639,22 +896,36 @@ class Tablet : public AbstractTablet,
         .intents = intents_db_.get(),
         .key_bounds = &key_bounds_,
         .retention_policy = retention_policy_.get(),
-        .metrics = metrics ? metrics : metrics_.get() };
+        .metrics = metrics ? metrics : metrics_.get(),
+        .abort_source = &abort_pending_op_source_ };
   }
 
-  // Returns approximate middle key for tablet split:
-  // - for hash-based partitions: encoded hash code in order to split by hash code.
-  // - for range-based partitions: encoded doc key in order to split by row.
-  // If `partition_split_key` is specified it will be updated with partition middle key for
-  // hash-based partitions only (to prevent additional memory copying), as partition middle key for
-  // range-based partitions always matches the returned middle key.
-  Result<std::string> GetEncodedMiddleSplitKey(std::string *partition_split_key = nullptr) const;
+  struct SplitKeysData {
+    std::vector<std::string> encoded_keys;
+    std::vector<std::string> partition_keys;
+  };
+
+  // Returns a set of split keys that split the tablet data into split_factor number of
+  // approximately even partitions.
+  // - If FLAGS_use_cross_split_key_detection_algorithm is set, DoGetSplitKeysCross is used for
+  //   any split_factor and both hash and range partitioning.
+  // - Otherwise:
+  //   - split_factor == 2: an approximate middle key is determined.
+  //   - split_factor > 2 and hash-partitioning: hash-space arithmetic returns a set of split keys.
+  //   - split_factor > 2 and range-partitioning: not supported.
+  Result<SplitKeysData> GetSplitKeys(int split_factor) const;
 
   std::string TEST_DocDBDumpStr(
-      docdb::IncludeIntents include_intents = docdb::IncludeIntents::kFalse);
+      docdb::IncludeIntents include_intents = docdb::IncludeIntents::kFalse,
+      docdb::IncludeWriteTime include_write_time = docdb::IncludeWriteTime::kTrue);
 
   void TEST_DocDBDumpToContainer(
-      docdb::IncludeIntents include_intents, std::unordered_set<std::string>* out);
+      std::unordered_set<std::string>& out, docdb::IncludeIntents include_intents,
+      docdb::IncludeWriteTime include_write_time = docdb::IncludeWriteTime::kTrue);
+
+  void TEST_DocDBDumpToContainer(
+    std::vector<std::string>& out, docdb::IncludeIntents include_intents,
+    docdb::IncludeWriteTime include_write_time = docdb::IncludeWriteTime::kTrue);
 
   // Dumps DocDB contents to log, every record as a separate log message, with the given prefix.
   void TEST_DocDBDumpToLog(docdb::IncludeIntents include_intents);
@@ -663,16 +934,31 @@ class Tablet : public AbstractTablet,
 
   Status CreateReadIntents(
       IsolationLevel level,
-      const TransactionMetadataPB& transaction_metadata,
-      const SubTransactionMetadataPB& subtransaction_metadata,
-      const google::protobuf::RepeatedPtrField<QLReadRequestPB>& ql_batch,
-      const google::protobuf::RepeatedPtrField<PgsqlReadRequestPB>& pgsql_batch,
+      const TransactionMetadataMsg& transaction_metadata,
+      const SubTransactionMetadataMsg& subtransaction_metadata,
+      const QLReadRequestMsgs& ql_batch,
+      const PgsqlReadRequestMsgs& pgsql_batch,
       docdb::LWKeyValueWriteBatchPB* out);
 
   uint64_t GetCurrentVersionSstFilesSize() const;
   uint64_t GetCurrentVersionSstFilesUncompressedSize() const;
   std::pair<uint64_t, uint64_t> GetCurrentVersionSstFilesAllSizes() const;
   uint64_t GetCurrentVersionNumSSTFiles() const;
+
+  // Aggregate of the regular DB's per-file SST statistics; null unless the collector that produces
+  // them is enabled (--docdb_enable_sst_stats_collector).
+  //
+  // Returns a share of the aggregator rather than a raw pointer: Truncate and snapshot restore
+  // reopen the regular DB on a live tablet and install a new aggregator, and a caller must not be
+  // left reading the old one's mutex after it is freed. Holding the returned pointer keeps that
+  // instance alive; it stops being the tablet's current one, which only costs the caller a stale
+  // reading.
+  std::shared_ptr<docdb::SstStatsAggregator> sst_stats() const EXCLUDES(sst_stats_mutex_);
+
+  // Recomputes the aggregate from the whole live file set, correcting for the file-set changes the
+  // RocksDB listener does not see. Runs on a timer from TSTabletManager; no-op when the collector
+  // is disabled.
+  Status ResyncSstStats();
 
   void ListenNumSSTFilesChanged(std::function<void()> listener);
 
@@ -681,11 +967,6 @@ class Tablet : public AbstractTablet,
 
   void SetHybridTimeLeaseProvider(HybridTimeLeaseProvider provider) {
     ht_lease_provider_ = std::move(provider);
-  }
-
-  void SetMemTableFlushFilterFactory(std::function<rocksdb::MemTableFilter()> factory) {
-    std::lock_guard lock(flush_filter_mutex_);
-    mem_table_flush_filter_factory_ = std::move(factory);
   }
 
   // When a compaction starts with a particular "history cutoff" timestamp, it calls this function
@@ -697,6 +978,10 @@ class Tablet : public AbstractTablet,
   HybridTime Get(HybridTime lower_bound);
 
   bool ShouldApplyWrite();
+
+  // Returns true if any backing RocksDB (regular_db or intents_db) is in a hard write stop.
+  // Lightweight check on atomic counters, safe to call from outside consensus locks.
+  bool AreWritesStopped();
 
   Status TEST_SwitchMemtable();
 
@@ -716,12 +1001,8 @@ class Tablet : public AbstractTablet,
   // Flushes this tablet data onto disk before creating sub tablet.
   // Also updates flushed frontier for regular and intents DBs to match split_op_id and
   // split_op_hybrid_time.
-  // In case of error sub-tablet could be partially persisted on disk.
-  // NB! As of now the method is supposed to be used only for creation child tablets during
-  // splitting operation. For any other type of usage, the method must be verified and possibly
-  // updated to correctly handle split_op_id, split_op_hybrid_time, parent_data_compacted
-  // and post_split_compaction_file_number_upper_bound.
-  Result<RaftGroupMetadataPtr> CreateSubtablet(
+  // In case of error the child tablet could be partially persisted on disk.
+  Result<RaftGroupMetadataPtr> CreateSplitChildTablet(
       const TabletId& tablet_id, const dockv::Partition& partition,
       const docdb::KeyBounds& key_bounds, const OpId& split_op_id,
       const HybridTime& split_op_hybrid_time);
@@ -733,19 +1014,46 @@ class Tablet : public AbstractTablet,
   // Potentially takes a long time. Used for testing/debugging.
   Status ReadIntents(std::vector<std::string>* resp);
 
+  using LogIndexFactorCallback = std::function<
+      void(const std::string& name, int64_t index, const std::string& extra)>;
+
+  // Flushes storages idle for too long, then returns the lowest Raft index that is not yet
+  // flushed by some storage, so WAL entries from it on must be retained. Returns the max int64
+  // value when all storages are flushed. Reports each storage's bound via `add_factor`.
+  Result<int64_t> EarliestNeededLogIndex(
+      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor);
+
   // Flushed intents db if necessary.
   void FlushIntentsDbIfNecessary(const yb::OpId& lastest_log_entry_op_id);
+
+  // The vector index part of EarliestNeededLogIndex: the lowest Raft index some vector index holds
+  // only in memory. Along the way flushes every index whose oldest such operation is more than
+  // vector_index_num_raft_ops_to_force_flush behind the log tail, so an index that stopped
+  // receiving vectors does not retain WAL segments indefinitely.
+  Result<int64_t> EarliestNeededLogIndexForVectorIndexes(
+      const yb::OpId& latest_log_entry_op_id, const LogIndexFactorCallback& add_factor);
+
+  // May modify the flushed op_id of intents db.
+  Status MayModifyIntentsDbFlushedOpId();
+
+  // After a regular DB flush, advances the flushed OpId of deactivated vector indexes that hold
+  // nothing unflushed to the regular DB's.
+  Status MayAdvanceDeactivatedVectorIndexesFlushedOpId();
 
   bool is_sys_catalog() const { return is_sys_catalog_; }
   bool IsTransactionalRequest(bool is_ysql_request) const override;
 
-  void SetCleanupPool(ThreadPool* thread_pool);
+  void SetCleanupPool(ThreadPool* snapshot_cleanup_pool, rpc::Scheduler* scheduler);
 
   TabletSnapshots& snapshots() {
     return *snapshots_;
   }
 
   TabletVectorIndexes& vector_indexes() {
+    return *vector_indexes_;
+  }
+
+  const TabletVectorIndexes& vector_indexes() const {
     return *vector_indexes_;
   }
 
@@ -763,11 +1071,13 @@ class Tablet : public AbstractTablet,
   Status SetAllCDCRetentionBarriersUnlocked(
       int64 cdc_wal_index, OpId cdc_sdk_intents_op_id, MonoDelta cdc_sdk_op_id_expiration,
       HybridTime cdc_sdk_history_cutoff, bool require_history_cutoff,
-      bool initial_retention_barrier, HybridTime min_start_ht_cdc_unstreamed_txns);
+      bool initial_retention_barrier, HybridTime min_start_ht_cdc_unstreamed_txns,
+      CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   Status SetAllInitialCDCRetentionBarriers(
       log::Log* log, int64 cdc_wal_index, OpId cdc_sdk_intents_op_id,
-      HybridTime cdc_sdk_history_cutoff, bool require_history_cutoff);
+      HybridTime cdc_sdk_history_cutoff, bool require_history_cutoff,
+      CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   Status SetAllInitialCDCSDKRetentionBarriers(
       log::Log* log, OpId cdc_sdk_op_id, HybridTime cdc_sdk_history_cutoff,
@@ -776,7 +1086,7 @@ class Tablet : public AbstractTablet,
   Result<bool> MoveForwardAllCDCRetentionBarriers(
       log::Log* log, int64 cdc_wal_index, OpId cdc_sdk_intents_op_id,
       MonoDelta cdc_sdk_op_id_expiration, HybridTime cdc_sdk_history_cutoff,
-      bool require_history_cutoff);
+      bool require_history_cutoff, CDCRetentionBarrierMoveSelector barrier_move_selector = {});
 
   HybridTime GetMinStartHTCDCUnstreamedTxns(log::Log* log) const;
 
@@ -805,9 +1115,13 @@ class Tablet : public AbstractTablet,
     return additional_metadata_.erase(key);
   }
 
+  void InitRocksDBBaseOptions(rocksdb::Options* options);
+
+  // See docdb::InitRocksDBOptionsWithoutTableFactory vs docdb::InitRocksDBOptions.
+  void InitRocksDBOptionsWithoutTableFactory(
+      rocksdb::Options* options, const std::string& log_prefix);
   void InitRocksDBOptions(
-      rocksdb::Options* options, const std::string& log_prefix,
-      rocksdb::BlockBasedTableOptions table_options = rocksdb::BlockBasedTableOptions());
+      rocksdb::Options* options, const std::string& log_prefix, docdb::StorageDbType db_type);
 
   TabletRetentionPolicy* RetentionPolicy() override {
     return retention_policy_.get();
@@ -821,10 +1135,11 @@ class Tablet : public AbstractTablet,
   // Triggers a manual compaction on this tablet (e.g. post tablet split, scheduled).
   // It is an error to call this function if it was called previously
   // and that compaction has not yet finished.
-  Status TriggerManualCompactionIfNeeded(rocksdb::CompactionReason reason);
+  Status TriggerManualCompactionIfNeeded(
+      rocksdb::CompactionReason reason, IncludeVectorIndexes include_vector_indexes);
 
   // Triggers an admin full compaction on this tablet.
-  Status TriggerAdminFullCompactionIfNeeded(const AdminCompactionOptions& options);
+  Status TriggerAdminFullCompactionIfNeeded(const ManualCompactionOptions& options);
 
   bool HasActiveFullCompaction();
   bool HasActiveFullCompactionUnlocked() const REQUIRES(full_compaction_token_mutex_);
@@ -886,6 +1201,11 @@ class Tablet : public AbstractTablet,
       bool is_ysql_catalog_table,
       const SubTransactionMetadataPB* subtransaction_metadata = nullptr) const;
 
+  Result<TransactionOperationContext> CreateTransactionOperationContext(
+      const LWTransactionMetadataPB& transaction_metadata,
+      bool is_ysql_catalog_table,
+      const LWSubTransactionMetadataPB* subtransaction_metadata = nullptr) const;
+
   bool XClusterReplicationCaughtUpToTime(HybridTime txn_commit_ht);
 
   // Store the new AutoFlags config to disk and then applies it. Error Status is returned only for
@@ -933,10 +1253,18 @@ class Tablet : public AbstractTablet,
   // `max_num_ranges` and adds to `keys_buffer` a list of these ranges boundary keys (depending on
   // is_forward).
   //
-  // It is guaranteed that returned keys are at most max_key_length bytes.
-  // Both lower_bound_key and upper_bound_key are exclusive. They are adjusted by this function
-  // to be within tablet boundaries (key_bounds_ if set or based on metadata()->partition() if
-  // key_bounds_ is not set) and to be no longer than max_key_length.
+  // It is guaranteed that returned keys are:
+  // - valid encoded DocKeys or encoded partition keys (see GetEncodedPartitionKey in
+  //   dockv/partition.h).
+  // - at most max_key_length bytes.
+  //
+  // Both lower_bound_key and upper_bound_key are exclusive and should be valid encoded DocKeys or
+  // encoded partition keys (see GetEncodedPartitionKey in dockv/partition.h).
+  // They are adjusted by this function to be within the following boundaries:
+  // - For a colocated table: the colocated_table_id key prefix
+  // - For non-colocated: tablet partition bounds.
+  // Note: the max_key_length cap above applies to the full encoded DocKeys retrieved from the data;
+  // the terminating tablet boundary key is returned as-is and is not length-capped.
   //
   // If `is_forward` is set, list will consist of:
   // - 1st_range_boundary_key \in (adjusted_lower_bound_key, adjusted_upper_bound_key)
@@ -959,7 +1287,7 @@ class Tablet : public AbstractTablet,
   Status GetTabletKeyRanges(
       Slice lower_bound_key, Slice upper_bound_key, uint64_t max_num_ranges,
       uint64_t range_size_bytes, Direction direction, uint32_t max_key_length,
-      WriteBuffer* keys_buffer, const TableId& colocated_table_id = "") const;
+      WriteBuffer* keys_buffer, TableIdView colocated_table_id = "") const;
 
   Status TEST_GetTabletKeyRanges(
       Slice lower_bound_key, Slice upper_bound_key, uint64_t max_num_ranges,
@@ -970,7 +1298,8 @@ class Tablet : public AbstractTablet,
         max_key_length, std::move(callback), colocated_table_id);
   }
 
-  Status AbortActiveTransactions(CoarseTimePoint deadline) const;
+  Status AbortActiveTransactions(
+      CoarseTimePoint deadline, std::optional<TransactionId>&& exclude_txn_id = std::nullopt) const;
 
   // TODO: Move mutex to private section.
   // Lock used to serialize the creation of RocksDB checkpoints.
@@ -986,12 +1315,36 @@ class Tablet : public AbstractTablet,
     TEST_sleep_before_delete_intents_file_ = value;
   }
 
+  void TEST_SetDisableFlushOnShutdown(bool value) {
+    TEST_disable_flush_on_shutdown_ = value;
+  }
+
+  // Tiered storage: stands in for the hooks TabletInitData carries on a tserver.
+  void TEST_SetTierMigrationHooks(std::shared_ptr<TierMigrationHooks> hooks) {
+    tier_migration_hooks_ = std::move(hooks);
+  }
+
   // Reads the current value of FLAGS_rocksdb_compact_flush_rate_limit_bytes_per_sec and
   // updates both regular db and intents db rate limiter speed.
   void RefreshCompactFlushRateLimitBytesPerSec();
   void SetCompactFlushRateLimitBytesPerSec(int64_t bytes_per_sec);
 
   void SetAllowCompactionFailures(rocksdb::AllowCompactionFailures allow_compaction_failures);
+
+  Status GetSafeTimeReadOperationData(
+      const ReadHybridTime& read_hybrid_time, CoarseTimePoint deadline,
+      docdb::ReadOperationData& read_operation_data) const;
+
+  Status GetSafeTimeReadOperationData(
+      const ReadHybridTime& read_hybrid_time,
+      docdb::ReadOperationData& read_operation_data) const {
+    return GetSafeTimeReadOperationData(
+        read_hybrid_time, CoarseTimePoint::max(), read_operation_data);
+  }
+
+  Status DumpTabletData(
+      WritableFile* file, uint64_t read_ht, CoarseTimePoint deadline, uint64_t& xor_hash,
+      uint64_t& row_count) const;
 
  private:
   friend class Iterator;
@@ -1009,16 +1362,27 @@ class Tablet : public AbstractTablet,
   std::vector<ColumnId> GetColumnSchemasForIndex(
       const std::vector<qlexpr::IndexInfo>& indexes);
 
-  void DocDBDebugDump(std::vector<std::string> *lines);
+  void DocDBDebugDump(std::vector<std::string>* lines);
+
+  // Enable the colocated table-tombstone caches of this tablet's DocReadContexts, which are
+  // constructed unarmed (watermark kMax, cache off). Call after any path that builds new contexts.
+  // Skipping it only costs the optimization for those fresh contexts - never correctness. That
+  // does not describe RestoreCheckpoint, which can leave an already-armed warm cache over swapped
+  // RocksDB data (separate follow-up: unarm/re-arm at end of restore).
+  void ArmColocatedTombstoneCaches();
 
   Status WriteTransactionalBatch(
       int64_t batch_idx,  // index of this batch in its transaction
       const docdb::LWKeyValueWriteBatchPB& put_batch, HybridTime hybrid_time,
-      const rocksdb::UserFrontiers& frontiers);
+      const storage::UserFrontiers& frontiers);
 
   Result<TransactionOperationContext> CreateTransactionOperationContext(
       const std::optional<TransactionId>& transaction_id, bool is_ysql_catalog_table,
       const SubTransactionMetadataPB* subtransaction_metadata = nullptr) const;
+
+  Result<TransactionOperationContext> CreateTransactionOperationContext(
+      const std::optional<TransactionId>& transaction_id, bool is_ysql_catalog_table,
+      const LWSubTransactionMetadataPB* subtransaction_metadata) const;
 
   // Pause new read/write operations that are blocking/not blocking start of RocksDB shutdown and
   // wait for all such pending read/write operations to finish.
@@ -1038,26 +1402,81 @@ class Tablet : public AbstractTablet,
   std::string LogPrefix(docdb::StorageDbType db_type) const;
 
   bool MayTargetMultipleTablets(
-      const PgsqlReadRequestPB& pgsql_read_request, size_t row_count) const;
+      const PgsqlReadRequestMsg& pgsql_read_request, size_t row_count) const;
 
-  const std::string* NextReadPartitionKey(const PgsqlReadRequestPB& pgsql_read_request) const;
+  const std::string* NextReadPartitionKey(const PgsqlReadRequestMsg& pgsql_read_request) const;
 
   Status TriggerManualCompactionSyncUnsafe(
       rocksdb::CompactionReason reason,
       rocksdb::SkipCorruptDataBlocksUnsafe skip_corrupt_data_blocks_unsafe);
 
-  Status TriggerManualCompactionSync(rocksdb::CompactionReason reason) {
-    return TriggerManualCompactionSyncUnsafe(reason, rocksdb::SkipCorruptDataBlocksUnsafe::kFalse);
-  }
+  Status TriggerManualCompactionSyncUnsafe(const ManualCompactionOptions& options);
 
-  Status TriggerVectorIndexCompactionSync(const TableIds& vector_index_ids);
+  Status TriggerManualCompactionSync(const ManualCompactionOptions& options);
+
+  Status TriggerVectorIndexCompactionSync(const ManualCompactionOptions& options);
 
   Status ForceRocksDBCompact(
       const rocksdb::CompactRangeOptions& regular_options,
       const rocksdb::CompactRangeOptions& intents_options);
 
+  // Tiered storage: the tier_paths entry for path_id, and just its directory.
+  Result<TierPathInfo> LookupTierPath(uint32_t path_id) const;
+  Result<std::string> LookupTierDir(uint32_t path_id) const;
+
+  // Tiered storage: file numbers of the live regular-DB SSTs not on target_path_id, i.e. what a
+  // migration pass still has to move.
+  std::vector<uint64_t> CollectTierMigrationCandidates(uint32_t target_path_id) const;
+
+  // Tiered storage: checks the regular DB is open and target_path_id is a disk of target_tier.
+  // The returned operation keeps the DB open for as long as the caller holds it.
+  Result<ScopedRWOperation> CheckTierTargetUsable(
+      const std::string& target_tier, uint32_t target_path_id);
+
+  // Tiered storage: the one place an open tablet's target is written; creation, remote bootstrap
+  // and OpenTablet's path_id repair write it before the Tablet exists. Refuses a different target
+  // while a pass is in flight, so a pass always runs toward the current persisted target; the
+  // same target is a re-assert.
+  Status SetTierMigrationTargetUnlocked(const std::string& target_tier, uint32_t target_path_id)
+      REQUIRES(tier_target_mutex_);
+
+  // Tiered storage: intent (re)asserted. Convergence is unproven again and earlier failures no
+  // longer count toward kFailed.
+  void ReassertTierIntentUnlocked() REQUIRES(tier_migration_mutex_);
+
+  // Tiered storage: the pass behind StartTierMigrationPass and RunTierReconcilePass. With
+  // expected_target, the claim also checks that the persisted target is still that one.
+  Result<TierReconcileResult> RunTierMigrationPass(
+      const TierReconcileOptions& options, ReconcilerPass reconciler_pass,
+      const std::optional<TierTarget>& expected_target);
+
+  // Tiered storage: whether (target_tier, target_path_id) is the persisted target.
+  bool IsPersistedTierTarget(const std::string& target_tier, uint32_t target_path_id) const
+      REQUIRES(tier_target_mutex_);
+
+  // Tiered storage: OK while (target_tier, target_path_id) is still the persisted target,
+  // ServiceUnavailable naming the replacement otherwise.
+  Status CheckTierTargetStillPersisted(const std::string& target_tier, uint32_t target_path_id)
+      const REQUIRES(tier_target_mutex_);
+
+  // Tiered storage: schedules one ScheduleDBPathMove call per candidate file. Each callback may
+  // run inline, on this thread, if the pool rejects the task. Does not block.
+  void ScheduleTierMigrationFiles(
+      std::shared_ptr<TierMigrationPass> pass, std::vector<uint64_t> candidates);
+
+  // Tiered storage: callback for one file's move. May run inline on the scheduling thread, on a
+  // compaction-pool thread, or during tablet shutdown (RocksDB shutdown aborts queued moves).
+  void OnTierMigrationFileDone(
+      const std::shared_ptr<TierMigrationPass>& pass, const Status& status);
+
+  // Tiered storage: runs once every move of a pass has reported, and publishes the tallies.
+  void FinishTierMigrationPass(const std::shared_ptr<TierMigrationPass>& pass);
+
+  // Tiered storage: TierMigrationHooks::wake_reconciler, when there is one.
+  void WakeTierMigrationReconciler();
+
   // Opens read-only rocksdb at the specified directory and checks for any file corruption.
-  Status OpenDbAndCheckIntegrity(const std::string& db_dir);
+  Status OpenDbAndCheckIntegrity(const std::string& db_dir, docdb::StorageDbType db_type);
 
   // Add or remove restoring operation filter if necessary.
   // If reset_split is true, also reset split state.
@@ -1067,9 +1486,22 @@ class Tablet : public AbstractTablet,
 
   Status AddTableInMemory(const TableInfoPB& table_info, const OpId& op_id, HybridTime ht);
 
-  // Returns true if the tablet was created after a split but it has not yet had data from it's
-  // parent which are now outside of its key range removed.
+  // Whether a colocated table about to be added owns a vector reverse mapping with a vector column,
+  // and the tablet already has entries under its colocation id.
+  bool NeedsVectorReverseMappingRepair(
+      const Schema& schema,
+      const google::protobuf::RepeatedPtrField<dockv::SchemaPackingPB>& old_schema_packings);
+
+  // Split/LB policy: true when this tablet still has parent data that should block a further
+  // split (or, today, a load-balancer move). RocksDB leftover always counts; vector-index leftover
+  // counts only when vector_index_include_into_post_split_compaction and
+  // vector_index_require_parent_data_compacted_before_split are both true.
+  // Compaction retry uses NeedPostSplitCompaction() instead, which ignores the require flag.
   bool StillHasOrphanedPostSplitDataAbortable();
+
+  // True when a post-split compaction should be (re)scheduled: split child with RocksDB parent
+  // data still present, or with a vector index post-split compaction still required.
+  bool NeedPostSplitCompaction();
 
   template <class PB>
   Result<IsolationLevel> DoGetIsolationLevel(const PB& transaction);
@@ -1077,10 +1509,56 @@ class Tablet : public AbstractTablet,
   Status GetTabletKeyRanges(
       Slice lower_bound_key, Slice upper_bound_key, uint64_t max_num_ranges,
       uint64_t range_size_bytes, Direction direction, uint32_t max_key_length,
-      std::function<void(Slice key)> callback, const TableId& colocated_table_id) const;
+      std::function<void(Slice key)> callback, TableIdView colocated_table_id) const;
+
+  // Returns approximate middle key for tablet split:
+  // - for hash-based partitions: encoded hash code in order to split by hash code.
+  // - for range-based partitions: encoded doc key in order to split by row.
+  // If `partition_split_key` is specified it will be updated with partition middle key for
+  // hash-based partitions only (to prevent additional memory copying), as partition middle key for
+  // range-based partitions always matches the returned middle key.
+  Result<std::string> GetEncodedMiddleSplitKey(std::string* partition_split_key = nullptr) const;
+
+  // Validates a RocksDB-produced candidate split key: rejects meta/internal records, trims to the
+  // DocKey prefix used as a partition boundary, and checks tablet/partition bounds.
+  // On success returns the encoded split key. For hash partitioning, optionally fills
+  // partition_split_key with the hash-code partition key.
+  Result<std::string> ValidateAndEncodeSplitKey(
+      std::string split_key, std::string* partition_split_key = nullptr) const;
+
+  // Returns split_factor - 1 split keys chosen so that each resulting range holds roughly the same
+  // amount of SST data, using RocksDB's Cross()/FindTargetKey() size estimates rather than key
+  // counts. Works for both partitioning schemes and any split_factor. Gated by
+  // FLAGS_use_cross_split_key_detection_algorithm.
+  Result<SplitKeysData> DoGetSplitKeysCross(const int split_factor) const;
+
+  // Returns the first legal split boundary after encoded_key (an output of
+  // ValidateAndEncodeSplitKey) as {encoded key, partition key}: hash code + 1, or the next
+  // existing DocKey. nullopt if none is inside the tablet or it fails validation; errors only
+  // on read or encoding failure.
+  Result<std::optional<std::pair<std::string, std::string>>> NextSplitBoundary(
+      Slice encoded_key, Slice partition_key) const;
+
+  // Refer to Tablet::GetSplitKeys(...) for the description.
+  Result<SplitKeysData> DoGetSplitKeys(int split_factor) const;
 
   Status ProcessPgsqlGetTableKeyRangesRequest(
-      const PgsqlReadRequestPB& req, PgsqlReadRequestResult* result) const;
+      const LWPgsqlReadRequestPB& req, PgsqlReadRequestResult* result) const;
+
+  template <class TransactionMetadata, class SubTransactionMetadata>
+  Result<TransactionOperationContext> DoCreateTransactionOperationContext(
+      const TransactionMetadata& transaction_metadata,
+      bool is_ysql_catalog_table,
+      const SubTransactionMetadata* subtransaction_metadata) const;
+
+  template <class SubTransactionPB>
+  Result<TransactionOperationContext> DoCreateTransactionOperationContext(
+      const std::optional<TransactionId>& transaction_id, bool is_ysql_catalog_table,
+      const SubTransactionPB* subtransaction_metadata) const;
+
+  template <class Out>
+  void TEST_DocDBDumpToContainerImpl(
+      Out& out, docdb::IncludeIntents include_intents, docdb::IncludeWriteTime include_write_time);
 
   std::unique_ptr<const Schema> key_schema_;
 
@@ -1107,9 +1585,19 @@ class Tablet : public AbstractTablet,
 
   scoped_refptr<log::LogAnchorRegistry> log_anchor_registry_;
   std::shared_ptr<MemTracker> mem_tracker_;
-  std::shared_ptr<MemTracker> block_based_table_mem_tracker_;
-  std::shared_ptr<MemTracker> regulardb_mem_tracker_;
-  std::shared_ptr<MemTracker> intentdb_mem_tracker_;
+  // Specifies parent tserver-wise mem trackers under which per-tablet BlockBasedTable and
+  // BlockBasedTableBuilder mem trackers would be grouped.
+  // parent_block_based_table_builder_mem_tracker_ is optional, if not set, BlockBasedTableBuilder
+  // mem tracker will be added under corresponding per-RocksDB mem tracker (as of 2026-03-11:
+  // [Regular|Intents]DB->tablet-<tablet_id>->Tablets_overhead->server->root).
+  std::shared_ptr<MemTracker> parent_block_based_table_mem_tracker_;
+  std::shared_ptr<MemTracker> parent_block_based_table_builder_mem_tracker_;
+  // Mem trackers for BlockBasedTable and BlockBasedTableBuilder components for each of RegularDB
+  // and IntentsDB.
+  std::shared_ptr<MemTracker> regulardb_block_based_table_mem_tracker_;
+  std::shared_ptr<MemTracker> regulardb_block_based_table_builder_mem_tracker_;
+  std::shared_ptr<MemTracker> intentsdb_block_based_table_mem_tracker_;
+  std::shared_ptr<MemTracker> intentsdb_block_based_table_builder_mem_tracker_;
 
   MetricEntityPtr tablet_metrics_entity_;
   MetricEntityPtr table_metrics_entity_;
@@ -1163,6 +1651,11 @@ class Tablet : public AbstractTablet,
   // operations.
   std::atomic_bool shutdown_requested_{false};
 
+  // Read/write operation pauses produced by StartShutdownStorages, populated by StartShutdown and
+  // consumed by CompleteShutdown. They keep operations paused while the RocksDB instances are being
+  // torn down, so they must stay alive across the gap between StartShutdown and CompleteShutdown.
+  TabletScopedRWOperationPauses shutdown_op_pauses_;
+
   // This is a special atomic counter per tablet that increases monotonically.
   // It is like timestamp, but doesn't need locks to read or update.
   // This is raft replicated as well. Each replicate message contains the current number.
@@ -1187,8 +1680,9 @@ class Tablet : public AbstractTablet,
   // RocksDB in-memory instance.
   mutable RWOperationCounter pending_op_counter_not_blocking_rocksdb_shutdown_start_;
 
-  // Used to abort pending operations that are not blocking RocksDB shutdown start.
-  StatusHolder abort_pending_op_status_holder_;
+  // Signals long-running operations (e.g. iterators, which poll it via docdb::DocDB) to abort
+  // while StartShutdownStorages drains pending operations for truncate, restore or shutdown.
+  AbortSource abort_pending_op_source_;
 
   // Used by Alter/Schema-change ops to pause new write ops from being submitted.
   RWOperationCounter write_ops_being_submitted_counter_;
@@ -1207,10 +1701,38 @@ class Tablet : public AbstractTablet,
 
   std::atomic<int64_t> last_committed_write_index_{0};
 
+  // Whether MayModifyIntentsDbFlushedOpId may force-advance the intents DB flushed frontier to the
+  // regular DB's.
+  //
+  // An external (xCluster target) batch is applied as two RocksDB writes: the regular DB first,
+  // which fills the intents write batch as a side effect, then the intents DB. A regular DB flush
+  // completing in between sees an empty intents memtable, so the force-advance would persist an
+  // intents frontier covering an op whose external intents are still only in memory. An ungraceful
+  // crash then drops them, tablet bootstrap skips the op, and the replicated rows are silently lost
+  // on this replica (GH#32694).
+  //
+  // NonTransactionalBatchWriter clears this at the end of Apply(), by then the intents write batch
+  // has been filled and the data has been written to regular db memtable. Apply() runs inside the
+  // regular DB's write thread and a memtable switch needs that same thread, so the clear always
+  // happens before any regular DB flush can cover the op.
+  //
+  // Nothing sets it back for now except restarting tserver. TODO: It may be safe to reset the
+  // variable to true right after the intents write -- by then those intents are in the intents
+  // memtable, so GetFlushAbility() reports kHasNewData and the force-advance is skipped.
+  std::atomic<bool> can_advance_intents_flush_op_id_{true};
+
   HybridTimeLeaseProvider ht_lease_provider_;
 
   Result<HybridTime> DoGetSafeTime(
       RequireLease require_lease, HybridTime min_allowed, CoarseTimePoint deadline) const override;
+
+  // Queries the WAL state of op_id, which starts its fsync if needed.
+  // Returns whether data with ops up to op_id may be persisted, i.e. the ops are durable in WAL,
+  // or WAL fsync failed.
+  // what names that data in the log message for the latter case.
+  bool WalAllowsPersist(const OpId& op_id, const char* what);
+
+  Result<bool> RegularDbFlushFilter(const rocksdb::MemTable& memtable);
 
   struct IntentsDbFlushFilterState;
   Result<bool> IntentsDbFlushFilter(
@@ -1232,6 +1754,11 @@ class Tablet : public AbstractTablet,
   // Tries to find intent .SST files that could be deleted and remove them.
   void DoCleanupIntentFiles();
 
+  // Flushes the regular DB on behalf of IntentsDbFlushFilter, which must not do it itself. Posts
+  // the flush on cleanup_intent_files_token_.
+  Status RequestRegularDbFlushForIntentsFlush();
+  void FlushRegularDbForIntentsFlush();
+
   void RegularDbFilesChanged();
 
   HybridTime ApplierSafeTime(HybridTime min_allowed, CoarseTimePoint deadline) override;
@@ -1243,7 +1770,8 @@ class Tablet : public AbstractTablet,
   template <class F>
   auto GetRegularDbStat(const F& func, const decltype(func())& default_value) const;
 
-  HybridTime DeleteMarkerRetentionTime(const std::vector<rocksdb::FileMetaData*>& inputs);
+  docdb::CompactionHybridTimeConstraints CompactionHybridTimeConstraints(
+      const std::vector<rocksdb::FileMetaData*>& inputs);
 
   Result<rocksdb::Options> CommonRocksDBOptions();
   Status OpenRegularDB(const rocksdb::Options& common_options);
@@ -1251,19 +1779,24 @@ class Tablet : public AbstractTablet,
 
   docdb::HistoryCutoff AllowedHistoryCutoff();
 
-  mutable std::mutex flush_filter_mutex_;
-  std::function<rocksdb::MemTableFilter()> mem_table_flush_filter_factory_
-      GUARDED_BY(flush_filter_mutex_);
-
   client::LocalTabletFilter local_tablet_filter_;
 
   // This is typically "P <peer_id>", so we can get a log prefix "T <tablet_id> P <peer_id>: ".
   std::string log_prefix_suffix_;
 
+  TabletContext* const tablet_context_;
+
   IsSysCatalogTablet is_sys_catalog_;
   TransactionsEnabled txns_enabled_;
 
+  // Serial token on TabletInitData::intent_cleanup_pool for intent SST file cleanup and for the
+  // regular DB flushes requested by the intents DB flush filter. Null without a transaction
+  // participant.
   std::unique_ptr<ThreadPoolToken> cleanup_intent_files_token_;
+
+  // Set while a regular DB flush posted by RequestRegularDbFlushForIntentsFlush has not run yet,
+  // so the intents flush filter's retries do not post another.
+  std::atomic<bool> regular_db_flush_for_intents_posted_{false};
 
   std::unique_ptr<TabletSnapshots> snapshots_;
 
@@ -1282,6 +1815,16 @@ class Tablet : public AbstractTablet,
   std::mutex num_sst_files_changed_listener_mutex_;
   std::function<void()> num_sst_files_changed_listener_
       GUARDED_BY(num_sst_files_changed_listener_mutex_);
+
+  // Created in OpenRegularDB when the SST statistics collector is enabled, and from then on
+  // maintained by RegularRocksDbListener. The aggregator locks internally; the mutex here guards
+  // only the pointer, which OpenRegularDB replaces on a truncate or a snapshot restore while
+  // readers are running.
+  mutable std::mutex sst_stats_mutex_;
+  std::shared_ptr<docdb::SstStatsAggregator> sst_stats_ GUARDED_BY(sst_stats_mutex_);
+  // The docdb_sst_* gauges over sst_stats_. CompleteShutdownStorages resets this before clearing
+  // the tablet's current aggregator so the entity cannot expose values from a destroyed DB.
+  std::unique_ptr<docdb::SstStatsMetrics> sst_stats_metrics_;
 
   AllowedHistoryCutoffProvider allowed_history_cutoff_provider_;
   std::shared_ptr<TabletRetentionPolicy> retention_policy_;
@@ -1302,6 +1845,21 @@ class Tablet : public AbstractTablet,
   // Pointer to shared thread pool in TsTabletManager. Managed by the FullCompactionManager.
   ThreadPool* full_compaction_pool_ = nullptr;
 
+  // Tiered storage: guards tier_migration_status_, written from SetTierMigrationTarget,
+  // RunTierMigrationPass and the ScheduleDBPathMove callbacks, read from GetTierInfo.
+  mutable std::mutex tier_migration_mutex_;
+  TierMigrationStatus tier_migration_status_ GUARDED_BY(tier_migration_mutex_);
+  std::shared_ptr<TierMigrationHooks> tier_migration_hooks_;
+
+  // Tiered storage: serializes the target write (SetTierMigrationTargetUnlocked's in-flight check
+  // + superblock write + SetOptions, so the persisted target and the regular DB's target_path_id
+  // cannot diverge) against a pass claiming the tablet (RunTierMigrationPass's target read through
+  // migration_pass_in_flight = true), so a pass always runs toward the current persisted target.
+  // Taken before tier_migration_mutex_, never inside it. Deliberately not tier_migration_mutex_:
+  // that one is taken by every move callback and by GetTierInfo, and must not be held across a
+  // superblock flush or a SetOptions call.
+  std::mutex tier_target_mutex_;
+
   // Pointer to shared admin triggered thread pool in TsTabletManager.
   ThreadPool* admin_triggered_compaction_pool_ = nullptr;
 
@@ -1311,6 +1869,10 @@ class Tablet : public AbstractTablet,
   // Function to get min schema version for a table needed for xCluster.
   std::function<uint32_t(const TableId&, const ColocationId&)>
       get_min_xcluster_schema_version_ = nullptr;
+
+  // Used to schedule retain_delete_markers validation when colocated indexes are added
+  // to an already-open tablet.
+  std::function<void(const RaftGroupMetadata&)> schedule_tablet_metadata_validation_;
 
   simple_spinlock operation_filters_mutex_;
 
@@ -1328,6 +1890,7 @@ class Tablet : public AbstractTablet,
 
   MonoDelta TEST_sleep_before_apply_intents_;
   MonoDelta TEST_sleep_before_delete_intents_file_;
+  std::atomic<bool> TEST_disable_flush_on_shutdown_{false};
 
   DISALLOW_COPY_AND_ASSIGN(Tablet);
 };

@@ -6,6 +6,7 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Multimap;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
@@ -25,11 +26,14 @@ import com.yugabyte.yw.models.ImageBundleDetails.BundleInfo;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.AzureCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.KubernetesInfo;
+import com.yugabyte.yw.models.helpers.provider.OCICloudInfo;
+import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.ProviderValidator;
 import com.yugabyte.yw.models.helpers.provider.region.KubernetesRegionInfo;
 import io.fabric8.kubernetes.api.model.Config;
@@ -46,6 +50,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
@@ -69,6 +74,18 @@ public class CloudProviderHelper {
       Json.parse("{\"instanceTypeCode\": \"cloud\", \"numCores\": 0.5, \"memSizeGB\": 1.5}");
   private static final JsonNode KUBERNETES_DEV_INSTANCE_TYPE =
       Json.parse("{\"instanceTypeCode\": \"dev\", \"numCores\": 0.5, \"memSizeGB\": 0.5}");
+
+  // Kubernetes cloud info fields holding the kubeconfig and the auth data parsed out of it. These
+  // are excluded when checking whether an in-use region/zone is being modified, so that customers
+  // can rotate an aged or compromised kubeconfig on a provider that has running universes.
+  private static final Set<String> KUBE_CONFIG_FIELDS =
+      Set.of(
+          "kubeConfig",
+          "kubeConfigName",
+          "kubeConfigContent",
+          "kubeConfigCAFile",
+          "kubeConfigTokenFile",
+          "apiServerEndpoint");
 
   private static final JsonNode KUBERNETES_INSTANCE_TYPES =
       Json.parse(
@@ -410,7 +427,8 @@ public class CloudProviderHelper {
     }
     switch (provider.getCloudCode()) {
       case aws:
-      case azu: // Fall through to the common code.
+      case azu:
+      case oci: // Fall through to the common code.
         // TODO: Add this validation. But there is a bad test.
         //  if (anyProviderRegion == null || anyProviderRegion.isEmpty()) {
         //    throw new YWServiceException(BAD_REQUEST, "Must have at least one region");
@@ -454,6 +472,10 @@ public class CloudProviderHelper {
       AzureCloudInfo azuCloudInfo = CloudInfoInterface.get(provider);
       azuCloudInfo.setAzuHostedZoneId(hostedZoneId);
       azuCloudInfo.setAzuHostedZoneName(hostedZoneData.asText());
+    } else if (provider.getCloudCode().equals(CloudType.oci)) {
+      OCICloudInfo ociCloudInfo = CloudInfoInterface.get(provider);
+      ociCloudInfo.setOciHostedZoneId(hostedZoneId);
+      ociCloudInfo.setOciHostedZoneName(hostedZoneData.asText());
     }
   }
 
@@ -552,6 +574,45 @@ public class CloudProviderHelper {
     }
   }
 
+  /**
+   * Blocks transitions between single-AZ and multi-AZ for Kubernetes providers. Changing from 1 AZ
+   * to 2+ or from 2+ AZs down to 1 is not supported. Changes within multi-AZ (e.g. 3 to 4) are
+   * allowed.
+   */
+  private void validateKubernetesAZCountChange(
+      Provider existingProvider, Provider editProviderReq) {
+    CloudType providerCode = CloudType.valueOf(editProviderReq.getCode());
+    if (!providerCode.equals(kubernetes)) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "API for only kubernetes provider creation: " + providerCode);
+    }
+    if (existingProvider.getUniverseCount() == 0) {
+      return;
+    }
+    long existingAZCount =
+        existingProvider.getRegions().stream().flatMap(r -> r.getZones().stream()).count();
+    long newAZCount =
+        editProviderReq.getRegions().stream()
+            .filter(Region::isActive)
+            .flatMap(r -> r.getZones().stream())
+            .filter(AvailabilityZone::isActive)
+            .count();
+    boolean wasSingleAZ = existingAZCount == 1;
+    boolean willBeSingleAZ = newAZCount == 1;
+    if (wasSingleAZ && !willBeSingleAZ && newAZCount > 1) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot change a single-AZ Kubernetes provider to multi-AZ."
+              + " Please create a new provider instead.");
+    }
+    if (!wasSingleAZ && existingAZCount > 1 && willBeSingleAZ) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Cannot change a multi-AZ Kubernetes provider to single-AZ."
+              + " Please create a new provider instead.");
+    }
+  }
+
   public void validateKubernetesProviderConfig(Provider reqProvider) {
     CloudType providerCode = CloudType.valueOf(reqProvider.getCode());
     if (!providerCode.equals(kubernetes)) {
@@ -565,7 +626,7 @@ public class CloudProviderHelper {
     KubernetesInfo kubernetesInfo = CloudInfoInterface.get(reqProvider);
 
     boolean hasConfigInProvider = providerConfig.containsKey("KUBECONFIG_NAME");
-    if (kubernetesInfo.getKubeConfig() != null) {
+    if (StringUtils.isNotBlank(kubernetesInfo.getKubeConfig())) {
       hasConfigInProvider = true;
     }
     for (Region rd : reqProvider.getRegions()) {
@@ -584,7 +645,8 @@ public class CloudProviderHelper {
       for (AvailabilityZone zd : rd.getZones()) {
         Map<String, String> zoneConfig = CloudInfoInterface.fetchEnvVars(zd);
         k8sRegionInfo = CloudInfoInterface.get(zd);
-        if (zoneConfig.containsKey("KUBECONFIG_NAME") || k8sRegionInfo.getKubeConfig() != null) {
+        if (zoneConfig.containsKey("KUBECONFIG_NAME")
+            || StringUtils.isNotBlank(k8sRegionInfo.getKubeConfig())) {
           if (hasConfig) {
             throw new PlatformServiceException(BAD_REQUEST, "Kubeconfig can't be at two levels");
           }
@@ -784,6 +846,7 @@ public class CloudProviderHelper {
      * 2. Removal of region/availability zone from the provider, in case they are not used.
      * 3. Addition of new access keys, we will not allow removal of the existing ones.
      * 4. Addition of new image bundles/ removal of unused image bundles.
+     * 5. Kubernetes kubeconfig rotation at provider/region/zone level (PLAT-21218).
      */
 
     // Check if provider details are being modified
@@ -806,6 +869,7 @@ public class CloudProviderHelper {
       }
     }
     checkCloudInfoFieldsInUseProvider(providerCloudInfo, editProviderCloudInfo);
+    checkFederatedIamNotInUse(provider, editProviderReq);
 
     // Collect existing and current regions into maps
     Map<String, Region> existingRegions =
@@ -839,7 +903,10 @@ public class CloudProviderHelper {
         Region existingRegion = existingRegions.get(regionCode);
 
         // Check if region details are being modified & the region is in use by universe.
-        if (existingRegion.isUpdateNeeded(currentRegion) && existingRegion.getNodeCount() > 0) {
+        // Kubernetes kubeconfig rotation is exempt so credentials can be replaced in place.
+        if (existingRegion.isUpdateNeeded(currentRegion)
+            && existingRegion.getNodeCount() > 0
+            && !isKubeConfigOnlyRegionUpdate(provider, existingRegion, currentRegion)) {
           throw new PlatformServiceException(
               BAD_REQUEST,
               String.format(
@@ -881,7 +948,10 @@ public class CloudProviderHelper {
             AvailabilityZone existingZone = existingAZs.get(zoneCode);
 
             // Check if availability zone details are being modified & the az is in use by universe.
-            if (existingZone.isUpdateNeeded(currentZone) && existingZone.getNodeCount() > 0) {
+            // Kubernetes kubeconfig rotation is exempt so credentials can be replaced in place.
+            if (existingZone.isUpdateNeeded(currentZone)
+                && existingZone.getNodeCount() > 0
+                && !isKubeConfigOnlyZoneUpdate(provider, existingZone, currentZone)) {
               throw new PlatformServiceException(
                   BAD_REQUEST,
                   String.format(
@@ -944,7 +1014,18 @@ public class CloudProviderHelper {
             String.format("Provider with name %s already exists.", editProviderReq.getName()));
       }
     }
+    if (provider.getCloudCode() == CloudType.onprem) {
+      editProviderReq.validateInstanceTypeMountPoints(provider.getInstanceTypes());
+      // ynpManaged is internal - it is set once by YNP when it creates the provider and an edit
+      // can never turn it on or off, whoever makes the edit.
+      OnPremCloudInfo editOnPremCloudInfo = CloudInfoInterface.get(editProviderReq);
+      editOnPremCloudInfo.ynpManaged = provider.isYnpManaged();
+    }
     CloudInfoInterface.mergeSensitiveFields(provider, editProviderReq);
+    if (editProviderReq.getCloudCode() == CloudType.gcp) {
+      maybeUpdateGCPProject(editProviderReq);
+    }
+    maybeUpdateVPC(editProviderReq);
     // Validate the provider request so as to ensure we only allow editing of fields
     // that does not impact the existing running universes.
     long universeCount = provider.getUniverseCount();
@@ -979,17 +1060,14 @@ public class CloudProviderHelper {
                   });
         }
 
-        if (enableVMOSPatching && provider.getCloudCode() == CloudType.aws) {
+        if (enableVMOSPatching && provider.getCloudCode().usesPerRegionImages()) {
           // Validate the image_bundles when the VM OS Patching is enabled
-          // for AWS providers, as these only have the concept the per region AMIs.
+          // for providers with per-region images (AWS, OCI), as these have the
+          // concept of a per region image.
           validateImageBundles(region, bundles);
         }
       }
     }
-    if (editProviderReq.getCode().equalsIgnoreCase("gcp")) {
-      maybeUpdateGCPProject(editProviderReq);
-    }
-    maybeUpdateVPC(editProviderReq);
     // TODO: Remove this code once the validators are added for all cloud provider.
     CloudAPI cloudAPI = cloudAPIFactory.get(provider.getCode());
     if (cloudAPI != null && !cloudAPI.isValidCreds(editProviderReq)) {
@@ -997,6 +1075,7 @@ public class CloudProviderHelper {
           BAD_REQUEST, String.format("Invalid %s Credentials.", provider.getCode().toUpperCase()));
     }
     if (provider.getCloudCode().equals(CloudType.kubernetes)) {
+      validateKubernetesAZCountChange(provider, editProviderReq);
       validateKubernetesProviderConfig(editProviderReq);
     }
     JsonNode newErrors = null;
@@ -1018,7 +1097,7 @@ public class CloudProviderHelper {
   public void validateImageBundles(Region region, List<ImageBundle> bundles) {
     /*
      * Utility function for validating the image bundle when the region is added to
-     * the AWS provider.
+     * a provider with per-region images (AWS, OCI).
      * We will validate as follows:
      * 1. YBA_ACTIVE: No Validation
      * 2. YBA_DEPRECATED: In case the region is not present, we will mark the bundle
@@ -1044,7 +1123,7 @@ public class CloudProviderHelper {
             throw new PlatformServiceException(
                 BAD_REQUEST,
                 String.format(
-                    "Specify the AMI for the region %s in the image bundle %s",
+                    "Specify the image for the region %s in the image bundle %s",
                     region.getCode(), bundle.getName()));
           }
         }
@@ -1083,6 +1162,105 @@ public class CloudProviderHelper {
       return r.getCode();
     }
     return null;
+  }
+
+  /**
+   * True when the provider is Kubernetes and the requested region differs from the stored one only
+   * in its kubeconfig. Region level `isUpdateNeeded` compares securityGroupId/vnetName/ybImage,
+   * which for Kubernetes are all read out of the same region details, so comparing details is
+   * sufficient here.
+   */
+  private boolean isKubeConfigOnlyRegionUpdate(
+      Provider provider, Region existingRegion, Region currentRegion) {
+    return provider.getCloudCode() == CloudType.kubernetes
+        && isKubeConfigOnlyDetailsChange(existingRegion.getDetails(), currentRegion.getDetails());
+  }
+
+  /**
+   * True when the provider is Kubernetes and the requested zone differs from the stored one only in
+   * its kubeconfig. Subnets are separate columns, so they are compared explicitly; the zone env
+   * vars that `isUpdateNeeded` also looks at are derived from the details compared below.
+   */
+  private boolean isKubeConfigOnlyZoneUpdate(
+      Provider provider, AvailabilityZone existingZone, AvailabilityZone currentZone) {
+    return provider.getCloudCode() == CloudType.kubernetes
+        && Objects.equals(existingZone.getSubnet(), currentZone.getSubnet())
+        && Objects.equals(existingZone.getSecondarySubnet(), currentZone.getSecondarySubnet())
+        && isKubeConfigOnlyDetailsChange(existingZone.getDetails(), currentZone.getDetails());
+  }
+
+  /**
+   * Compares region/zone details with the Kubernetes kubeconfig fields stripped out, so that a
+   * kubeconfig rotation is not mistaken for a settings change (PLAT-21218). Both sides go through
+   * the same serialization, so any field added later is compared - and therefore still blocked -
+   * without having to be listed here.
+   */
+  private boolean isKubeConfigOnlyDetailsChange(Object existingDetails, Object requestedDetails) {
+    return detailsWithoutKubeConfig(existingDetails)
+        .equals(detailsWithoutKubeConfig(requestedDetails));
+  }
+
+  private JsonNode detailsWithoutKubeConfig(Object details) {
+    JsonNode detailsJson = Json.toJson(details);
+    JsonNode kubernetesInfo = detailsJson.path("cloudInfo").path("kubernetes");
+    if (kubernetesInfo.isObject()) {
+      ((ObjectNode) kubernetesInfo).remove(KUBE_CONFIG_FIELDS);
+    }
+    return detailsJson;
+  }
+
+  /**
+   * Nodes of a universe with federated IAM configured were set up from the provider's federation
+   * settings, so those settings cannot change while any universe is marked configured: not turned
+   * off, not pointed elsewhere, and not turned back on at all for a universe still marked from
+   * before, whose old targets are no longer known. The universe-level disable clears the mark
+   * without needing the targets.
+   */
+  private void checkFederatedIamNotInUse(Provider provider, Provider editProviderReq) {
+    if (federationSettingsNodesUse(provider).equals(federationSettingsNodesUse(editProviderReq))) {
+      return;
+    }
+    UUID providerUUID = provider.getUuid();
+    List<String> federatedUniverses =
+        Customer.get(provider.getCustomerUUID()).getUniversesForProvider(providerUUID).stream()
+            .filter(
+                u ->
+                    u.getUniverseDetails().clusters.stream()
+                        .anyMatch(
+                            c ->
+                                c.userIntent.isFederationConfigured()
+                                    && c.userIntent.getAllProviderUUIDs().contains(providerUUID)))
+            .map(Universe::getName)
+            .sorted()
+            .collect(Collectors.toList());
+    if (!federatedUniverses.isEmpty()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          String.format(
+              "Federated IAM settings cannot be modified while universes use them: %s. Disable"
+                  + " cross cloud federated IAM on those universes first.",
+              String.join(", ", federatedUniverses)));
+    }
+  }
+
+  /**
+   * The federation settings a node is configured from: the audience, and the role ARN for S3. A
+   * node never federates to the cloud it runs on, so on an AWS or GCP provider the target for its
+   * own cloud is not read by any node.
+   *
+   * <p>Returns one entry per target, each {@code [targetCloud (CloudType), audience (String),
+   * roleArn (String, or null)]}. roleArn is kept only for an S3 ({@code aws}) target and is null
+   * for any other, since no node reads it there.
+   */
+  private static Set<List<Object>> federationSettingsNodesUse(Provider provider) {
+    CloudType providerCloud = provider.getCloudCode();
+    return CloudInfoInterface.getCrossCloudFederationTargets(provider).stream()
+        .filter(t -> providerCloud == CloudType.onprem || t.targetCloud != providerCloud)
+        .map(
+            t ->
+                Arrays.<Object>asList(
+                    t.targetCloud, t.audience, t.targetCloud == CloudType.aws ? t.roleArn : null))
+        .collect(Collectors.toSet());
   }
 
   private void checkCloudInfoFieldsInUseProvider(

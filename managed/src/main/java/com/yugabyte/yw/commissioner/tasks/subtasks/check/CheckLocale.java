@@ -28,15 +28,12 @@ import org.apache.commons.collections4.CollectionUtils;
 @Slf4j
 public class CheckLocale extends UniverseTaskBase {
 
-  private final NodeUniverseManager nodeUniverseManager;
-
   private final int TIMEOUT = 30;
 
   @Inject
   protected CheckLocale(
       BaseTaskDependencies baseTaskDependencies, NodeUniverseManager nodeUniverseManager) {
     super(baseTaskDependencies);
-    this.nodeUniverseManager = nodeUniverseManager;
   }
 
   public static class Params extends UniverseTaskParams {
@@ -53,7 +50,7 @@ public class CheckLocale extends UniverseTaskBase {
       Universe universe = getUniverse();
       UniverseDefinitionTaskParams.Cluster cluster =
           universe.getUniverseDetails().getPrimaryCluster();
-      if (cluster.userIntent.providerType == Common.CloudType.local) {
+      if (cluster.userIntent.getAllCloudTypes().contains(Common.CloudType.local)) {
         log.info("Skipping check for local provider");
         return;
       }

@@ -36,7 +36,10 @@
  * certain other system catalogs, such as pg_namespace; but for them, our
  * response is just to invalidate all plans.  We expect updates on those
  * catalogs to be infrequent enough that more-detailed tracking is not worth
- * the effort.
+ * the effort.  We likewise watch pg_authid, pg_auth_members, and
+ * pg_database, which can change which row-level security policies apply.
+ * Since those are shared catalogs whose inval events reach every backend
+ * in the cluster, we invalidate only the role-dependent plans.
  *
  * In addition to full-fledged query plans, we provide a facility for
  * detecting invalidations of simple scalar expressions.  This is fairly
@@ -67,6 +70,7 @@
 #include "storage/lmgr.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/resowner_private.h"
@@ -122,6 +126,7 @@ static bool ScanQueryWalker(Node *node, bool *acquire);
 static TupleDesc PlanCacheComputeResultDesc(List *stmt_list);
 static void PlanCacheRelCallback(Datum arg, Oid relid);
 static void PlanCacheObjectCallback(Datum arg, int cacheid, uint32 hashvalue);
+static void PlanCacheRoleCallback(Datum arg, int cacheid, uint32 hashvalue);
 static void PlanCacheSysCallback(Datum arg, int cacheid, uint32 hashvalue);
 
 /* GUC parameter */
@@ -155,6 +160,9 @@ InitPlanCache(void)
 	CacheRegisterSyscacheCallback(AMOPOPID, PlanCacheSysCallback, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNSERVEROID, PlanCacheSysCallback, (Datum) 0);
 	CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID, PlanCacheSysCallback, (Datum) 0);
+	CacheRegisterSyscacheCallback(AUTHMEMROLEMEM, PlanCacheRoleCallback, (Datum) 0);
+	CacheRegisterSyscacheCallback(AUTHOID, PlanCacheRoleCallback, (Datum) 0);
+	CacheRegisterSyscacheCallback(DATABASEOID, PlanCacheRoleCallback, (Datum) 0);
 }
 
 /*
@@ -451,7 +459,7 @@ CompleteCachedPlan(CachedPlanSource *plansource,
 	plansource->resultDesc = PlanCacheComputeResultDesc(querytree_list);
 
 	/* YB: If the planner txn uses a pg relation, so will the execution txn */
-	plansource->usesPostgresRel = YbCurrentTxnUsesTempRel();
+	plansource->yb_plan_references_pg_rel = YbCurrentTxnUsesTempRel();
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -559,6 +567,81 @@ ReleaseGenericPlan(CachedPlanSource *plansource)
 		plansource->gplan = NULL;
 		ReleaseCachedPlan(plan, NULL);
 	}
+}
+
+/*
+ * YB: YbIsCachedQueryValid: lightweight check of whether a cached query is
+ * still valid, used by YSQL Connection Manager while deallocating a prepared
+ * statement.
+ *
+ * This function is derived from RevalidateCachedQuery and performs only its
+ * first two invalidation checks:
+ *   1. Whether the saved search_path still matches the current environment.
+ *   2. Whether any RLS dependency has changed (role or row_security setting).
+ *
+ * Unlike RevalidateCachedQuery, this function does not acquire locks, mutate
+ * any plan cache state, or trigger re-analysis.  It is a pure validity check.
+ * CLOSE and DEALLOCATE can be frequent operations with connection-manager on a backend,
+ * so we need to check the validity of the prepared statement quickly by avoiding the
+ * expensive revalidation.
+ *
+ * Even if the prepare statement becomes valid after re-planning, proceeding
+ * with the deallocation is still safe on receiving the CLOSE packet or DEALLOCATE sql.
+ *
+ * Precondition: a transaction must already be in progress so that
+ * CurrentResourceOwner is non-NULL. The search_path check inside OverrideSearchPathMatchesCurrent
+ * can do catcache lookups when the search-path cache has been invalidated.
+ */
+bool
+YbIsCachedQueryValid(CachedPlanSource *plansource)
+{
+	Assert(YbIsClientYsqlConnMgr());
+	/*
+	 * For one-shot plans, we do not support revalidation checking; it's
+	 * assumed the query is parsed, planned, and executed in one transaction,
+	 * so that no lock re-acquisition is necessary.  Also, if the statement
+	 * type can't require revalidation, we needn't do anything (and we mustn't
+	 * risk catalog accesses when handling, eg, transaction control commands).
+	 */
+	if (plansource->is_oneshot || !StmtPlanRequiresRevalidation(plansource))
+	{
+		Assert(plansource->is_valid);
+		return true;
+	}
+
+	/*
+	 * If the query is currently valid, there could be a race condition that an invalidation
+	 * message arrives after we checked the validity. Therefore, client has to deallocate the
+	 * prepared statement again.
+	 */
+	bool is_valid = plansource->is_valid;
+
+	/*
+	 * If the query is currently valid, we should have a saved search_path ---
+	 * check to see if that matches the current environment.
+	 */
+	if (is_valid)
+	{
+		Assert(plansource->search_path != NULL);
+		/*
+		 * YB: Unlike RevalidateCachedQuery, this does not force replanning.
+		 * A search_path mismatch means the cached plan may resolve names
+		 * to wrong schemas, so treat the statement as invalid.
+		 */
+		if (!OverrideSearchPathMatchesCurrent(plansource->search_path))
+			return false;
+	}
+
+	/*
+	 * If the query rewrite phase had a possible RLS dependency, we must redo
+	 * it if either the role or the row_security setting has changed.
+	 */
+	if (is_valid && plansource->dependsOnRLS &&
+		(plansource->rewriteRoleId != GetUserId() ||
+		 plansource->rewriteRowSecurity != row_security))
+		return false;
+
+	return is_valid;
 }
 
 /*
@@ -1080,16 +1163,24 @@ choose_custom_plan(CachedPlanSource *plansource, ParamListInfo boundParams)
 	 * faking the read results in postgres. However the boundParams needs to
 	 * be passed for the creation of the plan and hence we would need to
 	 * enforce a custom plan.
+	 *
+	 * INSERT ON CONFLICT is excluded from this rule because its pushdown plan
+	 * does not depend on bound parameter values.  Allowing it to use a generic
+	 * plan avoids replanning on every execution.
 	 */
 	if (plansource->gplan && list_length(plansource->gplan->stmt_list))
 	{
 		PlannedStmt *pstmt = linitial_node(PlannedStmt,
 										   plansource->gplan->stmt_list);
 
-		if (YBCIsSingleRowModify(pstmt))
-		{
+		ModifyTable *mt = (pstmt->planTree && IsA(pstmt->planTree, ModifyTable)) ?
+			castNode(ModifyTable, pstmt->planTree) :
+			NULL;
+		bool yb_is_ioc = mt &&
+			YbOnConflictClauseIsExplicitlySpecified(mt->onConflictAction);
+
+		if (!yb_is_ioc && YBCIsSingleRowModify(pstmt))
 			return true;
-		}
 	}
 
 	avg_custom_cost = plansource->total_custom_cost / plansource->num_custom_plans;
@@ -1228,6 +1319,13 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 
 	/* Make sure the querytree list is valid and we have parse-time locks */
 	qlist = RevalidateCachedQuery(plansource, queryEnv);
+
+	/*
+	 * YB: If the planner found a pg relation in this plan, set the appropriate
+	 * flag for the execution txn.
+	 */
+	if (plansource->yb_plan_references_pg_rel)
+		YbSetTxnUsesTempRel();
 
 	/* Decide whether to use a custom plan */
 	customplan = choose_custom_plan(plansource, boundParams);
@@ -2236,6 +2334,56 @@ PlanCacheObjectCallback(Datum arg, int cacheid, uint32 hashvalue)
 				cexpr->is_valid = false;
 				break;
 			}
+		}
+	}
+}
+
+/*
+ * PlanCacheRoleCallback
+ *		Syscache inval callback function for AUTHMEMROLEMEM, AUTHOID, and
+ *		DATABASEOID caches
+ *
+ * Role membership, role attributes, and database ownership (which confers
+ * membership in pg_database_owner) affect planning by way of row-level
+ * security, so invalidate just the role-dependent plans.  For DATABASEOID, we
+ * can ignore changes to other databases' pg_database rows.
+ */
+static void
+PlanCacheRoleCallback(Datum arg, int cacheid, uint32 hashvalue)
+{
+	dlist_iter	iter;
+
+	if (cacheid == DATABASEOID &&
+		hashvalue != cached_db_hash &&
+		hashvalue != 0)
+		return;					/* ignore pg_database changes for other DBs */
+
+	dlist_foreach(iter, &saved_plan_list)
+	{
+		CachedPlanSource *plansource = dlist_container(CachedPlanSource,
+													   node, iter.cur);
+
+		Assert(plansource->magic == CACHEDPLANSOURCE_MAGIC);
+
+		/* No work if it's already invalidated */
+		if (!plansource->is_valid)
+			continue;
+
+		/* Never invalidate if parse/plan would be a no-op anyway */
+		if (!StmtPlanRequiresRevalidation(plansource))
+			continue;
+
+		if (plansource->dependsOnRLS)
+		{
+			/* Invalidate the querytree and generic plan */
+			plansource->is_valid = false;
+			if (plansource->gplan)
+				plansource->gplan->is_valid = false;
+		}
+		else if (plansource->gplan && plansource->gplan->dependsOnRole)
+		{
+			/* Invalidate the generic plan only */
+			plansource->gplan->is_valid = false;
 		}
 	}
 }

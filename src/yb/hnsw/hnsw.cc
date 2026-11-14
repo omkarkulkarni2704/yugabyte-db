@@ -13,6 +13,10 @@
 
 #include "yb/hnsw/hnsw.h"
 
+#include <algorithm>
+#include <numeric>
+#include <ranges>
+
 #include "usearch/index.hpp"
 
 #include "yb/hnsw/block_writer.h"
@@ -23,13 +27,22 @@
 #include "yb/util/flags.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_log.h"
 
 #include "yb/vector_index/vector_index_if.h"
+#include "yb/vector_index/vector_payload_map.h"
 
 using namespace yb::size_literals;
 
 DEFINE_RUNTIME_uint64(yb_hnsw_max_block_size, 64_KB,
     "Individual block max size in YbHnsw vector index");
+
+DEFINE_RUNTIME_bool(yb_hnsw_keep_new_blocks_in_cache, false,
+    "Whether to keep new generated blocks in cache after YbHnsw index is built.");
+
+DEFINE_RUNTIME_bool(yb_hnsw_reorder_vectors, true,
+    "Whether to number vectors of a new YbHnsw index in BFS order of its layers, so vectors "
+    "visited together by a search are stored in the same blocks.");
 
 #define YB_MISALIGNED_STORE(ptr, type, field, value) \
   MisalignedAssign<decltype(type::field)>(ptr, offsetof(type, field), value)
@@ -47,6 +60,44 @@ struct YbHnswVectorData {
   uint32_t aux_data_begin;
   uint32_t aux_data_end;
   std::byte coordinates[];
+};
+
+using VectorNoPtr = MisalignedPtr<const VectorNo>;
+using NeighborsType = std::ranges::subrange<VectorNoPtr, VectorNoPtr>;
+
+class YbHnswIndexAdapter {
+ public:
+  // payloads is null when the chunk does not store payloads.
+  explicit YbHnswIndexAdapter(const vector_index::VectorPayloadMap* payloads)
+      : payloads_(payloads) {}
+
+  virtual size_t Size() = 0;
+  virtual size_t Entry() = 0;
+  virtual Header MakeHeader() = 0;
+
+  virtual int16_t NodeLevel(size_t index) = 0;
+  virtual vector_index::VectorId NodeKey(size_t index) = 0;
+  virtual void NodeCoordinates(size_t index, void* out) = 0;
+  virtual NeighborsType Neighbors(size_t index, size_t level) = 0;
+  virtual NeighborsType NeighborsBase(size_t index) = 0;
+
+  // Returns tenants with the indexes of their entry vectors, empty when vectors have no tenants.
+  virtual std::vector<std::pair<Slice, size_t>> TenantEntries() = 0;
+
+  // Returns the payload attached to the vector, empty slice when the chunk does not store
+  // payloads. index is the implementation-assigned slot of the vector, matching the payload map
+  // indexing.
+  Result<Slice> NodePayload(size_t index) {
+    if (!payloads_) {
+      return Slice();
+    }
+    return payloads_->Get(index);
+  }
+
+  virtual ~YbHnswIndexAdapter() = default;
+
+ private:
+  const vector_index::VectorPayloadMap* payloads_;
 };
 
 namespace {
@@ -73,6 +124,52 @@ using NeighborsRefType = uint16_t;
 constexpr auto kNeighborsRefSize = sizeof(NeighborsRefType);
 constexpr auto kNeighborSize = sizeof(VectorNo);
 
+// Block of tenants ordered by tenant with their entry vectors: number of entries (uint32), end
+// offset of every entry (uint32), entries. An entry is the tenant followed by its entry vector.
+class TenantDirectoryBlock {
+ public:
+  explicit TenantDirectoryBlock(const std::byte* data)
+      : size_(Load<uint32_t, HnswEndian>(data)),
+        ends_(data + sizeof(uint32_t)),
+        entries_(ends_ + size_ * sizeof(uint32_t)) {}
+
+  size_t size() const {
+    return size_;
+  }
+
+  Slice tenant(size_t index) const {
+    return Slice(entries_ + Begin(index), entries_ + End(index) - sizeof(VectorNo));
+  }
+
+  VectorNo entry(size_t index) const {
+    return Load<VectorNo, HnswEndian>(entries_ + End(index) - sizeof(VectorNo));
+  }
+
+  // Returns the entry vector of the tenant, nullopt when the block has no such tenant.
+  std::optional<VectorNo> Find(Slice tenant) const {
+    auto indexes = std::views::iota(size_t{0}, size_);
+    auto it = std::ranges::lower_bound(
+        indexes, tenant, {}, [this](size_t index) { return this->tenant(index); });
+    if (it == indexes.end() || this->tenant(*it) != tenant) {
+      return std::nullopt;
+    }
+    return entry(*it);
+  }
+
+ private:
+  size_t Begin(size_t index) const {
+    return index ? End(index - 1) : 0;
+  }
+
+  size_t End(size_t index) const {
+    return Load<uint32_t, HnswEndian>(ends_ + index * sizeof(uint32_t));
+  }
+
+  const size_t size_;
+  const std::byte* const ends_;
+  const std::byte* const entries_;
+};
+
 size_t CalcMaxVectorsPerLayerBlock(size_t max_block_size, size_t connectivity) {
   size_t max_vector_size = kNeighborsRefSize + connectivity * kNeighborSize;
   auto result = std::min<size_t>(
@@ -89,14 +186,14 @@ class YbHnswBuilder {
   using CoordinateType = float;
 
   YbHnswBuilder(
-      const unum::usearch::index_dense_gt<vector_index::VectorId>& index, BlockCache& block_cache,
-      const std::string& path)
-      : index_(index), block_cache_(block_cache), path_(path) {}
+      YbHnswIndexAdapter& inspector,
+      BlockCache& block_cache, const std::string& path)
+      : inspector_(inspector), block_cache_(block_cache), path_(path) {}
 
   Result<std::pair<FileBlockCachePtr, Header>> Build() {
-    header_.Init(index_);
+    header_ = inspector_.MakeHeader();
     PrepareVectors();
-    VLOG_WITH_FUNC(4) << "Size: " << index_.size() << ", header: " << header_.ToString();
+    VLOG_WITH_FUNC(4) << "Size: " << inspector_.Size() << ", header: " << header_.ToString();
 
     auto tmp_path = path_ + ".tmp";
     RETURN_NOT_OK(block_cache_.env().NewWritableFile(tmp_path, &out_));
@@ -104,8 +201,10 @@ class YbHnswBuilder {
     RETURN_NOT_OK(BuildNonBaseLayers());
     RETURN_NOT_OK(BuildBaseLayer());
     RETURN_NOT_OK(BuildVectorDataBlocks());
+    RETURN_NOT_OK(BuildTenantDirectoryBlocks());
     RETURN_NOT_OK(FlushBlock());
     RETURN_NOT_OK(WriteFooter());
+    RETURN_NOT_OK(out_->Sync());
     RETURN_NOT_OK(out_->Close());
     out_.reset();
     RETURN_NOT_OK(block_cache_.env().RenameFile(tmp_path, path_));
@@ -117,38 +216,87 @@ class YbHnswBuilder {
   }
 
  private:
-  auto& impl() {
-    return index_.impl();
-  }
-
   Status WriteFooter() {
     auto buffer = builder_.MakeFooter(header_);
-    return out_->Append(Slice(buffer.data(), buffer.size()));
+    return out_->Append(buffer.AsSlice());
+  }
+
+  // Returns adapter indexes in decreasing height order, keeping index order for the same height.
+  std::vector<size_t> SortByHeight() {
+    // Number of vectors of each height, then start of each height group.
+    std::vector<size_t> group_start(header_.max_level + 2);
+    for (size_t i = 0; i != size_; ++i) {
+      ++group_start[header_.max_level - make_unsigned(inspector_.NodeLevel(i)) + 1];
+    }
+    std::partial_sum(group_start.begin(), group_start.end(), group_start.begin());
+    std::vector<size_t> result(size_);
+    for (size_t i = 0; i != size_; ++i) {
+      result[group_start[header_.max_level - make_unsigned(inspector_.NodeLevel(i))]++] = i;
+    }
+    return result;
+  }
+
+  // Returns adapter indexes in BFS order of each layer from top to bottom. Vectors of upper
+  // layers seed the BFS of lower layers, so vectors come in decreasing height order.
+  // by_height is the result of SortByHeight.
+  std::vector<size_t> LayersBfsOrder(const std::vector<size_t>& by_height) {
+    std::vector<bool> visited(size_);
+    std::vector<size_t> result;
+    result.reserve(size_);
+    auto it = by_height.begin();
+    for (auto level = header_.max_level + 1; level-- > 0;) {
+      // result is also the BFS queue.
+      size_t pos = 0;
+      auto bfs = [this, &visited, &result, &pos, level] {
+        for (; pos != result.size(); ++pos) {
+          auto neighbors = level ? inspector_.Neighbors(result[pos], level)
+                                 : inspector_.NeighborsBase(result[pos]);
+          for (auto neighbor : neighbors) {
+            if (!visited[neighbor]) {
+              DCHECK_EQ(make_unsigned(inspector_.NodeLevel(neighbor)), level);
+              visited[neighbor] = true;
+              result.push_back(neighbor);
+            }
+          }
+        }
+      };
+      bfs();
+      // Vectors of this height not reachable from vectors added so far.
+      for (; it != by_height.end() && make_unsigned(inspector_.NodeLevel(*it)) == level; ++it) {
+        if (!visited[*it]) {
+          visited[*it] = true;
+          result.push_back(*it);
+          bfs();
+        }
+      }
+    }
+    DCHECK(it == by_height.end());
+    return result;
   }
 
   void PrepareVectors() {
     header_.layers.resize(header_.max_level + 1);
-    vectors_.reserve(index_.size());
-    max_slot_ = 0;
-    for (const auto& item : boost::make_iterator_range(index_.cbegin(), index_.cend())) {
-      auto slot = get_slot(item);
-      auto node = impl().node_at_(slot);
-      std::int16_t level = node.level();
+    vectors_.reserve(inspector_.Size());
+    size_ = inspector_.Size();
+    // Upper layers are prefixes of vector numbers, so higher vectors go first.
+    auto order = SortByHeight();
+    if (FLAGS_yb_hnsw_reorder_vectors) {
+      order = LayersBfsOrder(order);
+    }
+    for (size_t index : order) {
+      const auto level = inspector_.NodeLevel(index);
+      DCHECK_BETWEEN(level, 0, header_.layers.size() - 1);
       vectors_.push_back(BuildingVectorData {
         .height = make_unsigned(level),
-        .slot = slot,
+        .index = index,
         .data = {},
       });
-      max_slot_ = std::max(max_slot_, slot);
       ++header_.layers[level].size;
     }
     for (size_t level = header_.max_level; level > 0; --level) {
       header_.layers[level - 1].size += header_.layers[level].size;
     }
-    // TODO(vector_index) Actually we could do it in O(n)
-    std::sort(vectors_.begin(), vectors_.end(), [](const auto& lhs, const auto& rhs) {
-      return lhs.height > rhs.height;
-    });
+    DCHECK(std::ranges::is_sorted(vectors_, std::ranges::greater(), &BuildingVectorData::height));
   }
 
   Status BuildVectorDataBlocks() {
@@ -165,14 +313,65 @@ class YbHnswBuilder {
       --left_vectors_in_block;
       auto* data = writer.Prepare(header_.vector_data_size);
       memcpy(data, &v.data, sizeof(VectorData));
-      vector_index::VectorId key = impl().node_at_(v.slot).key();
-      index_.get(key, pointer_cast<CoordinateType*>(data + offsetof(VectorData, coordinates)));
+      inspector_.NodeCoordinates(v.index, data + offsetof(VectorData, coordinates));
+    }
+    return Status::OK();
+  }
+
+  // Writes the entry vector of every tenant into tenant directory blocks ordered by tenant, see
+  // Header::tenant_directory_block.
+  Status BuildTenantDirectoryBlocks() {
+    auto tenants = inspector_.TenantEntries();
+    if (tenants.empty()) {
+      return Status::OK();
+    }
+    std::ranges::sort(tenants, {}, &std::pair<Slice, size_t>::first);
+    std::vector<std::pair<Slice, VectorNo>> entries;
+    size_t block_size = 0;
+    header_.tenant_directory_block = NextBlockId();
+    auto flush = [this, &entries, &block_size]() -> Status {
+      if (header_.num_tenant_directory_blocks++) {
+        header_.tenant_directory_boundaries.push_back(entries.front().first.ToBuffer());
+      }
+      RETURN_NOT_OK(WriteTenantDirectoryBlock(entries, block_size));
+      entries.clear();
+      return Status::OK();
+    };
+    for (const auto& [tenant, index] : tenants) {
+      auto entry_size = TenantDirectoryEntrySize(tenant);
+      if (!entries.empty() && block_size + entry_size > header_.max_block_size) {
+        RETURN_NOT_OK(flush());
+      }
+      if (entries.empty()) {
+        block_size = sizeof(uint32_t);
+      }
+      block_size += entry_size;
+      entries.emplace_back(tenant, slot_map_[index]);
+    }
+    return flush();
+  }
+
+  static size_t TenantDirectoryEntrySize(Slice tenant) {
+    return sizeof(uint32_t) + tenant.size() + sizeof(VectorNo);
+  }
+
+  Status WriteTenantDirectoryBlock(
+      const std::vector<std::pair<Slice, VectorNo>>& entries, size_t size) {
+    auto ends_writer = VERIFY_RESULT(StartNewBlock(size));
+    ends_writer.Append<uint32_t>(narrow_cast<uint32_t>(entries.size()));
+    auto entries_writer = ends_writer.Split(entries.size() * sizeof(uint32_t));
+    uint32_t end = 0;
+    for (const auto& [tenant, entry] : entries) {
+      entries_writer.AppendBytes(tenant);
+      entries_writer.Append<VectorNo>(entry);
+      end += narrow_cast<uint32_t>(tenant.size() + sizeof(VectorNo));
+      ends_writer.Append<uint32_t>(end);
     }
     return Status::OK();
   }
 
   Status BuildAuxilaryDataBlocks() {
-    slot_map_.resize(max_slot_ + 1);
+    slot_map_.resize(size_);
 
     std::vector<size_t> aux_data_block_sizes;
     {
@@ -180,7 +379,9 @@ class YbHnswBuilder {
       size_t aux_data_size = 0;
       size_t aux_data_block = NextBlockId();
       for (auto& v  : vectors_) {
-        size_t vector_aux_data_size = sizeof(vector_index::VectorId);
+        // Aux data of a vector is its id followed by the attached payload (see SearchCache).
+        size_t vector_aux_data_size =
+            sizeof(vector_index::VectorId) + VERIFY_RESULT(inspector_.NodePayload(v.index)).size();
         if (aux_data_size + vector_aux_data_size > header_.max_block_size) {
           CHECK_GT(aux_data_size, 0);
           aux_data_block_sizes.push_back(aux_data_size);
@@ -193,12 +394,12 @@ class YbHnswBuilder {
         aux_data_size += vector_aux_data_size;
         v.data.aux_data_end = narrow_cast<uint32_t>(aux_data_size);
 
-        slot_map_[v.slot] = idx++;
+        slot_map_[v.index] = idx++;
       }
       aux_data_block_sizes.push_back(aux_data_size);
     }
 
-    header_.entry = slot_map_[impl().entry_slot()];
+    header_.entry = slot_map_[inspector_.Entry()];
 
     VLOG_WITH_FUNC(4) << "aux_data_block_sizes: " << AsString(aux_data_block_sizes);
 
@@ -209,8 +410,12 @@ class YbHnswBuilder {
       if (!writer.SpaceLeft()) {
         writer = VERIFY_RESULT(StartNewBlock(aux_data_block_sizes[current_aux_data_block++]));
       }
-      vector_index::VectorId key = impl().node_at_(v.slot).key();
+      vector_index::VectorId key = inspector_.NodeKey(v.index);
       writer.AppendBytes(key.data(), sizeof(vector_index::VectorId));
+      auto payload = VERIFY_RESULT(inspector_.NodePayload(v.index));
+      if (!payload.empty()) {
+        writer.AppendBytes(payload.data(), payload.size());
+      }
     }
 
     return Status::OK();
@@ -230,7 +435,7 @@ class YbHnswBuilder {
       size_t block_stop = std::min(max_vectors_per_block, layer.size);
       layer.block = NextBlockId();
       for (size_t i = 0;;) {
-        block_neighbors += impl().neighbors_(impl().node_at_(vectors_[i].slot), level).size();
+        block_neighbors += inspector_.Neighbors(vectors_[i].index, level).size();
         ++i;
         if (i != block_stop) {
           continue;
@@ -244,10 +449,10 @@ class YbHnswBuilder {
             refs_size + block_neighbors * kNeighborSize));
         auto neighbors_writer = refs_writer.Split(refs_size);
         for (size_t j = block_start; j != block_stop; ++j) {
-          auto node = impl().node_at_(vectors_[j].slot);
-          auto vector_neighbors = impl().neighbors_(node, level);
+          auto vector_neighbors = inspector_.Neighbors(vectors_[j].index, level);
 
           for (auto neighbor : vector_neighbors) {
+            DCHECK_LT(neighbor, size_);;
             neighbors_writer.Append(slot_map_[neighbor]);
           }
 
@@ -271,11 +476,14 @@ class YbHnswBuilder {
 
   Status BuildBaseLayer() {
     auto& layer = header_.layers[0];
+
+    VLOG_WITH_FUNC(4) << AsString(layer);
+
     layer.block = NextBlockId();
     VectorNo block_start = 0;
     size_t block_neighbors = 0;
     for (VectorNo i = 0; i != layer.size; ++i) {
-      size_t vector_neighbors = impl().neighbors_base_(impl().node_at_(vectors_[i].slot)).size();
+      size_t vector_neighbors = inspector_.NeighborsBase(vectors_[i].index).size();
       block_neighbors += vector_neighbors;
       if (block_neighbors * kNeighborSize > header_.max_block_size) {
         RETURN_NOT_OK(FlushBaseLayer(block_start, i, block_neighbors - vector_neighbors));
@@ -289,18 +497,23 @@ class YbHnswBuilder {
   Status FlushBaseLayer(VectorNo start, VectorNo stop, size_t block_neighbors) {
     DCHECK_NE(start, stop); // block should not be empty.
     auto block_id = NextBlockId();
-    auto writer = VERIFY_RESULT(StartNewBlock(block_neighbors * kNeighborSize));
+    auto writer = VERIFY_RESULT(StartNewBlock(
+        std::max<size_t>(block_neighbors, 1) * kNeighborSize));
     size_t neighbors_offset = 0;
     for (size_t j = start; j != stop; ++j) {
-      auto neighbors = impl().neighbors_base_(impl().node_at_(vectors_[j].slot));
+      auto neighbors = inspector_.NeighborsBase(vectors_[j].index);
       auto& data = vectors_[j].data;
       data.base_layer_neighbors_block = narrow_cast<uint32_t>(block_id);
       data.base_layer_neighbors_begin = neighbors_offset;
       neighbors_offset += neighbors.size();
       data.base_layer_neighbors_end = neighbors_offset;
       for (auto neighbor : neighbors) {
+        DCHECK_LT(neighbor, size_);;
         writer.Append(slot_map_[neighbor]);
       }
+    }
+    if (block_neighbors == 0) {
+      writer.Append(static_cast<VectorNo>(0));
     }
     return Status::OK();
   }
@@ -311,27 +524,34 @@ class YbHnswBuilder {
 
   Result<BlockWriter> StartNewBlock(size_t size) {
     RETURN_NOT_OK(FlushBlock());
-    current_block_.resize(size);
+    current_block_.Allocate(size + (builder_.has_block_trailers() ? kBlockTrailerSize : 0));
     ++num_blocks_;
-    return BlockWriter(current_block_);
+    auto* data = current_block_.data.get();
+    return BlockWriter(data, data + size);
   }
 
   Status FlushBlock() {
     if (num_blocks_ == 0) {
       return Status::OK();
     }
-    RETURN_NOT_OK(out_->Append(Slice(current_block_.data(), current_block_.size())));
+    if (builder_.has_block_trailers()) {
+      WriteBlockTrailer(current_block_);
+    }
+    RETURN_NOT_OK(out_->Append(Slice(current_block_.AsSlice())));
+    if (!FLAGS_yb_hnsw_keep_new_blocks_in_cache) {
+      current_block_.data.reset();
+    }
     builder_.Add(std::move(current_block_));
     return Status::OK();
   }
 
   struct BuildingVectorData {
     size_t height;
-    size_t slot;
+    size_t index;
     YbHnswVectorData data;
   };
 
-  const unum::usearch::index_dense_gt<vector_index::VectorId>& index_;
+  YbHnswIndexAdapter& inspector_;
   BlockCache& block_cache_;
   const std::string path_;
   Header header_;
@@ -339,48 +559,190 @@ class YbHnswBuilder {
   DataBlock current_block_;
   FileBlockCacheBuilder builder_;
   std::unique_ptr<WritableFile> out_;
-  size_t max_slot_ = 0;
+  size_t size_ = 0;
   std::vector<BuildingVectorData> vectors_;
   std::vector<VectorNo> slot_map_;
 };
 
+void InitVectorDataAmountPerBlock(Header& header, size_t size) {
+  // Approximate calculation. Goal is even distribution of vectors across blocks.
+  size_t vector_headers_blocks = ceil_div(header.vector_data_size * size, header.max_block_size);
+  header.vector_data_amount_per_block = std::max<size_t>(1, size / vector_headers_blocks);
+  while (header.vector_data_amount_per_block > 1 &&
+         header.vector_data_amount_per_block * header.vector_data_size > header.max_block_size) {
+    --header.vector_data_amount_per_block;
+  }
+}
+
 } // namespace
 
-Config::Config(const unum::usearch::index_dense_config_t& input)
-    : connectivity_base(input.connectivity_base),
-      connectivity(input.connectivity) {
-}
+class YbHnswUsearchIndexAdapter : public YbHnswIndexAdapter {
+ public:
+  YbHnswUsearchIndexAdapter(
+      std::reference_wrapper<const unum::usearch::index_dense_gt<vector_index::VectorId>> index,
+      const vector_index::VectorPayloadMap* payloads)
+      : YbHnswIndexAdapter(payloads), index_(index) {}
 
-void Header::Init(const unum::usearch::index_dense_gt<vector_index::VectorId>& index) {
-  max_block_size = FLAGS_yb_hnsw_max_block_size;
-  dimensions = index.dimensions();
-  vector_data_size = index.bytes_per_vector() + sizeof(VectorData);
-  size_t vector_headers_blocks = ceil_div(vector_data_size * index.size(), max_block_size);
-  // Approximate calculation. Goal is even distribution of vectors across blocks.
-  vector_data_amount_per_block = std::max<size_t>(1, index.size() / vector_headers_blocks);
-  while (vector_data_amount_per_block > 1 &&
-         vector_data_amount_per_block * vector_data_size > max_block_size) {
-    --vector_data_amount_per_block;
+  size_t Size() override {
+    return index_.size();
   }
-  max_level = index.impl().max_level();
-  config = Config(index.config());
 
-  max_vectors_per_non_base_block = CalcMaxVectorsPerLayerBlock(max_block_size, config.connectivity);
-}
+  size_t Entry() override {
+    return index_.impl().entry_slot();
+  }
+
+  Header MakeHeader() override {
+    Header result;
+    result.max_block_size = FLAGS_yb_hnsw_max_block_size;
+    result.dimensions = index_.dimensions();
+    result.vector_data_size = index_.bytes_per_vector() + sizeof(VectorData);
+    result.entry = narrow_cast<VectorNo>(index_.impl().entry_slot());
+    InitVectorDataAmountPerBlock(result, index_.size());
+    result.max_level = index_.impl().max_level();
+    const auto& index_config = index_.config();
+    result.config.connectivity_base = index_config.connectivity_base;
+    result.config.connectivity = index_config.connectivity;
+
+    result.max_vectors_per_non_base_block = CalcMaxVectorsPerLayerBlock(
+        result.max_block_size, result.config.connectivity);
+
+    return result;
+  }
+
+  int16_t NodeLevel(size_t index) override {
+    return index_.impl().node_at_(index).level();
+  }
+
+  vector_index::VectorId NodeKey(size_t index) override {
+    return index_.impl().node_at_(index).key();
+  }
+
+  void NodeCoordinates(size_t index, void* out) override {
+    index_.get(NodeKey(index), pointer_cast<float*>(out));
+  }
+
+  NeighborsType Neighbors(size_t index, size_t level) override {
+    auto neighbors = index_.impl().neighbors_(index_.impl().node_at_(index), level);
+    return NeighborsType(NodePtr(neighbors.cbegin()), NodePtr(neighbors.cend()));
+  }
+
+  NeighborsType NeighborsBase(size_t index) override {
+    auto neighbors = index_.impl().neighbors_base_(index_.impl().node_at_(index));
+    return NeighborsType(NodePtr(neighbors.cbegin()), NodePtr(neighbors.cend()));
+  }
+
+  std::vector<std::pair<Slice, size_t>> TenantEntries() override {
+    return {};
+  }
+
+ private:
+  static VectorNoPtr NodePtr(
+      unum::usearch::misaligned_ptr_gt<const unum::usearch::default_slot_t> ptr) {
+    return VectorNoPtr(pointer_cast<const std::byte*>((*ptr).ptr()));
+  }
+
+  const unum::usearch::index_dense_gt<vector_index::VectorId>& index_;
+};
 
 SearchCacheScope::SearchCacheScope(SearchCache& cache, const YbHnsw& hnsw) : cache_(cache) {
   cache.Bind(hnsw.header_, *hnsw.file_block_cache_);
 }
 
-YbHnsw::YbHnsw(const Metric& metric, BlockCachePtr block_cache)
-    : metric_(metric), block_cache_(std::move(block_cache)) {
+YbHnsw::YbHnsw(MetricPtr&& metric, BlockCachePtr block_cache)
+    : metric_(std::move(metric)), block_cache_(std::move(block_cache)) {
 }
 
 YbHnsw::~YbHnsw() = default;
 
 Status YbHnsw::Import(
-    const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path) {
-  YbHnswBuilder builder(index, *block_cache_, path);
+    const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
+    const vector_index::VectorPayloadMap* payloads) {
+  YbHnswUsearchIndexAdapter inspector(index, payloads);
+  YbHnswBuilder builder(inspector, *block_cache_, path);
+  std::tie(file_block_cache_, header_) = VERIFY_RESULT(builder.Build());
+  return Status::OK();
+}
+
+class YbHnswHnswlibIndexAdapter : public YbHnswIndexAdapter {
+ public:
+  YbHnswHnswlibIndexAdapter(
+      std::reference_wrapper<const HnswlibIndex<YbHnsw::DistanceType>> index,
+      const vector_index::VectorPayloadMap* payloads)
+      : YbHnswIndexAdapter(payloads), index_(index) {}
+
+  size_t Size() override {
+    return index_.getCurrentElementCount();
+  }
+
+  size_t Entry() override {
+    return index_.enterpoint_node_;
+  }
+
+  Header MakeHeader() override {
+    Header result;
+    result.max_block_size = FLAGS_yb_hnsw_max_block_size;
+    result.dimensions = index_.data_size_ / sizeof(YbHnswBuilder::CoordinateType);
+    result.vector_data_size = index_.data_size_ + sizeof(VectorData);
+    InitVectorDataAmountPerBlock(result, index_.getCurrentElementCount());
+    result.max_level = index_.getMaxLevel();
+    result.config.connectivity_base = index_.maxM_;
+    result.config.connectivity = index_.maxM0_;
+
+    result.max_vectors_per_non_base_block = CalcMaxVectorsPerLayerBlock(
+        result.max_block_size, result.config.connectivity);
+
+    return result;
+  }
+
+  int16_t NodeLevel(size_t index) override {
+    return index_.element_levels_[index];
+  }
+
+  vector_index::VectorId NodeKey(size_t index) override {
+    return index_.getExternalLabel(CastIndex(index));
+  }
+
+  void NodeCoordinates(size_t index, void* out) override {
+    memcpy(out, index_.getDataByInternalId(CastIndex(index)), index_.data_size_);
+  }
+
+  NeighborsType Neighbors(size_t index, size_t level) override {
+    return MakeNeighbors(index_.get_linklist(CastIndex(index), narrow_cast<int>(level)));
+  }
+
+  NeighborsType NeighborsBase(size_t index) override {
+    return MakeNeighbors(index_.get_linklist0(CastIndex(index)));
+  }
+
+  std::vector<std::pair<Slice, size_t>> TenantEntries() override {
+    std::vector<std::pair<Slice, size_t>> result;
+    for (auto [tenant, entry] : index_.getTenantEntries()) {
+      result.emplace_back(Slice(tenant), entry);
+    }
+    return result;
+  }
+
+ private:
+  static hnswlib::tableint CastIndex(size_t index) {
+    return narrow_cast<hnswlib::tableint>(index);
+  }
+
+  static NeighborsType MakeNeighbors(const hnswlib::linklistsizeint* list) {
+    // Hnswlib stores list as a size in 2 bytes + list content with offset of 4 bytes.
+    auto size = *pointer_cast<const uint16_t*>(list);
+    auto start = pointer_cast<const std::byte*>(list + 1);
+    return NeighborsType(VectorNoPtr(start), VectorNoPtr(start + size * sizeof(VectorNo)));
+  }
+
+  const HnswlibIndex<YbHnsw::DistanceType>& index_;
+};
+
+Status YbHnsw::Import(
+    const HnswlibIndex<DistanceType>& index,
+    const std::string& path,
+    const vector_index::VectorPayloadMap* payloads) {
+  YbHnswHnswlibIndexAdapter inspector(index, payloads);
+  YbHnswBuilder builder(inspector, *block_cache_, path);
   std::tie(file_block_cache_, header_) = VERIFY_RESULT(builder.Build());
   return Status::OK();
 }
@@ -393,38 +755,108 @@ Status YbHnsw::Init(const std::string& path) {
   return Status::OK();
 }
 
-YbHnsw::SearchResult YbHnsw::Search(
+Result<YbHnsw::SearchResult> YbHnsw::Search(
     const std::byte* query_vector, const vector_index::SearchOptions& options,
     YbHnswSearchContext& context) const {
   SearchCacheScope scs(context.search_cache, *this);
   context.search_cache.Bind(header_, *file_block_cache_);
   auto se = ScopeExit([&context] { context.search_cache.Release(); });
+  SearchResult result;
+  if (!header_.num_tenant_directory_blocks) {
+    DCHECK(options.tenant.empty());
+    result = SearchFrom(query_vector, header_.entry, options, context);
+  } else if (options.tenant.empty()) {
+    result = SearchAllTenants(query_vector, options, context);
+  } else if (auto entry = FindTenantEntry(options.tenant, context.search_cache)) {
+    result = SearchFrom(query_vector, *entry, options, context);
+  }
+  RETURN_NOT_OK(context.search_cache.status());
+  return result;
+}
+
+std::optional<VectorNo> YbHnsw::FindTenantEntry(Slice tenant, SearchCache& cache) const {
+  // Number of blocks after the first one that start with a tenant not greater than tenant.
+  const auto& boundaries = header_.tenant_directory_boundaries;
+  auto block = std::ranges::upper_bound(
+      boundaries, tenant, {}, [](const std::string& boundary) { return Slice(boundary); }) -
+      boundaries.begin();
+  auto data = cache.Data(header_.tenant_directory_block + block);
+  if (!data) {
+    return std::nullopt;
+  }
+  return TenantDirectoryBlock(data).Find(tenant);
+}
+
+YbHnsw::SearchResult YbHnsw::SearchFrom(
+    const std::byte* query_vector, VectorNo entry, const vector_index::SearchOptions& options,
+    YbHnswSearchContext& context) const {
   auto [best_vector, best_dist] = SearchInNonBaseLayers(
-      query_vector, context.search_cache);
+      query_vector, entry, context.search_cache);
   SearchInBaseLayer(query_vector, best_vector, best_dist, options, context);
   return MakeResult(options.max_num_results, context);
 }
 
-YbHnsw::SearchResult YbHnsw::MakeResult(size_t max_results, YbHnswSearchContext& context) const {
-  auto& top = context.top.data();
-  std::sort(top.begin(), top.end());
-  top.resize(std::min(top.size(), max_results));
-
-  SearchResult result;
-  result.reserve(top.size());
-  for (auto [distance, vector] : top) {
-    result.emplace_back(context.search_cache.GetVectorData(vector), distance);
+YbHnsw::SearchResult YbHnsw::SearchAllTenants(
+    const std::byte* query_vector, const vector_index::SearchOptions& options,
+    YbHnswSearchContext& context) const {
+  // Further first, like context.top.
+  YbHnswSearchContext::Top top;
+  const auto limit = options.max_num_results;
+  for (size_t block = 0; block != header_.num_tenant_directory_blocks; ++block) {
+    auto data = context.search_cache.Data(header_.tenant_directory_block + block);
+    if (!data) {
+      return {};
+    }
+    TenantDirectoryBlock directory(data);
+    for (size_t i = 0; i != directory.size(); ++i) {
+      auto [best_vector, best_dist] = SearchInNonBaseLayers(
+          query_vector, directory.entry(i), context.search_cache);
+      SearchInBaseLayer(query_vector, best_vector, best_dist, options, context);
+      if (!context.search_cache.status().ok()) {
+        return {};
+      }
+      for (const auto& entry : context.top.data()) {
+        if (top.size() < limit) {
+          top.push(entry);
+        } else if (limit && entry.first < top.top().first) {
+          top.replace_top(entry);
+        }
+      }
+    }
   }
-  return result;
+  context.top.swap(top);
+  return MakeResult(limit, context);
+}
+
+size_t YbHnsw::VectorLevel(VectorNo vector) const {
+  // Upper layers are prefixes of vector numbers.
+  auto level = header_.max_level;
+  while (level > 0 && vector >= header_.layers[level].size) {
+    --level;
+  }
+  return level;
+}
+
+YbHnsw::SearchResult YbHnsw::MakeResult(size_t max_results, YbHnswSearchContext& context) const {
+  return vector_index::MakeResult<DistanceType>(
+      max_results, context.top.data(),
+      [&](const auto& entry) {
+        auto [vector_id, payload] = context.search_cache.GetVectorIdAndPayload(entry.second);
+        return vector_index::VectorWithDistance<DistanceType>(
+            vector_id, entry.first, ValueBuffer(payload));
+      });
 }
 
 std::pair<VectorNo, YbHnsw::DistanceType> YbHnsw::SearchInNonBaseLayers(
-    const std::byte* query_vector, SearchCache& cache) const {
-  auto best_vector = header_.entry;
+    const std::byte* query_vector, VectorNo entry, SearchCache& cache) const {
+  auto best_vector = entry;
   auto best_dist = Distance(query_vector, best_vector, cache);
   VLOG_WITH_FUNC(4) << "best_vector: " << best_vector << ", best_dist: " << best_dist;
 
-  for (auto level = header_.max_level; level > 0;) {
+  for (auto level = VectorLevel(entry); level > 0;) {
+    if (!cache.status().ok()) {
+      break;
+    }
     auto updated = false;
     VLOG_WITH_FUNC(4)
         << "level: " << level << ", best_vector: " << best_vector << ", best_dist: " << best_dist;
@@ -466,13 +898,24 @@ void YbHnsw::SearchInBaseLayer(
   auto top_limit = options.max_num_results;
   auto extra_top_limit = std::max<size_t>(
       options.ef, options.max_num_results) - options.max_num_results;
+  // The filter must not see the Nil id that GetVectorIdAndPayload returns after a failed load.
+  auto accepted = [&options, &cache](VectorNo vector) {
+    if (!options.filter) {
+      return true;
+    }
+    auto [vector_id, payload] = cache.GetVectorIdAndPayload(vector);
+    return cache.status().ok() && options.filter(vector_id, payload);
+  };
   next.push({best_dist, best_vector});
-  if (!options.filter || options.filter(cache.GetVectorData(best_vector))) {
+  if (accepted(best_vector)) {
     top.push({best_dist, best_vector});
   }
   visited.set(best_vector);
 
   while (!next.empty()) {
+    if (!cache.status().ok()) {
+      return;
+    }
     auto [dist, vector] = next.top();
     VLOG_WITH_FUNC(4) << "vector: " << vector << ", dist: " << dist << ", best_dist: " << best_dist;
     if (dist > best_dist && extra_top.size() == extra_top_limit && top.size() == top_limit) {
@@ -491,7 +934,7 @@ void YbHnsw::SearchInBaseLayer(
       if (top.size() < top_limit || extra_top.size() < extra_top_limit ||
           neighbor_dist < best_dist) {
         next.push({neighbor_dist, neighbor});
-        if (!options.filter || options.filter(cache.GetVectorData(neighbor))) {
+        if (accepted(neighbor)) {
           if (top.size() == top_limit) {
             auto extra_push = top.top().first;
             if (neighbor_dist < extra_push) {
@@ -515,24 +958,16 @@ void YbHnsw::SearchInBaseLayer(
 }
 
 YbHnsw::DistanceType YbHnsw::Distance(const std::byte* lhs, const std::byte* rhs) const {
-  using unum::usearch::byte_t;
-  return metric_(pointer_cast<const byte_t*>(lhs), pointer_cast<const byte_t*>(rhs));
+  return metric_->Distance(lhs, rhs);
 }
 
 YbHnsw::DistanceType YbHnsw::Distance(
     const std::byte* lhs, size_t vector, SearchCache& cache) const {
-  return Distance(lhs, cache.CoordinatesPtr(vector));
-}
-
-boost::iterator_range<MisalignedPtr<const YbHnsw::CoordinateType>> YbHnsw::MakeCoordinates(
-    const std::byte* ptr) const {
-  auto start = MisalignedPtr<const CoordinateType>(ptr);
-  return boost::make_iterator_range(start, start + header_.dimensions);
-}
-
-boost::iterator_range<MisalignedPtr<const YbHnsw::CoordinateType>> YbHnsw::Coordinates(
-    size_t vector, SearchCache& cache) const {
-  return MakeCoordinates(cache.CoordinatesPtr(vector));
+  auto coordinates = cache.CoordinatesPtr(vector);
+  if (!coordinates) {
+    return std::numeric_limits<DistanceType>::max();
+  }
+  return Distance(lhs, coordinates);
 }
 
 const Header& YbHnsw::header() const {
@@ -544,9 +979,17 @@ const std::byte* SearchCache::Data(size_t index) {
   if (block) {
     return block;
   }
-  auto data = CHECK_RESULT(file_block_cache_->Take(index));
+  // The result of a failed search is discarded, so no point in loading more blocks.
+  if (!status_.ok()) {
+    return nullptr;
+  }
+  auto data = file_block_cache_->Take(index);
+  if (!data.ok()) {
+    status_ = data.status();
+    return nullptr;
+  }
   used_blocks_.push_back(index);
-  return block = data;
+  return block = *data;
 }
 
 void SearchCache::Bind(std::reference_wrapper<const Header> header, FileBlockCache& cache) {
@@ -562,12 +1005,19 @@ void SearchCache::Release() {
     file_block_cache_->Release(block);
   }
   used_blocks_.clear();
+  status_ = Status::OK();
 }
 
 boost::iterator_range<MisalignedPtr<const VectorNo>> SearchCache::GetNeighborsInBaseLayer(
     size_t vector) {
   auto vector_data = VectorHeader(vector);
+  if (!vector_data.raw()) {
+    return {};
+  }
   auto base_ptr = Data(*YB_MISALIGNED_PTR(vector_data, VectorData, base_layer_neighbors_block));
+  if (!base_ptr) {
+    return {};
+  }
   auto begin = *YB_MISALIGNED_PTR(vector_data, VectorData, base_layer_neighbors_begin);
   auto end = *YB_MISALIGNED_PTR(vector_data, VectorData, base_layer_neighbors_end);
   return boost::make_iterator_range(
@@ -588,6 +1038,9 @@ boost::iterator_range<MisalignedPtr<const VectorNo>> SearchCache::GetNeighborsIn
   vector %= max_vectors_per_block;
   auto& layer = header_->layers[level];
   auto base_ptr = Data(layer.block + block_index);
+  if (!base_ptr) {
+    return {};
+  }
   auto finish = Load<NeighborsRefType, HnswEndian>(base_ptr + vector * kNeighborsRefSize);
   auto start = vector > 0
       ? Load<NeighborsRefType, HnswEndian>(base_ptr + (vector - 1) * kNeighborsRefSize) : 0;
@@ -610,24 +1063,46 @@ const std::byte* SearchCache::BlockPtr(
     size_t block, size_t entries_per_block, size_t entry, size_t entry_size) {
   block += entry / entries_per_block;
   entry %= entries_per_block;
-  return Data(block) + entry * entry_size;
+  auto data = Data(block);
+  return data ? data + entry * entry_size : nullptr;
 }
 
 Slice SearchCache::GetVectorDataSlice(size_t vector) {
   auto vector_data = VectorHeader(vector);
+  if (!vector_data.raw()) {
+    return Slice();
+  }
   auto base_ptr = Data(
       *YB_MISALIGNED_PTR(vector_data, VectorData, aux_data_block));
+  if (!base_ptr) {
+    return Slice();
+  }
   auto begin = *YB_MISALIGNED_PTR(vector_data, VectorData, aux_data_begin);
   auto end = *YB_MISALIGNED_PTR(vector_data, VectorData, aux_data_end);
   return Slice(base_ptr + begin, base_ptr + end);
 }
 
-vector_index::VectorId SearchCache::GetVectorData(size_t vector) {
-  return vector_index::TryFullyDecodeVectorId(GetVectorDataSlice(vector));
+std::pair<vector_index::VectorId, Slice> SearchCache::GetVectorIdAndPayload(size_t vector) {
+  auto data = GetVectorDataSlice(vector);
+  // Empty only when a block failed to load, see SearchCache::status().
+  if (data.empty()) {
+    return {vector_index::VectorId::Nil(), Slice()};
+  }
+  return {
+      vector_index::TryFullyDecodeVectorId(data.Prefix(sizeof(vector_index::VectorId))),
+      data.WithoutPrefix(sizeof(vector_index::VectorId))};
 }
 
 const std::byte* SearchCache::CoordinatesPtr(size_t vector) {
-  return VectorHeader(vector).raw() + offsetof(VectorData, coordinates);
+  auto header = VectorHeader(vector).raw();
+  return header ? header + offsetof(VectorData, coordinates) : nullptr;
 }
+
+HnswDistanceType UsearchMetric::Distance(
+    const std::byte* lhs, const std::byte* rhs) {
+  using unum::usearch::byte_t;
+  return impl_(pointer_cast<const byte_t*>(lhs), pointer_cast<const byte_t*>(rhs));
+}
+
 
 }  // namespace yb::hnsw

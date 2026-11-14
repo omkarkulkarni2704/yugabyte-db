@@ -12,14 +12,15 @@
 //
 package org.yb.pgsql;
 
-import static org.junit.Assume.assumeFalse;
 import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertTrue;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Collections;
+import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -45,6 +46,23 @@ public class TestDropTableWithConcurrentTxn extends BasePgSQLTest {
   private static final boolean executeDmlAfterDrop = false;
   private enum Resource { TABLE, INDEX, VIEW }
   private enum Dml { INSERT, SELECT }
+
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    Map<String, String> flagMap = super.getTServerFlags();
+    // The test suite asserts for DML failing when run concurrent to DROP, and doesn't expect
+    // proper wait-on behavior for DML-DDL interaction. Therefore, the suite runs in the legacy
+    // DDL mode.
+    toggleDDLMode(flagMap, /* useLegacy */ true);
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, /* useLegacy */ true);
+    return flagMap;
+  }
 
   private void prepareResources(Resource resourceToDrop, String tableName) throws Exception {
     // Separate connection is used to create and load the table to avoid
@@ -278,6 +296,8 @@ public class TestDropTableWithConcurrentTxn extends BasePgSQLTest {
 
       statement.execute("DROP TABLE " + tableName);
 
+      // DROP TABLE runs in an autonomous transaction that aborts the enclosing DML transaction,
+      // so COMMIT fails.
       runInvalidQuery(statement, "COMMIT", TRANSACTION_ABORT_ERRORS);
     }
   }
@@ -403,16 +423,14 @@ public class TestDropTableWithConcurrentTxn extends BasePgSQLTest {
   }
 
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.CANNOT_GURANTEE_EXPECTED_PHYSICAL_CONN_FOR_CACHE)
   public void testDmlTxnDrop() throws Exception {
-    skipYsqlConnMgr(BasePgSQLTest.CANNOT_GURANTEE_EXPECTED_PHYSICAL_CONN_FOR_CACHE,
-                isTestRunningWithConnectionManager());
     testDmlTxnDropInternal();
   }
 
   @Test
+  @BypassConnMgr(reason = BasePgSQLTest.CANNOT_GURANTEE_EXPECTED_PHYSICAL_CONN_FOR_CACHE)
   public void testDmlTxnDropWithReadCommitted() throws Exception {
-    skipYsqlConnMgr(BasePgSQLTest.CANNOT_GURANTEE_EXPECTED_PHYSICAL_CONN_FOR_CACHE,
-                isTestRunningWithConnectionManager());
     restartClusterWithFlags(Collections.emptyMap(),
                             Collections.singletonMap("yb_enable_read_committed_isolation",
                                                      "true"));

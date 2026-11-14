@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1220
+aliases:
+  - /stable/api/cassandra/ddl_alter_table
+  - /stable/api/ycql/ddl_alter_table
 type: docs
 ---
 
@@ -145,9 +148,9 @@ CREATE TABLE example.employees (
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
-- [`DELETE`](../dml_delete/)
-- [`DROP TABLE`](../ddl_drop_table)
-- [`INSERT`](../dml_insert)
-- [`SELECT`](../dml_select/)
-- [`UPDATE`](../dml_update/)
+- [CREATE TABLE](../ddl_create_table)
+- [DELETE](../dml_delete/)
+- [DROP TABLE](../ddl_drop_table)
+- [INSERT](../dml_insert)
+- [SELECT](../dml_select/)
+- [UPDATE](../dml_update/)

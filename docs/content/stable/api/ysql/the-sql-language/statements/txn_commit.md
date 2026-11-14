@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: txn_commit
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/txn_commit/
 type: docs
 ---
 
@@ -133,6 +135,6 @@ yugabyte=# SELECT * FROM sample; -- run in second shell.
 
 ## See also
 
-- [`BEGIN`](../txn_begin/)
-- [`START TRANSACTION`](../txn_start/)
-- [`ROLLBACK`](../txn_rollback)
+- [BEGIN](../txn_begin/)
+- [START TRANSACTION](../txn_start/)
+- [ROLLBACK](../txn_rollback)

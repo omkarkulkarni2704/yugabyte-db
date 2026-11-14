@@ -18,7 +18,7 @@ While embracing PostgreSQL is a fundamental aspect of YugabyteDB, it extends Pos
 Use follower reads to spread the read workload across all replicas in the primary cluster. For applications that don't require the latest data or are working with unchanging data, follower reads provide low-latency reads from the primary cluster. However, because data changes are still replicated from the leader, there is a chance of stale reads.
 
 {{<lead link="./follower-reads-ysql/">}}
-Learn how [follower reads](./follower-reads-ysql/) work.
+Try the [follower reads](./follower-reads-ysql/) examples.
 {{</lead>}}
 
 ## Geo distribution
@@ -75,14 +75,6 @@ YugabyteDB includes a built-in connection pooling manager for YSQL. The manager 
 
 {{<lead link="./connection-mgr-ysql/">}}
 Learn how to use built-in [connection pooling](./connection-mgr-ysql/).
-{{</lead>}}
-
-## Gen-AI applications
-
-As Generative AI (Gen-AI) technologies evolve, integrating them with databases opens new avenues for data-driven decision-making and user interactions. By leveraging chatbots as natural language interfaces, you can effortlessly access and interact with data stored in databases, enhancing accessibility and usability. With YugabyteDB's PostgreSQL compatibility, seamless integration with Gen-AI technologies further streamlines user interactions and data-driven workflows.
-
-{{<lead link="./gen-ai-apps/">}}
-Learn how to build [Gen-AI applications for YugabyteDB](./gen-ai-apps/).
 {{</lead>}}
 
 ## Decouple storage and compute resources

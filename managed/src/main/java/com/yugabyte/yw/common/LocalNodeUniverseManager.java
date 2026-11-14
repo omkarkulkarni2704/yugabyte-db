@@ -62,8 +62,7 @@ public class LocalNodeUniverseManager {
         ysqlCommand,
         timeoutSec,
         authEnabled,
-        universe.getUniverseDetails().getPrimaryCluster().userIntent.enableConnectionPooling,
-        false);
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.enableConnectionPooling);
   }
 
   public ShellResponse runYsqlCommand(
@@ -75,7 +74,7 @@ public class LocalNodeUniverseManager {
       boolean authEnabled,
       boolean cpEnabled) {
     return runYsqlCommand(
-        node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, false);
+        node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, true);
   }
 
   public ShellResponse runYsqlCommand(
@@ -86,7 +85,7 @@ public class LocalNodeUniverseManager {
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled,
-      boolean escaped) {
+      boolean logCmdOutput) {
     UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
     LocalCloudInfo cloudInfo = LocalNodeManager.getCloudInfo(node, universe);
     List<String> bashCommand = new ArrayList<>();
@@ -115,6 +114,10 @@ public class LocalNodeUniverseManager {
     bashCommand.add("-d");
     bashCommand.add(dbName);
     bashCommand.add("-c");
+    boolean escaped = false;
+    if (ysqlCommand.toLowerCase().contains("create tablespace")) {
+      escaped = true;
+    }
     if (!escaped) {
       ysqlCommand = ysqlCommand.replace("\"", "");
     }
@@ -126,7 +129,11 @@ public class LocalNodeUniverseManager {
       processBuilder.environment().put("sslmode", "require");
     }
     try {
-      log.debug("Running command {}", String.join(" ", bashCommand));
+      if (logCmdOutput) {
+        log.debug("Running command {}", String.join(" ", bashCommand));
+      } else {
+        log.debug("Running YSQL command on node {}", node.nodeName);
+      }
       Process process = processBuilder.start();
       long timeOut = timeoutSec * 1000;
       while (process.isAlive() && timeOut > 0) {
@@ -228,10 +235,31 @@ public class LocalNodeUniverseManager {
                 });
         return ShellResponse.create(ERROR_CODE_SUCCESS, "Command output: " + sb.toString());
       }
+      if (isGFlagsCliVersionCheck(commandArguments)) {
+        return ShellResponse.create(
+            results.getFirst(), ShellResponse.RUN_COMMAND_OUTPUT_PREFIX + results.getSecond());
+      }
     } catch (IOException | InterruptedException e) {
       throw new RuntimeException(e);
     }
     return ShellResponse.create(ERROR_CODE_SUCCESS, "Command output: Linux x86_64");
+  }
+
+  /** Only gflags CLI validation runs yb-master/yb-tserver --version and needs real exit codes. */
+  private static boolean isGFlagsCliVersionCheck(List<String> commandArguments) {
+    if (commandArguments.isEmpty()) {
+      return false;
+    }
+    String executable = commandArguments.get(0);
+    boolean isYbServerBinary =
+        executable.endsWith("/yb-master")
+            || executable.endsWith("/yb-tserver")
+            || executable.endsWith("yb-master")
+            || executable.endsWith("yb-tserver");
+    if (!isYbServerBinary) {
+      return false;
+    }
+    return commandArguments.stream().skip(1).anyMatch("--version"::equals);
   }
 
   private Pair<Integer, String> runProcess(
@@ -295,6 +323,6 @@ public class LocalNodeUniverseManager {
     if (gflags.containsKey(GFlagsUtil.TMP_DIRECTORY)) {
       return localNodeManager.getTmpDir(gflags, node.getNodeName(), cluster.userIntent);
     }
-    return GFlagsUtil.getCustomTmpDirectory(node, universe);
+    return "/tmp";
   }
 }

@@ -36,10 +36,15 @@
 #include "utils/typcache.h"
 
 /* YB includes */
+#include "access/table.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_opfamily.h"
+#include "commands/defrem.h"
 #include "parser/parse_coerce.h"
 #include "pg_yb_utils.h"
+#include "rewrite/rewriteHandler.h"
+#include "utils/fmgroids.h"
 
 /* These parameters are set by GUC */
 int			from_collapse_limit;
@@ -89,7 +94,7 @@ static void check_hashjoinable(RestrictInfo *restrictinfo);
 static void check_memoizable(RestrictInfo *restrictinfo);
 
 /* YB declarations */
-static void check_batchable(PlannerInfo *root, RestrictInfo *restrictinfo);
+static void yb_check_batchable(PlannerInfo *root, RestrictInfo *restrictinfo);
 static ListCell *yb_find_wholerow_of_record_type(List *expr);
 
 
@@ -169,6 +174,18 @@ add_other_rels_to_query(PlannerInfo *root)
 		/* Ignore any "otherrels" that were already added. */
 		if (rel->reloptkind != RELOPT_BASEREL)
 			continue;
+
+		/*
+		 * YB: Federated YugabyteDB foreign tables (global views) are
+		 * expanded into per-tserver children, analogous to partitioned
+		 * tables. Mark them for append-rel expansion so the planner
+		 * automatically generates Append/MergeAppend paths.
+		 */
+		if (!rte->inh && yb_enable_global_views &&
+			rte->rtekind == RTE_RELATION &&
+			rte->relkind == RELKIND_FOREIGN_TABLE &&
+			yb_is_federated_yb_foreign_table(rte->relid))
+			rte->inh = true;
 
 		/* If it's marked as inheritable, look for children. */
 		if (rte->inh)
@@ -1909,7 +1926,7 @@ distribute_qual_to_rels(PlannerInfo *root, Node *clause,
 	check_mergejoinable(restrictinfo);
 	if (IsYugaByteEnabled())
 	{
-		check_batchable(root, restrictinfo);
+		yb_check_batchable(root, restrictinfo);
 	}
 
 	/*
@@ -2498,7 +2515,7 @@ build_implied_join_equality(PlannerInfo *root,
 
 	if (IsYugaByteEnabled())
 	{
-		check_batchable(root, restrictinfo);
+		yb_check_batchable(root, restrictinfo);
 	}
 	return restrictinfo;
 }
@@ -2748,7 +2765,7 @@ check_hashjoinable(RestrictInfo *restrictinfo)
 }
 
 /*
- * check_batchable
+ * yb_check_batchable
  *	  If the restrictinfo's clause can potentially be a batched join clause
  *	  then yb_batched_rinfo is filled in with candidate batched versions of
  *	  this clause.
@@ -2759,7 +2776,7 @@ check_hashjoinable(RestrictInfo *restrictinfo)
  *	  var_1 op YbBatchedExpr(var_2) and var_2 op YbBatchedExpr(var_1).
  */
 static void
-check_batchable(PlannerInfo *root, RestrictInfo *restrictinfo)
+yb_check_batchable(PlannerInfo *root, RestrictInfo *restrictinfo)
 {
 	Expr	   *clause = restrictinfo->clause;
 	Node	   *leftarg;
@@ -2809,9 +2826,36 @@ check_batchable(PlannerInfo *root, RestrictInfo *restrictinfo)
 	{
 		inner = args[i];
 		outer = args[1 - i];
-		if (!IsA(inner, Var) &&
-			!(IsA(inner, RelabelType) &&
-			  IsA(((RelabelType *) inner)->arg, Var)))
+		Node	   *inner_var = inner;
+		int			inner_varno = 0;
+
+		if (IsA(inner_var, RelabelType))
+			inner_var = (Node *) ((RelabelType *) inner_var)->arg;
+
+		if (IsA(inner_var, Var))
+		{
+			inner_varno = ((Var *) inner_var)->varno;
+		}
+		else if (yb_enable_base_scans_cost_model)
+		{
+			/* Expression key column disabled in the legacy mode */
+			Relids		inner_relids = pull_varnos(root, inner);
+			bool		single_rel = bms_membership(inner_relids) == BMS_SINGLETON;
+
+			if (single_rel)
+				inner_varno = bms_singleton_member(inner_relids);
+			bms_free(inner_relids);
+
+			if (!single_rel)
+				continue;
+		}
+		else
+			continue;
+
+		RangeTblEntry *rte = root->simple_rte_array[inner_varno];
+
+		/* Skip batching if inner relation is not a YB relation */
+		if (rte->rtekind == RTE_RELATION && !IsYBRelationById(rte->relid))
 			continue;
 
 		Oid			outerType = exprType(outer);
@@ -2979,5 +3023,283 @@ yb_find_wholerow_of_record_type(List *expr)
 		if (var->varattno == InvalidOid && var->vartype == RECORDOID)
 			return lc;
 	}
+	return NULL;
+}
+
+/* Context for expression substitution */
+typedef struct YbSubstituteContext
+{
+	PlannerInfo *root;
+	Index		rti;
+	Index		target_rti;
+	bool		failed;			/* Set to true if any Var couldn't be
+								 * substituted */
+	Relids		nullable_relids;
+} YbSubstituteContext;
+
+/*
+ * yb_substitute_ec_members_mutator
+ *   Recursively substitute Vars with their EC equivalents.
+ *   Sets context->failed if any Var can't be substituted.
+ */
+static Node *
+yb_substitute_ec_members_mutator(Node *node, void *context)
+{
+	YbSubstituteContext *ctx = (YbSubstituteContext *) context;
+
+	if (node == NULL || ctx->failed)
+		return NULL;
+
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		/* only process Vars from our target relation */
+		if (var->varno == ctx->rti && var->varattno > 0)
+		{
+			EquivalenceMember *ec_member = yb_find_ec_member_for_var(ctx->root, var,
+																	 ctx->rti,
+																	 ctx->target_rti);
+
+			if (ec_member != NULL)
+			{
+				ctx->nullable_relids = bms_union(ctx->nullable_relids, ec_member->em_nullable_relids);
+				return (Node *) ec_member->em_expr;
+			}
+
+			/* can't substitute this Var - mark as failed */
+			ctx->failed = true;
+			return NULL;
+		}
+	}
+
+	return expression_tree_mutator(node, yb_substitute_ec_members_mutator, context);
+}
+
+/*
+ * yb_try_substitute_ec_members
+ *   Try to substitute all Vars in expression with EC equivalents.
+ *   Returns NULL if any Var couldn't be substituted.
+ */
+static Expr *
+yb_try_substitute_ec_members(PlannerInfo *root, Expr *expr, Index rti,
+							 Index target_rti, Relids *nullable_relids)
+{
+	YbSubstituteContext context;
+	Expr	   *result;
+
+	context.root = root;
+	context.rti = rti;
+	context.target_rti = target_rti;
+	context.failed = false;
+	context.nullable_relids = NULL;
+
+	result = (Expr *) yb_substitute_ec_members_mutator((Node *) expr, &context);
+	*nullable_relids = context.nullable_relids;
+
+	return context.failed ? NULL : result;
+}
+
+/*
+ * yb_create_derived_clause
+ *	  Create inferrable_expr = substituted_expr clause.
+ *	  Returns NULL if can't create proper equality operator.
+ *
+ * Shared by the equivalence-class (yb_try_derive_equal_from_ec) and OR-arm
+ * (yb_try_derive_equal_from_clauses) derivation paths.
+ */
+OpExpr *
+yb_create_derived_clause(Expr *inferrable_expr, Expr *substituted_expr,
+						 Oid opfamily)
+{
+	Oid			datatype = exprType((Node *) inferrable_expr);
+	Oid			collation = exprCollation((Node *) inferrable_expr);
+	Oid			eq_op = get_opfamily_member(opfamily, datatype, datatype,
+											BTEqualStrategyNumber);
+
+	if (!OidIsValid(eq_op))
+		return NULL;
+
+	return (OpExpr *) make_opclause(eq_op, BOOLOID, false,
+									inferrable_expr, substituted_expr,
+									InvalidOid, collation);
+}
+
+/*
+ * yb_make_derived_restrictinfo
+ *	  Wrap a derived equality clause in a RestrictInfo, tagging it with the
+ *	  current qual security level and running the mergejoinable/batchable
+ *	  checks.  nullable_relids is the set of outer-join-nullable rels whose
+ *	  Vars appear in the clause; pass NULL for a single-rel clause (e.g. when
+ *	  the substituted side is a Const).
+ *
+ * Shared by the equivalence-class (yb_try_derive_equal_from_ec) and OR-arm
+ * (yb_try_derive_equal_from_clauses) derivation paths.
+ */
+RestrictInfo *
+yb_make_derived_restrictinfo(PlannerInfo *root, OpExpr *clause, Relids nullable_relids)
+{
+	Relids		clause_relids = pull_varnos(root, (Node *) clause);
+	bool		outerjoin_delayed = !bms_is_empty(nullable_relids);
+	bool		is_pushed_down = (bms_num_members(clause_relids) == 1 && !outerjoin_delayed);
+
+	RestrictInfo *rinfo = make_restrictinfo(root,
+											(Expr *) clause,
+											is_pushed_down,
+											outerjoin_delayed,
+											false,
+											root->qual_security_level,
+											clause_relids,
+											NULL,
+											nullable_relids);
+
+	check_mergejoinable(rinfo);
+	yb_check_batchable(root, rinfo);
+	return rinfo;
+}
+
+/*
+ * yb_expr_safe_to_derive
+ *	  True if expr matches one of the allowlisted index-expression shapes.
+ *	  Used to gate derivation when the substituted side cannot be
+ *	  const-folded at plan time.
+ *
+ *	  Currently allows yb_hash_code(...) and yb_hash_code(...) % const_int,
+ *	  matching the cases the derived-equalities feature was built around
+ *	  (sharding/bucket helpers).  Other shapes can be added here as needed.
+ */
+static bool
+yb_expr_safe_to_derive(Expr *expr)
+{
+	if (expr == NULL)
+		return false;
+
+	/* The expression itself may be wrapped in a no-op cast. */
+	while (expr && IsA(expr, RelabelType))
+		expr = ((RelabelType *) expr)->arg;
+
+	if (IsA(expr, FuncExpr) &&
+		((FuncExpr *) expr)->funcid == F_YB_HASH_CODE)
+		return true;
+
+	/* yb_hash_code(...) % const */
+	if (IsA(expr, OpExpr))
+	{
+		OpExpr	   *op = (OpExpr *) expr;
+		Node	   *lhs;
+		Node	   *rhs;
+
+		/* int4 modulus operator oid */
+		if (op->opno != 530 || list_length(op->args) != 2)
+			return false;
+		lhs = (Node *) linitial(op->args);
+		rhs = (Node *) lsecond(op->args);
+		while (lhs && IsA(lhs, RelabelType))
+			lhs = (Node *) ((RelabelType *) lhs)->arg;
+		while (rhs && IsA(rhs, RelabelType))
+			rhs = (Node *) ((RelabelType *) rhs)->arg;
+		if (lhs && IsA(lhs, FuncExpr) &&
+			((FuncExpr *) lhs)->funcid == F_YB_HASH_CODE &&
+			rhs && IsA(rhs, Const) &&
+			!((Const *) rhs)->constisnull)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * yb_safely_fold_substituted
+ *	  Constant-fold and null-check the substituted side of a derived
+ *	  equality.  Returns the folded Node on success, NULL if the
+ *	  derivation should be skipped because:
+ *	  - folding itself errored (e.g. divide-by-zero in a folded
+ *	    subexpression); we'd rather skip the derivation than fail
+ *	    planning, so PG_TRY converts that outcome into NULL, or
+ *	  - the folded result is a NULL Const, which would make the
+ *	    derived clause f(col) = NULL silently drop rows under SQL
+ *	    three-valued logic.
+ *
+ *	  Callers may further inspect the returned Node (e.g. to dispatch
+ *	  on Const vs. Var-bearing) -- see yb_try_derive_equal_from_ec.
+ */
+Node *
+yb_safely_fold_substituted(PlannerInfo *root, Expr *substituted)
+{
+	Node	   *folded = NULL;
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	ResourceOwner tmpowner = ResourceOwnerCreate(oldowner,
+												 "yb_safely_fold_substituted");
+
+	/*
+	 * Run the fold under tmpowner so syscache refs acquired before an error
+	 * (which FlushErrorState doesn't release) pin to tmpowner instead of
+	 * oldowner.  Releasing tmpowner with isCommit=false silently drops them;
+	 * oldowner's eventual isCommit=true release would emit a "cache reference
+	 * leak" warning otherwise.
+	 */
+	CurrentResourceOwner = tmpowner;
+
+	PG_TRY();
+	{
+		folded = eval_const_expressions(root, (Node *) substituted);
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	ResourceOwnerRelease(tmpowner, RESOURCE_RELEASE_BEFORE_LOCKS, false, false);
+	ResourceOwnerRelease(tmpowner, RESOURCE_RELEASE_LOCKS,        false, false);
+	ResourceOwnerRelease(tmpowner, RESOURCE_RELEASE_AFTER_LOCKS,  false, false);
+	ResourceOwnerDelete(tmpowner);
+
+	if (folded == NULL)
+		return NULL;
+	if (IsA(folded, Const) && ((Const *) folded)->constisnull)
+		return NULL;
+	return folded;
+}
+
+RestrictInfo *
+yb_try_derive_equal_from_ec(PlannerInfo *root, Index rti, Index target_rti,
+							Expr *inferrable_expr, Expr *generation_expr,
+							Oid opfamily)
+{
+	Expr	   *substituted = NULL;
+	Relids		nullable_relids = NULL;
+	OpExpr	   *clause = NULL;
+
+	substituted = yb_try_substitute_ec_members(root, generation_expr, rti,
+											   target_rti,
+											   &nullable_relids);
+	if (substituted)
+	{
+		/*
+		 * Skip the derivation if yb_safely_fold_substituted reports the
+		 * substituted side is unsafe (fold errored or folded to NULL
+		 * Const).  Otherwise, when the folded result still contains a Var
+		 * (typical join derivation), we can't determine nullness at plan
+		 * time, so restrict to allowlisted shapes guaranteed non-NULL on
+		 * non-NULL inputs.
+		 */
+		Node	   *folded = yb_safely_fold_substituted(root, substituted);
+
+		if (folded == NULL ||
+			(!IsA(folded, Const) && !yb_expr_safe_to_derive(generation_expr)))
+		{
+			bms_free(nullable_relids);
+			return NULL;
+		}
+		clause = yb_create_derived_clause(inferrable_expr, substituted,
+										  opfamily);
+	}
+	if (clause)
+		return yb_make_derived_restrictinfo(root, clause, nullable_relids);
+	bms_free(nullable_relids);
 	return NULL;
 }

@@ -1,3 +1,5 @@
+// Copyright (c) YugabyteDB, Inc.
+
 package util
 
 import (
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"sync"
@@ -21,37 +24,48 @@ import (
 
 const (
 	// Node agent common constants.
-	DefaultConfig           = "config"
-	preflightCheckScript    = "/pkg/scripts/preflight_check.sh"
-	earlyoomInstallScript   = "/pkg/scripts/earlyoom-installer.sh"
-	nodeAgentDir            = "/node-agent"
-	configDir               = "/config"
-	certsDir                = "/cert"
-	pexEnvDir               = "/pkg/devops/pex/pexEnv"
-	releaseDir              = "/release"
-	logsDir                 = "/logs"
-	DefaultShell            = "/bin/bash"
-	PlatformApiTokenHeader  = "X-AUTH-YW-API-TOKEN"
-	PlatformJwtTokenHeader  = "X-AUTH-YW-API-JWT"
-	JwtUserIdClaim          = "userId"
-	JwtClientIdClaim        = "clientId"
-	JwtClientTypeClaim      = "clientType"
-	JwtIssuer               = "https://www.yugabyte.com"
-	JwtSubject              = "NODE_AGENT"
-	JwtExpirationSecs       = 600 //in seconds
-	NodeAgentDefaultLog     = "node_agent.log"
-	NodeAgentGrpcDefaultLog = "grpc.log"
-	NodeHomeDirectory       = "/home/yugabyte"
-	NodeAgentRegistryPath   = ".yugabyte/node-agent-registry"
-	GetCustomersApiEndpoint = "/api/customers"
-	GetVersionEndpoint      = "/api/app_version"
-	UpgradeScript           = "node-agent-installer.sh"
-	RequestIdHeader         = "x-request-id"
-	CorrelationIdHeader     = "x-correlation-id"
+	DefaultConfig            = "config"
+	preflightCheckScript     = "/pkg/scripts/preflight_check.sh"
+	earlyoomInstallScript    = "/pkg/scripts/earlyoom-installer.sh"
+	nodeAgentDir             = "/node-agent"
+	configDir                = "/config"
+	certsDir                 = "/cert"
+	pexEnvDir                = "/pkg/devops/pex/pexEnv"
+	releaseDir               = "/release"
+	logsDir                  = "/logs"
+	nodeAgentProvisionScript = "/pkg/scripts/node-agent-provision.sh"
+	nodeAgentProvisionYaml   = "/pkg/scripts/node-agent-provision.yaml"
+	scriptsDir               = "/pkg/scripts"
+	templatesDir             = "/pkg/templates"
+	upgradeScript            = "/pkg/bin/node-agent-installer.sh"
+	versionMetadataFile      = "/pkg/version_metadata.json"
+	DefaultShell             = "/bin/bash"
+	PlatformApiTokenHeader   = "X-AUTH-YW-API-TOKEN"
+	PlatformJwtTokenHeader   = "X-AUTH-YW-API-JWT"
+	// Marks a YBA API call as made by YNP so that YBA can tell YNP driven changes to a
+	// YNP managed provider apart from user driven ones.
+	PlatformYnpRequestHeader = "X-YBA-YNP-REQUEST"
+	JwtUserIdClaim           = "userId"
+	JwtClientIdClaim         = "clientId"
+	JwtClientTypeClaim       = "clientType"
+	JwtIssuer                = "https://www.yugabyte.com"
+	JwtSubject               = "NODE_AGENT"
+	JwtExpirationSecs        = 600 //in seconds
+	NodeAgentDefaultLog      = "node_agent.log"
+	NodeAgentGrpcDefaultLog  = "grpc.log"
+	NodeHomeDirectory        = "/home/yugabyte"
+	NodeAgentRegistryPath    = ".yugabyte/node-agent-registry"
+	GetCustomersApiEndpoint  = "/api/customers"
+	GetVersionEndpoint       = "/api/app_version"
+	RequestIdHeader          = "x-request-id"
+	CorrelationIdHeader      = "x-correlation-id"
+	RequestLogLevelHeader    = "x-request-log-level"
 
 	// Cert names.
-	NodeAgentCertFile = "node_agent.crt"
-	NodeAgentKeyFile  = "node_agent.key"
+	NodeAgentCertFile    = "node_agent.crt"
+	NodeAgentKeyFile     = "node_agent.key"
+	SignerPublicKeyFile  = "signer.pub"
+	SignerPrivateKeyFile = "signer.key"
 
 	NodePort = "9070"
 
@@ -66,6 +80,7 @@ const (
 	PlatformVersionUpdateKey  = "platform.update_version"
 	PlatformSkipVerifyCertKey = "platform.skip_verify_cert"
 	PlatformCaCertPathKey     = "platform.ca_cert_path"
+	PlatformFipsEnabledKey    = "platform.fips_enabled"
 
 	// Node config keys.
 	NodeIpKey                     = "node.ip"
@@ -96,8 +111,10 @@ const (
 	NodeAgentRegistryHomeKey = "node_agent_home"
 
 	// JWT claims.
-	JwtClaimsExpiryKey  = "exp"
-	JwtClaimsSessionKey = "ses"
+	JwtClaimsExpiryKey = "exp"
+
+	// GlobalRuntimeScopeUuid is the UUID for global scope for runtime configs.
+	GlobalRuntimeConfigScopeUuid = "00000000-0000-0000-0000-000000000000"
 )
 
 const (
@@ -105,6 +122,8 @@ const (
 	CorrelationId ContextKey = "correlation-id"
 	// RequestId is to track for a request on this server.
 	RequestId ContextKey = "request-id"
+	// RequestLogLevel is the log level for the request.
+	RequestLogLevel ContextKey = "request-log-level"
 )
 
 var (
@@ -121,10 +140,12 @@ type Handler func(context.Context) (any, error)
 
 // UserDetail is a placeholder for OS user.
 type UserDetail struct {
-	User      *user.User
-	UserID    uint32
-	GroupID   uint32
-	IsCurrent bool
+	User           *user.User
+	UserID         uint32
+	GroupID        uint32
+	CurrentUserID  uint32
+	CurrentGroupID uint32
+	IsCurrent      bool
 }
 
 func NewUUID() uuid.UUID {
@@ -150,6 +171,11 @@ func ExtractBaseURL(value string) (string, error) {
 	return baseUrl, nil
 }
 
+// Returns the platform endpoint for fetching runtime config for a given key in the scope.
+func RuntimeConfigEndpoint(cuuid string, scopeUuid string, key string) string {
+	return fmt.Sprintf("/api/customers/%s/runtime_config/%s/key/%s", cuuid, scopeUuid, key)
+}
+
 // Returns the platform endpoint for fetching providers.
 func PlatformGetProvidersEndpoint(cuuid string) string {
 	return fmt.Sprintf("/api/customers/%s/providers", cuuid)
@@ -158,6 +184,11 @@ func PlatformGetProvidersEndpoint(cuuid string) string {
 // Returns the platform endpoint for fetching the provider.
 func PlatformGetProviderEndpoint(cuuid, puuid string) string {
 	return fmt.Sprintf("/api/customers/%s/providers/%s", cuuid, puuid)
+}
+
+// Returns the platform endpoint for fetching the provider by name.
+func PlatformGetProviderByNameEndpoint(cuuid, name string) string {
+	return fmt.Sprintf("/api/customers/%s/providers?name=%s", cuuid, name)
 }
 
 // Returns the platform endpoint for fetching Users.
@@ -175,6 +206,11 @@ func PlatformGetSessionInfoEndpoint() string {
 	return "/api/session_info"
 }
 
+// Returns the platform endpoint for fetching YBA instance info.
+func PlatformGetYBAInfoEndpoint() string {
+	return "/api/v2/yba-info"
+}
+
 // Returns the platform endpoint for fetching instance types.
 func PlatformGetInstanceTypesEndpoint(cuuid string, puuid string) string {
 	return fmt.Sprintf("/api/customers/%s/providers/%s/instance_types", cuuid, puuid)
@@ -188,6 +224,20 @@ func PlatformRegisterAgentEndpoint(cuuid string) string {
 // Returns the platform endpoint for getting a node agent by IP.
 func PlatformGetNodeAgentEndpoint(cuuid string, ip string) string {
 	return fmt.Sprintf("/api/v1/customers/%s/node_agents?nodeIp=%s", cuuid, ip)
+}
+
+// Returns the platform endpoint for looking up a certificate UUID by label/name.
+func PlatformGetCertificateEndpoint(cuuid string, certificateName string) string {
+	return fmt.Sprintf(
+		"/api/customers/%s/certificates/%s",
+		cuuid,
+		url.PathEscape(certificateName),
+	)
+}
+
+// Returns the platform endpoint for listing certificates for a customer.
+func PlatformGetCertificatesEndpoint(cuuid string) string {
+	return fmt.Sprintf("/api/customers/%s/certificates", cuuid)
 }
 
 // Returns the platform endpoint for unregistering a node agent.
@@ -224,6 +274,16 @@ func PlatformGetInstanceTypeEndpoint(cuuid string, puuid string, instanceType st
 // and adding node instance to the platform.
 func PlatformPostNodeInstancesEndpoint(cuuid string, azid string) string {
 	return fmt.Sprintf("/api/customers/%s/zones/%s/nodes", cuuid, azid)
+}
+
+// Returns the platform endpoint for fetching node instances.
+func PlatformGetNodeInstancesEndpoint(cuuid string, puuid string) string {
+	return fmt.Sprintf("/api/customers/%s/providers/%s/nodes/list", cuuid, puuid)
+}
+
+// Returns the platform endpoint for fetching provider by node IP.
+func PlatformGetNodeInstanceByIpEndpoint(cuuid string, nodeIp string) string {
+	return fmt.Sprintf("/api/customers/%s/nodes?nodeIp=%s", cuuid, nodeIp)
 }
 
 // Returns the platform endpoint for validating the node configs.
@@ -301,15 +361,27 @@ func LogsDir() string {
 
 // Returns path to the installer/upgrade script.
 func UpgradeScriptPath() string {
-	return MustGetHomeDirectory() + "/pkg/bin/" + UpgradeScript
+	return MustGetHomeDirectory() + upgradeScript
 }
 
 func VersionFile() string {
-	return MustGetHomeDirectory() + "/pkg/version_metadata.json"
+	return MustGetHomeDirectory() + versionMetadataFile
 }
 
 func TemplateDir() string {
-	return MustGetHomeDirectory() + "/pkg/templates"
+	return MustGetHomeDirectory() + templatesDir
+}
+
+func ScriptsDir() string {
+	return MustGetHomeDirectory() + scriptsDir
+}
+
+func NodeAgentProvisioner() string {
+	return MustGetHomeDirectory() + nodeAgentProvisionScript
+}
+
+func NodeAgentProvisionYaml() string {
+	return MustGetHomeDirectory() + nodeAgentProvisionYaml
 }
 
 func IsDigits(str string) bool {
@@ -331,33 +403,50 @@ func UserInfo(username string) (*UserDetail, error) {
 	if err != nil {
 		return nil, err
 	}
-	isCurrent := true
+	currUserID, err := strconv.Atoi(userAcc.Uid)
+	if err != nil {
+		return nil, err
+	}
+	currGroupID, err := strconv.Atoi(userAcc.Gid)
+	if err != nil {
+		return nil, err
+	}
+	detail := &UserDetail{
+		UserID:         uint32(currUserID),
+		GroupID:        uint32(currGroupID),
+		CurrentUserID:  uint32(currUserID),
+		CurrentGroupID: uint32(currGroupID),
+		User:           userAcc,
+		IsCurrent:      true,
+	}
 	if username != "" && userAcc.Username != username {
 		userAcc, err = user.Lookup(username)
 		if err != nil {
 			return nil, err
 		}
-		isCurrent = false
+		uid, err := strconv.Atoi(userAcc.Uid)
+		if err != nil {
+			return nil, err
+		}
+		gid, err := strconv.Atoi(userAcc.Gid)
+		if err != nil {
+			return nil, err
+		}
+		detail.UserID = uint32(uid)
+		detail.GroupID = uint32(gid)
+		detail.User = userAcc
+		detail.IsCurrent = false
 	}
-	uid, err := strconv.Atoi(userAcc.Uid)
-	if err != nil {
-		return nil, err
-	}
-	gid, err := strconv.Atoi(userAcc.Gid)
-	if err != nil {
-		return nil, err
-	}
-	return &UserDetail{
-		User: userAcc, UserID: uint32(uid), GroupID: uint32(gid), IsCurrent: isCurrent}, nil
+	return detail, nil
 }
 
-// InheritTracingIDs inherits the tracing related info from a context.
-func InheritTracingIDs(fromCtx context.Context, toCtx context.Context) context.Context {
+// InheritContextKeys inherits the context related info from a context.
+func InheritContextKeys(fromCtx context.Context, toCtx context.Context) context.Context {
 	resultCtx := toCtx
 	if md, ok := metadata.FromIncomingContext(fromCtx); ok {
 		resultCtx = metadata.NewOutgoingContext(resultCtx, md)
 	}
-	for _, val := range TracingIDs {
+	for _, val := range ContextKeys {
 		if v := fromCtx.Value(val); v != nil {
 			resultCtx = context.WithValue(resultCtx, val, v.(string))
 		}
@@ -406,13 +495,15 @@ func ScanDir(dir string, callback func(os.FileInfo) (bool, error)) error {
 	return nil
 }
 
-// IsPexEnvAvailable returns true if pexEnv directory exists or there is no error.
-func IsPexEnvAvailable() bool {
-	fInfo, err := os.Stat(PexEnvDir())
-	if err != nil {
-		return false
-	}
-	return fInfo.IsDir()
+// RemoveSubfolders deletes all immediate subdirectories under dir.
+// Non-directory entries in dir are left untouched.
+func RemoveSubfolders(dir string) error {
+	return ScanDir(dir, func(fInfo os.FileInfo) (bool, error) {
+		if !fInfo.IsDir() {
+			return true, nil
+		}
+		return true, os.RemoveAll(path.Join(dir, fInfo.Name()))
+	})
 }
 
 // Indexable refers to indexable type.
@@ -503,4 +594,39 @@ func (e *StatusError) Cause() error {
 // Code returns the status code of the error.
 func (e *StatusError) Code() int {
 	return e.code
+}
+
+// WriteFileIfChanged replaces path atomically with content, owned by username, and leaves it alone if
+// it already has that content. Readers never see a partially written file.
+func WriteFileIfChanged(path, content string, mode os.FileMode, username string) error {
+	if existing, err := os.ReadFile(path); err == nil && string(existing) == content {
+		return nil
+	}
+	userDetail, err := UserInfo(username)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if !userDetail.IsCurrent {
+		if err := tmp.Chown(int(userDetail.UserID), int(userDetail.GroupID)); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

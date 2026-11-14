@@ -177,12 +177,16 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
         # If the conf file is missing or we have a filter specified, we need to re-run.
         if [[ ! -f "${test_conf_path}" || -n "${YB_TEST_EXECUTION_FILTER_RE:-}" ]]; then
           current_git_commit=$(git rev-parse HEAD)
+          # Diff the change against its base branch via a merge-base ("three-dot") range:
+          # origin/$YB_BRANCH...<commit> captures every commit of the change and is stable
+          # even if origin/$YB_BRANCH advances.
           ( set -x
             "$YB_SCRIPT_PATH_DEPENDENCY_GRAPH" \
-                --build-root "${BUILD_ROOT}" \
-                --git-commit "${YB_GIT_COMMIT_FOR_DETECTING_TESTS:-$current_git_commit}" \
-                --output-test-config "${test_conf_path}" \
-                affected
+              --build-root "${BUILD_ROOT}" \
+              --git-diff \
+                "origin/${YB_BRANCH}...${YB_GIT_COMMIT_FOR_DETECTING_TESTS:-$current_git_commit}" \
+              --output-test-config "${test_conf_path}" \
+              affected
           )
         fi
         run_tests_extra_args+=( "--test_conf" "${test_conf_path}" )
@@ -195,6 +199,23 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
       if [[ -n "${SPARK_DISABLE_FILE:-}" && -f "$SPARK_DISABLE_FILE" ]]; then
         log "Using disable list file: $SPARK_DISABLE_FILE"
         run_tests_extra_args+=( "--disable_list" "$SPARK_DISABLE_FILE" )
+      fi
+      if [[ -n "${YB_BASELINE_BUILD_ROOT:-}" ]]; then
+        log "Will run failed tests on the baseline build at: $YB_BASELINE_BUILD_ROOT"
+        run_tests_extra_args+=( "--baseline_build_root" "$YB_BASELINE_BUILD_ROOT" )
+        run_tests_extra_args+=( "--baseline_repetitions" "${YB_BASELINE_REPETITIONS:-10}" )
+        if [[ -n "${YB_BASELINE_CSI_LAUNCH:-}" ]]; then
+          run_tests_extra_args+=( "--baseline_csi_launch" "$YB_BASELINE_CSI_LAUNCH" )
+        fi
+        if [[ -n "${YB_BASELINE_COMMIT_ID:-}" ]]; then
+          run_tests_extra_args+=( "--baseline_commit_id" "$YB_BASELINE_COMMIT_ID" )
+        fi
+        if [[ -n "${YB_BASELINE_STATUS_FILE:-}" ]]; then
+          run_tests_extra_args+=( "--baseline_status_file" "$YB_BASELINE_STATUS_FILE" )
+        fi
+        if [[ -n "${YB_BASELINE_TEST_LIST_FILE:-}" ]]; then
+          run_tests_extra_args+=( "--baseline_test_list_file" "$YB_BASELINE_TEST_LIST_FILE" )
+        fi
       fi
       run_tests_extra_args+=( "--send_archive_to_workers" )
 
@@ -209,6 +230,16 @@ if [[ ${YB_COMPILE_ONLY} != "1" ]]; then
       if [[ ${NUM_REPETITIONS} -gt 1 ]]; then
         log "Repeating each test ${NUM_REPETITIONS} times"
         run_tests_extra_args+=( "--num_repetitions" "${NUM_REPETITIONS}" )
+      else
+        run_tests_extra_args+=( "--fail_repetitions" "${YB_FAIL_REPETITIONS:-0}" )
+        # Extra runs of the tests this lane has not run before. Nothing to add when every test is
+        # already being repeated above. The pipeline says which tests the lane HAS run before
+        # (YB_KNOWN_TEST_LIST_FILE, written from CSI by jenkins-helpers next to rerun_list.txt);
+        # without the file the harness repeats nothing.
+        run_tests_extra_args+=( "--new_test_repetitions" "${YB_NEW_TEST_REPETITIONS:-0}" )
+        if [[ -n ${YB_KNOWN_TEST_LIST_FILE:-} ]]; then
+          run_tests_extra_args+=( "--known_test_list" "${YB_KNOWN_TEST_LIST_FILE}" )
+        fi
       fi
 
       set +u  # because extra_args can be empty
@@ -264,46 +295,6 @@ fi
 
 # Finished running tests.
 remove_latest_symlink
-
-log "Aggregating test reports"
-"$YB_SCRIPT_PATH_AGGREGATE_TEST_REPORTS" \
-      --yb-src-root "${YB_SRC_ROOT}" \
-      --output-dir "${YB_SRC_ROOT}" \
-      --build-type "${build_type}" \
-      --compiler-type "${YB_COMPILER_TYPE}" \
-      --build-root "${BUILD_ROOT}"
-
-log "Analyzing test results"
-test_results_from_junit_xml_path=${YB_SRC_ROOT}/test_results.json
-test_results_from_spark_path=${BUILD_ROOT}/full_build_report.json.gz
-planned_tests_path=${BUILD_ROOT}/planned_tests.json
-
-if [[ -f $test_results_from_junit_xml_path &&
-      -f $test_results_from_spark_path &&
-      $NUM_REPETITIONS == 1 ]]; then
-  (
-    set -x
-    "$YB_SCRIPT_PATH_ANALYZE_TEST_RESULTS" \
-          "--aggregated-json-test-results=$test_results_from_junit_xml_path" \
-          "--planned-tests=$planned_tests_path" \
-          "--run-tests-on-spark-report=$test_results_from_spark_path" \
-          "--archive-dir=$YB_SRC_ROOT" \
-          "--successful-tests-out-path=$YB_SRC_ROOT/test_successes.txt" \
-          "--test-list-out-path=$YB_SRC_ROOT/test_list.txt" \
-          "--analysis-out-path=$YB_SRC_ROOT/test_analysis.txt"
-  )
-else
-  if [[ ! -f $test_results_from_junit_xml_path ]]; then
-    log "File $test_results_from_junit_xml_path does not exist"
-  fi
-  if [[ ! -f $test_results_from_spark_path ]]; then
-    log "File $test_results_from_spark_path does not exist"
-  fi
-  if [[ $NUM_REPETITIONS != 1 ]]; then
-    log "Analyze script cannot handle multiple repetitions."
-  fi
-  log "Not running $YB_SCRIPT_PATH_ANALYZE_TEST_RESULTS"
-fi
 
 if [[ -n ${FAILURES} ]]; then
   heading "Failure summary"

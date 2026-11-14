@@ -15,6 +15,7 @@ import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigCache;
+import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.common.user.UserService;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Users;
@@ -99,6 +100,8 @@ public class TokenAuthenticator extends Action.Simple {
 
   private final JWTVerifier jwtVerifier;
 
+  private final RoleBindingUtil roleBindingUtil;
+
   private final LoadingCache<String, Optional<UUID>> authTokenCache =
       CacheBuilder.newBuilder()
           .maximumSize(10000)
@@ -130,19 +133,23 @@ public class TokenAuthenticator extends Action.Simple {
       UserService userService,
       RuntimeConfGetter confGetter,
       RuntimeConfigCache runtimeConfigCache,
-      JWTVerifier jwtVerifier) {
+      JWTVerifier jwtVerifier,
+      RoleBindingUtil roleBindingUtil) {
     this.config = config;
     this.sessionStore = sessionStore;
     this.userService = userService;
     this.confGetter = confGetter;
     this.runtimeConfigCache = runtimeConfigCache;
     this.jwtVerifier = jwtVerifier;
+    this.roleBindingUtil = roleBindingUtil;
   }
 
   public Users getCurrentAuthenticatedUser(Http.Request request) {
     String token;
     Users user = null;
     boolean useOAuth = confGetter.getGlobalConf(GlobalConfKeys.useOauth);
+    boolean allowLocalLoginWithSso =
+        confGetter.getGlobalConf(GlobalConfKeys.allowLocalLoginWithSso);
     Optional<Http.Cookie> cookieValue = request.getCookie(COOKIE_PLAY_SESSION);
     if (useOAuth) {
       final PlayWebContext context = new PlayWebContext(request);
@@ -164,8 +171,15 @@ public class TokenAuthenticator extends Action.Simple {
         // Defaulting to regular flow to support dual login.
         token = fetchToken(request, false /* isApiToken */);
         user = authWithToken(token, false);
-        if (user != null && !user.getRole().equals(Users.Role.SuperAdmin)) {
-          user = null; // We want to only allow SuperAdmins access.
+        // Mirrors LoginHandler: only a local-account SuperAdmin may hold a session while local
+        // login is restricted. Ordered cheapest-first so the role-binding lookup, which costs
+        // several uncached queries, runs only when the flag and the account type both require it.
+        if (user != null
+            && !allowLocalLoginWithSso
+            && !(RoleBindingUtil.isLocalAccount(user) && roleBindingUtil.isSuperAdmin(user))) {
+          // Nulling rather than throwing lets the request reach the API-token branch below -- but
+          // only when no PLAY_SESSION cookie is present, which line 179 enforces.
+          user = null;
         }
       }
     } else {
@@ -188,11 +202,11 @@ public class TokenAuthenticator extends Action.Simple {
 
   @Override
   public CompletionStage<Result> call(Http.Request request) {
-    boolean useNewAuthz = runtimeConfigCache.getBoolean(GlobalConfKeys.useNewRbacAuthz.getKey());
-    if (useNewAuthz) {
-      return delegate.call(request);
-    }
     try {
+      boolean useNewAuthz = runtimeConfigCache.getBoolean(GlobalConfKeys.useNewRbacAuthz.getKey());
+      if (useNewAuthz) {
+        return delegate.call(request);
+      }
       String endPoint = "";
       String path = request.path();
       String requestType = request.method();
@@ -244,14 +258,7 @@ public class TokenAuthenticator extends Action.Simple {
   }
 
   public boolean checkAuthentication(Http.Request request, Set<Users.Role> roles) {
-    String token = fetchToken(request, true);
-    Users user;
-    if (token != null) {
-      user = authWithToken(token, true);
-    } else {
-      token = fetchToken(request, false);
-      user = authWithToken(token, false);
-    }
+    Users user = getCurrentAuthenticatedUser(request);
     if (user != null) {
       boolean foundRole = false;
       boolean useNewAuthz = runtimeConfigCache.getBoolean(GlobalConfKeys.useNewRbacAuthz.getKey());
@@ -266,7 +273,7 @@ public class TokenAuthenticator extends Action.Simple {
       } else {
         for (Users.Role usersRole : roles) {
           Role role = Role.get(user.getCustomerUUID(), usersRole.name());
-          if (RoleBinding.checkUserHasRole(user.getUuid(), role.getRoleUUID())) {
+          if (role != null && RoleBinding.checkUserHasRole(user.getUuid(), role.getRoleUUID())) {
             UserWithFeatures userWithFeatures = new UserWithFeatures().setUser(user);
             RequestContext.put(USER, userWithFeatures);
             foundRole = true;

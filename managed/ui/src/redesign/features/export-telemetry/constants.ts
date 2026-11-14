@@ -7,7 +7,9 @@ export const TP_FRIENDLY_NAMES = {
   [TelemetryProviderType.AWS_CLOUDWATCH]: 'AWS CloudWatch',
   [TelemetryProviderType.GCP_CLOUD_MONITORING]: 'GCP Cloud Logging',
   [TelemetryProviderType.LOKI]: 'Loki',
-  [TelemetryProviderType.DYNATRACE]: 'Dynatrace'
+  [TelemetryProviderType.DYNATRACE]: 'Dynatrace',
+  [TelemetryProviderType.S3]: 'S3',
+  [TelemetryProviderType.OTLP]: 'OTLP'
 };
 
 export const DATADOG_SITES = [
@@ -28,6 +30,27 @@ export const LOKI_AUTH_TYPES = [
     label: 'No Auth',
     value: 'NoAuth'
   }
+];
+
+export const OTLP_AUTH_TYPES = [
+  { label: 'No Auth', value: 'NoAuth' },
+  { label: 'Basic Auth', value: 'BasicAuth' },
+  { label: 'Bearer Token', value: 'BearerToken' }
+];
+
+export const OTLP_PROTOCOLS = [
+  { label: 'gRPC', value: 'gRPC' },
+  { label: 'HTTP', value: 'HTTP' }
+];
+
+export const S3_PARTITIONS = [
+  { labelKey: 'partitionHour', value: 'hour' },
+  { labelKey: 'partitionMinute', value: 'minute' }
+];
+
+export const S3_MARSHALERS = [
+  { labelKey: 'marshalerOtlpJson', value: 'OTLP_JSON' },
+  { labelKey: 'marshalerSumoIc', value: 'SUMO_IC' }
 ];
 
 export const TelemetryType = {

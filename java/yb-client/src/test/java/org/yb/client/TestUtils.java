@@ -286,6 +286,15 @@ public class TestUtils {
   }
 
   /**
+   * @return a subdirectory in the resources directory named using the class's name.  This assumes
+   * the convention that each test class gets its own corresponding resources directory.  Does not
+   * check for existence of the directory.
+   */
+  public static File getClassResourceDir(Class<?> testClass) {
+    return new File(testClass.getClassLoader().getResource(testClass.getSimpleName()).getFile());
+  }
+
+  /**
    * Check if the given port is free on the given network interface.
    *
    * @param bindInterface the network interface to bind to
@@ -366,11 +375,20 @@ public class TestUtils {
   public static void waitFor(Condition condition, long timeoutMs, int sleepTime) throws Exception {
     timeoutMs = BuildTypeUtil.adjustTimeout(timeoutMs);
     final long startTimeMs = System.currentTimeMillis();
-    while (System.currentTimeMillis() - startTimeMs < timeoutMs && !condition.get()) {
+    // Remember whether the condition was ever satisfied instead of re-evaluating it after the loop.
+    // The condition may be non-monotonic (e.g. it observes transient consensus/replication state
+    // that flaps between true and false), so a second evaluation could spuriously report a timeout
+    // even though the condition was already met while looping.
+    boolean satisfied = false;
+    while (System.currentTimeMillis() - startTimeMs < timeoutMs) {
+      if (condition.get()) {
+        satisfied = true;
+        break;
+      }
       Thread.sleep(sleepTime);
     }
 
-    if (!condition.get()) {
+    if (!satisfied) {
       throw new Exception(String.format("Operation timed out after %dms", timeoutMs));
     }
   }
@@ -407,8 +425,7 @@ public class TestUtils {
    */
   public static void waitForServer(String host, int port, long timeoutMs) throws Exception {
     TestUtils.waitFor(() -> {
-      try {
-        new Socket(host, port);
+      try (Socket socket = new Socket(host, port)) {
       } catch (IOException ie) {
         return false;
       }

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 
 #include "yb/gutil/casts.h"
@@ -52,7 +53,6 @@
 
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
@@ -111,7 +111,6 @@ using client::YBSchemaBuilder;
 using client::YBSession;
 using client::YBTableName;
 using strings::Split;
-using strings::Substitute;
 
 namespace {
 
@@ -210,14 +209,14 @@ namespace {
 std::unique_ptr<Subprocess> MakePerfStat() {
   if (!FLAGS_perf_stat_scan) return std::unique_ptr<Subprocess>();
   // No output flag for perf-stat 2.x, just print to output
-  string cmd = Substitute("perf stat --pid=$0", getpid());
+  string cmd = Format("perf stat --pid=$0", getpid());
   LOG(INFO) << "Calling: \"" << cmd << "\"";
   return std::unique_ptr<Subprocess>(new Subprocess("perf", Split(cmd, " ")));
 }
 
 std::unique_ptr<Subprocess> MakePerfRecord() {
   if (!FLAGS_perf_record_scan) return std::unique_ptr<Subprocess>();
-  string cmd = Substitute("perf record --pid=$0 --call-graph", getpid());
+  string cmd = Format("perf record --pid=$0 --call-graph", getpid());
   if (FLAGS_perf_fp_flag) cmd += " fp";
   LOG(INFO) << "Calling: \"" << cmd << "\"";
   return std::unique_ptr<Subprocess>(new Subprocess("perf", Split(cmd, " ")));
@@ -285,8 +284,8 @@ void FullStackInsertScanTest::DoConcurrentClientInserts() {
     start_latch.CountDown();
   }
   LOG_TIMING(INFO,
-             strings::Substitute("concurrent inserts ($0 rows, $1 threads)",
-                                 kNumRows, kNumInsertClients)) {
+             Format("concurrent inserts ($0 rows, $1 threads)",
+                    kNumRows, kNumInsertClients)) {
     start_latch.CountDown();
     for (const scoped_refptr<Thread>& thread : threads) {
       ASSERT_OK(ThreadJoiner(thread.get()).warn_every(15s).Join());
@@ -328,7 +327,7 @@ const std::vector<string>& Int64ColumnNames() {
 // type: (int64_t,  string,     int32_t x4, int64_t x4)
 // The first int32 gets the id and the first int64 gets the thread
 // id. The key is assigned to "key," and the other fields are random.
-void RandomRow(Random* rng, QLWriteRequestPB* req, char* buf, int64_t key, int id,
+void RandomRow(Random* rng, QLWriteRequestMsg* req, char* buf, int64_t key, int id,
                client::TableHandle* table) {
   QLAddInt64HashValue(req, key);
   int len = kRandomStrMinLength + rng->Uniform(kRandomStrMaxLength - kRandomStrMinLength + 1);
@@ -393,7 +392,7 @@ void FullStackInsertScanTest::FlushToDisk() {
     auto peers = ts->tablet_manager()->GetTabletPeers();
     for (const std::shared_ptr<TabletPeer>& peer : peers) {
       auto tablet = ASSERT_RESULT(peer->shared_tablet());
-      ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync));
+      ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
     }
   }
 }
@@ -419,7 +418,7 @@ void FullStackInsertScanTest::InsertRows(CountDownLatch* start_latch, int id,
   char randstr[kRandomStrMaxLength + 1];
   // Insert in the id's key range
   for (int64_t key = start; key < end; ++key) {
-    auto op = table->NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
+    auto op = table->NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
     RandomRow(&rng, op->mutable_request(), randstr, key, id, table);
     session->Apply(op);
 

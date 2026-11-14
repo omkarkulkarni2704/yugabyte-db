@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: txn_rollback
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/txn_rollback/
 type: docs
 ---
 
@@ -38,6 +40,6 @@ Add optional keyword — has no effect.
 
 ## See also
 
-- [`BEGIN`](../txn_begin/)
-- [`START TRANSACTION`](../txn_start/)
-- [`COMMIT`](../txn_commit)
+- [BEGIN](../txn_begin/)
+- [START TRANSACTION](../txn_start/)
+- [COMMIT](../txn_commit)

@@ -4,6 +4,8 @@ headerTitle: xCluster replication
 linkTitle: xCluster
 description: xCluster replication between multiple YugabyteDB universes.
 headContent: High-throughput asynchronous physical replication
+aliases:
+  - /stable/architecture/docdb/2dc-deployments/
 menu:
   stable:
     identifier: architecture-docdb-async-replication
@@ -58,25 +60,33 @@ Because there is a useful trade-off between how much consistency is lost and wha
 
 ### Non-transactional replication
 
-All writes to the source universe are independently replicated to the target universe, where they are applied with the same timestamp they committed on the source universe. No locks are taken or honored on the target side.
+For YCQL, only non-transactional replication mode is supported.
+Non-transactional replication mode supports [active-active multi-master](#active-active-multi-master) deployments.
 
-Due to replication lag, a read performed in the target universe immediately after a write in the source universe may not reflect the recent write. In other words, reads in the target universe do not wait for the latest data from the source universe to become available.
+{{< Warning title="Important" >}}
+Refer to [Inconsistencies affecting transactions](#inconsistencies-affecting-transactions) for details on how non-transactional mode can lead to inconsistencies.
+{{< /Warning >}}
 
-Note that the writes are usually being written in the past as far as the target universe is concerned. This violates the preconditions for YugabyteDB serving consistent reads (see the discussion on [safe timestamps](../../transactions/single-row-transactions/#safe-timestamp-assignment-for-a-read-request)). Accordingly, reads on the target universe are no longer strongly consistent but rather eventually consistent even in a single table.
-
-If both target and source universes write to the same key, then the last writer wins. The deciding factor is the underlying hybrid time of the updates from each universe.
+{{< tip >}}
+For YSQL deployments, [transactional mode](#transactional-replication) is preferred because it provides the necessary consistency guarantees typically required for such deployments.
+{{< /tip >}}
 
 #### Inconsistencies affecting transactions
 
-Due to the independent replication of writes, transactions from the source universe become visible over time. This results in transactions on the target universe experiencing non-repeatable reads and phantom reads, regardless of their declared isolation level. Consequently, all transactions on the target universe effectively operate at the SQL-92 isolation level READ COMMITTED, which only ensures that transactions do not read uncommitted data. Unlike the standard YugabyteDB READ COMMITTED level, this does not guarantee that a statement will see a consistent snapshot or all data committed before the statement is issued.
+Writes to the source universe tablets are independently replicated to the target universe tablets, where they are applied with the same timestamp they committed on the source universe. No locks are taken or honored on the target side.
 
-If the source universe fails, the target universe may be left in an inconsistent state where some source universe transactions have only some of their writes applied in the target universe (these are called _torn transactions_). This inconsistency will not automatically heal over time and may need to be manually resolved.
+Due to replication lag, reads in the target universe may not immediately reflect recent writes from the source universe. When a read is performed in the target universe, it proceeds without waiting for the latest source data to become available. Additionally, because writes are replicated independently, reads don’t wait for all related writes to arrive. This applies both within a single table (across tablets) and across different tables and their indexes.
 
-Note that these inconsistencies are limited to the tables/rows being written to and replicated from the source universe: any target transaction that does not interact with such rows is unaffected.
+For YSQL, transactions on the target universe can experience non-repeatable reads and phantom reads, and do not honor the declared isolation level.
 
-{{< tip >}}
-For YSQL deployments, transactional mode is preferred because it provides the necessary consistency guarantees typically required for such deployments.
-{{< /tip >}}
+If both target and source universes write to the primary key row, then the last writer wins. The deciding factor is the underlying hybrid time of the updates from each universe.
+Concurrent updates and deletes of the same primary key row can result in inconsistent data.
+
+For YSQL, if there are indexes involved then the write can result in corruption of the index. Concurrent updates, and deletes to the primary key row, or the same index row (including INCLUDED columns) can also result in corruption of the index.
+Foreign key, unique, and other user-defined constraints cannot be guaranteed for data that is written concurrently from both universes.
+
+If the source universe fails, the target universe may end up in an inconsistent state where some transactions from the source have only some of their writes applied in the target (these are called _torn transactions_). This inconsistency does not automatically heal over time and may need to be manually resolved.
+
 
 ### Transactional replication
 
@@ -100,11 +110,13 @@ Transactional replication comes in three modes:
 
 #### Automatic mode
 
-{{<tags/feature/ea idea="153">}}In this mode all aspects of replication are handled automatically, including schema changes.
+In this mode, all aspects of replication are handled automatically, including schema changes.
+
+This is the recommended mode for new deployments.
 
 #### Semi-automatic mode
 
-Provides operationally simpler setup and management of replication compared to manual mode, as well as fewer steps for performing DDL changes. This is the recommended mode for new deployments.
+Provides operationally simpler setup and management of replication compared to manual mode, as well as fewer steps for performing DDL changes.
 
 {{<lead link="https://www.youtube.com/live/vYyn2OUSZFE?si=i3ZkBh6QqHKukB_p">}}
 To learn more, watch [Simplified schema management with xCluster DB Scoped](https://www.youtube.com/live/vYyn2OUSZFE?si=i3ZkBh6QqHKukB_p)
@@ -218,6 +230,15 @@ In a multi-master deployment, data replication is bidirectional between two univ
 
 The multi-master deployment uses bidirectional replication, which involves two unidirectional replication streams operating in non-transactional mode. Special measures are taken to assign timestamps that ensure last-writer-wins semantics, and data received from the replication stream is not re-replicated.
 
+{{< Warning title="Important" >}}
+
+Active-active multi-master replication can lead to inconsistencies if schemas or data modifications are not carefully coordinated across clusters.
+
+Refer to [Inconsistencies affecting transactions](#inconsistencies-affecting-transactions) for details on how non-transactional mode can lead to inconsistencies.
+
+This mode is not recommended for YSQL deployments.
+{{< /Warning >}}
+
 The following diagram illustrates this deployment:
 
 ![example of active-active deployment](/images/architecture/replication/active-active-deployment-new.png)
@@ -237,12 +258,6 @@ The following deployment scenarios are not yet supported:
 ## Limitations
 
 ### YSQL
-
-- `CREATE TABLE AS` and `SELECT INTO` DDL statements are not supported. You can work around this by breaking the DDL into a `CREATE TABLE` followed by `INSERT SELECT`.
-
-- Materialized views
-
-  [Materialized views](../../../explore/ysql-language-features/advanced-features/views/#materialized-views) are not replicated by xCluster. When setting up replication for a database, materialized views need to be excluded. You can create them on the target universe after the replication is set up. When refreshing, make sure to refresh on both sides.
 
 - Modifications of Array Types
 
@@ -296,24 +311,25 @@ Improper use can compromise replication consistency and lead to data divergence.
 #### Transactional Automatic mode
 
 - Global objects like Users, Roles, and Tablespaces are not replicated. These objects must be manually managed on the standby universe.
-- DDLs related to Materialized Views (`CREATE`, `DROP`, and `REFRESH`) are not replicated. You can manually run these on both universes by setting the YSQL configuration parameter `yb_xcluster_ddl_replication.enable_manual_ddl_replication` to `true`.
-- `ALTER COLUMN TYPE`, `ADD COLUMN ... SERIAL`, and `ALTER LARGE OBJECT` DDLs are not supported.
+- [ALTER LARGE OBJECT](https://www.postgresql.org/docs/15/sql-alterlargeobject.html) DDLs are not supported (YugabyteDB does not support [large objects](https://www.postgresql.org/docs/15/largeobjects.html), see issue {{<issue 25318>}}).
 - DDLs related to `PUBLICATION` and `SUBSCRIPTION` are not supported.
-- Replication of colocated tables is not yet supported.  See {{<issue 25926>}}.
 - Rewinding of sequences (for example, restarting a sequence so it will repeat values) is discouraged because it may not be fully rolled back during unplanned failovers.
-- The `TRUNCATE` command is only supported in v2025.1.1 and later.
-- While Automatic mode is active, you can only `CREATE`, `DROP`, or `ALTER` the following extensions: file_fdw, fuzzystrmatch, pgcrypto, postgres_fdw, sslinfo, uuid-ossp, hypopg, pg_stat_monitor, and pgaudit. All other extensions must be created _before_ setting up automatic mode.
-- If using pg_partman on v2025.1.0 or earlier, enable the cron job on the source cluster only. After switchover or failover, move the cron job to the new primary. Refer to pg_partman [Limitations](../../../additional-features/pg-extensions/extension-pgpartman/#xcluster).
+- While Automatic mode is active, you can only `CREATE`, `DROP`, or `ALTER` the following extensions: file_fdw, fuzzystrmatch, pgcrypto, postgres_fdw, sslinfo, uuid-ossp, hypopg, pg_stat_monitor, and pgaudit. All other extensions must be created _before_ setting up automatic mode. For pg_partman, refer to [pg_partman and xCluster](../../../additional-features/pg-extensions/extension-pgpartman/#xcluster).
+- [Materialized views](../../../explore/ysql-language-features/advanced-features/views/#materialized-views) are replicated.
 
 #### Transactional Semi-Automatic and Manual mode
 
-- Schema changes are not automatically replicated. All DDL changes must be manually applied to both source and target universes. For more information, refer to [DDLs in semi-automatic mode](../../../deploy/multi-dc/async-replication/async-transactional-setup-semi-automatic/#making-ddl-changes) and [DDLs in manual mode](../../../deploy/multi-dc/async-replication/async-transactional-tables).
+- Schema changes are not automatically replicated. All DDL changes must be manually applied to both source and target universes. For more information, refer to [DDLs in semi-automatic mode](../../../deploy/multi-dc/async-replication/async-transactional-setup-semi-automatic/#making-ddl-changes) and [DDLs in manual mode](../../../deploy/multi-dc/async-replication/async-transactional-tables/).
 
   An exception are DDLs related to PUBLICATION and SUBSCRIPTION, which should only be used on the source universe.
 
-- `ALTER TABLE` DDLs that involve table rewrites (see [Alter table operations that involve a table rewrite](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite)) may not be performed while replication is running; you will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
+- You cannot run [ALTER TABLE DDLs that involve table rewrites](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite) (including those that rewrite only the associated indexes, or both the table and associated indexes) while replication is running. You will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
 
 - The `TRUNCATE` command is not supported.
+
+- `CREATE TABLE AS` and `SELECT INTO DDL` statements are not supported. You can work around this by breaking the DDL into a `CREATE TABLE` followed by `INSERT SELECT`.
+
+- [Materialized views](../../../explore/ysql-language-features/advanced-features/views/#materialized-views) are not replicated by xCluster in semi-automatic and manual modes. When setting up replication for a database, materialized views need to be excluded. You can create them on the target universe after the replication is set up. When refreshing, make sure to refresh on both sides.
 
 - Sequence data is not replicated by these modes. Serial columns use sequences internally. Avoid serial columns in primary keys, as both universes would generate the same sequence numbers, resulting in conflicting rows. It is recommended to use UUIDs instead.
 
@@ -333,13 +349,17 @@ Improper use can compromise replication consistency and lead to data divergence.
 
 - Table rewrites
 
-  `ALTER TABLE` DDLs that involve table rewrites (see [Alter table operations that involve a table rewrite](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite)) may not be performed while replication is running; you will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
+  You cannot run [ALTER TABLE DDLs that involve table rewrites](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-table-operations-that-involve-a-table-rewrite) (including those that rewrite only the associated indexes, or both the table and associated indexes) while replication is running. You will need to drop replication, perform those DDL(s) on the source universe, then create replication again.
 
 - Composite, enum, and range (array) types
 
   While xCluster is active, user-defined composite, enum, and range types and arrays of those types should not be created, altered, or dropped. Create these types before xCluster is set up. If you need to modify these types, you must first drop xCluster replication, make the necessary changes, and then re-enable xCluster via [bootstrap](#replication-bootstrapping).
 
 - The `TRUNCATE` command is not supported.
+
+- `CREATE TABLE AS` and `SELECT INTO DDL` statements are not supported. You can work around this by breaking the DDL into a `CREATE TABLE` followed by `INSERT SELECT`.
+
+- [Materialized views](../../../explore/ysql-language-features/advanced-features/views/#materialized-views) are not replicated by non-transactional xCluster. When setting up replication for a database, materialized views need to be excluded. You can create them on the target universe after the replication is set up. When refreshing, make sure to refresh on both sides.
 
 - pg_partman
 

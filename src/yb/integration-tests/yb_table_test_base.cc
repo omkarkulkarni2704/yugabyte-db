@@ -30,6 +30,7 @@
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/curl_util.h"
+#include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/result.h"
 #include "yb/util/status_log.h"
@@ -51,7 +52,6 @@ using client::YBSession;
 using client::YBTableCreator;
 using client::YBTableType;
 using client::YBTableName;
-using strings::Substitute;
 
 namespace integration_tests {
 
@@ -147,7 +147,7 @@ void YBTableTestBase::SetUp() {
         .ts_rocksdb_env = ts_rocksdb_env_ ? ts_rocksdb_env_.get() : nullptr
     };
     LOG(INFO) << "opts: " << opts.ts_env;
-    SetAtomicFlag(enable_ysql(), &FLAGS_enable_ysql);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = enable_ysql();
 
     mini_cluster_.reset(new MiniCluster(opts));
     BeforeStartCluster();
@@ -262,7 +262,7 @@ shared_ptr<YBSession> YBTableTestBase::NewSession() {
 }
 
 Status YBTableTestBase::PutKeyValue(YBSession* session, const string& key, const string& value) {
-  auto insert = table_.NewInsertOp();
+  auto insert = table_.NewInsertOp(session->arena());
   QLAddStringHashValue(insert->mutable_request(), key);
   table_.AddStringColumnValue(insert->mutable_request(), "v", value);
   return session->TEST_ApplyAndFlush(insert);
@@ -361,7 +361,7 @@ void YBTableTestBase::FetchTSMetricsPage() {
 
   if (!addr.empty()) {
     LOG(INFO) << "Fetching metrics from " << addr;
-    ASSERT_OK(c.FetchURL(Substitute("http://$0/metrics", addr), &buf));
+    ASSERT_OK(c.FetchURL(Format("http://$0/metrics", addr), &buf));
   }
 }
 

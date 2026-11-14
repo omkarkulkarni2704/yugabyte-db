@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1265
+aliases:
+  - /stable/api/cassandra/ddl_drop_role
+  - /stable/api/ycql/ddl_drop_role
 type: docs
 ---
 
@@ -52,9 +55,9 @@ ycqlsh:example> DROP ROLE IF EXISTS role2;
 
 ## See also
 
-- [`ALTER ROLE`](../ddl_alter_role)
-- [`CREATE ROLE`](../ddl_drop_role)
-- [`GRANT ROLE`](../ddl_grant_role)
-- [`REVOKE ROLE`](../ddl_revoke_role)
-- [`GRANT PERMISSION`](../ddl_grant_permission)
-- [`REVOKE PERMISSION`](../ddl_revoke_permission)
+- [ALTER ROLE](../ddl_alter_role)
+- [CREATE ROLE](../ddl_drop_role)
+- [GRANT ROLE](../ddl_grant_role)
+- [REVOKE ROLE](../ddl_revoke_role)
+- [GRANT PERMISSION](../ddl_grant_permission)
+- [REVOKE PERMISSION](../ddl_revoke_permission)

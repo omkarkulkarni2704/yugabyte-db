@@ -53,26 +53,26 @@
 
 #include <boost/algorithm/string/predicate.hpp>
 
-#include "yb/consensus/log_util.h"
 #include "yb/consensus/log.messages.h"
+#include "yb/consensus/log_util.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/map-util.h"
 
 #include "yb/util/atomic.h"
-#include "yb/util/scope_exit.h"
 #include "yb/util/env.h"
-#include "yb/util/file_util.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
 
-DEFINE_UNKNOWN_int32(
-    entries_per_index_block, 10000, "Number of entries per index block stored in WAL segment file");
+DEFINE_UNKNOWN_int32(entries_per_index_block, 10000,
+    "Number of entries per index block stored in WAL segment file");
 TAG_FLAG(entries_per_index_block, advanced);
 
-DEFINE_test_flag(
-    int32, entries_per_log_index_chuck, 0,
+DEFINE_test_flag(int32, entries_per_log_index_chuck, 0,
     "DO NOT CHANGE IN PRODUCTION. If set to value greater than 0 - overrides "
     "GetEntriesPerIndexChunk() for testing purposes.");
 
@@ -83,8 +83,7 @@ using std::vector;
   ret = expr; \
 } while ((ret == -1) && (errno == EINTR));
 
-namespace yb {
-namespace log {
+namespace yb::log {
 
 // The actual physical entry in the file.
 // This mirrors LogIndexEntry but uses simple primitives only so we can
@@ -256,7 +255,7 @@ namespace {
 const char* kIndexChunkFileNamePrefix = "index.";
 
 std::string GetChunkPath(const std::string& base_dir, const int64_t chunk_idx) {
-  return StringPrintf("%s/%s%09" PRId64, base_dir.c_str(), kIndexChunkFileNamePrefix, chunk_idx);
+  return Format("$0/$1$2", base_dir, kIndexChunkFileNamePrefix, ZeroPadded(chunk_idx, 9));
 }
 
 bool IsIndexChunkFileName(std::string file_name) {
@@ -385,7 +384,7 @@ Status LogIndex::GetEntry(int64_t index, LogIndexEntry* entry) {
         index, max_gced_op_index);
   }
   scoped_refptr<IndexChunk> chunk;
-  auto s = GetChunkForIndex(index, false /* do not create */, &chunk);
+  auto s = GetChunkForIndex(index, /*create=*/false, &chunk);
   if (s.IsNotFound()) {
     // Return Incomplete error, so upper layer can lazily load log index blocks from WAL segments
     // into LogIndex if they are not yet loaded.
@@ -485,6 +484,12 @@ int64_t LogIndex::GetMinIndexedSegmentNumber() const {
 
 void LogIndex::SetMinIndexedSegmentNumber(const int64_t segment_number) {
   min_indexed_segment_number_.store(segment_number, std::memory_order_release);
+}
+
+void LogIndex::SetMinIndexedSegmentNumberIfUnset(const int64_t segment_number) {
+  auto expected = kNoIndexForFullWalSegment;
+  min_indexed_segment_number_.compare_exchange_strong(
+      expected, segment_number, std::memory_order_acq_rel);
 }
 
 Result<bool> LogIndex::LazyLoadOneSegment(ReadableLogSegment* segment) {
@@ -661,5 +666,4 @@ string LogIndexEntry::ToString() const {
   return YB_STRUCT_TO_STRING(op_id, segment_sequence_number, offset_in_segment);
 }
 
-} // namespace log
-} // namespace yb
+} // namespace yb::log

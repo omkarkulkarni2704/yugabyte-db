@@ -102,6 +102,8 @@ canonicalized
 captcha
 CentOS
 Certbot
+cgroup
+cgroups
 chai
 changeset
 changesets
@@ -123,6 +125,7 @@ Cobertura
 Codepen
 Cognito
 Cohesity
+cooldown
 colocated
 colocating
 colocation
@@ -210,12 +213,14 @@ downvoted
 downvotes
 Dpl
 Dreamweaver
+Dynatrace
 Ebean
 Ecto
 Elasticsearch
 enablement
 enqueued
 enqueues
+Entra
 enum
 enums
 ETag
@@ -239,6 +244,7 @@ firewalled
 firewalling
 fixup
 Flawfinder
+Flink
 Flowdock
 Fluentd
 Flycheck
@@ -340,7 +346,9 @@ Kaminari
 kanban
 kanbans
 kaniko
+Kapa
 Karma
+keepalive
 Kerberos
 Keycloak
 keyset
@@ -366,6 +374,7 @@ Lefthook
 Leiningen
 libFuzzer
 Libravatar
+Liquibase
 liveness
 Lodash
 Lograge
@@ -422,6 +431,7 @@ Monokai
 monorepo
 monorepos
 multiline
+multitenancy
 mutex
 nameserver
 nameservers
@@ -469,7 +479,10 @@ pgaudit
 PgBouncer
 pgLoader
 pgvector
+pg_dump
+pg_dumpall
 pg_hint_plan
+pg_partman
 pg_stat_activity
 pg_stat_statements
 pg_stats
@@ -544,6 +557,10 @@ reauthenticate
 reauthenticated
 reauthenticates
 reauthenticating
+rebalance
+rebalanced
+rebalancer
+rebalances
 rebalancing
 rebar
 rebase
@@ -709,6 +726,7 @@ subtrees
 sudo
 supercookie
 supercookies
+Superset
 supertype
 supertypes
 swappiness
@@ -727,6 +745,7 @@ tablespace
 tablespaces
 tanuki
 tcpdump
+Tectia
 templated
 Thanos
 Thoughtbot
@@ -763,6 +782,7 @@ Truststore
 truthy
 TServer
 TServers
+Tsuga
 Twilio
 Twitter
 TypeScript

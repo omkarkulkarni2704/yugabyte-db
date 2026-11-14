@@ -22,15 +22,19 @@
 #include "yb/gutil/port.h"
 
 #include "yb/util/debug/leakcheck_disabler.h"
+#include "yb/util/dist_trace.h"
+#include "yb/util/enums.h"
 #include "yb/util/metrics.h"
 #include "yb/util/lockfree.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
 #include "yb/util/tostring.h"
 #include "yb/util/type_traits.h"
+#include "yb/util/unique_lock.h"
 
 namespace yb {
 
+class Cgroup;
 class Status;
 class Thread;
 
@@ -52,6 +56,16 @@ class ThreadPoolTask {
     run_token_ = std::move(run_token);
   }
 
+  // Trace context captured at Enqueue (on the submitting thread, where it is still live) and
+  // re-activated around Run() on the worker thread.
+  const std::optional<dist_trace::trace::SpanContext>& trace_parent() const {
+    return trace_parent_;
+  }
+
+  virtual void set_trace_parent(std::optional<dist_trace::trace::SpanContext> trace_parent) {
+    trace_parent_ = std::move(trace_parent);
+  }
+
   void set_submit_time(MonoTime value) {
     submit_time_ = value;
   }
@@ -59,6 +73,10 @@ class ThreadPoolTask {
   MonoTime submit_time() {
     return submit_time_;
   }
+
+  // Per-task cgroup for per-DB cgroup switching in per_db pool mode.
+  void set_cgroup(Cgroup* cgroup) { task_cgroup_ = cgroup; }
+  Cgroup* cgroup() const { return task_cgroup_; }
 
  protected:
   virtual ~ThreadPoolTask() {}
@@ -75,7 +93,9 @@ class ThreadPoolTask {
   // the task completion.
   ThreadPoolTask* next_ = nullptr;
   std::optional<std::weak_ptr<void>> run_token_;
+  std::optional<dist_trace::trace::SpanContext> trace_parent_;
   MonoTime submit_time_;
+  [[maybe_unused]] Cgroup* task_cgroup_ = nullptr;
 };
 
 template <typename T>
@@ -128,20 +148,33 @@ struct ThreadPoolMetrics {
   scoped_refptr<EventStats> run_time_us_stats;
 };
 
+// Which parked worker Enqueue wakes for a task. kLifo wakes the most recently parked worker,
+// keeping a small hot set of threads so that idle ones are reclaimed. kFifo wakes the one parked
+// longest, rotating through all parked workers. kMixed wakes in FIFO order but holds back up to 16
+// of the longest parked workers, waking them last, so that idle ones are reclaimed.
+YB_DEFINE_ENUM(WorkerWakeOrder, (kLifo)(kFifo)(kMixed));
+
+// Value of --thread_pool_worker_wake_order, the default for pools that do not set one.
+WorkerWakeOrder DefaultWorkerWakeOrder();
+
 struct ThreadPoolOptions {
   std::string name;
 
   size_t max_workers;
   size_t min_workers = 0;
   MonoDelta idle_timeout = DefaultIdleTimeout();
+  WorkerWakeOrder wake_order = DefaultWorkerWakeOrder();
+
+  Cgroup* cgroup = nullptr;
 
   ThreadPoolMetrics metrics = {};
 
   std::string ToString() const {
-    return YB_STRUCT_TO_STRING(name, max_workers, min_workers, idle_timeout);
+    return YB_STRUCT_TO_STRING(name, max_workers, min_workers, idle_timeout, wake_order);
   }
 
   static constexpr auto kUnlimitedWorkers = std::numeric_limits<decltype(max_workers)>::max();
+  static constexpr auto kUnlimitedWorkersWithoutQueue = kUnlimitedWorkers - 1;
 };
 
 // An object that can enqueue/submit tasks, e.g. a thread pool, a sub-pool, or a strand.
@@ -201,12 +234,32 @@ class YBThreadPool : public TaskRecipient<ThreadPoolTask> {
 
   void Shutdown();
 
+  // Returns true once Shutdown() has been initiated. From that point on, Enqueue() is
+  // guaranteed to return false. Note that Enqueue() can also return false for a non-closing
+  // reason if max_workers == kUnlimitedWorkersWithoutQueue and worker-thread creation fails;
+  // in any other configuration "Enqueue returned false" and "IsClosing()" are equivalent.
+  bool IsClosing() const;
+
   bool Owns(Thread* thread);
   bool OwnsThisThread();
   bool BusyWait(MonoTime deadline);
 
   size_t NumWorkers() const;
+
+  // Returns the cumulative number of worker threads ever created by this pool. Unlike NumWorkers(),
+  // this counter only grows, so it reflects how many new threads were spawned rather than how many
+  // are currently alive. Useful for verifying that the pool reuses threads instead of spawning a
+  // fresh one per task.
+  size_t TEST_NumWorkersCreated() const;
+
   bool Idle() const;
+
+#ifdef __linux__
+  void SetCgroup(Cgroup* cgroup);
+#endif
+
+  // Used to disable detailed logging in pggate thread pools.
+  static void DisableDetailedLogging();
 
  private:
   class Impl;
@@ -225,6 +278,13 @@ class ThreadSubPoolBase {
   // Shut down the strand and wait for running tasks to finish. Concurrent calls to this function
   // are OK, and each of them will wait for all tasks.
   void Shutdown();
+
+  // Returns true if either this sub-pool / strand or the underlying YBThreadPool is shutting
+  // down. From that point on, Enqueue() is guaranteed to return false. This is the
+  // sub-pool-level analogue of YBThreadPool::IsClosing().
+  bool IsClosing() const {
+    return Closing() || thread_pool_.IsClosing();
+  }
 
  protected:
   static constexpr size_t kStopMark = 1ULL << 48;
@@ -264,6 +324,40 @@ class ThreadSubPool : public ThreadSubPoolBase, public TaskRecipient<ThreadPoolT
   virtual ~ThreadSubPool();
 
   bool Enqueue(ThreadPoolTask* task) override;
+};
+
+using YBThreadPoolPtr = std::shared_ptr<YBThreadPool>;
+// Set of thread pools where each thread pool is associated with a tag (uint64_t). This is useful
+// for managing sets of thread pools where each is associated with a different cgroup.
+// Pools are cleaned up when they have no threads in them and no one else holding references to
+// them, the next time that we need to allocate a new pool.
+class YBTaggedThreadPools {
+ public:
+  using Tag = uint64_t;
+  using OptionsGenerator = std::function<ThreadPoolOptions(Tag)>;
+
+  explicit YBTaggedThreadPools(OptionsGenerator options_generator);
+
+  ~YBTaggedThreadPools();
+
+  void Shutdown() EXCLUDES(mutex_);
+
+  Result<YBThreadPoolPtr> Pool(Tag tag) EXCLUDES(mutex_);
+
+  size_t ActivePools() EXCLUDES(mutex_);
+
+ private:
+  YBThreadPoolPtr LookupPool(Tag tag) REQUIRES_SHARED(mutex_);
+
+  std::vector<YBThreadPoolPtr> CleanupIdlePools() REQUIRES(mutex_);
+
+  using PoolMap = std::unordered_map<uint64_t, YBThreadPoolPtr>;
+
+  const OptionsGenerator options_generator_;
+
+  std::shared_mutex mutex_;
+  bool shutting_down_ GUARDED_BY(mutex_) = false;
+  PoolMap pools_ GUARDED_BY(mutex_);
 };
 
 } // namespace yb

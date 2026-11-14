@@ -16,6 +16,7 @@ import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
@@ -146,11 +147,11 @@ public class YbcUpgrade {
     return confGetter.getGlobalConf(GlobalConfKeys.ybcNodeBatchSize);
   }
 
-  private int getMaxYBCUpgradePollResultTries() {
+  public int getMaxYBCUpgradePollResultTries() {
     return confGetter.getGlobalConf(GlobalConfKeys.maxYbcUpgradePollResultTries);
   }
 
-  private long getYBCUpgradePollResultSleepMs() {
+  public long getYBCUpgradePollResultSleepMs() {
     return confGetter.getGlobalConf(GlobalConfKeys.ybcUpgradePollResultSleepMs);
   }
 
@@ -176,8 +177,24 @@ public class YbcUpgrade {
     return ybcUpgradeUniverseSet.contains(universeUUID);
   }
 
-  public synchronized boolean checkYBCUpgradeProcessExistsOnK8s(UUID universeUUID) {
+  /**
+   * Deliberately not synchronized, unlike its VM counterpart. {@link #upgradeYbcOnK8s} and {@link
+   * #waitForYbcServers} hold this monitor across minutes of pod work, and {@code
+   * InstallYbcSoftwareOnK8s} polls this from a task thread. Monitor entry is not abort-aware, so a
+   * blocking read would strand an aborted subtask. The backing set is a {@link
+   * CopyOnWriteArraySet}, so the read is safe on its own.
+   */
+  public boolean checkYBCUpgradeProcessExistsOnK8s(UUID universeUUID) {
     return ybcUpgradeUniverseSetOnK8s.contains(universeUUID);
+  }
+
+  /**
+   * Master-only nodes never run YBC, so they are excluded from upgrades and version checks. Not the
+   * same as {@code !isTserver}: a stopped node also has isTserver false but comes back running YBC
+   * (PLAT-20970), so it must stay in scope and block the version stamp.
+   */
+  public static boolean isMasterOnlyNode(NodeDetails node) {
+    return node.isMaster && !node.isTserver;
   }
 
   void scheduleRunner() {
@@ -189,12 +206,7 @@ public class YbcUpgrade {
       String ybcVersion = ybcManager.getStableYbcVersion();
       for (Customer customer : Customer.getAll()) {
         for (Universe universe : Universe.getAllWithoutResources(customer)) {
-          if (universe
-              .getUniverseDetails()
-              .getPrimaryCluster()
-              .userIntent
-              .providerType
-              .equals(Common.CloudType.kubernetes)) {
+          if (Util.isKubernetesBasedUniverse(universe)) {
             if (!canUpgradeYBCOnK8s(universe, ybcVersion)) {
               continue;
             }
@@ -227,7 +239,7 @@ public class YbcUpgrade {
 
       targetUniverseList.forEach(
           (universeUUID) -> {
-            Universe universe = Universe.getOrBadRequest(universeUUID);
+            Universe.getOrBadRequest(universeUUID);
             try {
               this.upgradeYBC(universeUUID, ybcVersion, false);
             } catch (Exception e) {
@@ -302,12 +314,18 @@ public class YbcUpgrade {
             .anyMatch(c -> c.userIntent != null && c.userIntent.getMigrationConfig() == null);
   }
 
+  /**
+   * Unlike the VM path, a locked universe is never eligible here, including under {@link
+   * #SAFE_TO_UPGRADE_YBC_TASKS}: the k8s upgrade hard-restarts YBC on every tserver pod and has no
+   * way to coordinate with the task holding the lock, so it would kill YBC under a running backup
+   * (PLAT-21957). Nothing is starved by this, because CreateBackup, RestoreBackup and
+   * backup-schedule creation each upgrade YBC themselves inside their own lock.
+   */
   public boolean canUpgradeYBCOnK8s(Universe universe, String ybcVersion) {
     return universe.isYbcEnabled()
         && !universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()
         && !universe.getUniverseDetails().universePaused
-        && (!universe.getUniverseDetails().updateInProgress
-            || SAFE_TO_UPGRADE_YBC_TASKS.contains(universe.getUniverseDetails().updatingTask))
+        && !universe.getUniverseDetails().updateInProgress
         && !StringUtils.equals(universe.getUniverseDetails().getYbcSoftwareVersion(), ybcVersion)
         && !failedYBCUpgradeUniverseSetOnK8s.contains(universe.getUniverseUUID());
   }
@@ -330,6 +348,9 @@ public class YbcUpgrade {
     }
 
     for (NodeDetails node : universe.getNodes()) {
+      if (isMasterOnlyNode(node)) {
+        continue;
+      }
       try {
         upgradeYbcOnNode(universe, node, ybcVersion);
       } catch (Exception e) {
@@ -352,6 +373,22 @@ public class YbcUpgrade {
       return;
     }
 
+    // Ahead of the in-flight claim below, so an early return here cannot strand the flag and block
+    // every later InstallYbcSoftwareOnK8s on this universe for the lifetime of the process.
+    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()) {
+      log.debug("Skipping YBC upgrade for universe {} as it uses inbuilt YBC", universeUUID);
+      return;
+    }
+
+    // scheduleRunner picks universes before draining the VM batch, so the universe may have been
+    // locked in between. Re-check against the state read above rather than acting on that snapshot.
+    if (!force && !canUpgradeYBCOnK8s(universe, ybcVersion)) {
+      log.info(
+          "Skipping scheduled YBC upgrade on universe {} as it is no longer eligible",
+          universeUUID);
+      return;
+    }
+
     if (checkYBCUpgradeProcessExistsOnK8s(universeUUID)) {
       log.warn("YBC upgrade process already exists for universe {}", universeUUID);
       return;
@@ -359,17 +396,13 @@ public class YbcUpgrade {
       setYBCUpgradeProcessOnK8s(universeUUID);
     }
 
-    if (universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()) {
-      log.debug("Skipping YBC upgrade for universe {} as it uses inbuilt YBC", universeUUID);
-      return;
-    }
-
     try {
       Set<NodeDetails> primaryTservers =
           new HashSet<NodeDetails>(universe.getTServersInPrimaryCluster());
       List<String> commandArgs =
           Arrays.asList("/bin/bash", "-c", "/home/yugabyte/tools/k8s_ybc_parent.py stop");
-      PlacementInfo primaryPI = universe.getUniverseDetails().getPrimaryCluster().placementInfo;
+      PlacementInfo primaryPI =
+          universe.getUniverseDetails().getPrimaryCluster().getOverallPlacement();
       Map<String, Map<String, String>> k8sConfigMap =
           KubernetesUtil.getKubernetesConfigPerPodName(primaryPI, primaryTservers);
       for (NodeDetails primaryTserver : primaryTservers) {
@@ -396,7 +429,7 @@ public class YbcUpgrade {
         Cluster readOnlyCluster = universe.getUniverseDetails().getReadOnlyClusters().get(0);
         Set<NodeDetails> readOnlyTservers =
             new HashSet<NodeDetails>(universe.getNodesInCluster(readOnlyCluster.uuid));
-        PlacementInfo readOnlyPI = readOnlyCluster.placementInfo;
+        PlacementInfo readOnlyPI = readOnlyCluster.getOverallPlacement();
         k8sConfigMap = KubernetesUtil.getKubernetesConfigPerPodName(readOnlyPI, readOnlyTservers);
         for (NodeDetails readOnlyTserver : readOnlyTservers) {
           try {
@@ -447,32 +480,32 @@ public class YbcUpgrade {
       checkCronStatus(universe, node);
     }
     log.info("Placing ybc package on db node: {}", node.cloudInfo.private_ip);
+    Cluster nodeCluster = universe.getUniverseDetails().getClusterByUuid(node.placementUuid);
     AnsibleConfigureServers.Params params =
         this.ybcManager.getAnsibleConfigureYbcServerTaskParams(
             universe,
             node,
-            universe.getUniverseDetails().getClusterByUuid(node.placementUuid).userIntent.ybcFlags,
+            nodeCluster.userIntent.ybcFlags,
             UpgradeTaskType.YbcGFlags,
             UpgradeTaskSubType.YbcGflagsUpdate);
-    Optional<NodeAgent> optional =
-        confGetter.getGlobalConf(GlobalConfKeys.nodeAgentDisableConfigureServer)
-            ? Optional.empty()
-            : nodeUniverseManager.maybeGetNodeAgent(universe, node, true /*check feature flag*/);
-    if (optional.isPresent()) {
+    boolean isNodeAgentSupported =
+        NodeAgentClient.isCloudTypeSupported(nodeCluster.userIntent.providerType);
+    if (isNodeAgentSupported) {
+      NodeAgent nodeAgent = nodeAgentClient.getAndUpgradeOrThrow(node.cloudInfo.private_ip);
       nodeAgentClient.runInstallYbcSoftware(
-          optional.get(),
-          nodeAgentRpcPayload.setupInstallYbcSoftwareBits(universe, node, params, optional.get()),
+          nodeAgent,
+          nodeAgentRpcPayload.setupInstallYbcSoftwareBits(universe, node, params, nodeAgent),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
-      nodeAgentRpcPayload.runServerGFlagsWithNodeAgent(optional.get(), universe, node, params);
+      nodeAgentRpcPayload.runServerGFlagsWithNodeAgent(nodeAgent, universe, node, params);
       nodeAgentClient.runServerControl(
-          optional.get(),
+          nodeAgent,
           nodeAgentRpcPayload.setupServerControlBits(
               universe,
               node,
               ybcServerControlParams("stop" /* command */, universe, node, ybcVersion)),
           NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
       nodeAgentClient.runServerControl(
-          optional.get(),
+          nodeAgent,
           nodeAgentRpcPayload.setupServerControlBits(
               universe,
               node,
@@ -518,13 +551,17 @@ public class YbcUpgrade {
       UpgradeResultRequest request =
           UpgradeResultRequest.newBuilder().setYbcVersion(ybcVersion).build();
       int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-      String certFile = universe.getCertificateNodetoNode();
       boolean success = true;
       for (NodeDetails node : universe.getNodes()) {
+        // Polling a master fails the upgrade, so the version is never stamped (PLAT-22025).
+        if (isMasterOnlyNode(node)) {
+          log.debug("Skipping master-only node: {}", node.nodeName);
+          continue;
+        }
         String nodeIp = node.cloudInfo.private_ip;
         YbcClient client = null;
         try {
-          client = ybcClientService.getNewClient(nodeIp, ybcPort, certFile);
+          client = ybcClientService.getNewClient(nodeIp, ybcPort, universe);
           UpgradeResultResponse resp = client.UpgradeResult(request);
           if (resp == null) {
             success = false;
@@ -569,12 +606,11 @@ public class YbcUpgrade {
 
   public synchronized void shutdownYbcOnNode(Universe universe, NodeDetails node) {
     int ybcPort = universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort;
-    String certFile = universe.getCertificateNodetoNode();
     ShutdownRequest request = ShutdownRequest.newBuilder().build();
     String nodeIp = node.cloudInfo.private_ip;
     YbcClient client = null;
     try {
-      client = ybcClientService.getNewClient(nodeIp, ybcPort, certFile);
+      client = ybcClientService.getNewClient(nodeIp, ybcPort, universe);
       if (client == null) {
         // Assuming ybc is already dead if YBA is unable to create yb-client.
         return;
@@ -612,6 +648,7 @@ public class YbcUpgrade {
   public List<String> getUniverseNodeYbcVersions(Universe universe, boolean onlyLive) {
     List<String> ybcVersions =
         universe.getNodes().stream()
+            .filter(node -> !isMasterOnlyNode(node))
             .map(
                 node -> {
                   YbcClient client = null;
@@ -620,7 +657,7 @@ public class YbcUpgrade {
                         ybcClientService.getNewClient(
                             node.cloudInfo.private_ip,
                             universe.getUniverseDetails().communicationPorts.ybControllerrRpcPort,
-                            universe.getCertificateNodetoNode());
+                            universe);
                     if (client != null) {
                       VersionRequest req = VersionRequest.newBuilder().build();
                       VersionResponse resp = client.version(req);

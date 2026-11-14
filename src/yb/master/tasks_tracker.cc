@@ -16,6 +16,7 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/shared_lock.h"
 
 DEFINE_UNKNOWN_int32(tasks_tracker_num_tasks, 100,
@@ -23,19 +24,18 @@ DEFINE_UNKNOWN_int32(tasks_tracker_num_tasks, 100,
 
 DEFINE_UNKNOWN_int32(tasks_tracker_keep_time_multiplier, 300,
              "How long we should keep tasks before cleaning them up, as a multiple of the "
-             "load balancer interval (catalog_manager_bg_task_wait_ms).");
+             "cluster balancer interval (catalog_manager_bg_task_wait_ms).");
 
 DEFINE_UNKNOWN_int32(tasks_tracker_num_long_term_tasks, 20,
              "Number of most recent tasks to track for displaying in utilities UI.");
 
 DEFINE_UNKNOWN_int32(long_term_tasks_tracker_keep_time_multiplier, 86400,
              "How long we should keep long-term tasks before cleaning them up, "
-             "as a multiple of the load balancer interval (catalog_manager_bg_task_wait_ms).");
+             "as a multiple of the cluster balancer interval (catalog_manager_bg_task_wait_ms).");
 
 namespace yb {
 namespace master {
 
-using strings::Substitute;
 
 TasksTracker::TasksTracker(IsUserInitiated user_initiated)
     : user_initiated_(user_initiated),
@@ -64,9 +64,9 @@ std::vector<std::shared_ptr<server::MonitoredTask>> TasksTracker::GetTasks() {
 void TasksTracker::CleanupOldTasks() {
   auto timeout_ms =
       FLAGS_catalog_manager_bg_task_wait_ms *
-      GetAtomicFlag(user_initiated_
-                        ? &FLAGS_long_term_tasks_tracker_keep_time_multiplier
-                        : &FLAGS_tasks_tracker_keep_time_multiplier);
+      (user_initiated_
+          ? FLAGS_long_term_tasks_tracker_keep_time_multiplier
+          : FLAGS_tasks_tracker_keep_time_multiplier);
   std::lock_guard l(lock_);
   for (auto iter = tasks_.begin(); iter != tasks_.end(); ) {
     if (MonoTime::Now()
@@ -83,8 +83,8 @@ void TasksTracker::CleanupOldTasks() {
 
 std::string TasksTracker::ToString() {
   SharedLock l(lock_);
-  return Substitute("TasksTracker has $0 tasks in buffer.",
-                    tasks_.size());
+  return Format("TasksTracker has $0 tasks in buffer.",
+                tasks_.size());
 }
 
 } // namespace master

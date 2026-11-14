@@ -1,4 +1,4 @@
-import React, { FC, useEffect } from 'react';
+import React, { FC, useEffect, useState } from 'react';
 import clsx from 'clsx';
 import { useMutation, useQuery } from 'react-query';
 import { useForm, FormProvider } from 'react-hook-form';
@@ -16,11 +16,14 @@ import {
   ENABLE_NODE_NODE_ENCRYPTION_NAME,
   ENABLE_CLIENT_NODE_ENCRYPTION_NAME,
   FORM_RESET_VALUES,
+  USE_SAME_CERTS_FIELD_NAME,
   EncryptionInTransitFormValues,
-  useEITStyles,
-  getInitialFormValues,
+  UpgradeOptions,
   isSelfSignedCert,
-  USE_SAME_CERTS_FIELD_NAME
+  getInitialFormValues,
+  useEITStyles,
+  K8sEncryptionOption,
+  isCertManagerCert
 } from './EncryptionInTransitUtils';
 import { api, QUERY_KEY } from '../../../../utils/api';
 import { Certificate } from '../../universe-form/utils/dto';
@@ -31,11 +34,11 @@ import { YBLoading } from '../../../../../components/common/indicators';
 import { hasNecessaryPerm } from '../../../rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../rbac/ApiAndUserPermMapping';
 import { RBAC_ERR_MSG_NO_PERM } from '../../../rbac/common/validator/ValidatorUtils';
-import { createErrorMessage } from '../../universe-form/utils/helpers';
+import { createErrorMessage, transitToUniverse } from '../../universe-form/utils/helpers';
 import { getXClusterConfigUuids } from '../../../../../components/xcluster/ReplicationUtils';
 import { Universe } from '../../../../helpers/dtos';
 
-//EAR Component
+//EIT Component
 interface EncryptionInTransitProps {
   open: boolean;
   onClose: () => void;
@@ -69,11 +72,10 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
   universe,
   isItKubernetesUniverse
 }) => {
+  const [openRollingUpgradeModal, setRollingUpgradeModal] = useState(false);
   const { t } = useTranslation();
   const classes = useEITStyles();
   const theme = useTheme();
-  //universe current status
-  const { universeDetails } = universe;
   const universeId = universe.universeUUID;
 
   //prefetch data
@@ -83,13 +85,15 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
   );
 
   //initialize form
-  const INITIAL_VALUES = getInitialFormValues(universeDetails, isItKubernetesUniverse);
+  const INITIAL_VALUES = universe.universeDetails
+    ? getInitialFormValues(universe.universeDetails, isItKubernetesUniverse)
+    : FORM_RESET_VALUES;
   const formMethods = useForm<EncryptionInTransitFormValues>({
     defaultValues: INITIAL_VALUES,
     mode: 'onChange',
     reValidateMode: 'onChange'
   });
-  const { control, watch, handleSubmit, setValue } = formMethods;
+  const { control, watch, setValue, getValues, reset } = formMethods;
 
   //initial values
   const encryptionEnabled = INITIAL_VALUES.enableUniverseEncryption;
@@ -125,8 +129,15 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
   const disableServerCertRotation =
     !encryptionEnabled ||
     !(enableNodeToNodeEncrypt || enableClientToNodeEncrypt) ||
-    (rootCAInfo && !isSelfSignedCert(rootCAInfo)) ||
-    (!rootAndClientRootCASame && clientRootCAInfo && !isSelfSignedCert(clientRootCAInfo));
+    (rootCAInfo &&
+      (isItKubernetesUniverse && isCertManagerCert(rootCAInfo)
+        ? false
+        : !isSelfSignedCert(rootCAInfo))) ||
+    (!rootAndClientRootCASame &&
+      clientRootCAInfo &&
+      (isItKubernetesUniverse && isCertManagerCert(clientRootCAInfo)
+        ? false
+        : !isSelfSignedCert(clientRootCAInfo)));
 
   const [currentTab, setTab] = React.useState('');
 
@@ -137,6 +148,7 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
     (payload: Partial<EncryptionInTransitFormValues>) => api.upgradeTLS(universeId, payload),
     {
       onSuccess: () => {
+        if (universeId) transitToUniverse(universeId);
         onClose();
       },
       onError: (e) => {
@@ -149,6 +161,7 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
     (payload: Partial<EncryptionInTransitFormValues>) => api.upgradeCerts(universeId, payload),
     {
       onSuccess: () => {
+        if (universeId) transitToUniverse(universeId);
         onClose();
       },
       onError: (e) => {
@@ -168,58 +181,64 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
 
     if (values.enableNodeToNodeEncrypt === false) {
       payload['rootCA'] = null;
-      payload['createNewRootCA'] = false;
     }
     if (values.enableNodeToNodeEncrypt === true) {
       if (!values['rootCA']) {
         payload['rootCA'] = null;
-        payload['createNewRootCA'] = true;
-      } else {
-        payload['createNewRootCA'] = false;
       }
     }
 
     if (values.enableClientToNodeEncrypt === false) {
       payload['clientRootCA'] = null;
-      payload['createNewClientRootCA'] = false;
     }
     if (values.enableClientToNodeEncrypt === true && !values.rootAndClientRootCASame) {
       if (!values['clientRootCA']) {
         payload['clientRootCA'] = null;
-        payload['createNewClientRootCA'] = true;
-      } else {
-        payload['createNewClientRootCA'] = false;
       }
     }
 
     if (values.rootAndClientRootCASame) {
       if (values.enableNodeToNodeEncrypt && values.enableClientToNodeEncrypt) {
         payload['clientRootCA'] = values.rootCA;
-        payload['createNewClientRootCA'] = false;
       }
     }
 
-    //Rolling Upgrade
-    if (values.rollingUpgrade && !tlsToggled) {
+    if (isItKubernetesUniverse && values.k8sEncryptionType === K8sEncryptionOption.EnableBoth) {
+      if (!values['rootCA']) {
+        payload['rootCA'] = null;
+        payload['clientRootCA'] = null;
+      } else {
+        payload['clientRootCA'] = values.rootCA;
+      }
+    }
+
+    if (tlsToggled) {
+      payload.upgradeOption = UpgradeOptions.NonRolling;
+    }
+    if (values.upgradeOption === UpgradeOptions.Rolling) {
       payload.sleepAfterMasterRestartMillis = values.upgradeDelay * 1000;
       payload.sleepAfterTServerRestartMillis = values.upgradeDelay * 1000;
-      payload.upgradeOption = 'Rolling';
-    } else {
-      payload.upgradeOption = 'Non-Rolling';
+    }
+    if (isItKubernetesUniverse) {
+      payload.rootAndClientRootCASame = true;
+      if (payload.k8sEncryptionType) delete payload.k8sEncryptionType;
     }
 
     return payload;
   };
 
-  const handleFormSubmit = handleSubmit(async (values) => {
+  const handleFormSubmit = () => {
+    const values = getValues();
     if (
       values.enableUniverseEncryption &&
       !(values.enableNodeToNodeEncrypt || values.enableClientToNodeEncrypt)
     ) {
       //If encryption is enabled at global level, but if one of NN OR CN toggle is not turned on
       toast.warn(t('universeActions.encryptionInTransit.enableEITWarning'), TOAST_OPTIONS);
+      setRollingUpgradeModal(false);
     } else {
       try {
+        setRollingUpgradeModal(false);
         let payload = constructPayload(values);
         if (tlsToggled) setTLS.mutateAsync(payload);
         else setCerts.mutateAsync(payload);
@@ -227,12 +246,34 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
         console.error(e);
       }
     }
-  });
+  };
 
   const canEditEAT = hasNecessaryPerm({
     onResource: universeId,
     ...ApiPermissionMap.MODIFY_UNIVERSE_TLS
   });
+  // Modal stays mounted in SecurityTab; defaultValues only apply on first mount.
+  useEffect(() => {
+    if (!open) {
+      setRollingUpgradeModal(false);
+      return;
+    }
+    reset(
+      universe.universeDetails
+        ? getInitialFormValues(universe.universeDetails, isItKubernetesUniverse)
+        : FORM_RESET_VALUES
+    );
+  }, [
+    open,
+    isItKubernetesUniverse,
+    reset,
+    encryptionEnabled,
+    enableNodeToNodeEncryptInitial,
+    enableClientToNodeEncryptInitial,
+    rootCAInitial,
+    clientRootCAInitial
+  ]);
+
   useEffect(() => {
     if (disableServerCertRotation) setTab(EitTabs.CACert);
   }, [setTab, disableServerCertRotation]);
@@ -254,10 +295,16 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
       overrideWidth={650}
       overrideHeight="auto"
       cancelLabel={t('common.cancel')}
-      submitLabel={t('common.apply')}
+      submitLabel={
+        !tlsToggled ? t('universeActions.encryptionInTransit.selectAndApply') : t('common.apply')
+      }
       title={t('universeActions.encryptionInTransit.title')}
       onClose={onClose}
-      onSubmit={handleFormSubmit}
+      onSubmit={() => {
+        if (tlsToggled) {
+          handleFormSubmit();
+        } else setRollingUpgradeModal(true);
+      }}
       submitTestId="EncryptionInTransit-Submit"
       cancelTestId="EncryptionInTransit-Close"
       buttonProps={{
@@ -353,8 +400,6 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
                 {currentTab === EitTabs.ServerCert && !disableServerCertRotation && (
                   <RotateServerCerts initialValues={INITIAL_VALUES} />
                 )}
-
-                {!tlsToggled && <RollingUpgrade />}
               </Box>
             )}
             <Box display="flex" flexDirection="column" gridGap={theme.spacing(2)} marginTop={2}>
@@ -373,6 +418,15 @@ export const EncryptionInTransit: FC<EncryptionInTransitProps> = ({
               )}
             </Box>
           </Box>
+          {!tlsToggled && (
+            <RollingUpgrade
+              open={openRollingUpgradeModal}
+              onClose={() => {
+                setRollingUpgradeModal(false);
+              }}
+              onSubmit={handleFormSubmit}
+            />
+          )}
         </FormProvider>
       )}
     </YBModal>

@@ -12,6 +12,7 @@
 //
 #pragma once
 
+#include <concepts>
 #include <functional>
 #include <type_traits>
 #include <utility>
@@ -33,14 +34,15 @@
 //     // Independent of other flags, not delayed.
 //     DEFINE_validator(my_flag, FLAG_COND_VALIDATOR(!_value.empty(), "Must not be empty"));
 //
-//     // Dependent on the value of other_flag, delayed.
+//     // Dependent on the value of other_flag, delayed. Use FINAL_FLAG_VALUE so a
+//     // ValidateFlagValue batch sees sibling values from the same request instead of FLAGS_*.
 //     DEFINE_validator(my_flag,
-//         FLAG_DELAYED_COND_VALIDATOR(_value.starts_with(FLAGS_other_flag),
-//                                     Format("Must start with other_flag: $0", FLAGS_other_flag)));
+//         FLAG_DELAYED_COND_VALIDATOR(_value.starts_with(FINAL_FLAG_VALUE(other_flag)),
+//             Format("Must start with other_flag: $0", FINAL_FLAG_VALUE(other_flag))));
 //     // Inverse direction.
 //     DEFINE_validator(other_flag,
-//         FLAG_DELAYED_COND_VALIDATOR(FLAGS_my_flag.starts_with(_value),
-//                                     Format("Must be a prefix of my_flag: $0", FLAGS_my_flag)));
+//         FLAG_DELAYED_COND_VALIDATOR(FINAL_FLAG_VALUE(my_flag).starts_with(_value),
+//             Format("Must be a prefix of my_flag: $0", FINAL_FLAG_VALUE(my_flag))));
 //
 // For simple comparisons with other flags, FLAG_<cmp>_FLAG_VALIDATOR can be used:
 //
@@ -55,7 +57,8 @@
 // FLAG_COND_VALIDATOR(cond, message)
 // FLAG_DELAYED_COND_VALIDATOR(cond, message)
 // - Check that `cond` is true, and fails validation with `message` if not. The value of
-//   the flag is available in `_value`.
+//   the flag is available in `_value`. Delayed validators that read another flag should use
+//   FINAL_FLAG_VALUE(other) so a ValidateFlagValue batch sees sibling values from the same request.
 //
 // FLAG_OK_VALIDATOR(expr)
 // FLAG_DELAYED_OK_VALIDATOR(expr)
@@ -98,7 +101,13 @@
 // DEFINE_validator(my_flag, FLAG_IN_SET_VALIDATOR("foo", "bar"));
 // - Validates my_flag is either "foo", or "bar".
 //
-namespace yb {
+namespace yb::flags_internal {
+
+// Value name will have once the update being validated is applied: the value proposed for it in the
+// same ValidateFlagValue batch, or the current FLAGS_name.
+#define FINAL_FLAG_VALUE(name) \
+    (::yb::flags_internal::GetFinalFlagValue( \
+        BOOST_PP_CAT(FLAGS_, name), BOOST_PP_STRINGIZE(name)))
 
 #define FLAG_COND_VALIDATOR_HELPER(_cond, _message, _delayed) \
     [](const char* _flag_name, auto _value) -> bool { \
@@ -130,40 +139,72 @@ namespace yb {
 
 #define FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, cmp, cmp_desc) \
     FLAG_DELAYED_COND_VALIDATOR( \
-      cmp(_value, BOOST_PP_CAT(FLAGS_, other_flag)), \
-      "Must be " cmp_desc " " #other_flag ": " << BOOST_PP_CAT(FLAGS_, other_flag))
+      cmp(_value, FINAL_FLAG_VALUE(other_flag)), \
+      "Must be " cmp_desc " " #other_flag ": " << FINAL_FLAG_VALUE(other_flag))
 
 #define FLAG_EQ_FLAG_VALIDATOR(other_flag) \
     FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::equal_to{}, "equal to")
 #define FLAG_NE_FLAG_VALIDATOR(other_flag) \
     FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::not_equal_to{}, "not equal to")
+
+bool compare_less(std::integral auto x, std::integral auto y) {
+  return std::cmp_less(x, y);
+}
+bool compare_less(std::floating_point auto x, std::floating_point auto y) {
+  return x < y;
+}
+
+bool compare_less_equal(std::integral auto x, std::integral auto y) {
+  return std::cmp_less_equal(x, y);
+}
+bool compare_less_equal(std::floating_point auto x, std::floating_point auto y) {
+  return x <= y;
+}
+
+bool compare_greater(std::integral auto x, std::integral auto y) {
+  return std::cmp_greater(x, y);
+}
+bool compare_greater(std::floating_point auto x, std::floating_point auto y) {
+  return x > y;
+}
+
+bool compare_greater_equal(std::integral auto x, std::integral auto y) {
+  return std::cmp_greater_equal(x, y);
+}
+bool compare_greater_equal(std::floating_point auto x, std::floating_point auto y) {
+  return x >= y;
+}
+
 #define FLAG_LT_FLAG_VALIDATOR(other_flag) \
-    FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::cmp_less, "less than")
+    FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, ::yb::flags_internal::compare_less, "less than")
 #define FLAG_LE_FLAG_VALIDATOR(other_flag) \
-    FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::cmp_less_equal, "less than or equal to")
+    FLAG_CMP_FLAG_VALIDATOR_HELPER( \
+        other_flag, ::yb::flags_internal::compare_less_equal, "less than or equal to")
 #define FLAG_GT_FLAG_VALIDATOR(other_flag) \
-    FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::cmp_greater, "greater than")
+    FLAG_CMP_FLAG_VALIDATOR_HELPER( \
+        other_flag, ::yb::flags_internal::compare_greater, "greater than")
 #define FLAG_GE_FLAG_VALIDATOR(other_flag) \
-    FLAG_CMP_FLAG_VALIDATOR_HELPER(other_flag, std::cmp_greater_equal, "greater than or equal to")
+    FLAG_CMP_FLAG_VALIDATOR_HELPER( \
+        other_flag, ::yb::flags_internal::compare_greater_equal, "greater than or equal to")
 
 #define FLAG_REQUIRES_FLAG_VALIDATOR(required_flag) \
     FLAG_DELAYED_COND_VALIDATOR( \
-      !_value || BOOST_PP_CAT(FLAGS_, required_flag), \
+      !_value || FINAL_FLAG_VALUE(required_flag), \
       "Requires " #required_flag " to be true")
 
 #define FLAG_REQUIRES_NONZERO_FLAG_VALIDATOR(required_flag) \
     FLAG_DELAYED_COND_VALIDATOR( \
-      !_value || BOOST_PP_CAT(FLAGS_, required_flag), \
+      !_value || FINAL_FLAG_VALUE(required_flag), \
       "Requires " #required_flag " to be non-zero")
 
 #define FLAG_REQUIRED_BY_FLAG_VALIDATOR(required_by_flag) \
     FLAG_DELAYED_COND_VALIDATOR( \
-      _value || !BOOST_PP_CAT(FLAGS_, required_by_flag), \
+      _value || !FINAL_FLAG_VALUE(required_by_flag), \
       "Required by " #required_by_flag " to be true")
 
 #define FLAG_REQUIRED_NONZERO_BY_FLAG_VALIDATOR(required_by_flag) \
     FLAG_DELAYED_COND_VALIDATOR( \
-      _value || !BOOST_PP_CAT(FLAGS_, required_by_flag), \
+      _value || !FINAL_FLAG_VALUE(required_by_flag), \
       "Required to be non-zero when " #required_by_flag " is true")
 
 #define FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, cmp, cmp_desc) \
@@ -174,13 +215,16 @@ namespace yb {
 #define FLAG_NE_VALUE_VALIDATOR(cmp_value) \
     FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, std::not_equal_to{}, "not equal to")
 #define FLAG_LT_VALUE_VALIDATOR(cmp_value) \
-    FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, std::cmp_less, "less than")
+    FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, ::yb::flags_internal::compare_less, "less than")
 #define FLAG_LE_VALUE_VALIDATOR(cmp_value) \
-    FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, std::cmp_less_equal, "less than or equal to")
+    FLAG_CMP_VALUE_VALIDATOR_HELPER( \
+        cmp_value, ::yb::flags_internal::compare_less_equal, "less than or equal to")
 #define FLAG_GT_VALUE_VALIDATOR(cmp_value) \
-    FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, std::cmp_greater, "greater than")
+    FLAG_CMP_VALUE_VALIDATOR_HELPER( \
+        cmp_value, ::yb::flags_internal::compare_greater, "greater than")
 #define FLAG_GE_VALUE_VALIDATOR(cmp_value) \
-    FLAG_CMP_VALUE_VALIDATOR_HELPER(cmp_value, std::cmp_greater_equal, "greater than or equal to")
+    FLAG_CMP_VALUE_VALIDATOR_HELPER( \
+        cmp_value, ::yb::flags_internal::compare_greater_equal, "greater than or equal to")
 
 #define VALIDATOR_OR_EQ_HELPER(r, value, v) || ((value) == (v))
 #define VALIDATOR_COMMA_HELPER(r, unused, i, v) BOOST_PP_IF(i, ", ", ) BOOST_PP_STRINGIZE(v)
@@ -194,8 +238,8 @@ namespace yb {
 
 #define FLAG_RANGE_VALIDATOR(min_value_inclusive, max_value_inclusive) \
     FLAG_COND_VALIDATOR( \
-        std::cmp_less_equal((min_value_inclusive), _value) && \
-            std::cmp_less_equal(_value, (max_value_inclusive)), \
+        ::yb::flags_internal::compare_less_equal((min_value_inclusive), _value) && \
+            ::yb::flags_internal::compare_less_equal(_value, (max_value_inclusive)), \
         "Must be in the range [" #min_value_inclusive "-" #max_value_inclusive "]")
 
-} // namespace yb
+} // namespace yb::flags_internal

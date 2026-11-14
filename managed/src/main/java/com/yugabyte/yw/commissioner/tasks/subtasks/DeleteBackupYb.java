@@ -2,7 +2,6 @@ package com.yugabyte.yw.commissioner.tasks.subtasks;
 
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.BackupUtil;
 import com.yugabyte.yw.forms.AbstractTaskParams;
 import com.yugabyte.yw.models.Backup;
@@ -16,18 +15,17 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class DeleteBackupYb extends AbstractTaskBase {
 
-  private final BackupHelper backupHelper;
-
   @Inject
-  public DeleteBackupYb(BaseTaskDependencies baseTaskDependencies, BackupHelper backupHelper) {
+  public DeleteBackupYb(BaseTaskDependencies baseTaskDependencies) {
     super(baseTaskDependencies);
-    this.backupHelper = backupHelper;
   }
 
   public static class Params extends AbstractTaskParams {
     public UUID customerUUID;
     public UUID backupUUID;
     public boolean deleteForcefully;
+    // Do not fail the subtask if the backup does not exist or cannot be queued for deletion.
+    public boolean ignoreErrors;
   }
 
   public Params params() {
@@ -36,7 +34,19 @@ public class DeleteBackupYb extends AbstractTaskBase {
 
   @Override
   public void run() {
-    Backup backup = Backup.getOrBadRequest(params().customerUUID, params().backupUUID);
+    Backup backup;
+    try {
+      backup = Backup.getOrBadRequest(params().customerUUID, params().backupUUID);
+    } catch (Exception e) {
+      if (params().ignoreErrors) {
+        log.warn(
+            "Ignoring the error fetching backup {} for deletion: {}",
+            params().backupUUID,
+            e.getMessage());
+        return;
+      }
+      throw e;
+    }
     if (Backup.IN_PROGRESS_STATES.contains(backup.getState())) {
       log.error("Cannot delete backup that are in {} state", backup.getState());
       return;
@@ -69,6 +79,13 @@ public class DeleteBackupYb extends AbstractTaskBase {
       log.error("Errored out with: " + e);
       if (updateState) {
         backup.transitionState(BackupState.FailedToDelete);
+      }
+      if (params().ignoreErrors) {
+        log.warn(
+            "Ignoring the error queueing backup {} for deletion: {}",
+            params().backupUUID,
+            e.getMessage());
+        return;
       }
       throw new RuntimeException(e.getMessage());
     }

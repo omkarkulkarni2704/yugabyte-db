@@ -66,3 +66,10 @@ CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_dollar_range(__CORE_S
  IMMUTABLE PARALLEL SAFE STRICT
  SUPPORT __API_CATALOG_SCHEMA__.dollar_support
 AS 'MODULE_PATHNAME', $function$bson_dollar_range$function$;
+
+CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_dollar_fullscan(__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson)
+ RETURNS bool
+ LANGUAGE c
+ IMMUTABLE PARALLEL SAFE STRICT
+ SUPPORT __API_CATALOG_SCHEMA__.dollar_support
+AS 'MODULE_PATHNAME', $function$bson_dollar_fullscan$function$;

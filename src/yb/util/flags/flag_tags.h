@@ -107,6 +107,12 @@
 //         DEFINE_pg_flag macro. The name and type of the flag should exactly match the guc
 //         variable.
 //
+// - "conn_mgr":
+//         These are flags for the YSQL Connection Manager (Odyssey). Only define these using the
+//         DEFINE_CONN_MGR_FLAG macros. The flag name will be automatically prefixed with
+//         ysql_conn_mgr_. Changing a runtime conn_mgr flag triggers a config reload of the
+//         connection manager process via SIGHUP.
+//
 // - "deprecated":
 //         This tag is used to indicate that a flag is deprecated. Do not explicitly set this tag.
 //         Use DEPRECATE_FLAG instead.
@@ -151,8 +157,7 @@
 
 namespace yb {
 
-YB_DEFINE_ENUM(
-    FlagTag,
+YB_DEFINE_ENUM(FlagTag,
     (kStable)
     (kEvolving)
     (kExperimental)
@@ -163,6 +168,7 @@ YB_DEFINE_ENUM(
     (kSensitive_info)
     (kAuto)
     (kPg)
+    (kConnMgr)
     (kDeprecated)
     (kPreview)
     (kHasNewInstallValue));
@@ -178,6 +184,7 @@ YB_DEFINE_ENUM(
 // kRuntime: Use DEFINE_RUNTIME_type macro instead
 // kAuto: Use DEFINE_RUNTIME_AUTO_type or DEFINE_NON_RUNTIME_AUTO_type macros instead
 // kPg: Use DEFINE_RUNTIME_pg_flag or DEFINE_NON_RUNTIME_pg_flag macros instead
+// kConnMgr: Use DEFINE_RUNTIME_CONN_MGR_FLAG or DEFINE_NON_RUNTIME_CONN_MGR_FLAG macros instead
 // kDeprecated: Use DEPRECATE_FLAG instead
 
 // Tag the flag 'flag_name' with the given tag 'tag'.
@@ -225,6 +232,45 @@ class FlagTagger {
 
 namespace flags_internal {
 bool RegisterFlagNewInstallValue(const std::string& flag_name, const std::string& value);
+
+constexpr bool StringsNotEqual(char const* a, char const* b) {
+    return std::string_view(a) != std::string_view(b);
+}
+
+template <typename T>
+constexpr bool IsValid_bool(T a) {
+  return std::is_same<bool, decltype(a)>::value;
+}
+
+template <typename T>
+constexpr bool IsValid_int32(T a) {
+  return std::is_same<int32_t, decltype(a)>::value;
+}
+
+template <typename T>
+constexpr bool IsValid_int64(T a) {
+  return std::is_same<int64_t, decltype(a)>::value || std::is_same<uint32_t, decltype(a)>::value ||
+         std::is_same<int32_t, decltype(a)>::value;
+}
+
+template <typename T>
+constexpr bool IsValid_uint64(T a) {
+  return std::is_same<uint64_t, decltype(a)>::value || std::is_same<uint32_t, decltype(a)>::value ||
+         std::is_same<int32_t, decltype(a)>::value;
+}
+
+template <typename T>
+constexpr bool IsValid_double(T a) {
+  return std::is_same<double, decltype(a)>::value || std::is_same<int64_t, decltype(a)>::value ||
+         std::is_same<uint32_t, decltype(a)>::value || std::is_same<int32_t, decltype(a)>::value;
+}
+
+template <typename T>
+constexpr bool IsValid_string(T a) {
+  return std::is_same<std::string, decltype(a)>::value ||
+         std::is_same<const char*, decltype(a)>::value || std::is_same<char*, decltype(a)>::value;
+}
+
 }  // namespace flags_internal
 
 } // namespace yb
@@ -240,6 +286,19 @@ bool RegisterFlagNewInstallValue(const std::string& flag_name, const std::string
   auto BOOST_PP_CAT(_flag_new_install_value_, flag_name) = \
       yb::flags_internal::RegisterFlagNewInstallValue( \
           BOOST_PP_STRINGIZE(flag_name), BOOST_PP_STRINGIZE(flag_value)); \
+  } \
+  static_assert(true, "semi-colon required after this macro")
+
+#define DEFINE_NEW_INSTALL_STRING_VALUE(flag_name, flag_value) \
+  COMPILE_ASSERT(sizeof(BOOST_PP_CAT(FLAGS_, flag_name)), flag_does_not_exist); \
+  static_assert( \
+      yb::flags_internal::IsValid_string(flag_value), \
+      "Value is not valid for string flag " BOOST_PP_STRINGIZE(flag_name)); \
+  _TAG_FLAG(flag_name, ::yb::FlagTag::kHasNewInstallValue, hasNewInstallValue); \
+  namespace { \
+  auto BOOST_PP_CAT(_flag_new_install_value_, flag_name) = \
+      yb::flags_internal::RegisterFlagNewInstallValue( \
+          BOOST_PP_STRINGIZE(flag_name), flag_value); \
   } \
   static_assert(true, "semi-colon required after this macro")
 
@@ -397,6 +456,43 @@ bool RegisterFlagNewInstallValue(const std::string& flag_name, const std::string
   BOOST_PP_CAT(DEFINE_RUNTIME_AUTO_, type)(ysql_##name, flag_class, initial_val, target_val, \
                                            description); \
   _TAG_FLAG(BOOST_PP_CAT(ysql_, name), ::yb::FlagTag::kPg, pg)
+
+// gFlag wrappers for YSQL Connection Manager (Odyssey) configuration.
+// The flag name will be automatically prefixed with ysql_conn_mgr_.
+// Changing a runtime conn_mgr flag triggers a config reload of the connection manager process.
+#define DEFINE_RUNTIME_CONN_MGR_FLAG(type, name, default_value, description) \
+  BOOST_PP_CAT(DEFINE_RUNTIME_, type)( \
+      BOOST_PP_CAT(ysql_conn_mgr_, name), default_value, description); \
+  _TAG_FLAG(BOOST_PP_CAT(ysql_conn_mgr_, name), ::yb::FlagTag::kConnMgr, conn_mgr)
+
+#define DEFINE_NON_RUNTIME_CONN_MGR_FLAG(type, name, default_value, description) \
+  BOOST_PP_CAT(DEFINE_NON_RUNTIME_, type)( \
+      BOOST_PP_CAT(ysql_conn_mgr_, name), default_value, description); \
+  _TAG_FLAG(BOOST_PP_CAT(ysql_conn_mgr_, name), ::yb::FlagTag::kConnMgr, conn_mgr)
+
+#define DEFINE_RUNTIME_CONN_MGR_PREVIEW_FLAG(type, name, default_value, description) \
+  DEFINE_RUNTIME_CONN_MGR_FLAG(type, name, default_value, description); \
+  _TAG_FLAG(BOOST_PP_CAT(ysql_conn_mgr_, name), ::yb::FlagTag::kPreview, preview)
+
+#define DEFINE_NON_RUNTIME_CONN_MGR_PREVIEW_FLAG(type, name, default_value, description) \
+  DEFINE_NON_RUNTIME_CONN_MGR_FLAG(type, name, default_value, description); \
+  _TAG_FLAG(BOOST_PP_CAT(ysql_conn_mgr_, name), ::yb::FlagTag::kPreview, preview)
+
+#define DEFINE_RUNTIME_CONN_MGR_test_flag(type, name, default_value, description) \
+  BOOST_PP_CAT(DEFINE_RUNTIME_, type)( \
+      BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), default_value, \
+      description " (For testing only!)"); \
+  TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), unsafe); \
+  TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), hidden); \
+  _TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), ::yb::FlagTag::kConnMgr, conn_mgr)
+
+#define DEFINE_NON_RUNTIME_CONN_MGR_test_flag(type, name, default_value, description) \
+  BOOST_PP_CAT(DEFINE_NON_RUNTIME_, type)( \
+      BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), default_value, \
+      description " (For testing only!)"); \
+  TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), unsafe); \
+  TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), hidden); \
+  _TAG_FLAG(BOOST_PP_CAT(TEST_ysql_conn_mgr_, name), ::yb::FlagTag::kConnMgr, conn_mgr)
 
 // Unknown flags. !!Not to be used!!
 // Older flags need to be reviewed in order to determine if they are runtime or non-runtime.

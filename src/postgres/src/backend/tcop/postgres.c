@@ -84,11 +84,16 @@
 #include "utils/varlena.h"
 
 /* YB includes */
+#include "catalog/storage.h"
 #include "catalog/yb_catalog_version.h"
 #include "commands/portalcmds.h"
 #include "commands/variable.h"
+#include "common/pg_yb_conn_mgr_protocol.h"
+#include "executor/spi.h"
 #include "libpq/auth.h"
+#include "libpq/hba.h"
 #include "libpq/yb_pqcomm_extensions.h"
+#include "pg_yb_utils.h"
 #include "replication/walsender_private.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -97,8 +102,10 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/syscache.h"
+#include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
+#include "yb_dist_trace.h"
 #include "yb_tcmalloc_utils.h"
 #include "yb_ysql_conn_mgr_helper.h"
 #include <arpa/inet.h>
@@ -213,10 +220,24 @@ static bool yb_need_cache_refresh = false;
  */
 static bool yb_is_multi_statement_query = false;
 
+/*
+ * YB: template1's shared catalog version at which, and the time when, this auth
+ * passthrough control backend started its auth catalog table prefetcher.  The
+ * version is YB_CATCACHE_VERSION_UNINITIALIZED when the prefetcher is stopped.
+ * Only consulted while prefetching is started.
+ */
+static uint64_t yb_auth_cat_table_prefetch_shared_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+static TimestampTz yb_auth_cat_table_prefetch_time = 0;
+
 static long YbNumCatalogCacheRefreshes = 0;
 static long YbNumCatalogCacheDeltaRefreshes = 0;
 
 static long YbNumHintCacheRefreshes = 0;
+/*
+ * Connections that started from a catalog version this node already had a prefetch cached at,
+ * rather than fetching the catalog from the master leader.
+ */
+static long YbNumStaleCatalogPrefetches = 0;
 static long YbNumHintCacheHits = 0;
 static long YbNumHintCacheMisses = 0;
 
@@ -253,7 +274,10 @@ static void enable_statement_timeout(void);
 static void disable_statement_timeout(void);
 
 static void yb_start_xact_command_internal(bool yb_skip_read_committed_internal_savepoint);
+static void yb_abort_xact_command(void);
 
+static YbTraceparentResult YbExtractTraceParentFromComment(const char *query, char *traceparent_out);
+static YbcOtelSpanContext yb_maybe_start_trace_root_span(const char *query_string, bool is_query_string_redacted, YbcOtelSpanContext comment_span_ctx, bool sample);
 
 /* ----------------------------------------------------------------
  *		routines to obtain user input
@@ -448,8 +472,7 @@ SocketBackend(StringInfo inBuf)
 			ignore_till_sync = false;
 			break;
 
-		case 'n':				/* YB: no-op but return ParseComplete */
-		case 'p':				/* YB: parse without ParseComplete */
+		case 'p':				/* YB: YbParse */
 			if (!YbIsClientYsqlConnMgr())
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
@@ -502,6 +525,32 @@ SocketBackend(StringInfo inBuf)
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d", qtype)));
+			break;
+
+		case 'G':				/* YB: RESET ALL & RESET defaults from ConnMgr */
+			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
+			if (!YbIsClientYsqlConnMgr())
+				ereport(FATAL,
+						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+						 errmsg("invalid frontend message type %d", qtype)));
+			break;
+
+		case 'g':				/* YB: RESET GUC DEFAULTS from ConnMgr */
+			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
+			if (!YbIsClientYsqlConnMgr())
+				ereport(FATAL,
+						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+						 errmsg("invalid frontend message type %d", qtype)));
+			break;
+
+			/* YB: YbThrowError packet */
+		case 'x':
+			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
+			if (!YbIsClientYsqlConnMgr())
+				ereport(FATAL,
+						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+						 errmsg("invalid frontend message type %d", qtype)));
+			doing_extended_query_message = true;
 			break;
 
 		default:
@@ -692,6 +741,7 @@ pg_parse_query(const char *query_string)
 	List	   *raw_parsetree_list;
 
 	TRACE_POSTGRESQL_QUERY_PARSE_START(query_string);
+	YB_DIST_TRACE_START_SPAN("parse");
 
 	if (log_parser_stats)
 		ResetUsage();
@@ -720,6 +770,7 @@ pg_parse_query(const char *query_string)
 	 * here.
 	 */
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_PARSE_DONE(query_string);
 
 	return raw_parsetree_list;
@@ -739,6 +790,7 @@ yb_skip_read_committed_internal_savepoint(CommandTag command_tag)
 
 	bool		skip = (command_tag == CMDTAG_SET ||
 						command_tag == CMDTAG_BEGIN ||
+						command_tag == CMDTAG_START_TRANSACTION ||
 						command_tag == CMDTAG_RELEASE ||
 						command_tag == CMDTAG_SAVEPOINT);
 
@@ -766,6 +818,7 @@ pg_analyze_and_rewrite_fixedparams(RawStmt *parsetree,
 	List	   *querytree_list;
 
 	TRACE_POSTGRESQL_QUERY_REWRITE_START(query_string);
+	YB_DIST_TRACE_START_SPAN("rewrite");
 
 	/*
 	 * (1) Perform parse analysis.
@@ -784,6 +837,7 @@ pg_analyze_and_rewrite_fixedparams(RawStmt *parsetree,
 	 */
 	querytree_list = pg_rewrite_query(query);
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_REWRITE_DONE(query_string);
 
 	return querytree_list;
@@ -805,6 +859,7 @@ pg_analyze_and_rewrite_varparams(RawStmt *parsetree,
 	List	   *querytree_list;
 
 	TRACE_POSTGRESQL_QUERY_REWRITE_START(query_string);
+	YB_DIST_TRACE_START_SPAN("rewrite");
 
 	/*
 	 * (1) Perform parse analysis.
@@ -837,6 +892,7 @@ pg_analyze_and_rewrite_varparams(RawStmt *parsetree,
 	 */
 	querytree_list = pg_rewrite_query(query);
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_REWRITE_DONE(query_string);
 
 	return querytree_list;
@@ -859,6 +915,7 @@ pg_analyze_and_rewrite_withcb(RawStmt *parsetree,
 	List	   *querytree_list;
 
 	TRACE_POSTGRESQL_QUERY_REWRITE_START(query_string);
+	YB_DIST_TRACE_START_SPAN("rewrite");
 
 	/*
 	 * (1) Perform parse analysis.
@@ -877,6 +934,7 @@ pg_analyze_and_rewrite_withcb(RawStmt *parsetree,
 	 */
 	querytree_list = pg_rewrite_query(query);
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_REWRITE_DONE(query_string);
 
 	return querytree_list;
@@ -994,6 +1052,7 @@ pg_plan_query(Query *querytree, const char *query_string, int cursorOptions,
 	Assert(ActiveSnapshotSet());
 
 	TRACE_POSTGRESQL_QUERY_PLAN_START();
+	YB_DIST_TRACE_START_SPAN("plan");
 
 	if (log_planner_stats)
 		ResetUsage();
@@ -1053,6 +1112,7 @@ pg_plan_query(Query *querytree, const char *query_string, int cursorOptions,
 	if (Debug_print_plan)
 		elog_node_display(LOG, "plan", plan, Debug_pretty_print);
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_PLAN_DONE();
 
 	return plan;
@@ -1179,6 +1239,119 @@ YbShouldCollectCommitStats(CommandTag command_tag, bool is_implict_block,
 	return false;
 }
 
+static void
+YbDistTraceSetQueryIdToRootSpan(List *querytree_list)
+{
+	ListCell *lc;
+	foreach(lc, querytree_list)
+	{
+		Query *q = lfirst_node(Query, lc);
+		if (q->queryId != UINT64CONST(0))
+		{
+			YBCDistTraceSetCurrSpanAttrUint64("query.id", q->queryId);
+			break;
+		}
+	}
+}
+
+/*
+ * yb_maybe_start_trace_root_span
+ *
+ * Start a distributed trace root span for the extended query protocol if tracing
+ * is enabled and no root span is currently active. The traceparent is taken
+ * from the yb_dist_tracecontext GUC, else from comment_span_ctx, else extracted
+ * from a SQL comment in the query string (and returned so Parse can keep it).
+ * A traceparent with the sampled flag clear (-00) means the caller is not
+ * tracing: nothing is started. With no traceparent, the span is sampled if
+ * sample is set.
+ *
+ * Called from the first extended protocol message handler in a cycle
+ * (Parse, Bind, or Execute).
+ */
+static YbcOtelSpanContext
+yb_maybe_start_trace_root_span(const char *query_string, bool is_query_string_redacted,
+							   YbcOtelSpanContext comment_span_ctx, bool sample)
+{
+	if (!YBCIsDistTraceEnabled() || !YBCIsOtelScopeStackEmpty())
+		return NULL;
+
+	char		traceparent[YB_TRACEPARENT_VALUE_LEN + 1] = {0};
+	YbcOtelSpanContext span_ctx = NULL;
+	YbcOtelSpanContext guc_span_ctx = yb_guc_remote_span_ctx;
+
+	/*
+	 * YB: query_string may be NULL for protocol messages that don't carry a
+	 * query (e.g. Close, Describe, Flush, Sync). YBCDistTraceStartRootSpan
+	 * requires a non-NULL query pointer (DCHECK / string_view), so we use an
+	 * empty string in that case.
+	 */
+	const char *redacted_query_string =
+		query_string == NULL ? ""
+							 : is_query_string_redacted ? query_string
+														: YbRedactPasswordIfExists(query_string,
+																				   CMDTAG_UNKNOWN);
+
+	if (!comment_span_ctx)
+	{
+		YbTraceparentResult tp_result =
+			YbExtractTraceParentFromComment(redacted_query_string, traceparent);
+
+		if (tp_result == YB_TRACEPARENT_OK)
+		{
+			comment_span_ctx = YBCGetValidSpanContext(traceparent);
+
+			if (!comment_span_ctx)
+				ereport(WARNING,
+						(errmsg("traceparent format is invalid")));
+		}
+		else if (tp_result != YB_TRACEPARENT_NO_COMMENT &&
+				 tp_result != YB_TRACEPARENT_NO_FIELD)
+			ereport(WARNING,
+					(errmsg("traceparent comment parsing failed: %s",
+							YbGetTraceparentResultErrmsg(tp_result))));
+	}
+
+	/* YB: GUC traceparent is higher priority over SQL comment traceparent. */
+	if (guc_span_ctx)
+	{
+		if (comment_span_ctx)
+			ereport(WARNING,
+					(errmsg("yb_dist_tracecontext GUC takes priority; "
+							"skipping SQL comment traceparent")));
+		span_ctx = guc_span_ctx;
+	}
+	else
+		span_ctx = comment_span_ctx;
+
+	if (span_ctx)
+	{
+		/* The caller is not tracing this request (flags 00): honour it. */
+		if (!YBCIsSpanContextSampled(span_ctx))
+			return comment_span_ctx;
+	}
+	else
+	{
+		/* No traceparent: sampling mints a fresh trace. */
+		if (!sample || yb_dist_trace_sample_rate <= 0)
+			return comment_span_ctx;
+		/* Skip tserver internal connections, which conn-mgr backends are not. */
+		if (MyProcPort && MyProcPort->yb_is_tserver_auth_method &&
+			!YbIsClientYsqlConnMgr())
+			return comment_span_ctx;
+		/* One draw per cycle: a dropped Bind must not let Execute re-roll. */
+		if (!YBCDistTraceClaimSampleDraw() ||
+			pg_prng_double(&pg_global_prng_state) >= yb_dist_trace_sample_rate)
+			return comment_span_ctx;
+	}
+
+	/*
+	 * YB: Start a root span. The scope is owned by the otel_scope_stack
+	 * in ybc_dist_trace.cc. On error, YBCDistTraceClearStack (called at the top
+	 * of the main loop) cleans up any orphaned scopes.
+	 */
+	YBCDistTraceStartRootSpan(redacted_query_string, span_ctx, MyDatabaseId, GetUserId());
+	return comment_span_ctx;
+}
 
 /*
  * exec_simple_query
@@ -1186,7 +1359,7 @@ YbShouldCollectCommitStats(CommandTag command_tag, bool is_implict_block,
  * Execute a "simple Query" protocol message.
  */
 static void
-exec_simple_query(const char *query_string)
+exec_simple_query(const char *query_string, CommandTag yb_command_tag)
 {
 	CommandDest dest = whereToSendOutput;
 	MemoryContext oldcontext;
@@ -1197,20 +1370,20 @@ exec_simple_query(const char *query_string)
 	bool		use_implicit_block;
 	char		msec_str[32];
 
-	const char *redacted_query_string;
-	CommandTag	command_tag;
+	const char *yb_redacted_query_string;
 
 	/*
 	 * Report query to various monitoring facilities.
 	 */
 	debug_query_string = query_string;
 
-	/* Use YbParseCommandTag to suppress error warnings. */
-	command_tag = YbParseCommandTag(query_string);
-	redacted_query_string = YbRedactPasswordIfExists(query_string, command_tag);
-	pgstat_report_activity(STATE_RUNNING, redacted_query_string);
+	yb_redacted_query_string = YbRedactPasswordIfExists(query_string,
+														yb_command_tag);
+	pgstat_report_activity(STATE_RUNNING, yb_redacted_query_string);
 
 	TRACE_POSTGRESQL_QUERY_START(query_string);
+
+	yb_maybe_start_trace_root_span(yb_redacted_query_string, true, NULL, true);
 
 	/*
 	 * We use save_log_statement_stats so ShowUsage doesn't report incorrect
@@ -1226,7 +1399,7 @@ exec_simple_query(const char *query_string)
 	 * one of those, else bad things will happen in xact.c. (Note that this
 	 * will normally change current memory context.)
 	 */
-	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(command_tag));
+	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(yb_command_tag));
 
 	/*
 	 * Zap any pre-existing unnamed statement.  (While not strictly necessary,
@@ -1251,7 +1424,7 @@ exec_simple_query(const char *query_string)
 	if (check_log_statement(parsetree_list))
 	{
 		ereport(LOG,
-				(errmsg("statement: %s", redacted_query_string),
+				(errmsg("statement: %s", yb_redacted_query_string),
 				 errhidestmt(true),
 				 errdetail_execute(parsetree_list)));
 		was_logged = true;
@@ -1320,6 +1493,12 @@ exec_simple_query(const char *query_string)
 							"commands ignored until end of transaction block"),
 					 errdetail_abort()));
 
+		/*
+		 * YB: Reject the statement while the catalog is unreadable as of
+		 * yb_read_time; only SET/RESET yb_read_time and SHOW get through.
+		 */
+		YbCheckReadTimeTooOld(parsetree->stmt);
+
 		/* Make sure we are in a transaction command */
 		yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(commandTag));
 
@@ -1371,6 +1550,9 @@ exec_simple_query(const char *query_string)
 		querytree_list = pg_analyze_and_rewrite_fixedparams(parsetree, query_string,
 															NULL, 0, NULL);
 
+		if (YBCIsDistTraceEnabled() && YBCDistTraceIsRootSpan())
+			YbDistTraceSetQueryIdToRootSpan(querytree_list);
+
 		plantree_list = pg_plan_queries(querytree_list, query_string,
 										CURSOR_OPT_PARALLEL_OK, NULL);
 
@@ -1413,6 +1595,8 @@ exec_simple_query(const char *query_string)
 		/*
 		 * Start the portal.  No parameters here.
 		 */
+		/* YB: the execute span covers PortalStart (ExecutorStart) as well as PortalRun. */
+		YB_DIST_TRACE_START_SPAN("execute");
 		PortalStart(portal, NULL, 0, InvalidSnapshot);
 
 		/*
@@ -1450,7 +1634,7 @@ exec_simple_query(const char *query_string)
 		MemoryContextSwitchTo(oldcontext);
 
 		yb_collect_commit_stats =
-			YbShouldCollectCommitStats(command_tag,
+			YbShouldCollectCommitStats(yb_command_tag,
 									   use_implicit_block,
 									   (lnext(parsetree_list, parsetree_item) == NULL));
 
@@ -1467,6 +1651,7 @@ exec_simple_query(const char *query_string)
 						 receiver,
 						 receiver,
 						 &qc);
+		YB_DIST_TRACE_END_SPAN();
 
 		/*
 		 * YB: The receiver is allocated in the MessageContext and needs to
@@ -1570,7 +1755,7 @@ exec_simple_query(const char *query_string)
 		case 2:
 			ereport(LOG,
 					(errmsg("duration: %s ms  statement: %s",
-							msec_str, redacted_query_string),
+							msec_str, yb_redacted_query_string),
 					 errhidestmt(true),
 					 errdetail_execute(parsetree_list)));
 			break;
@@ -1579,9 +1764,21 @@ exec_simple_query(const char *query_string)
 	if (save_log_statement_stats)
 		ShowUsage("QUERY STATISTICS");
 
+	YbDistTraceEndOpenNodeSpans();
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_QUERY_DONE(query_string);
 
 	debug_query_string = NULL;
+}
+
+static void
+yb_send_yb_parse_complete(const char *yb_echo, int yb_echo_len)
+{
+	StringInfoData buf;
+
+	pq_beginmessage(&buf, '6');
+	pq_sendbytes(&buf, yb_echo, yb_echo_len);
+	pq_endmessage(&buf);
 }
 
 /*
@@ -1594,9 +1791,9 @@ exec_parse_message(const char *query_string,	/* string to execute */
 				   const char *stmt_name,	/* name for prepared stmt */
 				   Oid *paramTypes, /* parameter types */
 				   int numParams,	/* number of parameters */
-				   CommandDest output_dest, /* where to send output */
-				   bool yb_parse_no_parse_complete) /* do not send
-													 * ParseComplete */
+				   CommandDest yb_output_dest, /* where to send output */
+				   const char *yb_echo,
+				   int yb_echo_len)
 {
 	MemoryContext unnamed_stmt_context = NULL;
 	MemoryContext oldcontext;
@@ -1608,8 +1805,11 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	bool		save_log_statement_stats = log_statement_stats;
 	char		msec_str[32];
 
-	const char *redacted_query_string;
-	CommandTag	command_tag;
+	const char *yb_redacted_query_string;
+	CommandTag	yb_command_tag;
+	YbcOtelSpanContext yb_comment_span_ctx;
+
+	uint64		yb_msg_query_id = YbAshGetConstQueryId();
 
 	/*
 	 * Report query to various monitoring facilities.
@@ -1617,11 +1817,24 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	debug_query_string = query_string;
 
 	/* Use YbParseCommandTag to suppress error warnings. */
-	command_tag = YbParseCommandTag(query_string);
-	redacted_query_string = YbRedactPasswordIfExists(query_string, command_tag);
-	pgstat_report_activity(STATE_RUNNING, redacted_query_string);
+	yb_command_tag = YbParseCommandTag(query_string);
+	yb_redacted_query_string = YbRedactPasswordIfExists(query_string,
+														yb_command_tag);
+	pgstat_report_activity(STATE_RUNNING, yb_redacted_query_string);
+
+	/*
+	 * YB: Drain any deferred query_id from the previous message so it is not
+	 * attributed to the catalog reads in pg_analyze_and_rewrite below. The
+	 * real query_id is pushed later by yb_ash's post_parse_analyze hook.
+	 */
+	YbAshSetQueryPlanPairForMessage(yb_msg_query_id);
 
 	set_ps_display("PARSE");
+
+	/* YB: Start the extended query protocol root span and ext.parse child. */
+	yb_comment_span_ctx = yb_maybe_start_trace_root_span(yb_redacted_query_string, true,
+														 NULL, true);
+	YB_DIST_TRACE_START_SPAN("ext.parse");
 
 	if (save_log_statement_stats)
 		ResetUsage();
@@ -1629,7 +1842,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	ereport(DEBUG2,
 			(errmsg_internal("parse %s: %s",
 							 *stmt_name ? stmt_name : "<unnamed>",
-							 redacted_query_string)));
+							 yb_redacted_query_string)));
 
 	/*
 	 * Start up a transaction command so we can run parse analysis etc. (Note
@@ -1637,7 +1850,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	 * if we are already in one.  This also arms the statement timeout if
 	 * necessary.
 	 */
-	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(command_tag));
+	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(yb_command_tag));
 
 	/*
 	 * Switch to appropriate context for constructing parsetrees.
@@ -1708,6 +1921,9 @@ exec_parse_message(const char *query_string,	/* string to execute */
 							"commands ignored until end of transaction block"),
 					 errdetail_abort()));
 
+		/* YB: same treatment while the catalog is unreadable as of yb_read_time */
+		YbCheckReadTimeTooOld(raw_parse_tree->stmt);
+
 		/*
 		 * Create the CachedPlanSource before we do parse analysis, since it
 		 * needs to see the unmodified raw parse tree.
@@ -1768,6 +1984,15 @@ exec_parse_message(const char *query_string,	/* string to execute */
 					   CURSOR_OPT_PARALLEL_OK,	/* allow parallel mode */
 					   true);	/* fixed result */
 
+	/* YB: Keep the comment traceparent with the plan for later cycles. */
+	if (yb_comment_span_ctx)
+	{
+		MemoryContext yb_oldcontext = MemoryContextSwitchTo(psrc->context);
+
+		psrc->yb_comment_span_ctx = YBCCopySpanContext(yb_comment_span_ctx);
+		MemoryContextSwitchTo(yb_oldcontext);
+	}
+
 	/* If we got a cancel signal during analysis, quit */
 	CHECK_FOR_INTERRUPTS();
 
@@ -1799,13 +2024,16 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	/*
 	 * Send ParseComplete.
 	 *
-	 * YB: Do not send this packet only if a Parse was specifically requested
-	 * by Connection Manager without the need for ParseComplete.
+	 * YB: Send a custom packet as requested by Connection Manager.
 	 */
-	if (output_dest == DestRemote &&
-		!(YbIsClientYsqlConnMgr() && yb_parse_no_parse_complete))
-		pq_putemptymessage('1');
 
+	if (yb_output_dest == DestRemote)
+	{
+		if (YbIsClientYsqlConnMgr())
+			yb_send_yb_parse_complete(yb_echo, yb_echo_len);
+		else
+			pq_putemptymessage('1');
+	}
 	/*
 	 * Emit duration logging if appropriate.
 	 */
@@ -1821,13 +2049,17 @@ exec_parse_message(const char *query_string,	/* string to execute */
 					(errmsg("duration: %s ms  parse %s: %s",
 							msec_str,
 							*stmt_name ? stmt_name : "<unnamed>",
-							redacted_query_string),
+							yb_redacted_query_string),
 					 errhidestmt(true)));
 			break;
 	}
 
 	if (save_log_statement_stats)
 		ShowUsage("PARSE MESSAGE STATISTICS");
+
+	YB_DIST_TRACE_END_SPAN(); /* ext.parse */
+
+	YbAshResetQueryPlanPairForMessage(yb_msg_query_id);
 
 	debug_query_string = NULL;
 }
@@ -1861,8 +2093,8 @@ exec_bind_message(StringInfo input_message)
 	ErrorContextCallback params_errcxt;
 	ListCell   *lc;
 
-	const char *redacted_query_string;
-	CommandTag	command_tag;
+	const char *yb_redacted_query_string;
+	uint64		yb_msg_query_id = YbAshGetConstQueryId();
 
 	/* Get the fixed part of the message */
 	portal_name = pq_getmsgstring(input_message);
@@ -1896,10 +2128,9 @@ exec_bind_message(StringInfo input_message)
 	 */
 	debug_query_string = psrc->query_string;
 
-	/* Use YbParseCommandTag to suppress error warnings. */
-	command_tag = YbParseCommandTag(psrc->query_string);
-	redacted_query_string = YbRedactPasswordIfExists(psrc->query_string, command_tag);
-	pgstat_report_activity(STATE_RUNNING, redacted_query_string);
+	yb_redacted_query_string = YbRedactPasswordIfExists(psrc->query_string,
+														psrc->commandTag);
+	pgstat_report_activity(STATE_RUNNING, yb_redacted_query_string);
 
 	foreach(lc, psrc->query_list)
 	{
@@ -1908,11 +2139,23 @@ exec_bind_message(StringInfo input_message)
 		if (query->queryId != UINT64CONST(0))
 		{
 			pgstat_report_query_id(query->queryId, false);
+			yb_msg_query_id = query->queryId;
 			break;
 		}
 	}
 
+	/* YB: Drain any deferred query_id and push this Bind's cached id. */
+	YbAshSetQueryPlanPairForMessage(yb_msg_query_id);
+
 	set_ps_display("BIND");
+
+	/*
+	 * YB: Start root span if this is the first extended protocol message
+	 * (e.g. named prepared statement reuse without a preceding Parse).
+	 */
+	yb_maybe_start_trace_root_span(yb_redacted_query_string, true,
+								   psrc->yb_comment_span_ctx, true);
+	YB_DIST_TRACE_START_SPAN("ext.bind");
 
 	if (save_log_statement_stats)
 		ResetUsage();
@@ -1923,7 +2166,7 @@ exec_bind_message(StringInfo input_message)
 	 * we are already in one.  This also arms the statement timeout if
 	 * necessary.
 	 */
-	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(command_tag));
+	yb_start_xact_command_internal(yb_skip_read_committed_internal_savepoint(psrc->commandTag));
 
 	/* Switch back to message context */
 	MemoryContextSwitchTo(MessageContext);
@@ -1969,6 +2212,10 @@ exec_bind_message(StringInfo input_message)
 				 errmsg("current transaction is aborted, "
 						"commands ignored until end of transaction block"),
 				 errdetail_abort()));
+
+	/* YB: same treatment while the catalog is unreadable as of yb_read_time */
+	if (psrc->raw_parse_tree)
+		YbCheckReadTimeTooOld(psrc->raw_parse_tree->stmt);
 
 	/*
 	 * Create the portal.  Allow silent replacement of an existing portal only
@@ -2257,9 +2504,29 @@ exec_bind_message(StringInfo input_message)
 					  cplan->stmt_list,
 					  cplan);
 
+	/*
+	 * YB: A named portal can outlive its prepared statement (DEALLOCATE with
+	 * the portal still open), so it gets its own copy, like sourceText.
+	 */
+	if (psrc->yb_comment_span_ctx)
+	{
+		MemoryContext yb_oldcontext = MemoryContextSwitchTo(portal->portalContext);
+
+		portal->yb_comment_span_ctx = YBCCopySpanContext(psrc->yb_comment_span_ctx);
+		MemoryContextSwitchTo(yb_oldcontext);
+	}
+
 	/* Done with the snapshot used for parameter I/O and parsing/planning */
 	if (snapshot_set)
 		PopActiveSnapshot();
+
+	/*
+	 * YB: Pop the Bind-phase query_id before PortalStart so that
+	 * ExecutorStart (called inside PortalStart) correctly picks up the
+	 * deferred-pop mechanism and stores the resolved plan_id rather than
+	 * the placeholder 0 that was pushed at the top of exec_bind_message.
+	 */
+	YbAshResetQueryPlanPairForMessage(yb_msg_query_id);
 
 	/*
 	 * And we're ready to start portal execution.
@@ -2300,7 +2567,7 @@ exec_bind_message(StringInfo input_message)
 							*stmt_name ? stmt_name : "<unnamed>",
 							*portal_name ? "/" : "",
 							*portal_name ? portal_name : "",
-							redacted_query_string),
+							yb_redacted_query_string),
 					 errhidestmt(true),
 					 errdetail_params(params)));
 			break;
@@ -2308,6 +2575,8 @@ exec_bind_message(StringInfo input_message)
 
 	if (save_log_statement_stats)
 		ShowUsage("BIND MESSAGE STATISTICS");
+
+	YB_DIST_TRACE_END_SPAN(); /* ext.bind */
 
 	debug_query_string = NULL;
 }
@@ -2395,6 +2664,10 @@ exec_execute_message(const char *portal_name, long max_rows)
 
 	set_ps_display(GetCommandTagName(portal->commandTag));
 
+	/* YB: Start root span if this is the first extended protocol message. */
+	yb_maybe_start_trace_root_span(sourceText, false, portal->yb_comment_span_ctx, true);
+	YB_DIST_TRACE_START_SPAN("ext.execute");
+
 	if (save_log_statement_stats)
 		ResetUsage();
 
@@ -2468,6 +2741,7 @@ exec_execute_message(const char *portal_name, long max_rows)
 	if (max_rows <= 0)
 		max_rows = FETCH_ALL;
 
+	YB_DIST_TRACE_START_SPAN("execute");
 	completed = PortalRun(portal,
 						  max_rows,
 						  true, /* always top level */
@@ -2475,6 +2749,7 @@ exec_execute_message(const char *portal_name, long max_rows)
 						  receiver,
 						  receiver,
 						  &qc);
+	YB_DIST_TRACE_END_SPAN();
 
 	receiver->rDestroy(receiver);
 
@@ -2567,6 +2842,9 @@ exec_execute_message(const char *portal_name, long max_rows)
 
 	if (save_log_statement_stats)
 		ShowUsage("EXECUTE MESSAGE STATISTICS");
+
+	YbDistTraceEndOpenNodeSpans();
+	YB_DIST_TRACE_END_SPAN(); /* ext.execute */
 
 	debug_query_string = NULL;
 }
@@ -2836,6 +3114,7 @@ static void
 exec_describe_statement_message(const char *stmt_name)
 {
 	CachedPlanSource *psrc;
+	uint64		yb_msg_query_id = YbAshGetConstQueryId();
 
 	/*
 	 * Start up a transaction command. (Note that this will normally change
@@ -2884,8 +3163,30 @@ exec_describe_statement_message(const char *stmt_name)
 						"commands ignored until end of transaction block"),
 				 errdetail_abort()));
 
+	/* YB: same treatment while the catalog is unreadable as of yb_read_time */
+	if (psrc->raw_parse_tree)
+		YbCheckReadTimeTooOld(psrc->raw_parse_tree->stmt);
+
 	if (whereToSendOutput != DestRemote)
 		return;					/* can't actually do anything... */
+
+	{
+		ListCell   *lc;
+
+		foreach(lc, psrc->query_list)
+		{
+			Query	   *query = lfirst_node(Query, lc);
+
+			if (query->queryId != UINT64CONST(0))
+			{
+				yb_msg_query_id = query->queryId;
+				break;
+			}
+		}
+	}
+
+	/* YB: Drain any deferred query_id and push this Describe's cached id. */
+	YbAshSetQueryPlanPairForMessage(yb_msg_query_id);
 
 	/*
 	 * First describe the parameters...
@@ -2919,6 +3220,8 @@ exec_describe_statement_message(const char *stmt_name)
 	}
 	else
 		pq_putemptymessage('n');	/* NoData */
+
+	YbAshResetQueryPlanPairForMessage(yb_msg_query_id);
 }
 
 /*
@@ -2930,6 +3233,7 @@ static void
 exec_describe_portal_message(const char *portal_name)
 {
 	Portal		portal;
+	uint64		yb_msg_query_id = YbAshGetConstQueryId();
 
 	/*
 	 * Start up a transaction command. (Note that this will normally change
@@ -2965,6 +3269,24 @@ exec_describe_portal_message(const char *portal_name)
 	if (whereToSendOutput != DestRemote)
 		return;					/* can't actually do anything... */
 
+	{
+		ListCell   *lc;
+
+		foreach(lc, portal->stmts)
+		{
+			PlannedStmt *stmt = lfirst_node(PlannedStmt, lc);
+
+			if (stmt->queryId != UINT64CONST(0))
+			{
+				yb_msg_query_id = stmt->queryId;
+				break;
+			}
+		}
+	}
+
+	/* YB: Drain any deferred query_id and push this Describe's cached id. */
+	YbAshSetQueryPlanPairForMessage(yb_msg_query_id);
+
 	if (portal->tupDesc)
 		SendRowDescriptionMessage(&row_description_buf,
 								  portal->tupDesc,
@@ -2972,6 +3294,8 @@ exec_describe_portal_message(const char *portal_name)
 								  portal->formats);
 	else
 		pq_putemptymessage('n');	/* NoData */
+
+	YbAshResetQueryPlanPairForMessage(yb_msg_query_id);
 }
 
 
@@ -3037,6 +3361,35 @@ finish_xact_command(void)
 	}
 }
 
+/*
+ * YB: Use this function to cleanly abort a txn, similar to finish_xact_command.
+ * Used in the Authentication Passthrough mode of Connection Manager to reset
+ * control backend state.
+ */
+static void
+yb_abort_xact_command(void)
+{
+	/* cancel active statement timeout after each command */
+	disable_statement_timeout();
+
+	if (xact_started)
+	{
+		AbortCurrentTransaction();
+
+#ifdef MEMORY_CONTEXT_CHECKING
+		/* Check all memory contexts that weren't freed during commit */
+		/* (those that were, were checked before being deleted) */
+		MemoryContextCheck(TopMemoryContext);
+#endif
+
+#ifdef SHOW_MEMORY_STATS
+		/* Print mem stats after each commit for leak tracking */
+		MemoryContextStats(TopMemoryContext);
+#endif
+
+		xact_started = false;
+	}
+}
 
 /*
  * Convenience routines for checking whether a statement is one of the
@@ -3187,7 +3540,7 @@ quickdie(SIGNAL_ARGS)
 				ereport(WARNING,
 						(errcode(ERRCODE_ADMIN_SHUTDOWN),
 						 errmsg("terminating connection because of unexpected SIGQUIT signal")));
-			}
+			}					/* YB */
 			break;
 		case PMQUIT_FOR_CRASH:
 			/* A crash-and-restart cycle is in progress */
@@ -3295,10 +3648,27 @@ FloatExceptionHandler(SIGNAL_ARGS)
 	/* We're not returning, so no need to save errno */
 	ereport(ERROR,
 			(errcode(ERRCODE_FLOATING_POINT_EXCEPTION),
-			 errmsg("floating-point exception"),
-			 errdetail("An invalid floating-point operation was signaled. "
-					   "This probably means an out-of-range result or an "
-					   "invalid operation, such as division by zero.")));
+				errmsg("floating-point exception"),
+				errdetail("An invalid floating-point operation was signaled. "
+						"This probably means an out-of-range result or an "
+						"invalid operation, such as division by zero."),
+				errbacktrace()));
+}
+
+void
+YbCriticalSignalHandler(SIGNAL_ARGS)
+{
+	/* reset to default handler */
+	pqsignal(postgres_signal_arg, SIG_DFL);
+
+	ereport(LOG,
+			(errcode(ERRCODE_INTERNAL_ERROR),
+				errmsg("received critical signal %d", postgres_signal_arg),
+				errdetail("The backend received signal %d.", postgres_signal_arg),
+				errbacktrace()));
+
+	/* route to default handler */
+	raise(postgres_signal_arg);
 }
 
 /*
@@ -4197,10 +4567,10 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
 			case 'b':
 				/* Undocumented flag used for binary upgrades */
 				if (secure)
-				{
+				{				/* YB */
 					IsBinaryUpgrade = true;
 					YBCSetBinaryUpgrade(true);
-				}
+				}				/* YB */
 				break;
 
 			case 'C':
@@ -4400,12 +4770,17 @@ process_postgres_switches(int argc, char *argv[], GucContext ctx,
  * up needing to do another cache refresh later.
  * See the comment for yb_catalog_cache_version in 'pg_yb_utils.h' for
  * more details.
+ *
+ * Must be called with prefetching stopped: otherwise the catalog reads issued
+ * here are answered from prefetched rows that can predate the version
+ * recorded.  See YBStopAuthPrefetcher().
  */
 static void
 YBRefreshCache()
 {
 	YbNumCatalogCacheRefreshes++;
 	Assert(OidIsValid(MyDatabaseId));
+	Assert(!YBCIsSysTablePrefetchingStarted());
 
 	/*
 	 * Check that we are not already inside a transaction or we might end up
@@ -4468,6 +4843,12 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 
 	/* The reason that we need a full catalog cache refresh. */
 	int			reason = 0;
+
+	if (YbIsCatalogPinnedToReadTime())
+	{
+		yb_need_cache_refresh = false;
+		return false;
+	}
 
 	if (enable_inval_messages)
 	{
@@ -4538,16 +4919,21 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 				 " for database %u",
 				 message_lists.num_lists,
 				 local_catalog_version, shared_catalog_version, MyDatabaseId);
-			YbUpdateCatalogCacheVersion(shared_catalog_version);
+			if (full_refresh_allowed)
+				YbUpdateCatalogCacheVersion(shared_catalog_version);
+			else
+				/*
+				 * We don't want to update pg_stat_activity catalog version in the
+				 * middle of transaction. As of 2026-03-04, if full_refresh_allowed
+				 * is false it implies we are in the middle of a transaction. If we
+				 * change to allow full refresh in the middle of transaction in the
+				 * future, make sure we continue not to update pg_stat_activity
+				 * catalog version here.
+				 */
+				YbUpdateCatalogCacheVersionNoPgStat(shared_catalog_version);
 			if (yb_test_delay_after_applying_inval_message_ms > 0)
 				pg_usleep(yb_test_delay_after_applying_inval_message_ms * 1000L);
-			if (!yb_enable_invalidate_table_cache_entry || YbGetNeedInvalidateAllTableCache())
-			{
-				elog(LOG, "calling YBCPgInvalidateCache");
-				HandleYBStatus(YBCPgInvalidateCache(YbGetCatalogCacheVersion()));
-			}
-			else
-				HandleYBStatus(YBCPgUpdateTableCacheMinVersion(YbGetCatalogCacheVersion()));
+			YbUpdatePggateTableCacheAfterApply();
 			yb_need_cache_refresh = false;
 			return true;
 		}
@@ -4575,6 +4961,7 @@ YBRefreshCacheWrapperImpl(uint64_t catalog_master_version, bool is_retry,
 bool
 YBRefreshCacheUsingInvalMsgs()
 {
+	Assert(!YBCIsSysTablePrefetchingStarted());
 	return YBRefreshCacheWrapperImpl(YB_CATCACHE_VERSION_UNINITIALIZED,
 									 false /* is_retry */ ,
 									 false /* full_refresh_allowed */ );
@@ -4583,7 +4970,50 @@ YBRefreshCacheUsingInvalMsgs()
 static void
 YBRefreshCacheWrapper(uint64_t catalog_master_version, bool is_retry)
 {
-	(void) YBRefreshCacheWrapperImpl(catalog_master_version, is_retry, true);
+	/*
+	 * We should only reach here when prefetching is stopped. In other words, this is
+	 * a "safe point".
+	 */
+	Assert(!YBCIsSysTablePrefetchingStarted());
+
+	yb_refresh_cache_in_progress = true;
+	PG_TRY();
+	{
+		(void) YBRefreshCacheWrapperImpl(catalog_master_version, is_retry, true);
+	}
+	PG_FINALLY();
+	{
+		yb_refresh_cache_in_progress = false;
+	}
+	PG_END_TRY();
+}
+
+/*
+ * An auth passthrough control backend keeps its auth prefetcher started across
+ * authentications, which makes it the only backend that can reach a catalog
+ * cache refresh with prefetching started.  Every refresh path that can run
+ * there must call this first.
+ */
+static void
+YBStopAuthPrefetcher(void)
+{
+	if (!YBCIsSysTablePrefetchingStarted())
+		return;
+
+	Assert(YbIsAuthPassthroughControlBackend());
+	YBCStopSysTablePrefetching();
+	yb_auth_cat_table_prefetch_shared_version = YB_CATCACHE_VERSION_UNINITIALIZED;
+}
+
+/*
+ * For refreshes reachable while an auth passthrough control backend still has
+ * its auth prefetcher started.
+ */
+static void
+YBStopAuthPrefetcherAndRefreshCache(uint64_t catalog_master_version, bool is_retry)
+{
+	YBStopAuthPrefetcher();
+	YBRefreshCacheWrapper(catalog_master_version, is_retry);
 }
 
 static bool
@@ -4634,8 +5064,6 @@ YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 	const bool	is_deadlock_error = edata->sqlerrcode == ERRCODE_YB_DEADLOCK;
 	const bool	is_aborted_error = edata->sqlerrcode == ERRCODE_YB_TXN_ABORTED;
 
-	edata->sqlerrcode = yb_external_errcode(edata->sqlerrcode);
-
 	/*
 	 * Note that 'is_dml' could be set for a Select operation on a pg_catalog
 	 * table. Even if it fails due to conflict, a retry is expected to succeed
@@ -4662,9 +5090,9 @@ YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 	*/
 	uint64_t	catalog_master_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 
-	if (!yb_non_ddl_txn_for_sys_tables_allowed)
+	if (!yb_non_ddl_txn_for_sys_tables_allowed && YBCIsLegacyModeForCatalogOps())
 	{
-		YBCPgResetCatalogReadTime();
+		YbInvalidateCatalogSnapshot();
 		catalog_master_version = YbGetMasterCatalogVersion();
 
 		if (YbGetCatalogCacheVersion() != catalog_master_version)
@@ -4745,7 +5173,12 @@ YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 
 		/* Refresh cache now so that the retry uses latest version. */
 		if (need_global_cache_refresh)
-			YBRefreshCacheWrapper(catalog_master_version, true /* is_retry */ );
+		{
+			YBStopAuthPrefetcherAndRefreshCache(catalog_master_version,
+												true /* is_retry */ );
+			/* The refresh may have moved past the catalog read time. */
+			YbInvalidateCatalogSnapshot();
+		}
 
 		*need_retry = true;
 	}
@@ -4773,18 +5206,7 @@ YBPrepareCacheRefreshIfNeeded(ErrorData *edata,
 			{
 				edata->sqlerrcode = ERRCODE_T_R_SERIALIZATION_FAILURE;
 			}
-			/*
-			 * Report the original error, but add a context mentioning that a
-			 * possibly-conflicting, concurrent DDL transaction happened.
-			 */
-			ereport(edata->elevel,
-					(errcode(edata->sqlerrcode),
-					 errmsg("%s", edata->message),
-					 edata->detail ? errdetail("%s", edata->detail) : 0,
-					 edata->hint ? errhint("%s", edata->hint) : 0,
-					 !(*YBCGetGFlags()->TEST_hide_details_for_pg_regress) ?
-					 (errcontext("Catalog Version Mismatch: A DDL occurred "
-								 "while processing this query. Try again.")) : 0));
+			ThrowErrorData(edata);
 		}
 		else
 		{
@@ -4871,9 +5293,10 @@ yb_is_begin_transaction(CommandTag command_tag)
  * with minimum parsing.
  * Note: This function will always return false if
  * yb_non_ddl_txn_for_sys_tables_allowed is set to true.
+ * If include_explain is true, EXPLAIN of such a statement also counts.
  */
 static bool
-yb_is_dml_command(const char *query_string)
+yb_is_dml_command_ext(const char *query_string, bool include_explain)
 {
 	if (yb_non_ddl_txn_for_sys_tables_allowed)
 	{
@@ -4889,7 +5312,7 @@ yb_is_dml_command(const char *query_string)
 
 	/*
 	 * Detect and return false for replication commands since they are never a
-	 * DML. This is needed to avoid calling YbParseCommandTag for replication
+	 * DML. This is needed to avoid parsing replication
 	 * commands which have a different grammar (repl_gram.y) and will always
 	 * lead to a syntax error.
 	 */
@@ -4900,7 +5323,17 @@ yb_is_dml_command(const char *query_string)
 		return false;
 	}
 
-	CommandTag	command_tag = YbParseCommandTag(query_string);
+	List	   *parsetree_list = yb_parse_query_silently(query_string);
+
+	if (list_length(parsetree_list) == 0)
+		return false;
+
+	Node	   *stmt = linitial_node(RawStmt, parsetree_list)->stmt;
+
+	if (include_explain && IsA(stmt, ExplainStmt))
+		stmt = ((ExplainStmt *) stmt)->query;
+
+	CommandTag	command_tag = CreateCommandTag(stmt);
 
 	return (command_tag == CMDTAG_DELETE ||
 			command_tag == CMDTAG_INSERT ||
@@ -4908,13 +5341,48 @@ yb_is_dml_command(const char *query_string)
 			command_tag == CMDTAG_UPDATE);
 }
 
+static bool
+yb_is_dml_command(const char *query_string)
+{
+	return yb_is_dml_command_ext(query_string, false);
+}
+
 /*
- * Only retry supported commands.
+ * Only retry supported commands.  EXPLAIN of a DML is retryable too: e.g. it
+ * can hit a schema version mismatch while an index drop alters its table.
  */
 static bool
 yb_check_retry_allowed(const char *query_string)
 {
-	return yb_is_dml_command(query_string);
+	return yb_is_dml_command_ext(query_string, true);
+}
+
+/*
+ * YBStopAuthPrefetcherAndRefreshCache() for the refreshes that run between
+ * statements: the one before each message and the one deferred to
+ * ReadyForQuery.  With
+ * yb_read_time set, the refresh reads the catalog as of that time and fails
+ * with "Snapshot too old" once it is older than the sys catalog's history
+ * cutoff.  Left alone, the failure would repeat before every later statement
+ * (or, at ReadyForQuery, before any statement is read at all), RESET
+ * yb_read_time included; see yb_read_time_too_old_detail in pg_yb_utils.c.
+ */
+static void
+YbRefreshCacheBetweenStatements(uint64_t catalog_master_version, bool is_retry)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+
+	PG_TRY();
+	{
+		YBStopAuthPrefetcherAndRefreshCache(catalog_master_version, is_retry);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcontext);
+		YbHandleReadTimeSnapshotTooOld();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -4948,11 +5416,24 @@ YBCheckSharedCatalogCacheVersion()
 						__func__, shared_catalog_version)));
 	}
 	if (need_global_cache_refresh)
-		YBRefreshCacheWrapper(YB_CATCACHE_VERSION_UNINITIALIZED,
-							  false /* is_retry */ );
-	else if (yb_test_preload_catalog_tables)
-		YBRefreshCache();
+		YbRefreshCacheBetweenStatements(YB_CATCACHE_VERSION_UNINITIALIZED,
+										false /* is_retry */ );
+	else
+	{
+		yb_pgstat_set_catalog_version(local_catalog_version);
+		if (yb_test_preload_catalog_tables)
+		{
+			YBStopAuthPrefetcher();
+			YBRefreshCache();
+		}
+	}
 }
+
+typedef struct YBTaggedQueryString
+{
+	const char *query_string;
+	CommandTag	command_tag;
+} YBTaggedQueryString;
 
 /*
  * Data needed to restart a query (plaintext or portal) after its execution failed.
@@ -4964,8 +5445,7 @@ typedef struct YBQueryRetryData
 {
 	const char *portal_name;	/* '\0' for unnamed portal, NULL if not a
 								 * portal */
-	const char *query_string;
-	CommandTag	command_tag;
+	YBTaggedQueryString query;
 } YBQueryRetryData;
 
 static bool
@@ -4976,7 +5456,24 @@ YBIsDmlCommandTag(CommandTag command_tag)
 			command_tag == CMDTAG_DELETE);
 }
 
-/* Whether we are allowed to restart current query/txn. */
+static bool
+YBIsTransactionControlCommandTag(CommandTag command_tag)
+{
+	return (command_tag == CMDTAG_COMMIT ||
+			command_tag == CMDTAG_ROLLBACK ||
+			command_tag == CMDTAG_COMMIT_PREPARED ||
+			command_tag == CMDTAG_ROLLBACK_PREPARED ||
+			command_tag == CMDTAG_BEGIN ||
+			command_tag == CMDTAG_START_TRANSACTION ||
+			command_tag == CMDTAG_SAVEPOINT ||
+			command_tag == CMDTAG_RELEASE);
+}
+
+/*
+ * Whether we are allowed to restart current query/txn.
+ *
+ * Design/rationale for query-layer retries: see the README in this directory.
+ */
 static bool
 yb_is_retry_possible(ErrorData *edata, int attempt,
 					 const YBQueryRetryData *retry_data)
@@ -4984,11 +5481,15 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	CommandTag	command_tag;
 
 	if (yb_debug_log_internal_restarts)
-		elog(LOG,
-			 "Error details: edata->message=%s, edata->filename=%s, "
-			 "edata->lineno=%d, edata->sqlerrcode=%s",
-			 edata->message, edata->filename, edata->lineno,
-			 unpack_sql_state(edata->sqlerrcode));
+		ereport(LOG,
+				(errmsg("error details: edata->message=%s, edata->filename=%s, "
+						"edata->lineno=%d, edata->sqlerrcode=%s",
+						edata->message, edata->filename, edata->lineno,
+						unpack_sql_state(edata->sqlerrcode)),
+				 edata->detail ? errdetail("%s", edata->detail) : 0,
+				 edata->detail_log ? errdetail_log("%s", edata->detail_log) : 0,
+				 edata->hint ? errhint("%s", edata->hint) : 0,
+				 edata->context ? errcontext("%s", edata->context) : 0));
 
 	if (!IsYugaByteEnabled())
 	{
@@ -5022,8 +5523,13 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 		return false;
 	}
 
-	edata->detail = psprintf("%s [%s]", edata->detail,
-							 yb_fetch_effective_transaction_isolation_level());
+	/* Only one of detail_log or detail can be set */
+	if (edata->detail_log)
+		edata->detail_log = psprintf("%s [%s]", edata->detail_log,
+									 yb_fetch_effective_transaction_isolation_level());
+	else if (edata->detail)
+		edata->detail = psprintf("%s [%s]", edata->detail,
+								 yb_fetch_effective_transaction_isolation_level());
 
 	if (yb_is_multi_statement_query)
 	{
@@ -5135,6 +5641,31 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 	}
 
 	/*
+	 * If a non-atomic (in-procedure) COMMIT has been executed during this
+	 * top-level query (e.g., inside a CALL or DO block), we cannot safely
+	 * retry. Retrying would re-execute the entire CALL/DO from the beginning,
+	 * but the already-committed work would persist, potentially leading to
+	 * duplicate inserts or other incorrect behavior.
+	 *
+	 * The GUC yb_enable_retry_after_non_atomic_commit can be set to true to
+	 * revert to the old behavior if a customer depends on it.
+	 */
+	if (yb_is_non_atomic_commit_done && !yb_enable_retry_after_non_atomic_commit)
+	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "a COMMIT has already been executed inside "
+								 "the stored procedure or DO block. Retrying "
+								 "would re-execute already-committed work. "
+								 "Set yb_enable_retry_after_non_atomic_commit "
+								 "to true to override.");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
+		if (yb_debug_log_internal_restarts)
+			elog(LOG, "%s", retry_err);
+		return false;
+	}
+
+	/*
 	 * In READ COMMITTED isolation, if the current statement is a DDL, then we
 	 * don't support retrying it, if transactional DDL is enabled. This is
 	 * because we don't support savepoint rollback for DDLs, so we can't rely
@@ -5170,47 +5701,103 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 
 	if (!retry_data)
 	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "the retry data is missing");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
-			elog(LOG, "query layer retry isn't possible, retry data is missing");
+			elog(LOG, "%s", retry_err);
 		return false;
 	}
 
 	/* can only restart SELECT queries */
-	if (!retry_data->query_string)
+	if (!retry_data->query.query_string)
 	{
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "the query string is missing");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
-			elog(LOG, "query layer retry isn't possible, query string is missing");
+			elog(LOG, "%s", retry_err);
 		return false;
 	}
 
-	command_tag = retry_data->command_tag;
+	command_tag = retry_data->query.command_tag;
 
 	/*
-	 * If we're executing a prepared statement, we're interested in the command
-	 * tag of the underlying statement.
+	 * EXECUTE and EXPLAIN only wrap another statement, and retriability is a
+	 * property of that statement, so resolve the tag down to it. For EXPLAIN
+	 * without ANALYZE the wrapped statement never runs, so deciding by its tag
+	 * is conservative.
 	 */
-	if (command_tag == CMDTAG_EXECUTE)
+	if (command_tag == CMDTAG_EXECUTE || command_tag == CMDTAG_EXPLAIN)
 	{
-		List	   *parsetree_list = yb_parse_query_silently(retry_data->query_string);
+		List	   *parsetree_list = yb_parse_query_silently(retry_data->query.query_string);
+		Node	   *stmt;
 
-		if (list_length(parsetree_list) == 0)
-			return false;
-		ExecuteStmt *execute_stmt = (ExecuteStmt *) linitial_node(RawStmt,
-																  parsetree_list)->stmt;
-		PreparedStatement *prepared_stmt = FetchPreparedStatement(execute_stmt->name,
-																  false /* throwError */ );
+		if (parsetree_list == NIL)
+		{
+			const char *retry_err = psprintf("query layer retry isn't possible because "
+											 "the %s command could not be parsed",
+											 GetCommandTagName(command_tag));
 
-		if (prepared_stmt == NULL)
+			edata->message = psprintf("%s (%s)", edata->message, retry_err);
+			if (yb_debug_log_internal_restarts)
+				elog(LOG, "%s", retry_err);
 			return false;
-		command_tag = prepared_stmt->plansource->commandTag;
+		}
+
+		/* Multi-statement queries were rejected above. */
+		Assert(list_length(parsetree_list) == 1);
+		stmt = linitial_node(RawStmt, parsetree_list)->stmt;
+		Assert(stmt != NULL);
+
+		/* EXPLAIN EXECUTE has both wrappers, so peel EXPLAIN off first. */
+		if (IsA(stmt, ExplainStmt))
+		{
+			stmt = ((ExplainStmt *) stmt)->query;
+			Assert(stmt != NULL);
+		}
+
+		if (IsA(stmt, ExecuteStmt))
+		{
+			PreparedStatement *prepared_stmt =
+				FetchPreparedStatement(((ExecuteStmt *) stmt)->name,
+									   false /* throwError */ );
+
+			if (prepared_stmt == NULL)
+			{
+				const char *retry_err = ("query layer retry isn't possible because "
+										 "the prepared statement for the EXECUTE "
+										 "command could not be found");
+
+				edata->message = psprintf("%s (%s)", edata->message, retry_err);
+				if (yb_debug_log_internal_restarts)
+					elog(LOG, "%s", retry_err);
+				return false;
+			}
+			command_tag = prepared_stmt->plansource->commandTag;
+		}
+		else
+		{
+			/* EXPLAIN of a statement other than EXECUTE. */
+			command_tag = CreateCommandTag(stmt);
+		}
 	}
 
+	/*
+	 * NB: command_tag comes from the raw parse tree, so all SELECT variants
+	 * (including FOR UPDATE/SHARE/...) arrive here as plain CMDTAG_SELECT.
+	 */
 	bool		is_read = command_tag == CMDTAG_SELECT;
 	bool		is_dml = YBIsDmlCommandTag(command_tag);
 
-	if (command_tag == CMDTAG_COPY || command_tag == CMDTAG_COPY_FROM)
+	if (command_tag == CMDTAG_COPY || command_tag == CMDTAG_COPY_FROM ||
+		command_tag == CMDTAG_ANALYZE ||
+		YBIsTransactionControlCommandTag(command_tag))
 	{
-		const char *retry_err = ("query layer retries not possible for COPY commands");
+		const char *retry_err = psprintf("query layer retries not possible for %s commands",
+										 GetCommandTagName(command_tag));
 
 		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
@@ -5219,13 +5806,72 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 		return false;
 	}
 
-	if (IsYBReadCommitted())
+	/*
+	 * Supported retries:
+	 *
+	 * 1. READ COMMITTED:
+	 *    a. kConflict/kDeadlock/kAborted: any command tag retried
+	 *       (historical RC behavior).
+	 *    b. kReadRestart: SELECT/INSERT/UPDATE/DELETE, plus CALL/DO whose
+	 *       body ran only the same four statements or nested CALL/DO
+	 *       (extendable via yb_extra_commands_to_retry_in_proc). Other
+	 *       top-level tags are retried only if listed in
+	 *       yb_extra_commands_to_retry.
+	 *
+	 * EXECUTE and EXPLAIN are resolved above to the tag of the statement they
+	 * wrap, so they follow that statement's rule rather than their own.
+	 *
+	 * 2. REPEATABLE READ / SERIALIZABLE:
+	 *    For all error kinds, only SELECT/INSERT/UPDATE/DELETE retry by
+	 *    default. CALL/DO and other tags retry only if listed in
+	 *    yb_extra_commands_to_retry; when CALL/DO is opted in, the
+	 *    proc-retriability gate still applies (body must be safe to
+	 *    re-execute, tracked by SPI as YbProcRetryBlocked()).
+	 */
+	if (command_tag == CMDTAG_CALL || command_tag == CMDTAG_DO)
 	{
-		if (YBGetDdlNestingLevel() != 0)
+		bool		rc_carveout = (IsYBReadCommitted() && !is_read_restart_error);
+		bool		opted_in = (yb_extra_commands_to_retry != NULL &&
+								yb_extra_commands_to_retry[command_tag]);
+
+		if (!IsYBReadCommitted() && !opted_in)
 		{
-			const char *retry_err = ("query layer retries aren't supported "
-									 "for DDLs inside a read committed "
-									 "isolation transaction block");
+			const char *retry_err = psprintf("query layer retry isn't possible because "
+											 "retry of %s has not been validated.",
+											 GetCommandTagName(command_tag));
+
+			edata->message = psprintf("%s (%s)", edata->message, retry_err);
+			if (yb_debug_log_internal_restarts)
+				elog(LOG, "%s", retry_err);
+			return false;
+		}
+
+		if (!rc_carveout && YbProcRetryBlocked())
+		{
+			const char *stmt_kind = (command_tag == CMDTAG_CALL ?
+									 "CALL" : "DO block");
+			const char *user_err = psprintf("query layer retry isn't possible because the "
+											"%s executed a statement whose retry behavior "
+											"has not been validated.",
+											stmt_kind);
+
+			edata->message = psprintf("%s (%s)", edata->message, user_err);
+			if (yb_debug_log_internal_restarts)
+				elog(LOG, "%s", user_err);
+			return false;
+		}
+	}
+	else if (!(is_read || is_dml))
+	{
+		bool		rc_carveout = (IsYBReadCommitted() && !is_read_restart_error);
+		bool		opted_in = (yb_extra_commands_to_retry != NULL &&
+								yb_extra_commands_to_retry[command_tag]);
+
+		if (!rc_carveout && !opted_in)
+		{
+			const char *retry_err = psprintf("query layer retry isn't possible because "
+											 "retry of %s has not been validated.",
+											 GetCommandTagName(command_tag));
 
 			edata->message = psprintf("%s (%s)", edata->message, retry_err);
 			if (yb_debug_log_internal_restarts)
@@ -5233,18 +5879,24 @@ yb_is_retry_possible(ErrorData *edata, int attempt,
 			return false;
 		}
 	}
-	else if (!(is_read || is_dml))
+
+	/*
+	 * A write that skipped the intents DB cannot be undone by rolling back to
+	 * an internal savepoint or by restarting the transaction, so it blocks a
+	 * retry whatever the statement is. It is checked last because it is a
+	 * property of the transaction rather than of this statement: a statement
+	 * that is already unretriable for a reason of its own - its command tag,
+	 * the retry limit, data already sent to the client - reports that reason,
+	 * which tells the user more than the fastpath write does.
+	 */
+	if (YBHasSkippedIntentsWrite())
 	{
-		/*
-		 * if !read committed, we only support retries with
-		 * SELECT/UPDATE/INSERT/DELETE. There are other statements that might
-		 * result in a kReadRestart/kConflict like CREATE INDEX. We don't retry
-		 * those as of now.
-		 */
+		const char *retry_err = ("query layer retry isn't possible because "
+								 "we have skipped intents write");
+
+		edata->message = psprintf("%s (%s)", edata->message, retry_err);
 		if (yb_debug_log_internal_restarts)
-			elog(LOG,
-				 "query layer retries not possible because statement isn't one of "
-				 "SELECT/UPDATE/INSERT/DELETE");
+			elog(LOG, "%s", retry_err);
 		return false;
 	}
 
@@ -5259,14 +5911,18 @@ yb_collect_portal_restart_data(const char *portal_name)
 {
 	Portal		portal = GetPortalByName(portal_name);
 
-	Assert(portal);
+	if (!PortalIsValid(portal))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_CURSOR),
+				 errmsg("portal \"%s\" does not exist", portal_name)));
+
 	Assert(!strcmp(portal->name, portal_name));
 
 	YBQueryRetryData *result = palloc(sizeof(YBQueryRetryData));
 
 	result->portal_name = portal->name;
-	result->query_string = portal->sourceText;
-	result->command_tag = portal->commandTag;
+	result->query.query_string = portal->sourceText;
+	result->query.command_tag = portal->commandTag;
 	return result;
 }
 
@@ -5294,7 +5950,9 @@ static void
 yb_clear_portal_before_restart(Portal portal)
 {
 	Assert(PointerIsValid(portal));
-	Assert(portal->status == PORTAL_FAILED);
+	Assert(!portal->portalPinned);
+	Assert(portal->status != PORTAL_ACTIVE);
+
 	if (yb_debug_log_internal_restarts)
 		elog(LOG, "Restarting portal %s for retry", portal->name);
 
@@ -5390,6 +6048,19 @@ yb_clear_portal_before_restart(Portal portal)
 		MemoryContextDelete(portal->holdContext);
 		portal->holdContext = NULL;
 	}
+
+	/*
+	 * Release child memory contexts (e.g. executor state) from the
+	 * previous execution attempt.  The portal's own portalContext is
+	 * preserved so that bound parameters survive the restart, but the
+	 * children hold executor state that will be recreated by PortalStart
+	 * during re-execution.  Without this, each transparent transaction
+	 * restart leaks the old EState and its YB-side objects (PgDml,
+	 * PgDocOp, DocResultStream, RefCntBuffers), causing multi-GB memory
+	 * bloat on large-table UPDATEs that hit repeated read-restart
+	 * conflicts.
+	 */
+	MemoryContextDeleteChildren(portal->portalContext);
 
 	/*
 	 * Fully detach portal from transaction to keep it alive in case of
@@ -5516,7 +6187,7 @@ yb_restart_current_stmt(int attempt, bool is_read_restart)
 	}
 	else
 	{
-		HandleYBStatus(YBCPgResetTransactionReadPoint());
+		HandleYBStatus(YBCPgResetTransactionReadPoint(false));
 		yb_maybe_sleep_on_txn_conflict(attempt);
 	}
 }
@@ -5526,6 +6197,14 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 {
 	if (yb_debug_log_internal_restarts)
 		elog(LOG, "Restarting transaction");
+
+	/*
+	 * Clean up pending deletes from the failed attempt. Since we are restarting
+	 * the transaction from the beginning, any physical files scheduled for deletion
+	 * (atCommit=true) should be forgotten, and any physical files created
+	 * (atCommit=false) should be deleted.
+	 */
+	smgrDoPendingDeletes(false);
 
 	/*
 	 * The txn might or might not have performed writes. Reset the state in
@@ -5550,37 +6229,15 @@ yb_restart_transaction(int attempt, bool is_read_restart)
 		 */
 		YBCRecreateTransaction();
 
+		/*
+		 * YBCRestartWriteTransaction() above already rolled back any open
+		 * PG-side subtransactions, including the per-statement RC internal
+		 * subtxn. With the YB-side transaction recreated, re-register a fresh
+		 * RC internal subtxn so the subsequent retry attempt has the savepoint
+		 * the statement-undo path (yb_restart_current_stmt) expects.
+		 */
 		if (IsTransactionBlock() && IsYBReadCommitted())
-		{
-			/*
-			 * Each statement in a read committed transaction block (i.e., after BEGIN) registers an
-			 * internal sub-transaction to be able to undo and retry the statement for kConflict and
-			 * kReadRestart errors (see yb_restart_current_stmt()). This registration is done in
-			 * YBStartTransactionCommandInternal(). However, since we are retrying by surgically resetting
-			 * just the YB-side transaction state without resetting and retriggering the Pg-side
-			 * transaction state machine changes, we should explicitly make the sub-transaction changes
-			 * on Pg side i.e., by registsring a new internal sub transaction.
-			 */
-
-			/*
-			 * TODO(read committed): remove the below check once the feature
-			 * is GA
-			 */
-			Assert(!strcmp(GetCurrentTransactionName(),
-						   YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME));
-			RollbackAndReleaseCurrentSubTransaction();
-
-			/*
-			 * This creates a new PG side sub-txn and increments the sub-txn id.
-			 *
-			 * NOTE: this will result in a situation where the new YB side distributed transaction will
-			 * start with a sub transaction id that isn't 2 (which is the intial id for the internal
-			 * savepoint registered before the first statement in any RC transaction block). The id could
-			 * be much higher depending on how many statement level retries have already been done so far
-			 * using the same YB transaction (i.e., via yb_restart_current_stmt()).
-			 */
 			YbBeginInternalSubTransactionForReadCommittedStatement();
-		}
 
 		yb_maybe_sleep_on_txn_conflict(attempt);
 	}
@@ -5639,15 +6296,6 @@ yb_perform_retry_on_error(int attempt, ErrorData *edata,
 	}
 
 	YbIncrementRetryCount(txn_error_kind);
-
-	/*
-	 * If in parallel mode, destroy parallel contexts.
-	 * It is important to do before portal's the resource owners cleanup,
-	 * because they free DSM blocks they own, leaving dangling references
-	 * in the parallel contexts.
-	 */
-	if (IsInParallelMode())
-		YbClearParallelContexts();
 
 	Portal		portal = portal_name ? GetPortalByName(portal_name) : NULL;
 
@@ -5739,8 +6387,8 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 								  int attempt,
 								  bool *retry)
 {
-	elog(DEBUG2, "yb_exec_query_wrapper attempt %d for %s", attempt, retry_data->query_string);
-	YBSaveOutputBufferPosition(!yb_is_begin_transaction(retry_data->command_tag));
+	elog(DEBUG2, "yb_exec_query_wrapper attempt %d for %s", attempt, retry_data->query.query_string);
+	YBSaveOutputBufferPosition(!yb_is_begin_transaction(retry_data->query.command_tag));
 	PG_TRY();
 	{
 		(*functor) (functor_context);
@@ -5753,11 +6401,17 @@ yb_exec_query_wrapper_one_attempt(MemoryContext exec_context,
 	PG_CATCH();
 	{
 		YBResetOperationsBuffering();
+		if (IsInParallelMode())
+			YbClearParallelContexts();
+		YBResetOperationTracking();
 		yb_attempt_to_retry_on_error(attempt, retry_data, exec_context);
 	}
 	PG_END_TRY();
 }
 
+/*
+ * The query-layer retry loop. Design/rationale: see the README in this directory.
+ */
 static void
 yb_exec_query_wrapper(MemoryContext exec_context,
 					  const YBQueryRetryData *retry_data,
@@ -5773,6 +6427,14 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 	 */
 	YbResetRetryCounts();
 
+	/*
+	 * Reset the flag that tracks whether a non-atomic (in-procedure) COMMIT
+	 * has been executed. This flag is set in _SPI_commit() and checked in
+	 * yb_is_retry_possible() to prevent unsafe retries of CALL/DO statements
+	 * that have already committed work.
+	 */
+	yb_is_non_atomic_commit_done = false;
+
 	for (int attempt = 0; retry; ++attempt)
 	{
 		yb_exec_query_wrapper_one_attempt(exec_context, retry_data, functor,
@@ -5781,9 +6443,11 @@ yb_exec_query_wrapper(MemoryContext exec_context,
 }
 
 static void
-yb_exec_simple_query_impl(const void *query_string)
+yb_exec_simple_query_impl(const void *query_arg)
 {
-	exec_simple_query((const char *) query_string);
+	const YBTaggedQueryString *query = query_arg;
+
+	exec_simple_query(query->query_string, query->command_tag);
 }
 
 /*
@@ -5796,12 +6460,14 @@ yb_exec_simple_query(const char *query_string, MemoryContext exec_context)
 	YBQueryRetryData retry_data = {
 		.portal_name = "",		/* unnamed portal is used in simple query
 								 * protocol */
-		.query_string = query_string,
-		.command_tag = YbParseCommandTag(query_string),
+		.query = {
+			.query_string = query_string,
+			.command_tag = YbParseCommandTag(query_string),
+		},
 	};
 
 	yb_exec_query_wrapper(exec_context, &retry_data,
-						  &yb_exec_simple_query_impl, query_string);
+						  &yb_exec_simple_query_impl, &retry_data.query);
 
 	/*
 	 * Fetch the updated session execution stats at the end of each query, so
@@ -6042,7 +6708,8 @@ PostgresMain(const char *dbname, const char *username)
 		pqsignal(SIGUSR1, procsignal_sigusr1_handler);
 		pqsignal(SIGUSR2, SIG_IGN);
 		pqsignal(SIGFPE, FloatExceptionHandler);
-
+		pqsignal(SIGSEGV, YbCriticalSignalHandler);
+		pqsignal(SIGABRT, YbCriticalSignalHandler);
 		/*
 		 * Reset some signals that are accepted by postmaster but not by
 		 * backend
@@ -6115,6 +6782,8 @@ PostgresMain(const char *dbname, const char *username)
 
 		proc_exit(0);
 	}
+
+	YbReleaseFreeMemoryAfterStartup();
 
 	/*
 	 * Also set up handler to log session end; we have to wait till now to be
@@ -6392,8 +7061,8 @@ PostgresMain(const char *dbname, const char *username)
 				long		stats_timeout;
 
 				if (yb_need_cache_refresh)
-					YBRefreshCacheWrapper(YB_CATCACHE_VERSION_UNINITIALIZED,
-										  true /* is_retry */ );
+					YbRefreshCacheBetweenStatements(YB_CATCACHE_VERSION_UNINITIALIZED,
+													true /* is_retry */ );
 
 				/*
 				 * Process incoming notifies (including self-notifies), if
@@ -6464,6 +7133,19 @@ PostgresMain(const char *dbname, const char *username)
 
 			ReadyForQuery(whereToSendOutput);
 			send_ready_for_query = false;
+
+			/*
+			 * YB: ReadyForQuery flushed the reply, so the client does not
+			 * wait for the release.
+			 */
+			if (IsYugaByteEnabled())
+				YbReleaseTCMallocMemoryAfterStatement();
+
+			yb_refresh_stats_before_exec = true;
+
+			YbToggleSessionStatsTimer(yb_enable_pg_stat_statements_rpc_stats);
+
+			YBCDistTraceClearStack();
 		}
 
 		/*
@@ -6528,35 +7210,46 @@ PostgresMain(const char *dbname, const char *username)
 		if (ConfigReloadPending)
 		{
 			ConfigReloadPending = false;
-			/*
-			 * YB: Reloading postgres config file on a control connection can
-			 * have some repercussion, therefore adopting most safest option;
-			 * destroy the control connection which leads to failure of client
-			 * authentication and let client keep trying agin untill a new
-			 * control connection is formed for authentication with updated
-			 * config file.
-			 * Control connection is identified if a connection receives a
-			 * Auth Passthrough Request ('A') packet.
-			*/
 
-			if (firstchar == 'A')	/* Auth Passthrough Request */
+			/*
+			 * YB: Check whether this is a Conn Mgr "Control Backend", as
+			 * control backends need to update their SIGHUP LCVs in tandem with
+			 * the postmaster process (for this, they need to be identified as
+			 * control backends before calling `ProcessConfigFile`).
+			 * We don't care about the actual GUC setting changed or its value
+			 * as these will be correctly set on transactional backends with
+			 * matching Logical Client Version
+			 * (Final LCV = catalog_table_LCV + SIGHUP_LCV).
+			 */
+
+			ProcessConfigFile(PGC_SIGHUP);
+
+			if (YbIsAuthPassthroughControlBackend())
 			{
 				/*
-				 * Make sure auth pass through packet is sent by connection
-				 * manager only
+				 * YB: Unlike regular backends, which authenticate exactly once
+				 * right after fork, the Auth Passthrough control backend
+				 * re-authenticates every logical client over its lifetime. It
+				 * must therefore pick up pg_hba.conf / pg_ident.conf changes on
+				 * SIGHUP the same way the postmaster does; otherwise it keeps
+				 * using the stale rules inherited at fork time. Failures are
+				 * logged and the old rules retained (non-fatal) so a malformed
+				 * file does not tear down the pooler's control backend.
 				 */
-				if (!YbIsClientYsqlConnMgr())
-					ereport(FATAL,
-							(errcode(ERRCODE_PROTOCOL_VIOLATION),
-							 errmsg("invalid frontend message type %d", firstchar)));
+				if (!load_hba(NULL /* yb_validate_conf_file */ ))
+					ereport(LOG,
+					/* translator: %s is a configuration file */
+							(errmsg("%s was not reloaded", "pg_hba.conf")));
 
-				ereport(FATAL,
-						(errcode(ERRCODE_PROTOCOL_VIOLATION),
-						 errmsg("reloading config on control connection is not supported")));
-			}
-			else
-			{
-				ProcessConfigFile(PGC_SIGHUP);
+				if (!load_ident(NULL, NULL /* yb_validate_conf_file */ ))
+					ereport(LOG,
+							(errmsg("%s was not reloaded", "pg_ident.conf")));
+
+				if (yb_conn_mgr_sighup_had_backend_guc_change)
+				{
+					yb_conn_mgr_sighup_logical_client_version++;
+					yb_conn_mgr_sighup_had_backend_guc_change = false;
+				}
 			}
 		}
 
@@ -6570,8 +7263,16 @@ PostgresMain(const char *dbname, const char *username)
 		if (IsYugaByteEnabled())
 		{
 			yb_pgstat_set_has_catalog_version(true);
-			YBCPgResetCatalogReadTime();
+			/*
+			 * TODO: Pg doesn't reset the catalog snapshot at the start of each new query. Remove this
+			 * call in YSQL too when we have object locking enabled.
+			 */
+			YbInvalidateCatalogSnapshot();
+			/* Before the catalog version check; see yb_origination_time. */
+			if (!IsTransactionOrTransactionBlock())
+				YbRefreshOriginationTime();
 			YBCheckSharedCatalogCacheVersion();
+			YBCRefreshClusterReplicationInfo();
 			yb_run_with_explain_analyze = false;
 			if (IsYsqlUpgrade &&
 				yb_catalog_version_type != CATALOG_VERSION_CATALOG_TABLE)
@@ -6579,6 +7280,8 @@ PostgresMain(const char *dbname, const char *username)
 			yb_is_multi_statement_query = false;
 			/* New Query => Did not sent any data for the current query. */
 			YBMarkDataNotSentForCurrQuery();
+			/* Unclamp uncertainty window at the start of each new query. */
+			YBCPgSetClampUncertaintyWindow(false);
 		}
 
 		switch (firstchar)
@@ -6587,28 +7290,37 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					const char *query_string;
 
+					/*
+					 * YB: Send YbQueryAck packet to ConnMgr so it can keep
+					 * track of unnamed prepared statement deallocation
+					 */
+					if (YbIsClientYsqlConnMgr() && whereToSendOutput == DestRemote)
+						pq_putemptymessage('8');
+
 					/* Set statement_timestamp() */
 					SetCurrentStatementStartTimestamp();
 
 					query_string = pq_getmsgstring(&input_message);
 					pq_getmsgend(&input_message);
-					MemoryContext oldcontext = CurrentMemoryContext;
+					MemoryContext yb_oldcontext = CurrentMemoryContext;
 
+					/* YB: attempt transparent retry on error */
 					PG_TRY();
 					{
 						if (am_walsender)
 						{
 							if (!exec_replication_command(query_string))
-								yb_exec_simple_query(query_string, oldcontext);
+								yb_exec_simple_query(query_string,
+													 yb_oldcontext);
 						}
 						else
-							yb_exec_simple_query(query_string, oldcontext);
+							yb_exec_simple_query(query_string, yb_oldcontext);
 					}
 					PG_CATCH();
 					{
 						/* Get error data */
 						ErrorData  *edata;
-						MemoryContext errorcontext = MemoryContextSwitchTo(oldcontext);
+						MemoryContext errorcontext = MemoryContextSwitchTo(yb_oldcontext);
 
 						edata = CopyErrorData();
 
@@ -6634,14 +7346,14 @@ PostgresMain(const char *dbname, const char *username)
 									 * the memory context will get reset after anyway.
 									 */
 									FreeErrorData(edata);
-									yb_exec_simple_query(query_string, oldcontext);
+									yb_exec_simple_query(query_string,
+														 yb_oldcontext);
 								}
 							}
 							PG_CATCH();
 							{
-								errorcontext = MemoryContextSwitchTo(oldcontext);
+								errorcontext = MemoryContextSwitchTo(yb_oldcontext);
 								edata = CopyErrorData();
-								edata->sqlerrcode = yb_external_errcode(edata->sqlerrcode);
 								MemoryContextSwitchTo(errorcontext);
 								ThrowErrorData(edata);
 							}
@@ -6652,26 +7364,14 @@ PostgresMain(const char *dbname, const char *username)
 							MemoryContextSwitchTo(errorcontext);
 							ThrowErrorData(edata);
 						}
-					}
+					}			/* YB */
 					PG_END_TRY();
 
 					send_ready_for_query = true;
 				}
 				break;
 
-			case 'n':			/* YB: no-op but return ParseComplete */
-				if (!YbIsClientYsqlConnMgr())
-					ereport(FATAL,
-							(errcode(ERRCODE_PROTOCOL_VIOLATION),
-							 errmsg("invalid frontend message type %d",
-									firstchar)));
-				if (whereToSendOutput == DestRemote)
-				{
-					pq_putemptymessage('1');
-					pq_flush();
-				}
-				break;
-			case 'p':			/* YB: parse without ParseComplete */
+			case 'p':			/* YB: YbParse */
 				if (!YbIsClientYsqlConnMgr())
 					ereport(FATAL,
 							(errcode(ERRCODE_PROTOCOL_VIOLATION),
@@ -6685,12 +7385,57 @@ PostgresMain(const char *dbname, const char *username)
 					int			numParams;
 					Oid		   *paramTypes = NULL;
 
+					/* YB: Extra info passed in YbParse packet */
+					int			yb_parse_type = -1;
+					const char *yb_echo = NULL;
+					int			yb_echo_len = 0;
+
 					forbidden_in_wal_sender(firstchar);
 
 					/* Set statement_timestamp() */
 					SetCurrentStatementStartTimestamp();
 
+					/* YB: Get info from YbParse packet */
+					if (firstchar == 'p')
+					{
+						yb_parse_type = pq_getmsgbyte(&input_message);
+						yb_echo = input_message.data;
+						yb_echo_len = input_message.len;
+					}
+					else if (YbIsClientYsqlConnMgr())
+						ereport(FATAL,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("invalid frontend message type %d",
+										firstchar)));
+
+					/* YB: The stmt_name is read here for both 'p' and 'P'. */
 					stmt_name = pq_getmsgstring(&input_message);
+
+					/*
+					 * YB: Force and Redeploy parse types don't throw an error
+					 * if prepared statement already exists. Also, ForceParse
+					 * will also drop the prepared statement if invalid
+					 */
+					if (stmt_name[0] != '\0' &&
+						(yb_parse_type == YB_PARSE_FORCE ||
+						 yb_parse_type == YB_PARSE_REDEPLOY))
+					{
+						if (yb_parse_type == YB_PARSE_FORCE)
+						{
+							yb_start_xact_command_internal(false /* yb_skip_read_committed_internal_savepoint */ );
+							YbDropProtoPrepStmtIfInvalid(FetchPreparedStatement(stmt_name, false));
+						}
+
+						if (FetchPreparedStatement(stmt_name, false) != NULL)
+						{
+							if (whereToSendOutput == DestRemote)
+								yb_send_yb_parse_complete(yb_echo, yb_echo_len);
+							break;
+						}
+						elog(DEBUG1, "prepared statement \"%s\" does not exist, creating it",
+							 stmt_name);
+					}
+
 					query_string = pq_getmsgstring(&input_message);
 					numParams = pq_getmsgint(&input_message, 2);
 					if (numParams > 0)
@@ -6699,23 +7444,47 @@ PostgresMain(const char *dbname, const char *username)
 						for (int i = 0; i < numParams; i++)
 							paramTypes[i] = pq_getmsgint(&input_message, 4);
 					}
+					/*
+					 * YB: Discard orig_name sent by ConnMgr in YbParse packet.
+					 * This is echo'd back to ConnMgr through yb_echo
+					 */
+					if (firstchar == 'p')
+						(void) pq_getmsgstring(&input_message);
 					pq_getmsgend(&input_message);
 
-					MemoryContext oldcontext = CurrentMemoryContext;
+					MemoryContext yb_oldcontext = CurrentMemoryContext;
 
 					PG_TRY();
 					{
 						exec_parse_message(query_string, stmt_name,
 										   paramTypes, numParams,
 										   whereToSendOutput,
-										   (firstchar == 'p')); /* YB: from
-																 * yb_switch_fallthrough() */
+										   yb_echo, yb_echo_len);
 					}
 					PG_CATCH();
 					{
 						/* Get error data */
 						ErrorData  *edata;
-						MemoryContext errorcontext = MemoryContextSwitchTo(oldcontext);
+						MemoryContext errorcontext = MemoryContextSwitchTo(yb_oldcontext);
+
+						/*
+						 * YB: Tell ConnMgr before anything below can throw
+						 * again: yb_is_dml_command() re-parses query_string,
+						 * so a syntax error would be raised a second time and
+						 * skip the rest of this block.
+						 */
+						if (YbIsClientYsqlConnMgr() &&
+							whereToSendOutput == DestRemote &&
+							yb_echo != NULL && stmt_name[0] == '\0')
+						{
+							StringInfoData yb_buf;
+
+							pq_beginmessage(&yb_buf, '6');
+							pq_sendbyte(&yb_buf, YB_UNNAMED_PARSE_FAILED);
+							pq_sendbytes(&yb_buf, yb_echo + 1, yb_echo_len - 1);
+							pq_endmessage(&yb_buf);
+							pq_flush();
+						}
 
 						edata = CopyErrorData();
 
@@ -6730,11 +7499,6 @@ PostgresMain(const char *dbname, const char *username)
 													  yb_is_dml_command(query_string),
 													  &need_retry);
 						MemoryContextSwitchTo(errorcontext);
-						if (YbIsClientYsqlConnMgr())
-						{
-							pq_puttextmessage('4', stmt_name);
-							pq_flush();
-						}
 						ThrowErrorData(edata);
 
 					}
@@ -6768,7 +7532,6 @@ PostgresMain(const char *dbname, const char *username)
 
 					portal_name = pq_getmsgstring(&input_message);
 					max_rows = pq_getmsgint(&input_message, 4);
-
 					pq_getmsgend(&input_message);
 
 					MemoryContext oldcontext = CurrentMemoryContext;
@@ -6804,7 +7567,7 @@ PostgresMain(const char *dbname, const char *username)
 												 old_portal &&
 												 portal_name[0] == '\0' &&
 												 !old_portal->portalParams &&
-												 yb_check_retry_allowed(retry_data->query_string));
+												 yb_check_retry_allowed(retry_data->query.query_string));
 
 
 						/* Stuff we might need for retrying below */
@@ -6818,7 +7581,7 @@ PostgresMain(const char *dbname, const char *username)
 							 * Copy the data needed to retry before transaction
 							 * abort cleans it up.
 							 */
-							query_string = pstrdup(retry_data->query_string);
+							query_string = pstrdup(retry_data->query.query_string);
 
 							if (old_portal->formats)
 							{
@@ -6858,7 +7621,8 @@ PostgresMain(const char *dbname, const char *username)
 												   NULL /* param_types */ ,
 												   0 /* num_params */ ,
 												   DestNone,
-												   false);	/* yb_parse_no_parse_complete */
+												   NULL /* yb_echo */ ,
+												   0 /* yb_echo_len */ );
 
 								/* 2. Redo the Bind step */
 								Portal		portal;
@@ -6910,7 +7674,6 @@ PostgresMain(const char *dbname, const char *username)
 							{
 								errorcontext = MemoryContextSwitchTo(oldcontext);
 								edata = CopyErrorData();
-								edata->sqlerrcode = yb_external_errcode(edata->sqlerrcode);
 								MemoryContextSwitchTo(errorcontext);
 								ThrowErrorData(edata);
 							}
@@ -6963,6 +7726,10 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					int			close_type;
 					const char *close_target;
+					bool		yb_skip_close_complete = false;
+
+					yb_maybe_start_trace_root_span(debug_query_string, false, NULL, false);
+					YB_DIST_TRACE_START_SPAN("ext.close");
 
 					forbidden_in_wal_sender(firstchar);
 
@@ -6990,6 +7757,31 @@ PostgresMain(const char *dbname, const char *username)
 									PortalDrop(portal, false);
 							}
 							break;
+						case 's':
+							{
+								if (YbIsClientYsqlConnMgr())
+									break;	/* YB: No-op only return CloseComplete. */
+								yb_switch_fallthrough();
+							}
+						case 'F':
+							/* YB: ForceClose, used by ConnMgr only */
+							if (YbIsClientYsqlConnMgr())
+							{
+								if (close_target[0] == '\0')
+									ereport(ERROR,
+											(errcode(ERRCODE_PROTOCOL_VIOLATION),
+											 errmsg("ForceClose of unnamed prep statement is not supported")));
+
+								/*
+								 * YB: Force Close does not access catalog cache and hence starting
+								 * a transaction is not required here.
+								 */
+								YbForceDropPreparedStatement(FetchPreparedStatement(close_target, false));
+
+								yb_skip_close_complete = true;
+								break;
+							}
+							yb_switch_fallthrough();
 						default:
 							ereport(ERROR,
 									(errcode(ERRCODE_PROTOCOL_VIOLATION),
@@ -6998,8 +7790,17 @@ PostgresMain(const char *dbname, const char *username)
 							break;
 					}
 
+					/*
+					 * YB: Close complete needs to be skipped for ForceClose
+					 * sent by ConnMgr
+					 */
+					if (yb_skip_close_complete)
+						break;
+
 					if (whereToSendOutput == DestRemote)
 						pq_putemptymessage('3');	/* CloseComplete */
+
+					YB_DIST_TRACE_END_SPAN(); /* ext.close */
 				}
 				break;
 
@@ -7012,6 +7813,9 @@ PostgresMain(const char *dbname, const char *username)
 
 					/* Set statement_timestamp() (needed for xact) */
 					SetCurrentStatementStartTimestamp();
+
+					yb_maybe_start_trace_root_span(debug_query_string, false, NULL, false);
+					YB_DIST_TRACE_START_SPAN("ext.describe");
 
 					describe_type = pq_getmsgbyte(&input_message);
 					describe_target = pq_getmsgstring(&input_message);
@@ -7032,48 +7836,72 @@ PostgresMain(const char *dbname, const char *username)
 											describe_type)));
 							break;
 					}
+
+					YB_DIST_TRACE_END_SPAN(); /* ext.describe */
 				}
 				break;
 
 			case 'H':			/* flush */
+				yb_maybe_start_trace_root_span(debug_query_string, false, NULL, false);
+				YB_DIST_TRACE_START_SPAN("ext.flush");
+
 				pq_getmsgend(&input_message);
 				if (whereToSendOutput == DestRemote)
 					pq_flush();
+
+				YB_DIST_TRACE_END_SPAN(); /* ext.flush */
 				break;
 
 			case 'S':			/* sync */
+				yb_maybe_start_trace_root_span(debug_query_string, false, NULL, false);
+				YB_DIST_TRACE_START_SPAN("ext.sync");
+
+				/*
+				 * YB: TODO(kramanathan): Display commit stats for the extended
+				 * query protocol. (#28409)
+				 */
+				pq_getmsgend(&input_message);
+				/*
+				 * YB: On Sync, tell conn mgr (YB_BE_SYNC_ACK 'Y') so it can
+				 * reconcile outstanding parse / prep-stmt bookkeeping at this
+				 * boundary (before finish_xact_command output). Conn mgr only.
+				 */
+				if (YbIsClientYsqlConnMgr() &&
+					whereToSendOutput == DestRemote)
 				{
-					/*
-					 * TODO(kramanathan): Display commit stats for the extended
-					 * query protocol. (#28409)
-					 */
-					pq_getmsgend(&input_message);
-					MemoryContext oldcontext = CurrentMemoryContext;
-
-					PG_TRY();
-					{
-						finish_xact_command();
-					}
-					PG_CATCH();
-					{
-						MemoryContext errorcontext = MemoryContextSwitchTo(oldcontext);
-						ErrorData  *edata = CopyErrorData();
-
-						edata->sqlerrcode = yb_external_errcode(edata->sqlerrcode);
-						MemoryContextSwitchTo(errorcontext);
-						ThrowErrorData(edata);
-					}
-					PG_END_TRY();
-					/*
-					 * Fetch the updated session execution stats at the end of each query, so
-					 * that stats don't accumulate across queries. The stats collected here
-					 * typically correspond to completed flushes, reads associated with triggers
-					 * etc. This is put here for the extended query protocol where the last
-					 * packet is 'S'.
-					 */
-					YbRefreshSessionStatsDuringExecution();
-					send_ready_for_query = true;
+					pq_putemptymessage('Y');
+					pq_flush();
 				}
+
+				MemoryContext yb_oldcontext = CurrentMemoryContext;
+
+				/* YB: substitute with YB errcode on failure */
+				PG_TRY();
+				{
+					finish_xact_command();
+				}
+				PG_CATCH();
+				{
+					MemoryContext errorcontext = MemoryContextSwitchTo(yb_oldcontext);
+					ErrorData  *edata = CopyErrorData();
+
+					MemoryContextSwitchTo(errorcontext);
+					ThrowErrorData(edata);
+				}
+				PG_END_TRY();
+				/*
+				 * Fetch the updated session execution stats at the end of each query, so
+				 * that stats don't accumulate across queries. The stats collected here
+				 * typically correspond to completed flushes, reads associated with triggers
+				 * etc. This is put here for the extended query protocol where the last
+				 * packet is 'S'.
+				 */
+				YbRefreshSessionStatsDuringExecution();
+
+				send_ready_for_query = true;
+
+				YB_DIST_TRACE_END_SPAN(); /* ext.sync */
+				YB_DIST_TRACE_END_SPAN(); /* root query span */
 				break;
 
 				/*
@@ -7118,18 +7946,117 @@ PostgresMain(const char *dbname, const char *username)
 				 */
 				break;
 
-			case 'A':			/* YB: Auth Passthrough Request */
-				if (YbIsClientYsqlConnMgr())
+			case 'A':
+				/*
+				 * YB: Auth Passthrough Request.
+				 * We should have a `startup packet` sent from Connection
+				 * manager queued up to be read in the socket buffer as well.
+				 * This is to mimic normal startup in order to allow reusing as
+				 * much of the original authentication code path as possible.
+				 * Authentication wire protocol after this should look exactly
+				 * like normal authentication, barring the values/existence of
+				 * certain fields in the startup (and subsequent) packets. The
+				 * packet types themselves should match the regular pg startup
+				 * wire protocol.
+				 * Only "Control Backends" are supposed to receive 'A'
+				 * authentication request packets (in the Auth Passthrough mode
+				 * of Conn Mgr). Conversely, 'A' packets are supposed to be
+				 * handled by control backends only.
+				 */
+				if (YbIsClientYsqlConnMgr() && YbIsAuthPassthroughControlBackend())
 				{
+					MyProcPort->yb_is_auth_passthrough_req = true;
+					MyProcPort->yb_has_auth_passthrough_finished = false;
+					MyProcPort->yb_forwarded_cert_parse_failed = false;
+					MyProcPort->yb_logical_conn_server_cert_hash_len = 0;
+
+					uint64_t	shared_catalog_version;
+
+					HandleYBStatus(YBCGetSharedCatalogVersion(&shared_catalog_version));
+
 					/*
-					 * Do not rely on cache during authentication passthrough.
-					 * "ALTER ROLE" does not change the catalog version due to this
-					 * local cache may have an invalid cache.
-					 *
-					 * TODO (GH #21998): Invalidate cache specific to the role credentials and
-					 * logic permissions.
+					 * With yb_read_time set, YbRunWithPrefetcher would bypass
+					 * the response cache and read each table at yb_read_time,
+					 * so skip the prefetch and use the standard catalog
+					 * lookups, as when the response cache is not used for
+					 * auth.
 					 */
-					ResetCatalogCaches();
+					bool		use_response_cache =
+						yb_read_time == 0 &&
+						YbUseTserverResponseCacheForAuth(shared_catalog_version);
+
+					int			prefetch_lifetime_ms =
+						*YBCGetGFlags()->pg_cache_response_trust_auth_lifetime_limit_ms;
+					bool		prefetch_expired =
+						TimestampDifferenceExceeds(yb_auth_cat_table_prefetch_time,
+												   GetCurrentTimestamp(),
+												   prefetch_lifetime_ms);
+
+					/*
+					 * A previous auth on this control backend may have left
+					 * its prefetcher started.  Reuse its entries only while
+					 * template1's shared catalog version, which keys the
+					 * response cache entry they came from (see
+					 * YbRunWithPrefetcher), is unchanged, and for at most
+					 * pg_cache_response_trust_auth_lifetime_limit_ms, the
+					 * tserver's lifetime for that entry.  The top-of-loop
+					 * version check usually stops the prefetcher first, but
+					 * can miss a bump after a full refresh takes master's
+					 * version ahead of shared memory.  ALTER DATABASE (other
+					 * than RENAME and OWNER TO), and any shared catalog DDL
+					 * with ysql_disable_global_impact_ddl_statements, change
+					 * prefetched rows without bumping template1's version, so
+					 * such a change can take up to about twice the limit to be
+					 * seen: the entry may already be nearly the limit old when
+					 * prefetched, and is then reused for up to the limit.
+					 * Rows already in this backend's catalog caches stay until
+					 * its next cache refresh either way.
+					 *
+					 * YbRunWithPrefetcher reads the version again, so the
+					 * entries may be pinned to a newer version than the one
+					 * recorded below; the next auth then just prefetches
+					 * again.
+					 */
+					bool		reuse_prefetched_auth_catalog_tables =
+						use_response_cache &&
+						YBCIsSysTablePrefetchingStarted() &&
+						yb_auth_cat_table_prefetch_shared_version == shared_catalog_version &&
+						!prefetch_expired;
+
+					if (!reuse_prefetched_auth_catalog_tables)
+						YBStopAuthPrefetcher();
+
+					if (!YBCIsSysTablePrefetchingStarted() && use_response_cache)
+					{
+						/*
+						 * Use catalog table entries from the Tserver's response
+						 * cache to avoid forwarding an RPC to master for each
+						 * catalog table read.
+						 * YbPrefetchRequiredData registers (among others)
+						 * pg_authid, pg_database, pg_db_role_setting and
+						 * pg_yb_logical_client_version catalog tables for
+						 * prefetching.
+						 * Only "prefetch registered" catalog tables are read
+						 * from the Tserver's response cache when prefetching is
+						 * started.
+						 */
+						elog(LOG,
+							 "YB auth passthrough: prefetching catalogs at "
+							 "shared catalog version %" PRIu64,
+							 shared_catalog_version);
+						TimestampTz prefetch_time = GetCurrentTimestamp();
+
+						start_xact_command();
+						YbPrefetchRequiredData(false);
+						finish_xact_command();
+						yb_auth_cat_table_prefetch_shared_version = shared_catalog_version;
+						yb_auth_cat_table_prefetch_time = prefetch_time;
+					}
+					else if (reuse_prefetched_auth_catalog_tables)
+						elog(DEBUG1,
+							 "YB auth passthrough: reusing prefetched auth catalog "
+							 "tables at shared catalog version %" PRIu64,
+							 shared_catalog_version);
 
 					/* Store a copy of the old context */
 					char	   *db_name = MyProcPort->database_name;
@@ -7137,29 +8064,39 @@ PostgresMain(const char *dbname, const char *username)
 					char	   *host = MyProcPort->remote_host;
 					const char *authn_id = MyProcPort->authn_id;
 					sa_family_t conn_type = MyProcPort->raddr.addr.ss_family;
+					int			conn_salen = MyProcPort->raddr.salen;
+					List	   *guc_options = MyProcPort->guc_options;
+					char	   *cmdline_options = MyProcPort->cmdline_options;
 
-					/* Update the Port details with the new context. */
-					MyProcPort->user_name =
-						(char *) pq_getmsgstring(&input_message);
-					MyProcPort->database_name =
-						(char *) pq_getmsgstring(&input_message);
-					MyProcPort->remote_host =
-						(char *) pq_getmsgstring(&input_message);
+					/*
+					 * Clear guc_options sent in startup packet for
+					 * control_connection_client/db
+					 */
+					MyProcPort->guc_options = NIL;
+					MyProcPort->cmdline_options = NULL;
 
 					/*
 					 * This will be set when authenticating and needs to be
 					 * NULL before that
 					 */
 					MyProcPort->authn_id = NULL;
-
+#ifdef USE_SSL
+					/*
+					 * YB: Reset the TLS connection state of the logical connection.
+					 * This is to avoid the certificate of the previous client getting used
+					 * by the next client if it throws an error during authentication.
+					 */
+					be_tls_close(MyProcPort);
+#endif
 					/*
 					 * HARD Code connection type between client and
 					 * ysql_conn_mgr to AF_INET (only supported) for
-					 * authentication
+					 * authentication. Also set salen: as physical
+					 * connection is a AF_UNIX, also salen is set for
+					 * ipv4 address.
 					 */
 					MyProcPort->raddr.addr.ss_family = AF_INET;
-					MyProcPort->yb_is_ssl_enabled_in_logical_conn =
-						pq_getmsgbyte(&input_message) == 'E' ? true : false;
+					MyProcPort->raddr.salen = sizeof(struct sockaddr_in);
 
 					/* Update the `remote_host` */
 					struct sockaddr_in *ip_address_1;
@@ -7168,28 +8105,111 @@ PostgresMain(const char *dbname, const char *username)
 						(struct sockaddr_in *) (&MyProcPort->raddr.addr);
 					inet_pton(AF_INET, MyProcPort->remote_host,
 							  &(ip_address_1->sin_addr));
-					MyProcPort->yb_is_auth_passthrough_req = true;
 
 					/* Start authentication */
-					start_xact_command();
-					ClientAuthentication(MyProcPort);
-					finish_xact_command();
+					{
+						int			rc;
+
+						start_xact_command();
+						/*
+						 * Parse input to populate MyProcPort with new client
+						 * context. Also parse GUC vars. We pass true for the
+						 * ssl_done and gss_done args as this negotiation
+						 * between conn mgr and the control backend is already
+						 * done during control backend startup.
+						 */
+						rc = YbProcessStartupPacket(MyProcPort,
+													true /* ssl_done */ ,
+													true /* gss_done */ );
+						/*
+						 * YB: Unlike auth failure (WARNING, keep alive), a
+						 * startup-packet STATUS_ERROR leaves the wire
+						 * desynced. Kill this control backend and don't send
+						 * any message to client, read ProcessStartupPacket
+						 * description. It has already logged the reason.
+						 */
+						if (rc != STATUS_OK)
+						{
+							if (whereToSendOutput == DestRemote)
+								whereToSendOutput = DestNone;
+							proc_exit(0);
+						}
+
+						YbLogAuthPassthroughConnReceived(MyProcPort);
+
+						/*
+						 * Set up a timeout in case a buggy or malicious client
+						 * fails to respond during authentication.  Since we're
+						 * inside a transaction and might do database access, we
+						 * have to use the statement_timeout infrastructure.
+						 */
+						enable_timeout_after(STATEMENT_TIMEOUT,
+											 AuthenticationTimeout * 1000);
+
+						ClientAuthentication(MyProcPort);
+
+						/*
+						 * Done with authentication.  Disable the timeout, and
+						 * log if needed.
+						 */
+						disable_timeout(STATEMENT_TIMEOUT, false);
+
+						/*
+						 * Skip these steps if authentication failed. Normally,
+						 * the backend would just close by passing an ERROR
+						 * level log to ereport, but we pass a WARNING level log
+						 * instead, to avoid closing the control backend. Thus,
+						 * the subsequent steps need to be manually skipped.
+						 */
+						if (!MyProcPort->yb_has_auth_passthrough_finished)
+						{
+							Oid			database_oid;
+
+							YbLogAuthPassthroughConnAuthenticated(MyProcPort);
+
+							if (YbCreateClientId(&database_oid) == 0)
+								YbAuthPassthroughSetupGUCAndReport(database_oid);
+						}
+
+						MyProcPort->yb_has_auth_passthrough_finished = true;
+						yb_abort_xact_command();
+					}
+
+					/*
+					 * NOTE: We don't need to free previous
+					 * MyProcPort fields since they should be allocated in the
+					 * transaction MemoryContext which has been free'd now
+					 */
+
+#ifdef USE_SSL
+
+					/*
+					 * Drop the certificate of the client that just
+					 * authenticated. This control backend is reused for the
+					 * next client, and its own connection to the conn mgr is an
+					 * unauthenticated unix socket with no certificate of its
+					 * own, so leaving this set would let one client's identity
+					 * be seen while authenticating another.
+					 */
+					be_tls_close(MyProcPort);
+#endif
 
 					/* Place back the old context */
 					MyProcPort->yb_is_auth_passthrough_req = false;
+					MyProcPort->yb_has_auth_passthrough_finished = false;
 					MyProcPort->yb_is_ssl_enabled_in_logical_conn = false;
+					MyProcPort->yb_forwarded_cert_parse_failed = false;
+					MyProcPort->yb_logical_conn_server_cert_hash_len = 0;
 					MyProcPort->user_name = user_name;
 					MyProcPort->database_name = db_name;
 					MyProcPort->remote_host = host;
 					MyProcPort->raddr.addr.ss_family = conn_type;
+					MyProcPort->raddr.salen = conn_salen;
+					MyProcPort->guc_options = guc_options;
+					MyProcPort->cmdline_options = cmdline_options;
 					inet_pton(AF_INET, MyProcPort->remote_host,
 							  &(ip_address_1->sin_addr));
 
-					/*
-					 * NOTE: We don't need to free previous
-					 * MyProcPort->authn_id since it was allocated in the
-					 * transaction MemoryContext which has been free'd now
-					 */
 					MyProcPort->authn_id = authn_id;
 
 					send_ready_for_query = true;
@@ -7229,6 +8249,77 @@ PostgresMain(const char *dbname, const char *username)
 									firstchar)));
 				}
 				break;
+
+			case 'G':			/* YB: RESET ALL & RESET defaults from ConnMgr */
+				if (YbIsClientYsqlConnMgr())
+				{
+					start_xact_command();
+					YbSetYsqlConnMgrGucDefaults(input_message.data,
+												input_message.len);
+					finish_xact_command();
+					send_ready_for_query = true;
+				}
+				else
+				{
+					ereport(FATAL,
+							(errcode(ERRCODE_PROTOCOL_VIOLATION),
+							 errmsg("invalid frontend message type %d",
+									firstchar)));
+				}
+				break;
+
+			case 'g':			/* YB: RESET GUC DEFAULTS from ConnMgr */
+				if (YbIsClientYsqlConnMgr())
+				{
+					start_xact_command();
+					YbResetYsqlConnMgrGucDefaults();
+					finish_xact_command();
+					send_ready_for_query = true;
+				}
+				else
+				{
+					ereport(FATAL,
+							(errcode(ERRCODE_PROTOCOL_VIOLATION),
+							 errmsg("invalid frontend message type %d",
+									firstchar)));
+				}
+				break;
+
+			case 'x':			/* YB: YbThrowError from ConnMgr */
+				{
+					/*
+					 * This packet is used by ConnMgr to send error to client in
+					 * the correct place in stream
+					 */
+					const char *yb_sqlstate;
+					const char *yb_message;
+
+					if (!YbIsClientYsqlConnMgr())
+						ereport(FATAL,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								errmsg("invalid frontend message type %d",
+											   firstchar)));
+
+					yb_sqlstate = pq_getmsgstring(&input_message);
+					yb_message = pq_getmsgstring(&input_message);
+					pq_getmsgend(&input_message);
+
+					if (strlen(yb_sqlstate) != 5)
+						ereport(FATAL,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+										errmsg("invalid sqlstate \"%s\" in "
+											   "YbThrowError message",
+											   yb_sqlstate)));
+
+					ereport(ERROR,
+							(errcode(MAKE_SQLSTATE(yb_sqlstate[0], yb_sqlstate[1],
+												   yb_sqlstate[2], yb_sqlstate[3],
+												   yb_sqlstate[4])),
+							 errmsg("ConnMgr originated error: %s", yb_message)));
+					break;
+
+				}
+
 
 			default:
 				ereport(FATAL,
@@ -7478,6 +8569,89 @@ disable_statement_timeout(void)
 }
 
 /*
+ * Extract trace parent from comment in a query.
+ *
+ * traceparent_out must point to a buffer of at least
+ * YB_TRACEPARENT_VALUE_LEN + 1 bytes.
+ *
+ * The traceparent comments may appear at the query start or end.
+ * If both comment blocks are present and contain traceparent, the one at the start is returned.
+ *
+ * Parsed (traceparent extracted):
+ * "/\*traceparent='00-00000000000000000000000000000009-0000000000000005-01'*\/ SELECT 1;"
+ * "SELECT 1 /\*traceparent='00-00000000000000000000000000000009-0000000000000005-01'*\/;"
+ *
+ * Not parsed (no traceparent extracted)
+ * "/\* abc *\/ /\*traceparent='00-00000000000000000000000000000009-0000000000000005-01'*\/ SELECT 1;"
+ *   -- leading comment has no traceparent field
+ * "SELECT 1 /\*traceparent='00-00000000000000000000000000000009-0000000000000005-01'*\/ /\* abc *\/;"
+ *   -- trailing comment has no traceparent field
+ *
+ * Special case -- leading invalid traceparent takes priority over a valid trailing one;
+ * a warning is emitted and the query runs without tracing:
+ * "/\*traceparent='INVALID'*\/ SELECT 1 /\*traceparent='00-00000000000000000000000000000009-0000000000000005-01'*\/;"
+ */
+static YbTraceparentResult
+YbExtractTraceParentFromComment(const char *query, char *traceparent_out)
+{
+	const char *pos;
+	const char *end;
+	const char *content;
+	const char *comment_end;
+	YbTraceparentResult result;
+
+	/* Check for a leading block comment. */
+	pos = query;
+	while (isspace((unsigned char) *pos))
+		pos++;
+
+	if (strlen(pos) < YB_TRACEPARENT_KEY_PREFIX_LEN)
+		return YB_TRACEPARENT_NO_COMMENT;
+
+	if (pos[0] == '/' && pos[1] == '*')
+	{
+		content = pos + YB_TRACEPARENT_COMMENT_DELIMITERS_LEN;
+		comment_end = strstr(content, "*/");
+		if (comment_end)
+		{
+			result = YbGetTraceparentFromTraceContext(content, comment_end - content,
+								  traceparent_out);
+			if (result != YB_TRACEPARENT_NO_FIELD)
+				return result;
+		}
+	}
+
+	/* Check for a trailing block comment. */
+	end = query + strlen(query);
+	while (end > query && (isspace((unsigned char) end[-1]) || end[-1] == ';'))
+		end--;
+
+	/*
+	 * Require at least 4 chars (the two-char open and two-char close delimiters)
+	 * and verify the query ends with the star-slash close delimiter.
+	 */
+	if (end - query < YB_TRACEPARENT_KEY_PREFIX_LEN || end[-2] != '*' || end[-1] != '/')
+		return YB_TRACEPARENT_NO_COMMENT;
+
+	/* Scan backwards to find the slash-star that opens the trailing comment. */
+	pos = end - YB_TRACEPARENT_COMMENT_DELIMITERS_LEN; /* points to '*' of closing delimiter */
+	while (pos > query)
+	{
+		pos--;
+		if (pos[0] == '/' && pos[1] == '*')
+		{
+			content = pos + YB_TRACEPARENT_COMMENT_DELIMITERS_LEN;
+			result = YbGetTraceparentFromTraceContext(content,
+				(end - YB_TRACEPARENT_COMMENT_DELIMITERS_LEN) - content,
+				traceparent_out);
+			return result != YB_TRACEPARENT_NO_FIELD ? result : YB_TRACEPARENT_NO_COMMENT;
+		}
+	}
+
+	return YB_TRACEPARENT_NO_COMMENT;
+}
+
+/*
  * Redact password, if exists in the query text.
  * Note that this function redacts not just the password token but also everything
  * following the token. Also note that a semi-colon is not added to end of the
@@ -7534,6 +8708,40 @@ YbRedactPasswordIfExists(const char *queryStr, CommandTag commandTag)
 	return redactedStr;
 }
 
+/*
+ * YBHasProcessableAbortInterrupt:
+ *
+ * Checks for pending interrupts which might abort execution and there are no blockers
+ * to process them.
+ * See ProcessInterrupts(), INTERRUPTS_CAN_BE_PROCESSED() for details.
+ */
+bool
+YBHasProcessableAbortInterrupt()
+{
+	if (!INTERRUPTS_PENDING_CONDITION())
+		return false;
+
+	if (InterruptHoldoffCount != 0 || CritSectionCount != 0)
+		return false;
+
+	if (ProcDiePending)
+		return true;
+
+	if (ClientConnectionLost)
+		return true;
+
+	if (QueryCancelPending && QueryCancelHoldoffCount == 0)
+		return true;
+
+	if (IdleInTransactionSessionTimeoutPending && IdleInTransactionSessionTimeout > 0)
+		return true;
+
+	if (IdleSessionTimeoutPending && IdleSessionTimeout > 0)
+		return true;
+
+	return false;
+}
+
 long
 YbGetCatCacheRefreshes()
 {
@@ -7546,10 +8754,28 @@ YbGetCatCacheDeltaRefreshes()
 	return YbNumCatalogCacheDeltaRefreshes;
 }
 
+void
+YbIncrementCatCacheDeltaRefreshes()
+{
+	YbNumCatalogCacheDeltaRefreshes++;
+}
+
 long
 YbGetHintCacheRefreshes()
 {
 	return YbNumHintCacheRefreshes;
+}
+
+long
+YbGetStaleCatalogPrefetches()
+{
+	return YbNumStaleCatalogPrefetches;
+}
+
+void
+YbIncrementStaleCatalogPrefetches()
+{
+	YbNumStaleCatalogPrefetches++;
 }
 
 long
@@ -7580,4 +8806,14 @@ void
 YbIncrementHintCacheMisses()
 {
 	YbNumHintCacheMisses++;
+}
+
+/*
+ * YB: True from the moment start_xact_command starts a statement's
+ * transaction until finish_xact_command or error recovery ends it.
+ */
+bool
+YbIsStatementTransactionStarted(void)
+{
+	return xact_started;
 }

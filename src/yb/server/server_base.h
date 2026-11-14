@@ -31,6 +31,7 @@
 //
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -41,6 +42,7 @@
 #include "yb/server/webserver.h"
 
 #include "yb/util/metrics_fwd.h"
+#include "yb/util/monotime.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/countdown_latch.h"
 
@@ -110,6 +112,16 @@ class RpcServerBase {
   virtual std::string GetCertificateDetails() { return ""; }
 
   virtual uint32_t GetAutoFlagConfigVersion() const { return 0; }
+
+  // Hook for additional flag validation beyond the standard gflag validator.
+  // Subclasses (e.g. TabletServer) can override to add server-specific checks.
+  // Accepts a map of flag_name -> proposed_value, returns a map of flag_name -> error_message
+  // for any flags that failed validation. An empty return map means all flags are valid.
+  virtual std::map<std::string, std::string> ExtendedFlagValidation(
+      const std::map<std::string, std::string>& flags_to_validate,
+      CoarseTimePoint deadline) {
+    return {};
+  }
 
  protected:
   RpcServerBase(std::string name,
@@ -212,6 +224,8 @@ class RpcAndWebServerBase : public RpcServerBase {
     return false;
   }
 
+  virtual void ConfigurePrometheusMetricsOptions(MetricPrometheusOptions* options) const {}
+
   static void DisplayIconTile(std::stringstream* output, const std::string icon,
                               const std::string caption, const std::string url);
 
@@ -239,6 +253,9 @@ class RpcAndWebServerBase : public RpcServerBase {
   std::string GetEasterEggMessage() const;
   std::string FooterHtml() const;
 
+  // Whether this server counts towards the process-wide tracing setup done by Init().
+  bool dist_trace_initialized_ = false;
+
   scoped_refptr<AtomicMillisLag> server_uptime_ms_metric_;
   scoped_refptr<AtomicGauge<int64_t>> server_hard_limit_;
   scoped_refptr<AtomicGauge<int64_t>> server_soft_limit_;
@@ -264,6 +281,8 @@ void TEST_SetupConnectivity(rpc::Messenger* messenger, size_t index);
 // Isolates specific messenger, i.e. breaks any of this messengers connections with all other
 // servers.
 void TEST_Isolate(rpc::Messenger* messenger);
+
+std::string MakeServerLogPrefix(const std::string& uuid);
 
 } // namespace server
 } // namespace yb

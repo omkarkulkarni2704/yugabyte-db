@@ -13,9 +13,12 @@ import {
 } from '../../../../actions/xClusterReplication';
 import { YBErrorIndicator, YBLoading } from '../../../common/indicators';
 import {
+  checkIsAutomaticDdlReplicationSupported,
   formatUuidForXCluster,
-  getCategorizedNeedBootstrapPerTableResponse
+  getCategorizedNeedBootstrapPerTableResponse,
+  getIsMatviewReplicationSupported
 } from '../../ReplicationUtils';
+import { getPrimaryCluster } from '../../../../utils/universeUtilsTyped';
 
 import { assertUnreachableCase, handleServerError } from '../../../../utils/errorHandlingUtils';
 import {
@@ -32,7 +35,7 @@ import {
   XClusterConfigAction,
   XClusterConfigType,
   XCLUSTER_TRANSACTIONAL_PITR_RETENTION_PERIOD_SECONDS_FALLBACK,
-  XCLUSTER_UNIVERSE_TABLE_FILTERS
+  getXClusterUniverseTableFilters
 } from '../../constants';
 import {
   DurationUnit,
@@ -105,26 +108,73 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
   const queryClient = useQueryClient();
   const theme = useTheme();
 
-  const tablesQuery = useQuery<YBTable[]>(
-    universeQueryKey.tables(sourceUniverseUuid, XCLUSTER_UNIVERSE_TABLE_FILTERS),
-    () =>
-      fetchTablesInUniverse(sourceUniverseUuid, XCLUSTER_UNIVERSE_TABLE_FILTERS).then(
-        (response) => response.data
-      )
-  );
   const sourceUniverseQuery = useQuery<Universe>(universeQueryKey.detail(sourceUniverseUuid), () =>
     api.fetchUniverse(sourceUniverseUuid)
   );
   const runtimeConfigQuery = useQuery(runtimeConfigQueryKey.universeScope(sourceUniverseUuid), () =>
     api.fetchRuntimeConfigs(sourceUniverseUuid, true)
   );
+  const targetRuntimeConfigQuery = useQuery(
+    runtimeConfigQueryKey.universeScope(committedTargetUniverseUuid ?? ''),
+    () => api.fetchRuntimeConfigs(committedTargetUniverseUuid!, true),
+    { enabled: !!committedTargetUniverseUuid }
+  );
+  const targetUniverseQuery = useQuery<Universe>(
+    universeQueryKey.detail(committedTargetUniverseUuid),
+    () => api.fetchUniverse(committedTargetUniverseUuid),
+    { enabled: !!committedTargetUniverseUuid }
+  );
+
+  const runtimeConfigEntries = runtimeConfigQuery.data?.configEntries ?? [];
+  const isDbScopedEnabled =
+    runtimeConfigEntries.find(
+      (config: any) => config.key === RuntimeConfigKey.XCLUSTER_DB_SCOPED_CREATION_FEATURE_FLAG
+    )?.value ?? false;
+  const isAutomaticDdlCreationEnabled =
+    runtimeConfigEntries.find(
+      (config: any) =>
+        config.key === RuntimeConfigKey.XCLUSTER_DB_SCOPED_AUTOMATIC_DDL_CREATION_FEATURE_FLAG
+    )?.value ?? false;
+  // Mirrors the backend's create-time decision in DrConfigHelper#createDrConfig: automatic DDL mode
+  // requires db scoped replication, the runtime flag, and a high enough YBDB version on both sides.
+  const isAutomaticDdlMode =
+    isDbScopedEnabled &&
+    isAutomaticDdlCreationEnabled &&
+    !!sourceUniverseQuery.data &&
+    !!targetUniverseQuery.data &&
+    checkIsAutomaticDdlReplicationSupported(
+      getPrimaryCluster(sourceUniverseQuery.data.universeDetails.clusters)?.userIntent
+        .ybSoftwareVersion ?? ''
+    ) &&
+    checkIsAutomaticDdlReplicationSupported(
+      getPrimaryCluster(targetUniverseQuery.data.universeDetails.clusters)?.userIntent
+        .ybSoftwareVersion ?? ''
+    );
+  const isMatviewReplicationSupported = getIsMatviewReplicationSupported(
+    isAutomaticDdlMode,
+    sourceUniverseQuery.data,
+    targetUniverseQuery.data
+  );
+
+  const universeTableFilters = getXClusterUniverseTableFilters(isMatviewReplicationSupported);
+  const tablesQuery = useQuery<YBTable[]>(
+    universeQueryKey.tables(sourceUniverseUuid, universeTableFilters),
+    () =>
+      fetchTablesInUniverse(sourceUniverseUuid, universeTableFilters).then(
+        (response) => response.data
+      )
+  );
 
   const drConfigMutation = useMutation(
-    ({ formValues, isDbScoped }: { formValues: CreateDrConfigFormValues; isDbScoped: boolean }) => {
-      const retentionPeriodSec =
-        formValues.pitrRetentionPeriodValue *
-        DURATION_UNIT_TO_SECONDS[formValues.pitrRetentionPeriodUnit.value];
-
+    ({
+      formValues,
+      isDbScoped,
+      skipPitr
+    }: {
+      formValues: CreateDrConfigFormValues;
+      isDbScoped: boolean;
+      skipPitr: boolean;
+    }) => {
       const createDrConfigRequest: CreateDrConfigRequest = {
         name: formValues.configName,
         sourceUniverseUUID: sourceUniverseUuid,
@@ -135,11 +185,15 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
             storageConfigUUID: formValues.storageConfig.value.uuid
           }
         },
-        pitrParams: {
-          retentionPeriodSec: retentionPeriodSec
-        },
         dbScoped: isDbScoped
       };
+      if (!skipPitr) {
+        createDrConfigRequest.pitrParams = {
+          retentionPeriodSec:
+            formValues.pitrRetentionPeriodValue *
+            DURATION_UNIT_TO_SECONDS[formValues.pitrRetentionPeriodUnit.value]
+        };
+      }
       return api.createDrConfig(createDrConfigRequest);
     },
     {
@@ -286,11 +340,11 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
     formMethods.reset(getDefaultValues(runtimeConfigQuery.data.configEntries ?? []));
   }
 
-  const runtimeConfigEntries = runtimeConfigQuery.data.configEntries ?? [];
-  const isDbScopedEnabled =
-    runtimeConfigEntries.find(
-      (config: any) => config.key === RuntimeConfigKey.XCLUSTER_DB_SCOPED_CREATION_FEATURE_FLAG
-    )?.value ?? false;
+  const targetRuntimeConfigEntries = targetRuntimeConfigQuery.data?.configEntries ?? [];
+  const skipPitrSnapshotSchedules =
+    targetRuntimeConfigEntries.find(
+      (config: any) => config.key === RuntimeConfigKey.SKIP_XCLUSTER_SNAPSHOT_SCHEDULES
+    )?.value === 'true';
 
   const onSubmit: SubmitHandler<CreateDrConfigFormValues> = async (formValues) => {
     // When the user changes target universe, the old table selection is no longer valid.
@@ -376,7 +430,11 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
         setCurrentFormStep(FormStep.BOOTSTRAP_SUMMARY);
         return;
       case FormStep.BOOTSTRAP_SUMMARY:
-        setCurrentFormStep(FormStep.CONFIGURE_PITR);
+        if (skipPitrSnapshotSchedules) {
+          setCurrentFormStep(FormStep.CONFIRM_ALERT);
+        } else {
+          setCurrentFormStep(FormStep.CONFIGURE_PITR);
+        }
         return;
       case FormStep.CONFIGURE_PITR:
         setCurrentFormStep(FormStep.CONFIRM_ALERT);
@@ -384,7 +442,8 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
       case FormStep.CONFIRM_ALERT:
         return drConfigMutation.mutateAsync({
           formValues,
-          isDbScoped: isDbScopedEnabled
+          isDbScoped: isDbScopedEnabled,
+          skipPitr: skipPitrSnapshotSchedules
         });
       default:
         return assertUnreachableCase(currentFormStep);
@@ -409,7 +468,11 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
         setCurrentFormStep(FormStep.BOOTSTRAP_SUMMARY);
         return;
       case FormStep.CONFIRM_ALERT:
-        setCurrentFormStep(FormStep.CONFIGURE_PITR);
+        if (skipPitrSnapshotSchedules) {
+          setCurrentFormStep(FormStep.BOOTSTRAP_SUMMARY);
+        } else {
+          setCurrentFormStep(FormStep.CONFIGURE_PITR);
+        }
         return;
       default:
         assertUnreachableCase(currentFormStep);
@@ -423,7 +486,9 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
       case FormStep.SELECT_TABLES:
         return t('step.selectDatabases.submitButton');
       case FormStep.BOOTSTRAP_SUMMARY:
-        return t('step.bootstrapSummary.submitButton');
+        return skipPitrSnapshotSchedules
+          ? t('step.configurePitr.submitButton')
+          : t('step.bootstrapSummary.submitButton');
       case FormStep.CONFIGURE_PITR:
         return t('step.configurePitr.submitButton');
       case FormStep.CONFIRM_ALERT:
@@ -474,6 +539,7 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
           currentFormStep={currentFormStep}
           isFormDisabled={isFormDisabled}
           sourceUniverse={sourceUniverse}
+          skipPitrSnapshotSchedules={skipPitrSnapshotSchedules}
           tableSelectProps={{
             configAction: XClusterConfigAction.CREATE,
             isDrInterface: true,
@@ -487,7 +553,8 @@ export const CreateConfigModal = ({ modalProps, sourceUniverseUuid }: CreateConf
             sourceUniverseUuid: sourceUniverseUuid,
             tableType: TableType.PGSQL_TABLE_TYPE,
             xClusterConfigType: xClusterConfigType,
-            targetUniverseUuid: targetUniverseUuid
+            targetUniverseUuid: targetUniverseUuid,
+            isMatviewReplicationSupported: isMatviewReplicationSupported
           }}
           categorizedNeedBootstrapPerTableResponse={categorizedNeedBootstrapPerTableResponse}
         />
@@ -520,12 +587,12 @@ const getDefaultValues = (runtimeConfigEntries: RunTimeConfigEntry[]) => {
     configName: `dr-config-${generateUniqueName()}`,
     namespaceUuids: [],
     tableUuids: [],
-    // Fall back to seconds if we can't find a matching duration unit.
+    // Fall back to hours if we can't find a matching duration unit.
     pitrRetentionPeriodValue: pitrRetentionPeriodUnit
       ? pitrRetentionPeriodValue
-      : defaultPitrRetentionPeriodSeconds,
+      : Math.max(1, Math.round(defaultPitrRetentionPeriodSeconds / 3600)),
     pitrRetentionPeriodUnit: pitrRetentionPeriodUnit
       ? pitrRetentionPeriodUnit
-      : PITR_RETENTION_PERIOD_UNIT_OPTIONS.find((option) => option.value === DurationUnit.SECOND)
+      : PITR_RETENTION_PERIOD_UNIT_OPTIONS.find((option) => option.value === DurationUnit.HOUR)
   };
 };

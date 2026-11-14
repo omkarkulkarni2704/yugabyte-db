@@ -41,13 +41,13 @@
 #include "yb/gutil/macros.h"
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/stl_util.h"
-#include "yb/gutil/strings/substitute.h"
-#include "yb/gutil/sysinfo.h"
 
 #include "yb/util/callsite_profiling.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/errno.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
+#include "yb/util/status_log.h"
 #include "yb/util/strand.h"
 #include "yb/util/thread.h"
 #include "yb/util/threadpool.h"
@@ -58,7 +58,6 @@ DEFINE_RUNTIME_bool(threadpool_use_current_trace_for_tasks, false,
 
 namespace yb {
 
-using strings::Substitute;
 using std::unique_ptr;
 using std::deque;
 
@@ -70,8 +69,8 @@ using std::deque;
 ThreadPoolBuilder::ThreadPoolBuilder(std::string name)
     : options_(ThreadPoolOptions {
         .name = std::move(name),
-        .max_workers = make_unsigned(base::NumCPUs()),
-        .idle_timeout = MonoDelta::FromMilliseconds(500),
+        .max_workers = make_unsigned(NumEffectiveCPUs()),
+        .idle_timeout = DefaultIdleTimeout(),
       }) {}
 
 Status ThreadPool::SubmitClosure(const Closure& task) {
@@ -91,16 +90,25 @@ Status ThreadPool::DoSubmit(const F& f) {
   bool enqueued;
   if (FLAGS_threadpool_use_current_trace_for_tasks) {
     TracePtr trace(Trace::CurrentTrace());
-    enqueued = impl_.EnqueueFunctor([f, trace]() {
+    enqueued = underlying_->EnqueueFunctor([f, trace]() {
       ADOPT_TRACE(trace.get());
       f();
     });
   } else {
-    enqueued = impl_.EnqueueFunctor(f);
+    enqueued = underlying_->EnqueueFunctor(f);
   }
 
-  return PREDICT_TRUE(enqueued)
-      ? Status::OK() : STATUS(ServiceUnavailable, "The pool has been shut down.");
+  if (PREDICT_TRUE(enqueued)) {
+    return Status::OK();
+  }
+  if (underlying_->IsClosing()) {
+    return STATUS(ShutdownInProgress, "The pool has been shut down.");
+  }
+  // The only non-closing reason YBThreadPool::Enqueue returns false is a worker-thread
+  // creation failure under max_workers == kUnlimitedWorkersWithoutQueue, which
+  // ThreadPoolBuilder never selects today. Surface a distinct status here so callers can
+  // tell the two cases apart if that ever changes.
+  return STATUS(ServiceUnavailable, "Failed to enqueue task to the thread pool.");
 }
 
 template <class Impl>
@@ -113,10 +121,32 @@ class ThreadPoolTokenImpl : public ThreadPoolToken {
   }
 
   Status SubmitFunc(std::function<void()> f) override {
+#ifdef __linux__
+    if (task_cgroup_) {
+      Cgroup* cg = task_cgroup_;
+      f = [orig = std::move(f), cg]() {
+        WARN_NOT_OK(cg->MoveCurrentThreadToGroup(),
+                    "Failed to move thread to per-db cgroup");
+        orig();
+      };
+    }
+#endif
     if (impl_.EnqueueFunctor(std::move(f))) {
       return Status::OK();
     }
-    return STATUS(ServiceUnavailable, "Thread pool token was shut down.", "", Errno(ESHUTDOWN));
+    if (impl_.IsClosing()) {
+      return STATUS(ShutdownInProgress, "Thread pool token was shut down.", "", Errno(ESHUTDOWN));
+    }
+    // Mirrors DoSubmit: the only non-closing reason the underlying pool can reject this
+    // enqueue is a worker-thread creation failure under kUnlimitedWorkersWithoutQueue,
+    // unreachable today via ThreadPoolBuilder.
+    return STATUS(ServiceUnavailable, "Failed to enqueue task to the thread pool token.");
+  }
+
+  void SetTaskCgroup([[maybe_unused]] Cgroup* cgroup) override {
+#ifdef __linux__
+    task_cgroup_ = cgroup;
+#endif
   }
 
   void Shutdown() override {
@@ -125,14 +155,17 @@ class ThreadPoolTokenImpl : public ThreadPoolToken {
 
  private:
   Impl impl_;
+#ifdef __linux__
+  Cgroup* task_cgroup_ = nullptr;
+#endif
 };
 
 std::unique_ptr<ThreadPoolToken> ThreadPool::NewToken(ExecutionMode mode) {
   switch (mode) {
     case ExecutionMode::SERIAL:
-      return std::make_unique<ThreadPoolTokenImpl<Strand>>(&impl_);
+      return std::make_unique<ThreadPoolTokenImpl<Strand>>(underlying_.get());
     case ExecutionMode::CONCURRENT:
-      return std::make_unique<ThreadPoolTokenImpl<ThreadSubPool>>(&impl_);
+      return std::make_unique<ThreadPoolTokenImpl<ThreadSubPool>>(underlying_.get());
   }
   FATAL_INVALID_ENUM_VALUE(ExecutionMode, mode);
 }
@@ -164,12 +197,18 @@ Status TaskRunner::Wait(StopWaitIfFailed stop_wait_if_failed) {
 void TaskRunner::CompleteTask(const Status& status) {
   bool is_first_failure = false;
   if (!status.ok()) {
-    bool expected = false;
-    if (failed_.compare_exchange_strong(expected, true)) {
-      is_first_failure = true;
+    {
+      // Set failed_ under mutex_ together with first_failure_. Wait() checks failed_ while
+      // holding mutex_, so otherwise it could observe the flag before the status is stored and
+      // return OK.
       std::lock_guard lock(mutex_);
-      first_failure_ = status;
-    } else {
+      bool expected = false;
+      if (failed_.compare_exchange_strong(expected, true)) {
+        is_first_failure = true;
+        first_failure_ = status;
+      }
+    }
+    if (!is_first_failure) {
       LOG(WARNING) << status.message() << std::endl;
     }
   }

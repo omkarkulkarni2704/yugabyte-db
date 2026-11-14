@@ -11,20 +11,7 @@ menu:
 type: docs
 ---
 
-<ul class="nav nav-tabs-alt nav-tabs-yb">
-  <li >
-    <a href="../audit-logging-ysql/" class="nav-link active">
-      <i class="icon-postgres" aria-hidden="true"></i>
-      YSQL
-    </a>
-  </li>
-  <li >
-    <a href="../audit-logging-ycql/" class="nav-link">
-      <i class="icon-cassandra" aria-hidden="true"></i>
-      YCQL
-    </a>
-  </li>
-</ul>
+{{<api-tabs>}}
 
 YugabyteDB YSQL uses the PostgreSQL Audit Extension v1.3.2 ([pgaudit](https://github.com/pgaudit/pgaudit/blob/1.3.2/README.md)) to provide detailed session and/or object audit logging via YugabyteDB YB-TServer logging.
 
@@ -46,7 +33,7 @@ To enable audit logging, first configure audit logging for the cluster. This is 
     --ysql_pg_conf_csv="log_line_prefix='%m [%p %l %c] %q[%C %R %Z %H] [%r %a %u %d] '","pgaudit.log='all, -misc'",pgaudit.log_parameter=on,pgaudit.log_relation=on,pgaudit.log_catalog=off,suppress_nonpg_logs=on
     ```
 
-    These [configuration parameters](../../../reference/configuration/yb-tserver/#postgresql-server-options) are set when the YugabyteDB cluster is restarted, and they apply for all users and for every session. For clusters with replication factor 3 or greater, this can be done with a rolling restart, without interrupting application workloads.
+    These [configuration parameters](../../../reference/configuration/yb-tserver/#postgresql-configuration-parameters) are set when the YugabyteDB cluster is restarted, and they apply for all users and for every session. For clusters with replication factor 3 or greater, this can be done with a rolling restart, without interrupting application workloads.
 
 - Per session.
 

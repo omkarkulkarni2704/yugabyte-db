@@ -62,9 +62,7 @@ var editPrimaryClusterCmd = &cobra.Command{
 		rEdit, response, err := authAPI.UpdatePrimaryCluster(universe.GetUniverseUUID()).
 			UniverseConfigureTaskParams(req).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err,
-				"Universe", "Edit Primary Cluster")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Edit Primary Cluster")
 		}
 
 		waitForEditClusterTask(
@@ -80,7 +78,7 @@ func init() {
 	editPrimaryClusterCmd.Flags().SortFlags = false
 
 	editPrimaryClusterCmd.Flags().Bool("dedicated-nodes", false,
-		"[Optional] Place Masters on dedicated nodes, defaults to false for aws, azu, gcp, onprem."+
+		"[Optional] Place Masters on dedicated nodes, defaults to false for aws, azu, gcp, oci, onprem."+
 			" Defaults to true for kubernetes.")
 
 	editPrimaryClusterCmd.Flags().Int("num-nodes", 0,

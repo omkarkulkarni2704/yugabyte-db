@@ -77,6 +77,15 @@ message TransactionStatePB {
   // For detection deadlocks spanning session advisory locks and row-level locks, the status tablet
   // needs to be made aware of the active regular docdb transaction of the ysql session, if any.
   optional TransactionMetadataPB background_transaction_meta = 15;
+
+  // Replication origin id associated with the transaction. Used by CDCSDK and
+  // xCluster to prevent loops in bidirectional replication.
+  optional uint32 xrepl_origin_id = 16;
+
+  // Set on the COMMITTED request of a transaction issued on behalf of a YSQL backend.  The status
+  // tablet's leader clears it once the persistence gate has passed the commit, so it never reaches
+  // the WAL or any follower.
+  optional OriginationInfoPB origination_info = 17;
 }
 
 message TruncatePB {
@@ -101,6 +110,22 @@ message WritePB {
   optional uint64 batch_idx = 20;
 
   optional uint64 start_time_micros = 21;
+
+  optional uint32 xrepl_origin_id = 22;
+
+  // See SysCDCStreamEntryPB.xcluster_use_target_applied_filter.
+  optional bool xcluster_target_applied = 23;
+
+  // Earliest PgsqlWriteRequestPB.ignore_after_hybrid_time over this batch; 0 means no fence.
+  optional fixed64 ignore_after_hybrid_time = 24;
+
+  // Copied from WriteRequestPB.origination_info for the persistence gate.  Leader-only: cleared
+  // once the gate has passed the write, so it never reaches the WAL or any follower.
+  optional OriginationInfoPB origination_info = 25;
+
+  // Source commit time of the transaction being applied, as a HybridTime, travelling with
+  // xrepl_origin_id.
+  optional fixed64 xrepl_source_write_ht = 26;
 }
 
 message ChangeMetadataRequestPB {
@@ -158,6 +183,11 @@ message ChangeMetadataRequestPB {
   //
   // If missing, then all existing columns may safely be treated as non-provisional.
   optional int32 first_provisional_column_id = 21;
+
+  optional bool only_abort_txns_not_using_table_locks = 22;
+
+  // Index inception / birth hybrid time, sent as part of the BackfillDone RPC.
+  optional fixed64 birth_time = 23;
 }
 
 message SplitTabletRequestPB {
@@ -168,13 +198,16 @@ message SplitTabletRequestPB {
 
   required bytes tablet_id = 3;
 
-  required bytes new_tablet1_id = 4;
+  // Fields describing a 2-way split.
+  required bytes DEPRECATED_new_tablet1_id = 4;
+  required bytes DEPRECATED_new_tablet2_id = 5;
+  required bytes DEPRECATED_split_partition_key = 6;
+  required bytes DEPRECATED_split_encoded_key = 7;
 
-  required bytes new_tablet2_id = 5;
-
-  required bytes split_partition_key = 6;
-
-  required bytes split_encoded_key = 7;
+  // Vectorized fields for an N-way split.
+  repeated bytes new_tablet_ids = 9;
+  repeated bytes split_partition_keys = 10;
+  repeated bytes split_encoded_keys = 11;
 
   // TODO(tsplit): after we support backward-compatibility conversion for protobufs, switch
   // SplitOperation class to use a new SplitOperationDataPB that contains both SplitTabletRequestPB
@@ -199,6 +232,7 @@ message CloneTabletRequestPB {
 
   optional string target_table_id = 7;
   optional string target_namespace_name = 8;
+  optional string target_namespace_id = 17;
 
   optional uint32 clone_request_seq_no = 9;
 
@@ -218,4 +252,7 @@ message CloneTabletRequestPB {
   // 2- The colocated tables on the target can have different schemas than the tables on the source
   // tablet. i.e when cloning to a time before DDl operations happened on the source tablet.
   repeated TableInfoPB colocated_tables = 16;
+
+  // Indexes attached to the target table.
+  repeated IndexInfoPB target_indexes = 18;
 }

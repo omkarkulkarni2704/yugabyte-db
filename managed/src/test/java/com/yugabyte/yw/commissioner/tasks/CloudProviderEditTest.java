@@ -45,6 +45,9 @@ import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.certmgmt.CertificateHelperTest;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.forms.BackupRequestParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.AvailabilityZoneDetails;
@@ -55,12 +58,15 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.RegionDetails;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.ScheduleTask;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
+import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
@@ -539,23 +545,22 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
 
   @Test
   public void testK8sProviderEditAddZone() throws InterruptedException {
-    Provider k8sProvider = createK8sProvider();
+    Provider k8sProvider = createK8sProviderMultiAZ();
 
     Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    assertEquals(2, p.getRegions().get(0).getZones().size());
     ObjectNode providerJson = (ObjectNode) Json.toJson(p);
     JsonNode region = providerJson.get("regions").get(0);
     ArrayNode zones = (ArrayNode) region.get("zones");
 
     ObjectNode zone = Json.newObject();
-    zone.put("name", "Zone 2");
-    zone.put("code", "zone-2");
+    zone.put("name", "Zone 3");
+    zone.put("code", "zone-3");
     zones.add(zone);
     ((ObjectNode) region).set("zones", zones);
     ArrayNode regionsNode = Json.newArray();
     regionsNode.add(region);
     providerJson.set("regions", regionsNode);
-    p = Provider.getOrBadRequest(k8sProvider.getUuid());
-    assertEquals(1, p.getRegions().get(0).getZones().size());
 
     Result result = editProvider(providerJson, false);
     JsonNode json = Json.parse(contentAsString(result));
@@ -564,8 +569,8 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
     p = Provider.getOrBadRequest(p.getUuid());
 
-    assertEquals(2, p.getRegions().get(0).getZones().size());
-    assertEquals("zone-2", p.getRegions().get(0).getZones().get(1).getCode());
+    assertEquals(3, p.getRegions().get(0).getZones().size());
+    assertEquals("zone-3", p.getRegions().get(0).getZones().get(2).getCode());
 
     // Gets called twice as we do both create  and edit
     verify(mockPrometheusConfigManager, times(2)).updateK8sScrapeConfigs();
@@ -622,9 +627,10 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
 
   @Test
   public void testK8sProviderAddRegion() throws InterruptedException {
-    Provider k8sProvider = createK8sProvider();
+    Provider k8sProvider = createK8sProviderMultiAZ();
 
     Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    assertEquals(2, p.getRegions().get(0).getZones().size());
     ObjectNode providerJson = (ObjectNode) Json.toJson(p);
     ArrayNode regions = (ArrayNode) providerJson.get("regions");
 
@@ -652,6 +658,88 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     assertEquals(2, p.getRegions().size());
     assertEquals("us-west2", p.getRegions().get(1).getCode());
     assertEquals("zone-2", p.getRegions().get(1).getZones().get(0).getCode());
+  }
+
+  @Test
+  public void testK8sProviderBlockSingleToMultiAZ() {
+    Provider k8sProvider = createK8sProvider();
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    assertEquals(1, p.getRegions().get(0).getZones().size());
+
+    Universe universe = ModelFactory.createUniverse("k8s-univ", defaultCustomer.getId());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        univ -> {
+          TestUtils.existingProviderInitializer(
+                  univ.getUniverseDetails().getPrimaryCluster().userIntent)
+              .setProviderUUID(k8sProvider.getUuid());
+        });
+
+    ObjectNode providerJson = (ObjectNode) Json.toJson(p);
+    JsonNode region = providerJson.get("regions").get(0);
+    ArrayNode zones = (ArrayNode) region.get("zones");
+    ObjectNode zone = Json.newObject();
+    zone.put("name", "us-west1-b");
+    zone.put("code", "us-west1-b");
+    zones.add(zone);
+
+    verifyEditError(
+        Json.fromJson(providerJson, Provider.class),
+        false,
+        "Cannot change a single-AZ Kubernetes provider to multi-AZ.");
+  }
+
+  @Test
+  public void testK8sProviderBlockMultiToSingleAZ() {
+    Provider k8sProvider = createK8sProviderMultiAZ();
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    assertEquals(2, p.getRegions().get(0).getZones().size());
+
+    Universe universe = ModelFactory.createUniverse("k8s-univ", defaultCustomer.getId());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        univ -> {
+          TestUtils.existingProviderInitializer(
+                  univ.getUniverseDetails().getPrimaryCluster().userIntent)
+              .setProviderUUID(k8sProvider.getUuid());
+        });
+
+    List<AvailabilityZone> zones = p.getRegions().get(0).getZones();
+    p.getRegions().get(0).setZones(Arrays.asList(zones.get(0)));
+
+    verifyEditError(p, false, "Cannot change a multi-AZ Kubernetes provider to single-AZ.");
+  }
+
+  @Test
+  public void testK8sProviderAllowAZTransitionWithoutUniverses() throws InterruptedException {
+    // Single-AZ to multi-AZ should succeed without universes.
+    Provider singleAZProvider = createK8sProvider();
+    Provider p = Provider.getOrBadRequest(singleAZProvider.getUuid());
+    assertEquals(1, p.getRegions().get(0).getZones().size());
+
+    ObjectNode providerJson = (ObjectNode) Json.toJson(p);
+    JsonNode region = providerJson.get("regions").get(0);
+    ArrayNode zones = (ArrayNode) region.get("zones");
+    ObjectNode zone = Json.newObject();
+    zone.put("name", "us-west1-b");
+    zone.put("code", "us-west1-b");
+    zones.add(zone);
+
+    Result result = editProvider(providerJson, false);
+    assertOk(result);
+    JsonNode json = Json.parse(contentAsString(result));
+    UUID taskUUID = UUID.fromString(json.get("taskUUID").asText());
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+    p = Provider.getOrBadRequest(p.getUuid());
+    assertEquals(2, p.getRegions().get(0).getZones().size());
+
+    List<AvailabilityZone> azs = p.getRegions().get(0).getZones();
+    p.getRegions().get(0).setZones(Arrays.asList(azs.get(0)));
+    assertEquals(1, p.getRegions().get(0).getZones().size());
+    UUID taskUUID2 = doEditProvider(p, false);
+    TaskInfo taskInfo2 = waitForTask(taskUUID2);
+    assertEquals(TaskInfo.State.Success, taskInfo2.getTaskState());
   }
 
   @Test
@@ -723,6 +811,215 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     verify(mockAccessManager, times(1)).createKubernetesConfig(anyString(), anyMap(), eq(true));
     verify(mockAccessManager, times(2))
         .createKubernetesAuthDataFile(anyString(), anyString(), anyString(), eq(true));
+  }
+
+  @Test
+  public void testK8sInUseZoneKubeConfigEditAllowed() throws InterruptedException {
+    // PLAT-21218: kubeconfig-only edits must succeed for in-use Kubernetes zones.
+    Provider k8sProvider = createK8sProvider(false);
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    AvailabilityZone zone = p.getRegions().get(0).getZones().get(0);
+    // Seed a zone-level kubeconfig before marking the AZ in use, then rotate it.
+    setZoneKubeConfig(zone, "seed.conf", "test-kubeconfig.conf");
+    UUID seedTask = doEditProvider(p, false);
+    assertEquals(TaskInfo.State.Success, waitForTask(seedTask).getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    zone = p.getRegions().get(0).getZones().get(0);
+    attachUniverseToZone(k8sProvider, zone);
+
+    KubernetesRegionInfo k8sRegInfo = zone.getDetails().getCloudInfo().getKubernetes();
+    k8sRegInfo.setKubeConfigName("rotated.conf");
+    k8sRegInfo.setKubeConfigContent(TestUtils.readResource("test-kubeconfig-updated.conf"));
+
+    UUID taskUUID = doEditProvider(p, false);
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    k8sRegInfo =
+        p.getRegions().get(0).getZones().get(0).getDetails().getCloudInfo().getKubernetes();
+    assertNull(k8sRegInfo.getKubeConfigName());
+    assertNotNull(k8sRegInfo.getKubeConfig());
+    assertEquals("https://5.6.7.8", k8sRegInfo.getApiServerEndpoint());
+  }
+
+  @Test
+  public void testK8sInUseRegionKubeConfigEditAllowed() throws InterruptedException {
+    // PLAT-21218: kubeconfig-only edits must succeed for in-use Kubernetes regions.
+    // createK8sProvider(false) leaves region.cloudInfo null; seed region kubeconfig first.
+    Provider k8sProvider = createK8sProvider(false);
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    Region region = p.getRegions().get(0);
+    setRegionKubeConfig(region, "seed-region.conf", "test-kubeconfig.conf");
+    UUID seedTask = doEditProvider(p, false);
+    assertEquals(TaskInfo.State.Success, waitForTask(seedTask).getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    region = p.getRegions().get(0);
+    attachUniverseToZone(k8sProvider, region.getZones().get(0));
+
+    KubernetesRegionInfo k8sRegInfo = region.getDetails().getCloudInfo().getKubernetes();
+    k8sRegInfo.setKubeConfigName("rotated-region.conf");
+    k8sRegInfo.setKubeConfigContent(TestUtils.readResource("test-kubeconfig-updated.conf"));
+
+    UUID taskUUID = doEditProvider(p, false);
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    k8sRegInfo = p.getRegions().get(0).getDetails().getCloudInfo().getKubernetes();
+    assertNull(k8sRegInfo.getKubeConfigName());
+    assertNotNull(k8sRegInfo.getKubeConfig());
+    assertEquals("https://5.6.7.8", k8sRegInfo.getApiServerEndpoint());
+  }
+
+  @Test
+  public void testK8sInUseProviderKubeConfigEditAllowed() throws InterruptedException {
+    // PLAT-21218: provider-level kubeconfig rotation is allowed via @EditableInUseProvider.
+    Provider k8sProvider = createK8sProvider();
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    attachUniverseToZone(k8sProvider, p.getRegions().get(0).getZones().get(0));
+
+    p.getDetails().getCloudInfo().getKubernetes().setKubeConfigName("rotated-provider.conf");
+    p.getDetails()
+        .getCloudInfo()
+        .getKubernetes()
+        .setKubeConfigContent(TestUtils.readResource("test-kubeconfig-updated.conf"));
+
+    UUID taskUUID = doEditProvider(p, false);
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    KubernetesInfo k8sInfo = CloudInfoInterface.get(p);
+    assertNull(k8sInfo.getKubeConfigName());
+    assertNotNull(k8sInfo.getKubeConfig());
+    assertEquals("https://5.6.7.8", k8sInfo.getApiServerEndpoint());
+  }
+
+  @Test
+  public void testK8sInUseZoneNonKubeConfigEditBlocked() {
+    // PLAT-21218: non-kubeconfig zone edits remain blocked when the AZ is in use.
+    Provider k8sProvider = createK8sProvider(false);
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    AvailabilityZone zone = p.getRegions().get(0).getZones().get(0);
+    attachUniverseToZone(k8sProvider, zone);
+
+    KubernetesRegionInfo k8sRegInfo = zone.getDetails().getCloudInfo().getKubernetes();
+    k8sRegInfo.setKubernetesStorageClass("new-storage-class");
+
+    verifyEditError(
+        p, false, "Modifying zone us-west1-a details is not allowed for providers in use.");
+  }
+
+  @Test
+  public void testK8sInUseZoneMixedKubeConfigAndStorageEditBlocked() throws InterruptedException {
+    // PLAT-21218: exemption is kubeconfig-only; mixed zone edits stay blocked.
+    Provider k8sProvider = createK8sProvider(false);
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    AvailabilityZone zone = p.getRegions().get(0).getZones().get(0);
+    setZoneKubeConfig(zone, "seed.conf", "test-kubeconfig.conf");
+    assertEquals(TaskInfo.State.Success, waitForTask(doEditProvider(p, false)).getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    zone = p.getRegions().get(0).getZones().get(0);
+    attachUniverseToZone(k8sProvider, zone);
+
+    KubernetesRegionInfo k8sRegInfo = zone.getDetails().getCloudInfo().getKubernetes();
+    k8sRegInfo.setKubeConfigName("rotated.conf");
+    k8sRegInfo.setKubeConfigContent(TestUtils.readResource("test-kubeconfig-updated.conf"));
+    k8sRegInfo.setKubernetesStorageClass("new-storage-class");
+
+    verifyEditError(
+        p, false, "Modifying zone us-west1-a details is not allowed for providers in use.");
+  }
+
+  @Test
+  public void testK8sInUseRegionNonKubeConfigEditBlocked() throws InterruptedException {
+    // PLAT-21218: non-kubeconfig region edits remain blocked when the region is in use.
+    Provider k8sProvider = createK8sProvider(false);
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    Region region = p.getRegions().get(0);
+    setRegionKubeConfig(region, "seed-region.conf", "test-kubeconfig.conf");
+    assertEquals(TaskInfo.State.Success, waitForTask(doEditProvider(p, false)).getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    region = p.getRegions().get(0);
+    attachUniverseToZone(k8sProvider, region.getZones().get(0));
+
+    region.getDetails().getCloudInfo().getKubernetes().setKubernetesStorageClass("new-sc");
+
+    verifyEditError(
+        p, false, "Modifying region us-west1 details is not allowed for providers in use.");
+  }
+
+  @Test
+  public void testK8sInUseProviderNonKubeConfigEditBlocked() {
+    // PLAT-21218: non-editable provider cloudInfo fields stay blocked when in use.
+    Provider k8sProvider = createK8sProvider();
+    Provider p = Provider.getOrBadRequest(k8sProvider.getUuid());
+    attachUniverseToZone(k8sProvider, p.getRegions().get(0).getZones().get(0));
+
+    p.getDetails().getCloudInfo().getKubernetes().setKubernetesStorageClass("blocked-sc");
+
+    verifyEditError(p, false, "Kubernetes Storage Class cannot be modified for in-use providers.");
+  }
+
+  /** Places a node of a new universe in the given zone, marking the zone and region as in use. */
+  private void attachUniverseToZone(Provider provider, AvailabilityZone zone) {
+    Universe universe =
+        ModelFactory.createUniverse(
+            "k8s-in-use-" + zone.getCode() + "-" + UUID.randomUUID(),
+            UUID.randomUUID(),
+            defaultCustomer.getId(),
+            Common.CloudType.kubernetes);
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        univ -> {
+          UniverseDefinitionTaskParams details = univ.getUniverseDetails();
+          Cluster primaryCluster = details.getPrimaryCluster();
+          primaryCluster.userIntent.provider = provider.getUuid().toString();
+          primaryCluster.userIntent.providerType = Common.CloudType.kubernetes;
+          primaryCluster.userIntent.numNodes = 1;
+
+          NodeDetails node = new NodeDetails();
+          node.nodeName = "yb-tserver-0";
+          node.nodeIdx = 1;
+          node.azUuid = zone.getUuid();
+          node.placementUuid = primaryCluster.uuid;
+          node.state = NodeState.Live;
+          node.isTserver = true;
+          node.isMaster = true;
+          node.cloudInfo = new CloudSpecificInfo();
+          node.cloudInfo.cloud = Common.CloudType.kubernetes.name();
+          node.cloudInfo.region = zone.getRegion().getCode();
+          node.cloudInfo.az = zone.getCode();
+          details.nodeDetailsSet = new HashSet<>(Collections.singletonList(node));
+        });
+  }
+
+  private void setZoneKubeConfig(AvailabilityZone zone, String name, String resource) {
+    KubernetesRegionInfo k8sInfo = zone.getDetails().getCloudInfo().getKubernetes();
+    if (k8sInfo == null) {
+      k8sInfo = new KubernetesRegionInfo();
+      zone.getDetails().getCloudInfo().setKubernetes(k8sInfo);
+    }
+    k8sInfo.setKubeConfigName(name);
+    k8sInfo.setKubeConfigContent(TestUtils.readResource(resource));
+  }
+
+  private void setRegionKubeConfig(Region region, String name, String resource) {
+    // RegionDetails.cloudInfo is null until set (unlike AZ details which default an empty object).
+    if (region.getDetails().getCloudInfo() == null) {
+      region.getDetails().setCloudInfo(new RegionDetails.RegionCloudInfo());
+    }
+    if (region.getDetails().getCloudInfo().getKubernetes() == null) {
+      region.getDetails().getCloudInfo().setKubernetes(new KubernetesRegionInfo());
+    }
+    KubernetesRegionInfo k8sInfo = region.getDetails().getCloudInfo().getKubernetes();
+    k8sInfo.setKubeConfigName(name);
+    k8sInfo.setKubeConfigContent(TestUtils.readResource(resource));
   }
 
   @Test
@@ -830,9 +1127,176 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testInUseGcpImageBundleEditWithOmittedDestVpcId() throws InterruptedException {
+    Provider p = ModelFactory.newProvider(defaultCustomer, Common.CloudType.gcp);
+    UUID providerUUID = p.getUuid();
+    Region.create(p, "us-west-1", "us-west-1", "yb-image1");
+    p.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    GCPCloudInfo gcp = new GCPCloudInfo();
+    gcp.setDestVpcId("hostVpcId");
+    gcp.setHostVpcId("hostVpcId");
+    gcp.setGceProject("proj");
+    gcp.setUseHostVPC(true);
+    gcp.setUseHostCredentials(true);
+    gcp.setVpcType(CloudInfoInterface.VPCType.HOSTVPC);
+    p.getDetails().getCloudInfo().setGcp(gcp);
+    p.save();
+
+    when(mockCloudQueryHelper.getCurrentHostInfo(eq(Common.CloudType.gcp)))
+        .thenReturn(Json.newObject().put("network", "hostVpcId").put("project", "proj"));
+
+    ImageBundleDetails details = new ImageBundleDetails();
+    Map<String, ImageBundleDetails.BundleInfo> regionImageInfo = new HashMap<>();
+    regionImageInfo.put("us-west-1", new ImageBundleDetails.BundleInfo());
+    details.setRegions(regionImageInfo);
+    details.setArch(Architecture.x86_64);
+    details.setGlobalYbImage("yb_image");
+    ImageBundle.create(p, "ib-1", details, true);
+
+    Universe universe = ModelFactory.createUniverse("gcp-in-use", defaultCustomer.getId());
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        univ -> {
+          TestUtils.getProviderInitializerForTests(
+                  univ.getUniverseDetails().getPrimaryCluster().userIntent, providerUUID)
+              .setProviderUUID(providerUUID)
+              .setProviderType(Common.CloudType.gcp);
+        });
+    Result providerRes = getProvider(p.getUuid());
+    ObjectNode bodyJson = (ObjectNode) Json.parse(contentAsString(providerRes));
+    ((ObjectNode) bodyJson.path("details").path("cloudInfo").path("gcp")).remove("destVpcId");
+    p = Json.fromJson(bodyJson, Provider.class);
+
+    ImageBundle ib = new ImageBundle();
+    ib.setName("ib-2");
+    ib.setProvider(p);
+    ib.setDetails(details);
+    List<ImageBundle> ibs = new ArrayList<>(p.getImageBundles());
+    ibs.add(ib);
+    p.setImageBundles(ibs);
+
+    UUID taskUUID = doEditProvider(p, false);
+    TaskInfo taskInfo = waitForTask(taskUUID);
+    assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+
+    p = Provider.getOrBadRequest(p.getUuid());
+    assertEquals(2, p.getImageBundles().size());
+    assertEquals("hostVpcId", p.getDetails().getCloudInfo().getGcp().getDestVpcId());
+  }
+
+  @Test
+  public void testInUseProviderFederatedIamLockedWhileUniversesUseIt() throws InterruptedException {
+    setAwsFederation(provider, true, AUDIENCE);
+    provider.save();
+    Universe universe = ModelFactory.createUniverse("federated-univ", defaultCustomer.getId());
+    setFederationConfigured(universe, true);
+
+    // Turning federation off, or changing what it points at, would strand the configured nodes.
+    Provider p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, false, AUDIENCE);
+    verifyEditError(p, false, FEDERATED_IAM_IN_USE_ERROR);
+    p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, true, AUDIENCE + "-other");
+    verifyEditError(p, false, FEDERATED_IAM_IN_USE_ERROR);
+
+    // Once no universe has it configured, the provider's settings can change again.
+    setFederationConfigured(universe, false);
+    p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, false, AUDIENCE);
+    waitForTask(doEditProvider(p, false));
+  }
+
+  @Test
+  public void testInUseProviderCanEnableFederatedIam() throws InterruptedException {
+    Universe universe = ModelFactory.createUniverse("univ", defaultCustomer.getId());
+    setFederationConfigured(universe, false);
+
+    // The universes opt in afterwards, through the universe-level enable.
+    Provider p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, true, AUDIENCE);
+    waitForTask(doEditProvider(p, false));
+  }
+
+  @Test
+  public void testInUseProviderEnableBlockedByUniverseStillMarkedFederated() {
+    // Marked from before federation was turned off: its nodes hold credentials for old targets.
+    Universe universe = ModelFactory.createUniverse("federated-univ", defaultCustomer.getId());
+    setFederationConfigured(universe, true);
+
+    Provider p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, true, AUDIENCE);
+    verifyEditError(p, false, FEDERATED_IAM_IN_USE_ERROR);
+  }
+
+  @Test
+  public void testInUseProviderFederatedIamIgnoresFieldsNodesDoNotUse()
+      throws InterruptedException {
+    setAwsFederation(provider, true, AUDIENCE);
+    provider.getDetails().getCloudInfo().aws.crossCloudFederationTargets.get(0).roleArn =
+        "arn:aws:iam::123456789012:role/unused";
+    provider.save();
+    Universe universe = ModelFactory.createUniverse("federated-univ", defaultCustomer.getId());
+    setFederationConfigured(universe, true);
+
+    // The edit form sends the gcp target without a role ARN, which no node reads.
+    Provider p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, true, AUDIENCE);
+    waitForTask(doEditProvider(p, false));
+  }
+
+  @Test
+  public void testInUseProviderFederatedIamIgnoresTargetForOwnCloud() throws InterruptedException {
+    setAwsFederation(provider, true, AUDIENCE);
+    provider.save();
+    Universe universe = ModelFactory.createUniverse("federated-univ", defaultCustomer.getId());
+    setFederationConfigured(universe, true);
+
+    // Nodes of an AWS provider run on AWS and never federate to it, so its aws target is unread.
+    Provider p = Provider.getOrBadRequest(provider.getUuid());
+    setAwsFederation(p, true, AUDIENCE);
+    p.getDetails().getCloudInfo().aws.crossCloudFederationTargets =
+        Arrays.asList(
+            CrossCloudFederationTarget.of(Common.CloudType.gcp, AUDIENCE, null),
+            CrossCloudFederationTarget.of(
+                Common.CloudType.aws, "sts.amazonaws.com", "arn:aws:iam::123456789012:role/r"));
+    waitForTask(doEditProvider(p, false));
+  }
+
+  private static final String AUDIENCE =
+      "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/aws";
+  private static final String FEDERATED_IAM_IN_USE_ERROR =
+      "Federated IAM settings cannot be modified while universes use them: federated-univ.";
+
+  private static void setAwsFederation(Provider p, boolean enabled, String audience) {
+    if (p.getDetails().getCloudInfo() == null) {
+      p.getDetails().setCloudInfo(new ProviderDetails.CloudInfo());
+    }
+    if (p.getDetails().getCloudInfo().aws == null) {
+      p.getDetails().getCloudInfo().aws = new AWSCloudInfo();
+    }
+    AWSCloudInfo aws = p.getDetails().getCloudInfo().aws;
+    aws.enableFederatedIam = enabled;
+    aws.crossCloudFederationTargets =
+        Collections.singletonList(
+            CrossCloudFederationTarget.of(Common.CloudType.gcp, audience, null));
+  }
+
+  private void setFederationConfigured(Universe universe, boolean configured) {
+    Universe.saveDetails(
+        universe.getUniverseUUID(),
+        univ -> {
+          UserIntent userIntent = univ.getUniverseDetails().getPrimaryCluster().userIntent;
+          TestUtils.existingProviderInitializer(userIntent).setProviderUUID(provider.getUuid());
+          userIntent.setFederationConfigured(configured);
+        });
+  }
+
+  @Test
   public void testWaitForFinishingTasksTimeout() throws InterruptedException {
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.waitForProviderTasksStepMs.getKey(), "50");
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.waitForProviderTasksTimeoutMs.getKey(), "100");
+    factory.globalRuntimeConf().setValue(GlobalConfKeys.waitForProviderTasksStepMs.getKey(), "50");
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.waitForProviderTasksTimeoutMs.getKey(), "100");
     UUID backupTaskUUID = UUID.randomUUID();
     CreateBackup createBackup = app.injector().instanceOf(CreateBackup.class);
     BackupRequestParams params = new BackupRequestParams();
@@ -840,8 +1304,9 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     Universe.saveDetails(
         universe.getUniverseUUID(),
         univ -> {
-          univ.getUniverseDetails().getPrimaryCluster().userIntent.provider =
-              provider.getUuid().toString();
+          TestUtils.existingProviderInitializer(
+                  univ.getUniverseDetails().getPrimaryCluster().userIntent)
+              .setProviderUUID(provider.getUuid());
         });
     params.setUniverseUUID(universe.getUniverseUUID());
     providerEditRestrictionManager.onTaskCreated(backupTaskUUID, createBackup, params);
@@ -864,8 +1329,10 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
 
   @Test
   public void testWaitForFinishingTasksSuccess() throws InterruptedException {
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.waitForProviderTasksStepMs.getKey(), "100");
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.waitForProviderTasksTimeoutMs.getKey(), "10000");
+    factory.globalRuntimeConf().setValue(GlobalConfKeys.waitForProviderTasksStepMs.getKey(), "100");
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.waitForProviderTasksTimeoutMs.getKey(), "10000");
     UUID backupTaskUUID = UUID.randomUUID();
     CreateBackup createBackup = app.injector().instanceOf(CreateBackup.class);
     BackupRequestParams params = new BackupRequestParams();
@@ -873,8 +1340,9 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     Universe.saveDetails(
         universe.getUniverseUUID(),
         univ -> {
-          univ.getUniverseDetails().getPrimaryCluster().userIntent.provider =
-              provider.getUuid().toString();
+          TestUtils.existingProviderInitializer(
+                  univ.getUniverseDetails().getPrimaryCluster().userIntent)
+              .setProviderUUID(provider.getUuid());
         });
     params.setUniverseUUID(universe.getUniverseUUID());
     providerEditRestrictionManager.onTaskCreated(backupTaskUUID, createBackup, params);
@@ -940,6 +1408,49 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
   }
 
   @Test
+  public void testOciProviderEditKeepsMarketplaceFlags() throws InterruptedException {
+    Provider ociProvider = ModelFactory.ociProvider(defaultCustomer);
+    Region.create(ociProvider, "us-ashburn-1", "us-ashburn-1", null);
+    Region.create(ociProvider, "us-phoenix-1", "us-phoenix-1", null);
+    ImageBundleDetails.BundleInfo info = new ImageBundleDetails.BundleInfo();
+    info.setYbImage("ocid1.image.oc1.iad.marketplace");
+    info.setIsImageMarketplaceBased(true);
+    Map<String, ImageBundleDetails.BundleInfo> regionImageInfo = new HashMap<>();
+    regionImageInfo.put("us-ashburn-1", info);
+    ImageBundleDetails details = new ImageBundleDetails();
+    details.setRegions(regionImageInfo);
+    details.setArch(Architecture.x86_64);
+    ImageBundle.Metadata metadata = new ImageBundle.Metadata();
+    metadata.setType(ImageBundleType.YBA_ACTIVE);
+    ImageBundle bundle = ImageBundle.create(ociProvider, "oci-default", details, metadata, true);
+    when(mockOCICloudImpl.getImageOrBadRequest(any(), eq("us-phoenix-1"), eq("ybImage-default")))
+        .thenReturn(
+            com.oracle.bmc.core.model.Image.builder()
+                .compartmentId("publisherCompartment")
+                .build());
+
+    // Resend the bundle with a wrong flag; the edit also fills in us-phoenix-1 with the default.
+    Result providerRes = getProvider(ociProvider.getUuid());
+    Provider editReq = Json.fromJson(Json.parse(contentAsString(providerRes)), Provider.class);
+    editReq
+        .getImageBundles()
+        .get(0)
+        .getDetails()
+        .getRegions()
+        .get("us-ashburn-1")
+        .setIsImageMarketplaceBased(false);
+    TaskInfo taskInfo = waitForTask(doEditProvider(editReq, false));
+    assertEquals(Success, taskInfo.getTaskState());
+
+    Map<String, ImageBundleDetails.BundleInfo> stored =
+        ImageBundle.get(bundle.getUuid()).getDetails().getRegions();
+    assertEquals(true, stored.get("us-ashburn-1").getIsImageMarketplaceBased());
+    assertEquals("ybImage-default", stored.get("us-phoenix-1").getYbImage());
+    assertEquals(true, stored.get("us-phoenix-1").getIsImageMarketplaceBased());
+    verify(mockOCICloudImpl, times(1)).getImageOrBadRequest(any(), anyString(), anyString());
+  }
+
+  @Test
   public void testFailEditProviderRegionAddCustomBundle() throws InterruptedException {
     Provider awsProvider = ModelFactory.newProvider(defaultCustomer, Common.CloudType.aws);
     Region.create(awsProvider, "us-west-1", "us-west-1", "yb-image1");
@@ -960,7 +1471,7 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     awsProvider.getRegions().add(Json.fromJson(getAWSRegionJson(), Region.class));
     Provider updatedProvider = awsProvider;
     Result result = assertPlatformException(() -> editProvider(updatedProvider, false));
-    assertBadRequest(result, "Specify the AMI for the region us-west-2 in the image bundle ib-1");
+    assertBadRequest(result, "Specify the image for the region us-west-2 in the image bundle ib-1");
 
     regionImageInfo.put("us-west-2", new ImageBundleDetails.BundleInfo());
     iB.getDetails().setRegions(regionImageInfo);
@@ -1024,7 +1535,9 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
 
   @Test
   public void testImageBundleEditRegionAdd() {
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.disableImageBundleValidation.getKey(), "true");
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.disableImageBundleValidation.getKey(), "true");
     Provider p = ModelFactory.newProvider(defaultCustomer, Common.CloudType.aws);
     Region.create(p, "us-west-1", "us-west-1", "yb-image1");
     createImageBundle(p, null);
@@ -1061,7 +1574,9 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
   public void testImageBundleEditRegionAddLegacyPayload() {
     JsonNode vpcInfo = Json.parse("{\"us-west-2\": {\"zones\": {\"us-west-2a\": \"subnet-1\"}}}");
     when(mockNetworkManager.bootstrap(any(), any(), any())).thenReturn(vpcInfo);
-    RuntimeConfigEntry.upsertGlobal(GlobalConfKeys.disableImageBundleValidation.getKey(), "true");
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.disableImageBundleValidation.getKey(), "true");
     Provider p = ModelFactory.newProvider(defaultCustomer, Common.CloudType.aws);
     Region.create(p, "us-west-1", "us-west-1", "yb-image1");
     createImageBundle(p, null);
@@ -1098,10 +1613,18 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
   }
 
   private Provider createK8sProvider() {
-    return createK8sProvider(true);
+    return createK8sProvider(true, 1);
   }
 
   private Provider createK8sProvider(boolean withConfig) {
+    return createK8sProvider(withConfig, 1);
+  }
+
+  private Provider createK8sProviderMultiAZ() {
+    return createK8sProvider(true, 2);
+  }
+
+  private Provider createK8sProvider(boolean withConfig, int numZones) {
     ObjectMapper mapper = new ObjectMapper();
 
     String providerName = "Kubernetes-Provider";
@@ -1121,10 +1644,13 @@ public class CloudProviderEditTest extends CommissionerBaseTest {
     regionJson.put("code", "us-west1");
     regionJson.put("name", "US West");
     ArrayNode azs = mapper.createArrayNode();
-    ObjectNode azJson = Json.newObject();
-    azJson.put("code", "us-west1-a");
-    azJson.put("name", "us-west1-a");
-    azs.add(azJson);
+    for (int i = 0; i < numZones; i++) {
+      ObjectNode azJson = Json.newObject();
+      String suffix = String.valueOf((char) ('a' + i));
+      azJson.put("code", "us-west1-" + suffix);
+      azJson.put("name", "us-west1-" + suffix);
+      azs.add(azJson);
+    }
     regionJson.putArray("zoneList").addAll(azs);
     regions.add(regionJson);
     bodyJson.putArray("regionList").addAll(regions);

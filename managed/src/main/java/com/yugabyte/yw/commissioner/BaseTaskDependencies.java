@@ -21,8 +21,10 @@ import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.RestoreManagerYb;
 import com.yugabyte.yw.common.TableManager;
 import com.yugabyte.yw.common.TableManagerYb;
+import com.yugabyte.yw.common.YcqlQueryExecutor;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.alerts.AlertConfigurationService;
+import com.yugabyte.yw.common.audit.AuditService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
@@ -63,7 +65,9 @@ public class BaseTaskDependencies {
   private final ImageBundleUtil imageBundleUtil;
   private final ReleaseManager releaseManager;
   private final YsqlQueryExecutor ysqlQueryExecutor;
+  private final YcqlQueryExecutor ycqlQueryExecutor;
   private final GFlagsValidation gFlagsValidation;
   private final NodeUniverseManager nodeUniverseManager;
   private final NodeAgentClient nodeAgentClient;
+  private final AuditService auditService;
 }

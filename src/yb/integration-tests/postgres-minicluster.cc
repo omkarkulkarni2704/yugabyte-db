@@ -27,7 +27,8 @@ namespace yb {
 
 Status PostgresMiniCluster::InitPostgres() {
   auto pg_ts_idx = RandomUniformInt<size_t>(0, mini_cluster_->num_tablet_servers() - 1);
-  auto pg_port = mini_cluster_->AllocateFreePort();
+  auto pg_ts = mini_cluster_->mini_tablet_server(pg_ts_idx);
+  auto pg_port = pg_ts->server()->pgsql_proxy_bind_address().port();
   return InitPostgres(pg_ts_idx, pg_port);
 }
 
@@ -47,6 +48,12 @@ Status PostgresMiniCluster::InitPostgres(size_t pg_ts_idx, uint16_t pg_port) {
   LOG(INFO) << "Starting PostgreSQL server listening on " << pg_process_conf.listen_addresses << ":"
             << pg_process_conf.pg_port << ", data: " << pg_process_conf.data_dir
             << ", pgsql webserver port: " << FLAGS_pgsql_proxy_webserver_port;
+  // Destroying the old supervisor deregisters its callbacks from the TServer, so it must go before
+  // the new one registers its own.
+  if (pg_supervisor_) {
+    pg_supervisor_->Stop();
+    pg_supervisor_.reset();
+  }
   pg_supervisor_ = std::make_unique<pgwrapper::PgSupervisor>(pg_process_conf, pg_ts->server());
   RETURN_NOT_OK(pg_supervisor_->StartAndMaybePause());
 

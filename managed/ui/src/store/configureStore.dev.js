@@ -12,12 +12,11 @@ export default function configureStore(initialState) {
 
   const store = finalCreateStore(reducer, initialState);
 
-  if (module.hot) {
-    // Enable Webpack hot module replacement for reducers
-    module.hot.accept('../reducers', () => {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const nextReducer = require('../reducers');
-      store.replaceReducer(nextReducer);
+  if (import.meta.hot) {
+    import.meta.hot.accept('/src/reducers', (newModule) => {
+      if (newModule?.default) {
+        store.replaceReducer(newModule.default);
+      }
     });
   }
 

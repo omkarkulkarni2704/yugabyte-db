@@ -3,7 +3,7 @@
 -- Consequently we reuse the gin prefix for functionality shared with GIN.
 
 CREATE OR REPLACE FUNCTION __API_CATALOG_SCHEMA__.gin_bson_compare(bytea, bytea)
- RETURNS bool
+ RETURNS integer
  LANGUAGE c
  IMMUTABLE PARALLEL SAFE STRICT
 AS 'MODULE_PATHNAME', $function$gin_bson_compare$function$;

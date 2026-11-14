@@ -58,7 +58,6 @@ export const GET_MASTER_INFO_RESPONSE = 'GET_MASTER_INFO_RESPONSE';
 export const GET_UNIVERSE_PA_REGISTRATION_STATUS = 'GET_UNIVERSE_PA_REGISTRATION_STATUS';
 export const GET_UNIVERSE_PA_REGISTRATION_STATUS_RESPONSE =
   'GET_UNIVERSE_PA_REGISTRATION_STATUS_RESPONSE';
-// const requestURL = `${ROOT_URL}/customers/${this.getCustomerId()}/troubleshooting_platform/${tpUuid}/universes/${universeUuid}`;
 
 // Get the Master Nodes Info for a Universe
 export const GET_MASTER_LEADER = 'GET_MASTER_LEADER';
@@ -158,9 +157,32 @@ export function createUniverseResponse(response) {
   };
 }
 
+let cancelInFlightUniverseInfo = null;
+// Latest universe UUID requested via fetchUniverseInfo. Used to drop stale
+// FETCH_UNIVERSE_INFO_RESPONSE from any caller (incl. TaskDetailBanner's api.fetchUniverse).
+let latestUniverseInfoUuid = null;
+
 export function fetchUniverseInfo(universeUUID) {
+  latestUniverseInfoUuid = universeUUID;
+  if (cancelInFlightUniverseInfo) {
+    cancelInFlightUniverseInfo();
+  }
+  const source = axios.CancelToken.source();
+  cancelInFlightUniverseInfo = source.cancel;
+
   const cUUID = localStorage.getItem('customerId');
-  const request = axios.get(`${ROOT_URL}/customers/${cUUID}/universes/${universeUUID}`);
+  const request = axios
+    .get(`${ROOT_URL}/customers/${cUUID}/universes/${universeUUID}`, {
+      cancelToken: source.token
+    })
+    .catch((error) => {
+      if (axios.isCancel(error)) {
+        // Drop aborted responses so redux-promise does not touch currentUniverse.
+        return new Promise(() => {});
+      }
+      throw error;
+    });
+
   return {
     type: FETCH_UNIVERSE_INFO,
     payload: request
@@ -188,17 +210,38 @@ export function resetUniverseInfo() {
 }
 
 export function fetchUniverseInfoResponse(response) {
+  const responseUUID = response?.data?.universeUUID;
+  if (responseUUID && latestUniverseInfoUuid && responseUUID !== latestUniverseInfoUuid) {
+    return { type: 'IGNORE_STALE_UNIVERSE_INFO' };
+  }
   return {
     type: FETCH_UNIVERSE_INFO_RESPONSE,
     payload: response
   };
 }
 
+let cancelInFlightUniverseLbState = null;
+
 export function fetchUniverseLbState(universeUUID) {
+  if (cancelInFlightUniverseLbState) {
+    cancelInFlightUniverseLbState();
+  }
+  const source = axios.CancelToken.source();
+  cancelInFlightUniverseLbState = source.cancel;
+
   const cUUID = localStorage.getItem('customerId');
-  const request = axios.get(
-    `${ROOT_URL}/customers/${cUUID}/universes/${universeUUID}/master_lb_state`
-  );
+  const request = axios
+    .get(`${ROOT_URL}/customers/${cUUID}/universes/${universeUUID}/master_lb_state`, {
+      cancelToken: source.token
+    })
+    .catch((error) => {
+      if (axios.isCancel(error)) {
+        // Drop aborted responses so redux-promise does not touch universeLbState.
+        return new Promise(() => {});
+      }
+      throw error;
+    });
+
   return {
     type: FETCH_UNIVERSE_LB_STATE,
     payload: request
@@ -560,9 +603,14 @@ export function getUniversePerNodeMetricsResponse(response) {
   };
 }
 
-export function performUniverseNodeAction(universeUUID, nodeName, actionType) {
+export function performUniverseNodeAction(
+  universeUUID,
+  nodeName,
+  actionType,
+  runOnlyPrechecks = false
+) {
   const requestUrl = `${getCustomerEndpoint()}/universes/${universeUUID}/nodes/${nodeName}`;
-  const request = axios.put(requestUrl, { nodeAction: actionType });
+  const request = axios.put(requestUrl, { nodeAction: actionType, runOnlyPrechecks });
   return {
     type: PERFORM_UNIVERSE_NODE_ACTION,
     payload: request
@@ -606,9 +654,9 @@ export function getMasterInfosResponse(response) {
   };
 }
 
-export function getUniversePaRegistrationStatus(paUuid, universeUUID) {
+export function getUniversePaRegistrationStatus(universeUUID) {
   const request = axios.get(
-    `${getCustomerEndpoint()}/troubleshooting_platform/${paUuid}/universes/${universeUUID}`
+    `${getCustomerEndpoint()}/universes/${universeUUID}/pa_collector`
   );
   return {
     type: GET_UNIVERSE_PA_REGISTRATION_STATUS,

@@ -28,21 +28,28 @@ class PgInsert final : public PgStatementLeafBase<PgDmlWrite, StmtOp::kInsert> {
     write_req_->set_stmt_type(PgsqlWriteRequestPB::PGSQL_UPSERT);
   }
 
+  void SetOnConflictAction(PgsqlWriteRequestPB::PgsqlOnConflictAction action) {
+    write_req_->set_on_conflict_action(action);
+  }
+
   void SetIsBackfill(bool is_backfill) {
     write_req_->set_is_backfill(is_backfill);
   }
 
   static Result<std::unique_ptr<PgInsert>> Make(
-      const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-      YbcPgTransactionSetting transaction_setting, bool packed) {
+      const PgSessionPtr& pg_session, const PgObjectId& table_id,
+      const YbcPgTableLocalityInfo& locality_info,
+      YbcPgTransactionSetting transaction_setting,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+      bool packed) {
     std::unique_ptr<PgInsert> result{new PgInsert{pg_session, transaction_setting, packed}};
-    RETURN_NOT_OK(result->Prepare(table_id, is_region_local));
+    RETURN_NOT_OK(result->Prepare(table_id, locality_info, skip_intents_info));
     return result;
   }
 
  private:
   PgInsert(
-      const PgSession::ScopedRefPtr& pg_session, YbcPgTransactionSetting transaction_setting,
+      const PgSessionPtr& pg_session, YbcPgTransactionSetting transaction_setting,
       bool packed)
       : BaseType(pg_session, transaction_setting, packed) {}
 

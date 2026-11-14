@@ -18,6 +18,10 @@ YugabyteDB is resilient to a single-domain failure in a deployment with a replic
 Although you could use an RF 3 cluster, an RF 5 cluster provides quicker failover; with two replicas in the preferred regions, when a leader fails, a local follower can be elected as a leader, rather than a follower in a different region.
 {{</tip>}}
 
+{{<note>}}
+All illustrations adhere to the legend outlined in [Legend for illustrations](../../../contribute/docs/docs-layout/#legend-for-illustrations).
+{{</note>}}
+
 ## Setup
 
 Consider a scenario where you have deployed your database across three regions - us-west, us-east, and us-central. Typically, you choose one region as the [preferred region](../../multi-region-deployments/synchronous-replication-ysql/#preferred-region) for your database. This is the region where your applications are active. Then determine which region is closest to the preferred to be the failover region for your applications, and set this region as your second preferred region for the database. The third region needs no explicit setting and automatically becomes the third preferred region.
@@ -35,11 +39,7 @@ Consider a scenario where you have deployed your database across three regions -
 {{</nav/panels>}}
 <!-- end: nav tabs -->
 
-{{<note>}}
-All illustrations adhere to the legend outlined in [Legend for illustrations](../../../contribute/docs/docs-layout#legend-for-illustrations)
-{{</note>}}
-
-In the following illustration, the leaders are in us-east (the preferred region), which is also where the applications are active. The standby application is in us-central and will be the failover. This has been set as the second preferred region for the database
+In the following illustration, the leaders are in us-east (the preferred region), which is also where the applications are active. The standby application is in us-central and will be the failover. This has been set as the second preferred region for the database.
 
 ![Sync replication setup - Handling region outage](/images/explore/fault-tolerance/region-failure-setup.png)
 
@@ -68,7 +68,7 @@ To simulate the failure of the 3rd region locally, you can just stop the third n
 {{</nav/panel>}}
 
 {{<nav/panel name="anywhere">}}
-{{<note>}} To stop a node in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#start-and-stop-node-processes). {{</note>}}
+{{<note>}} To stop and start nodes in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#enter-and-exit-maintenance-mode). {{</note>}}
 {{</nav/panel>}}
 
 {{</nav/panels>}}
@@ -96,7 +96,7 @@ To simulate the failure of the secondary region locally, you can just stop the s
 {{</nav/panel>}}
 
 {{<nav/panel name="anywhere">}}
-{{<note>}} To stop a node in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#start-and-stop-node-processes). {{</note>}}
+{{<note>}} To stop and start nodes in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#enter-and-exit-maintenance-mode). {{</note>}}
 {{</nav/panel>}}
 
 {{</nav/panels>}}
@@ -124,7 +124,7 @@ To simulate the failure of the primary region locally, you can just stop the fir
 {{</nav/panel>}}
 
 {{<nav/panel name="anywhere">}}
-{{<note>}} To stop a node in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#start-and-stop-node-processes). {{</note>}}
+{{<note>}} To stop and start nodes in YugabyteDB Anywhere, see [Manage nodes](../../../yugabyte-platform/manage-deployments/remove-nodes/#enter-and-exit-maintenance-mode). {{</note>}}
 {{</nav/panel>}}
 
 {{</nav/panels>}}
@@ -156,6 +156,6 @@ The following illustration shows how the primary application (assuming it is sti
 
 Enterprises commonly have one data center as their primary and another data center just for failover. For scenarios where you want to deploy the database in one region, you can deploy YugabyteDB in your primary data center and set up another cluster in the second data center as a backup, updated from the primary cluster using asynchronous replication. This is also known as the 2DC or xCluster model.
 
-{{<lead link="/preview/develop/build-global-apps/active-active-single-master/">}}
-Explore the [Active-Active Single-Master](/preview/develop/build-global-apps/active-active-single-master/) pattern.
+{{<lead link="/stable/develop/build-global-apps/active-active-single-master/">}}
+Explore the [Active-Active Single-Master](/stable/develop/build-global-apps/active-active-single-master/) pattern.
 {{</lead>}}

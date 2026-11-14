@@ -16,6 +16,7 @@
 #include "yb/client/transaction.h"
 
 #include <atomic>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <boost/atomic.hpp>
@@ -38,6 +39,7 @@
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/scheduler.h"
 
+#include "yb/tserver/tserver_error.h"
 #include "yb/tserver/tserver_service.pb.h"
 
 #include "yb/util/atomic.h"
@@ -88,6 +90,8 @@ DEFINE_RUNTIME_bool(auto_promote_nonlocal_transactions_to_global, true,
 DEFINE_RUNTIME_bool(log_failed_txn_metadata, false, "Log metadata about failed transactions.");
 TAG_FLAG(log_failed_txn_metadata, advanced);
 
+// (DEPRECATE_EOL 2026.1) This was only needed for sending the now-deleted
+// UpdateTransactionStatusLocation RPC during an upgrade to 2024.2.0+.
 DEFINE_RUNTIME_AUTO_bool(replicate_transaction_promotion, kLocalPersisted, false, true,
     "Use UpdateTransaction(PROMOTING) rpc that is replicated across participant peers to announce "
     "transaction status location move to participant tablets.");
@@ -99,27 +103,36 @@ DEFINE_test_flag(bool, disable_proactive_txn_cleanup_on_abort, false,
                 "Disable cleanup of intents in abort path.");
 
 DEFINE_test_flag(int32, txn_status_moved_rpc_send_delay_ms, 0,
-                 "Inject delay before sending UpdateTransactionStatusLocation RPCs to participant "
+                 "Inject delay before sending UpdateTransaction(PROMOTING) RPCs to participant "
                  "tablets.");
 
 DEFINE_test_flag(int32, old_txn_status_abort_delay_ms, 0,
                  "Inject delay before sending abort to old transaction status tablet.");
 
 DEFINE_test_flag(int32, new_txn_status_initial_heartbeat_delay_ms, 0,
-                 "Inject delay before sending initial heartbeat to new transaction status tablet.");
+                 "Inject delay before sending the initial heartbeat to the new status tablet of a "
+                 "transaction being promoted.");
 
 DEFINE_test_flag(uint64, override_transaction_priority, 0,
                  "Override priority of transactions if nonzero.");
+
+DEFINE_test_flag(bool, simulate_failing_heartbeats_to_old_status_tablet, false,
+                 "Behave as if heartbeats to the old transaction status tablet are failing: skip "
+                 "the early abort of the old status tablet after promotion, and fail sub-txn "
+                 "rollback heartbeats to it with TimedOut without sending an rpc.");
+
+DEFINE_test_flag(int32, delay_rollback_heartbeat_response_ms, 0,
+                 "Inject delay before delivering a sub-txn rollback heartbeat response, keeping "
+                 "the rpc registered for that long.");
 
 DEFINE_RUNTIME_bool(disable_heartbeat_send_involved_tablets, false,
                     "If disabled, do not send involved tablets on heartbeats for pending "
                     "transactions. This behavior is needed to support fetching old transactions "
                     "and their involved tablets in order to support yb_lock_status/pg_locks.");
 
-METRIC_DEFINE_counter(server, transaction_promotions,
-                      "Number of transactions being promoted to global transactions",
-                      yb::MetricUnit::kTransactions,
-                      "Number of transactions being promoted to global transactions");
+DEFINE_RUNTIME_uint32(max_pending_async_write_checks_per_tablet, 1000,
+    "Maximum number of pending async write checks a read can carry for one tablet, one per leader "
+    "term with pending writes. A transaction that exceeds it is aborted.");
 
 namespace yb {
 namespace client {
@@ -159,20 +172,34 @@ std::ostream& operator<<(std::ostream& str, const TaggedLogPrefix& value) {
 }
 
 struct AsyncWriteQuery {
-  std::unordered_set<OpId> op_ids;
+  std::set<OpId> op_ids;
   std::vector<StdStatusCallback> waiters_ = {};
 };
 
-}  // namespace
-
-Result<ChildTransactionData> ChildTransactionData::FromPB(const ChildTransactionDataPB& data) {
+template <class PB>
+Result<ChildTransactionData> ChildTransactionDataFromPB(const PB& data) {
   ChildTransactionData result;
   auto metadata = TransactionMetadata::FromPB(data.metadata());
   RETURN_NOT_OK(metadata);
   result.metadata = std::move(*metadata);
   result.read_time = ReadHybridTime::FromReadTimePB(data);
+  return result;
+}
+
+}  // namespace
+
+Result<ChildTransactionData> ChildTransactionData::FromPB(const ChildTransactionDataPB& data) {
+  auto result = VERIFY_RESULT(ChildTransactionDataFromPB(data));
   for (const auto& entry : data.local_limits()) {
     result.local_limits.emplace(entry.first, HybridTime(entry.second));
+  }
+  return result;
+}
+
+Result<ChildTransactionData> ChildTransactionData::FromPB(const LWChildTransactionDataPB& data) {
+  auto result = VERIFY_RESULT(ChildTransactionDataFromPB(data));
+  for (const auto& entry : data.local_limits()) {
+    result.local_limits.emplace(entry.key(), HybridTime(entry.value()));
   }
   return result;
 }
@@ -225,7 +252,13 @@ Status YBSubTransaction::RollbackToSubTransaction(SubTransactionId id) {
   return sub_txn_.aborted.SetRange(id, highest_subtransaction_id_);
 }
 
+void YBSubTransaction::SetAborted(SubtxnSet aborted) {
+  sub_txn_.aborted = std::move(aborted);
+}
+
 const SubTransactionMetadata& YBSubTransaction::get() const { return sub_txn_; }
+
+CoarseTimePoint AdjustDeadline(CoarseTimePoint deadline);
 
 class YBTransaction::Impl final : public internal::TxnBatcherIf {
  public:
@@ -243,6 +276,25 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     metadata_.locality = locality;
     CompleteConstruction();
     VLOG_WITH_PREFIX(2) << "Started, metadata: " << metadata_;
+
+    scoped_refptr<Counter> initial_locality_metric;
+    switch (metadata_.locality.locality) {
+      case TransactionLocality::GLOBAL:
+        initial_locality_metric = manager_->initially_global_transactions_metric();
+        break;
+      case TransactionLocality::REGION_LOCAL:
+        initial_locality_metric = manager_->initially_region_local_transactions_metric();
+        break;
+      case TransactionLocality::TABLESPACE_LOCAL:
+        initial_locality_metric = manager_->initially_tablespace_local_transactions_metric();
+        break;
+      default:
+        LOG(DFATAL) << "Unexpected locality: " << metadata_.locality;
+        break;
+    }
+    if (initial_locality_metric) {
+      IncrementCounter(initial_locality_metric);
+    }
   }
 
   Impl(TransactionManager* manager, YBTransaction* transaction, const TransactionMetadata& metadata)
@@ -279,9 +331,13 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   }
 
   ~Impl() {
+    if (write_pipelining_abort_) {
+      std::lock_guard lock(mutex_);
+      ReportWritePipeliningAbort();
+    }
     std::vector<rpc::Rpcs::Handle *> handles{
         &heartbeat_handle_, &new_heartbeat_handle_, &commit_handle_, &abort_handle_,
-        &old_abort_handle_};
+        &old_abort_handle_, &rollback_heartbeat_handle_, &old_rollback_heartbeat_handle_};
     handles.reserve(handles.size() + transaction_status_move_handles_.size());
     for (auto& entry : transaction_status_move_handles_) {
       handles.push_back(&entry.second);
@@ -392,6 +448,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         other->metadata_.start_time = other->read_point_.Now();
       }
       other->metadata_.pg_txn_start_us = metadata_.pg_txn_start_us;
+      other->SetOriginationInfo(origination_info_);
       state_.store(TransactionState::kAborted, std::memory_order_release);
     }
     DoAbort(TransactionRpcDeadline(), transaction);
@@ -489,6 +546,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     bool schedule_status_moved = false;
 
     CommitCallback commit_callback;
+    if (!status.ok() &&
+        tserver::TabletServerError(status) == tserver::TabletServerErrorPB::ASYNC_WRITE_LOST) {
+      write_pipelining_abort_ = true;
+    }
     {
       std::lock_guard lock(mutex_);
       running_requests_ -= ops.size();
@@ -516,8 +577,17 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         }
         const std::string* prev_tablet_id = nullptr;
         for (const auto& op : ops) {
+          const bool applied = op.yb_op->applied();
+          // Only count user ops and catalog writes.
+          if (applied) {
+            if (!op.yb_op->read_only()) {
+              ++completed_write_ops_;
+            } else if (!op.yb_op->IsYsqlCatalogOp()) {
+              ++completed_read_ops_;
+            }
+          }
           const std::string& tablet_id = op.tablet->tablet_id();
-          if (op.yb_op->applied() && op.yb_op->should_apply_intents(metadata_.isolation)) {
+          if (applied && op.yb_op->should_apply_intents(metadata_.isolation)) {
             if (prev_tablet_id == nullptr || tablet_id != *prev_tablet_id) {
               prev_tablet_id = &tablet_id;
               tablets_[tablet_id].has_metadata = true;
@@ -543,6 +613,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
           VLOG_WITH_PREFIX(4) << "Abort desired, state: " << AsString(state);
           if (state == TransactionState::kRunning) {
             abort = true;
+            // Remember why we abort, so that the operations that fail because of this abort could
+            // report the original failure instead of their own kAborted error.
+            flush_abort_cause_ = status;
             // State will be changed to aborted in SetError
           }
           SetErrorUnlocked(status, "Flush");
@@ -556,7 +629,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
 
     if (schedule_status_moved) {
-      SendUpdateTransactionStatusLocationRpcs();
+      SendUpdateTransactionPromotingRpcs();
     }
 
     if (notify_commit_status) {
@@ -569,6 +642,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
   }
 
+  Status FlushAbortCause() EXCLUDES(mutex_) override {
+    std::lock_guard lock(mutex_);
+    return flush_abort_cause_;
+  }
+
   void Commit(CoarseTimePoint deadline, SealOnly seal_only, CommitCallback callback)
       EXCLUDES(mutex_) {
     auto transaction = transaction_->shared_from_this();
@@ -578,28 +656,44 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       auto status = async_write_status_;
       if (!status.ok()) {
         lock.unlock();
+        // Abort before invoking the callback, since the callback may wait for the txn to finish.
+        Abort(TransactionRpcDeadline());
         callback(status);
         return;
       }
       if (!inflight_async_writes_.empty()) {
         async_write_commit_waiter_ = [transaction, seal_only, deadline,
-                                      callback = std::move(callback)](const Status& status) {
+                                      wait_state = ash::WaitStateInfo::CurrentWaitState(),
+                                      callback = std::move(callback)](const Status&) {
+          ADOPT_WAIT_STATE(wait_state);
+          SCOPED_WAIT_STATUS(OnCpu_Active);
           TRACE_TO(transaction->trace(), "YBTransaction::Commit Async writes completed");
-          if (status.ok()) {
-            transaction->Commit(deadline, seal_only, std::move(callback));
-          } else {
-            callback(status);
-          }
+          transaction->Commit(deadline, seal_only, std::move(callback));
         };
+        // The commit stays blocked after we return and resumes on the thread that completes the
+        // last async write.
+        ASH_ENABLE_CONCURRENT_UPDATES();
+        SET_WAIT_STATUS(YBClient_WaitingForPipelinedWrites);
         return;
       }
     }
+
+    // Adjust the deadline after completing the async write drain, so that the drain does not
+    // contribute to the commit deadline.
+    deadline = AdjustDeadline(deadline);
 
     {
       UniqueLock lock(mutex_);
       auto status = CheckCouldCommitUnlocked(seal_only);
       if (!status.ok()) {
+        auto should_abort = state_.load(std::memory_order_acquire) == TransactionState::kRunning;
         lock.unlock();
+        // Since the backend cannot recover from this commit failure, abort explicitly so the
+        // status tablet is notified immediately. Abort before invoking the callback, since the
+        // callback may wait for the transaction to finish.
+        if (should_abort) {
+          Abort(TransactionRpcDeadline());
+        }
         callback(status);
         return;
       }
@@ -626,6 +720,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         RequestStatusTablet(deadline);
         return;
       }
+      DropPendingStatusMovesWithoutMetadata();
       if (!transaction_status_move_handles_.empty()) {
         DCHECK(!commit_waiter_);
         VLOG_WITH_PREFIX(1) << "Waiting for transaction move RPCs to finish";
@@ -643,6 +738,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
     VLOG_WITH_PREFIX(2) << "Abort";
     TRACE_TO(trace_, __func__);
+    if (auto s = CheckNotHistoricalReadTxn(); !s.ok()) {
+      LOG_WITH_PREFIX(DFATAL) << s;
+      return;
+    }
     {
       UniqueLock lock(mutex_);
       auto state = state_.load(std::memory_order_acquire);
@@ -714,7 +813,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
           break;
         case TransactionLocality::TABLESPACE_LOCAL:
           if (auto tablespace_oid = GetOpTablespaceOid(first_op);
-              !tablespace_oid || metadata_.locality.tablespace_oid != *tablespace_oid) {
+              !tablespace_oid || !manager_->TablespaceContainsTablespace(
+                  metadata_.locality.tablespace_oid, *tablespace_oid)) {
             return &first_op;
           }
           break;
@@ -746,23 +846,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return false;
     }
 
-    if (!FLAGS_auto_promote_nonlocal_transactions_to_global) {
-      auto tablet_id = op->tablet->tablet_id();
-      auto status = STATUS_FORMAT(
-            IllegalState, "Nonlocal tablet accessed in local transaction: tablet $0", tablet_id);
-      VLOG_WITH_PREFIX(4) << "Prepare, rejected: " << status;
-      return status;
-    }
-
-    VLOG_WITH_PREFIX(2) << "Prepare, rejected (promotion required)";
     // We start the promotion first, to avoid sending transaction status move RPCs to tablets
     // that were first involved in the transaction with this batch of changes.
-    auto status = StartPromotionToGlobal();
-    if (!status.ok()) {
-      LOG(DFATAL) << "Prepare for transaction " << metadata_.transaction_id
-                  << " rejected (promotion failed): " << status;
-      return status;
-    }
+    RETURN_NOT_OK(StartPromotionToGlobal(op));
     return true;
   }
 
@@ -772,15 +858,34 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       if (metadata_.locality.IsGlobal()) {
         return Status::OK();
       }
+      RETURN_NOT_OK(CheckRunningUnlocked());
       RETURN_NOT_OK(StartPromotionToGlobal());
     }
     DoPromoteToGlobal(deadline);
     return Status::OK();
   }
 
-  Status StartPromotionToGlobal() REQUIRES(mutex_) {
+  Status StartPromotionToGlobal(internal::InFlightOp* violating_op = nullptr) REQUIRES(mutex_) {
     if (metadata_.locality.IsGlobal()) {
-      return STATUS(IllegalState, "Global transactions cannot be promoted");
+      auto status = STATUS(IllegalState, "Global transactions cannot be promoted");
+      LOG_WITH_PREFIX(DFATAL) << "Promotion failed: " << status;
+      return status;
+    }
+
+    if (!FLAGS_auto_promote_nonlocal_transactions_to_global) {
+      auto status = violating_op
+          ? STATUS_FORMAT(
+                IllegalState, "Nonlocal tablet accessed in local transaction: tablet $0",
+                violating_op->tablet->tablet_id())
+          : STATUS(
+                IllegalState, "FLAGS_auto_promote_nonlocal_transactions_to_global set to false");
+      VLOG_WITH_PREFIX(4) << (violating_op ? "Prepare, rejected: " : "EnsureGlobal, rejected: ")
+                          << status;
+      return status;
+    }
+
+    if (violating_op) {
+      VLOG_WITH_PREFIX(2) << "Prepare, rejected (promotion required)";
     }
 
     auto running_state = TransactionState::kRunning;
@@ -789,6 +894,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       LOG_WITH_PREFIX(DFATAL) << "Attempting to promote transaction not in running state";
     }
     ready_ = false;
+    metadata_future_ = {};
+    metadata_promise_ = std::make_shared<std::promise<Result<TransactionMetadata>>>();
     metadata_.locality = TransactionFullLocality::Global();
 
     transaction_status_move_tablets_.reserve(tablets_.size());
@@ -813,28 +920,22 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     if (metadata_future_.valid()) {
       return metadata_future_;
     }
+    if (!metadata_promise_) {
+      metadata_promise_ = std::make_shared<std::promise<Result<TransactionMetadata>>>();
+    }
     metadata_future_ = std::shared_future<Result<TransactionMetadata>>(
-        metadata_promise_.get_future());
+        metadata_promise_->get_future());
     if (ready_) {
-      metadata_promise_.set_value(metadata_);
+      metadata_promise_->set_value(metadata_);
       return metadata_future_;
     }
 
     if (state_.load(std::memory_order_acquire) == TransactionState::kAborted) {
-      metadata_promise_.set_value(STATUS(IllegalState, "Transaction aborted"));
+      metadata_promise_->set_value(STATUS(IllegalState, "Transaction aborted"));
       return metadata_future_;
     }
 
-    auto transaction = transaction_->shared_from_this();
-    waiters_.push_back([this, transaction](const Status& status) {
-      WARN_NOT_OK(status, "Transaction request failed");
-      UniqueLock lock(mutex_);
-      if (status.ok()) {
-        metadata_promise_.set_value(metadata_);
-      } else {
-        metadata_promise_.set_value(status);
-      }
-    });
+    QueueGetMetadataWaiter(transaction_->shared_from_this(), metadata_promise_);
 
     auto result = metadata_future_;
     lock.unlock();
@@ -842,15 +943,41 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return result;
   }
 
+  void QueueGetMetadataWaiter(
+      const YBTransactionPtr& transaction,
+      const std::shared_ptr<std::promise<Result<TransactionMetadata>>>& metadata_promise)
+      REQUIRES(mutex_) {
+    waiters_.push_back([this, transaction, metadata_promise](const Status& status) {
+      DoGetMetadata(status, transaction, metadata_promise);
+    });
+  }
+
+  void DoGetMetadata(
+      const Status& status, const YBTransactionPtr& transaction,
+      const std::shared_ptr<std::promise<Result<TransactionMetadata>>>& metadata_promise)
+      EXCLUDES(mutex_) {
+    WARN_NOT_OK(status, "Transaction request failed");
+    UniqueLock lock(mutex_);
+    if (!status.ok()) {
+      metadata_promise->set_value(status);
+      return;
+    }
+    // Waiters are invoked outside mutex_, so a promotion may have started after this waiter was
+    // dequeued, leaving metadata_ partially updated. Requeue; the promotion notifies waiters again.
+    if (!ready_) {
+      QueueGetMetadataWaiter(transaction, metadata_promise);
+      return;
+    }
+    metadata_promise->set_value(metadata_);
+  }
+
   Result<TransactionMetadata> metadata() EXCLUDES(mutex_) {
-    {
-      std::lock_guard lock(mutex_);
-      if (!status_.ok()) {
-        return status_;
-      }
-      if (!ready_) {
-        return STATUS_FORMAT(IllegalState, "Transaction not ready");
-      }
+    std::lock_guard lock(mutex_);
+    if (!status_.ok()) {
+      return status_;
+    }
+    if (!ready_) {
+      return STATUS_FORMAT(IllegalState, "Transaction not ready");
     }
     return metadata_;
   }
@@ -911,7 +1038,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return result;
   }
 
-  Status ApplyChildResult(const ChildTransactionResultPB& result) EXCLUDES(mutex_) {
+  template <class PB>
+  Status ApplyChildResult(const PB& result) EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
     std::vector<std::string> cleanup_tablet_ids;
     auto se = ScopeExit([this, &cleanup_tablet_ids] {
@@ -926,7 +1054,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     if (state_.load(std::memory_order_acquire) == TransactionState::kAborted) {
       cleanup_tablet_ids.reserve(result.tablets().size());
       for (const auto& tablet : result.tablets()) {
-        cleanup_tablet_ids.push_back(tablet.tablet_id());
+        cleanup_tablet_ids.emplace_back(std::string_view(tablet.tablet_id()));
       }
     }
 
@@ -936,7 +1064,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
 
     for (const auto& tablet : result.tablets()) {
-      auto& tablet_state = tablets_[tablet.tablet_id()];
+      auto& tablet_state = MappedValue(tablets_, std::string_view(tablet.tablet_id()));
       tablet_state.num_batches += tablet.num_batches();
       tablet_state.has_metadata =
           tablet_state.has_metadata ||
@@ -1005,7 +1133,17 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return subtxn_metadata_pb;
   }
 
-  Status SetPgTxnStart(int64_t pg_txn_start_us) {
+  SubTransactionId IncrementAndGetSubTransactionId() {
+    const auto new_subtxn_id = subtransaction_.get().subtransaction_id + 1;
+    subtransaction_.SetActiveSubTransaction(new_subtxn_id);
+    return new_subtxn_id;
+  }
+
+  SubTransactionId GetActiveSubTransactionId() const {
+    return subtransaction_.get().subtransaction_id;
+  }
+
+  Status SetPgTxnStart(int64_t pg_txn_start_us, bool using_table_locks) {
     VLOG_WITH_PREFIX(4) << "set pg_txn_start_us_=" << pg_txn_start_us;
     RSTATUS_DCHECK(
         !metadata_.pg_txn_start_us,
@@ -1013,20 +1151,52 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         Format("Tried to set pg_txn_start_us (= $0) to new value (= $1)",
                metadata_.pg_txn_start_us, pg_txn_start_us));
     metadata_.pg_txn_start_us = pg_txn_start_us;
+    metadata_.using_table_locks = using_table_locks;
     return Status::OK();
   }
 
   std::future<Status> SendHeartBeatOnRollback(
       const CoarseTimePoint& deadline, const internal::RemoteTabletPtr& status_tablet,
       rpc::Rpcs::Handle* handle,
-      const SubtxnSet& aborted_sub_txn_set) {
+      const SubtxnSet& aborted_sub_txn_set,
+      SendHeartbeatToNewTablet send_to_new_tablet) {
     DCHECK(status_tablet);
+    if (auto s = CheckNotHistoricalReadTxn(); !s.ok()) {
+      LOG_WITH_PREFIX(DFATAL) << s;
+      return MakeFuture<Status>([s](auto callback) { callback(s); });
+    }
 
-    return MakeFuture<Status>([&, handle](auto callback) {
+    if (PREDICT_FALSE(FLAGS_TEST_simulate_failing_heartbeats_to_old_status_tablet) &&
+        !send_to_new_tablet) {
+      return MakeFuture<Status>([](auto callback) {
+        callback(STATUS(TimedOut, "TEST: heartbeats to old status tablet are failing"));
+      });
+    }
+
+    // The response outlives this call, so it keeps the transaction alive until it arrives.
+    auto transaction = transaction_->shared_from_this();
+    return MakeFuture<Status>([&, handle, transaction = std::move(transaction)](auto callback) {
       manager_->rpcs().RegisterAndStart(
+          // Include no origination info on this heartbeat, unlike the normal PENDING heartbeats
+          // sent by SendHeartbeat.
+          //
+          // If we include origination info, then the coordinator might refuse the heartbeat with
+          // Expired and abort the transaction (see
+          // TransactionCoordinatorContext::CheckTransactionMayContinue).  However,
+          // RollbackToSubTransaction treats an Expired reply as a successful rollback, so that
+          // refusal would never be recorded on the transaction.  The next heartbeat would then find
+          // the transaction already aborted and record a generic "expired or aborted" error
+          // (SQLSTATE YB001), so the user would never learn that an xCluster operation was the
+          // cause.  Leaving this heartbeat unchecked lets the next normal heartbeat be refused
+          // instead, recording the persistence gate's error.
           PrepareHeartbeatRPC(
-              deadline, status_tablet, TransactionStatus::PENDING,
-              [&, callback, handle](const auto& status, const auto& req, const auto& resp) {
+              deadline, status_tablet, TransactionStatus::PENDING, OriginationInfo(),
+              [this, callback, handle, transaction](
+                  const auto& status, const auto& req, const auto& resp) {
+                if (PREDICT_FALSE(FLAGS_TEST_delay_rollback_heartbeat_response_ms > 0)) {
+                  std::this_thread::sleep_for(
+                      FLAGS_TEST_delay_rollback_heartbeat_response_ms * 1ms);
+                }
                 UpdateClock(resp, manager_);
                 manager_->rpcs().Unregister(handle);
                 callback(status);
@@ -1036,10 +1206,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   }
 
   bool HasSubTransaction(SubTransactionId id) {
-    return subtransaction_.active() && subtransaction_.HasSubTransaction(id);
+    return subtransaction_.HasSubTransaction(id);
   }
 
-  Status RollbackToSubTransaction(SubTransactionId id, CoarseTimePoint deadline) EXCLUDES(mutex_) {
+  Status RollbackToSubTransaction(
+      SubTransactionId id, CoarseTimePoint deadline,
+      bool* is_heartbeat_aborted_or_expired = nullptr) EXCLUDES(mutex_) {
     // A heartbeat should be sent (& waited for) to the txn status tablet(s) as part of a rollback.
     // This is for updating the list of aborted sub-txns and ensures that other txns don't see false
     // conflicts with this txn.
@@ -1104,28 +1276,41 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         VLOG_WITH_PREFIX(2) << "Sending heartbeat to old status tablet for sub-txn rollback.";
         heartbeat_futures.push_back(SendHeartBeatOnRollback(
             deadline, old_status_tablet_, &old_rollback_heartbeat_handle_,
-            subtransaction_copy.get().aborted));
+            subtransaction_copy.get().aborted, SendHeartbeatToNewTablet::kFalse));
       }
 
       auto state = state_.load(std::memory_order_acquire);
       DCHECK(state != TransactionState::kPromoting); // can't happen, see comment above for details
-      if (state == TransactionState::kRunning) {
+      if (state == TransactionState::kAborted) {
+        if (is_heartbeat_aborted_or_expired != nullptr) {
+          *is_heartbeat_aborted_or_expired = true;
+        }
+        VLOG_WITH_PREFIX(2) << "Rollback to subtransaction: already aborted";
+      } else if (state == TransactionState::kRunning) {
         VLOG_WITH_PREFIX(2) << "Sending heartbeat to status tablet for sub-txn rollback.";
         heartbeat_futures.push_back(SendHeartBeatOnRollback(
             deadline, status_tablet_, &rollback_heartbeat_handle_,
-            subtransaction_copy.get().aborted));
+            subtransaction_copy.get().aborted, SendHeartbeatToNewTablet::kTrue));
       }
     }
 
-    // Wait for the heartbeat response
+    // Wait for all heartbeats, even after one fails, so that no heartbeat is in flight once this
+    // returns.
+    bool heartbeat_aborted_or_expired = false;
+    Status first_error;
     for (auto& future : heartbeat_futures) {
       auto status = future.get();
+
       // If the transaction has been aborted or no longer exists, we don't have to do anything
       // further. The rollback heartbeat which tries to update the list of aborted sub-txns is as
       // good as successful.
-      if (!(status.IsAborted() || status.IsExpired()))
-        RETURN_NOT_OK(status);
+      if (status.IsAborted() || status.IsExpired()) {
+        heartbeat_aborted_or_expired = true;
+      } else if (!status.ok() && first_error.ok()) {
+        first_error = status;
+      }
     }
+    RETURN_NOT_OK(first_error);
 
     #ifndef NDEBUG
     DCHECK(subtransaction_copy_for_dcheck == subtransaction_);
@@ -1134,6 +1319,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     RETURN_NOT_OK(subtransaction_.RollbackToSubTransaction(id));
     VLOG_WITH_PREFIX(2) << "Aborted sub-txns from " << id
                         << "; subtransaction_=" << subtransaction_.ToString();
+
+    if (heartbeat_aborted_or_expired && is_heartbeat_aborted_or_expired != nullptr) {
+      *is_heartbeat_aborted_or_expired = true;
+    }
 
     return Status::OK();
   }
@@ -1171,6 +1360,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     VLOG_WITH_PREFIX(2) << "Log prefix tag changed";
   }
 
+  void MarkHistoricalReadReady(SubtxnSet aborted) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    subtransaction_.SetAborted(std::move(aborted));
+    ready_ = true;
+  }
+
   bool OldTransactionAborted() const {
     auto state = old_status_tablet_state_.load(std::memory_order_acquire);
     return state == OldTransactionState::kAborted;
@@ -1181,6 +1376,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   }
 
   void SetBackgroundTransaction(const YBTransactionPtr& background_transaction) {
+    std::lock_guard l(mutex_);
     background_transaction_ = background_transaction;
   }
 
@@ -1206,30 +1402,30 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     std::vector<StdStatusCallback> waiters;
     {
       std::lock_guard l(async_write_query_mutex_);
-      auto table_it = inflight_async_writes_.find(tablet_id);
-      if (table_it == inflight_async_writes_.end()) {
+      auto write_query = inflight_async_writes_.find(tablet_id);
+      if (write_query == inflight_async_writes_.end()) {
         // Maybe we got stale responses from multiple retries on the rpc. We dont care about the
         // status in such cases.
         return;
       }
 
-      auto& tablet_data = table_it->second;
+      auto& tablet_data = write_query->second;
 
       if (status.ok()) {
         // Partition key is not needed for searching.
         tablet_data.op_ids.erase(op_id);
         if (tablet_data.op_ids.empty()) {
           waiters = std::move(tablet_data.waiters_);
-          inflight_async_writes_.erase(table_it);
+          inflight_async_writes_.erase(write_query);
         }
       } else if (async_write_status_.ok()) {
         async_write_status_ = status;
       }
 
       if (!async_write_status_.ok() || inflight_async_writes_.empty()) {
-        for (auto& [_, tablet_data] : inflight_async_writes_) {
-          MoveCollection(&tablet_data.waiters_, &waiters);
-          tablet_data.waiters_.clear();
+        for (auto& [_, write_query] : inflight_async_writes_) {
+          MoveCollection(&write_query.waiters_, &waiters);
+          write_query.waiters_.clear();
         }
 
         if (async_write_commit_waiter_) {
@@ -1239,14 +1435,39 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       }
     }
 
+    if (!status.ok()) {
+      write_pipelining_abort_ = true;
+    }
+
     for (auto& waiter : waiters) {
       waiter(status);
     }
   }
 
-  bool HasPendingAsyncWrites(const TabletId& tablet_id) const EXCLUDES(async_write_query_mutex_) {
+  Result<OpIds> GetAsyncWriteOpIdsForReadCheck(const TabletId& tablet_id) const
+      EXCLUDES(async_write_query_mutex_) {
+    OpIds result;
     std::lock_guard l(async_write_query_mutex_);
-    return inflight_async_writes_.contains(tablet_id);
+    auto write_query = FindOrNull(inflight_async_writes_, tablet_id);
+    if (!write_query) {
+      return result;
+    }
+    // Get the last op per term, since a later leader may have overwritten an earlier term's writes.
+    const auto& op_ids = write_query->op_ids;
+    const auto max_checks = FLAGS_max_pending_async_write_checks_per_tablet;
+    for (auto it = op_ids.begin(); it != op_ids.end();) {
+      if (result.size() == max_checks) {
+        write_pipelining_abort_ = true;
+        return STATUS_EC_FORMAT(
+            IllegalState, TransactionError(TransactionErrorCode::kAborted),
+            "Tablet $0: async writes are pending in more than $1 leader terms", tablet_id,
+            max_checks);
+      }
+      auto next_term_begin = op_ids.lower_bound(OpId(it->term + 1, 0));
+      result.push_back(*std::prev(next_term_begin));
+      it = next_term_begin;
+    }
+    return result;
   }
 
   void WaitForAsyncWrites(const TabletId& tablet_id, StdStatusCallback&& callback) {
@@ -1257,9 +1478,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       if (status.ok()) {
         // If the tablet has a pending write then we are guaranteed that its parent tablets do not
         // have pending writes, since new writes wait for the parent tablets writes to complete.
-        auto tablet_it = FindOrNull(inflight_async_writes_, tablet_id);
-        if (tablet_it) {
-          tablet_it->waiters_.emplace_back(std::move(callback));
+        auto write_query = FindOrNull(inflight_async_writes_, tablet_id);
+        if (write_query) {
+          write_query->waiters_.emplace_back(std::move(callback));
           VLOG_WITH_PREFIX_AND_FUNC(4)
               << "Waiting for async writes: " << YB_STRUCT_TO_STRING(tablet_id, status);
           return;
@@ -1268,6 +1489,52 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
 
     callback(status);
+  }
+
+  void ReportWritePipeliningAbort() const REQUIRES(mutex_) {
+    VLOG_WITH_PREFIX(1) << "Write pipelining abort discarded " << completed_read_ops_
+                        << " read ops and " << completed_write_ops_ << " write ops";
+    if (auto aborts = manager_->write_pipelining_aborts_metric()) {
+      IncrementCounter(aborts);
+    }
+    if (auto discarded_reads = manager_->write_pipelining_abort_discarded_reads_metric()) {
+      IncrementCounterBy(discarded_reads, completed_read_ops_);
+    }
+    if (auto discarded_writes = manager_->write_pipelining_abort_discarded_writes_metric()) {
+      IncrementCounterBy(discarded_writes, completed_write_ops_);
+    }
+  }
+
+  void SetOriginId(uint32_t origin_id) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    origin_id_ = origin_id;
+  }
+
+  void SetOriginationInfo(const OriginationInfo& origination_info) EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    if (!origination_info_.IsSet()) {
+      origination_info_ = origination_info;
+      return;
+    }
+    LOG_WITH_PREFIX(DFATAL) << "Origination info already set to " << origination_info_.ToString()
+                            << ", new value " << origination_info.ToString();
+    origination_info_.origination_ht =
+        std::min(origination_info_.origination_ht, origination_info.origination_ht);
+  }
+
+  OriginationInfo GetOriginationInfo() EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return origination_info_;
+  }
+
+  void RemoteAbortCallback(std::function<void(void)> callback) {
+    std::lock_guard lock(mutex_);
+    remote_abort_callback_ = std::move(callback);
+  }
+
+  void PromotionCallback(std::function<void(TabletId)> callback) {
+    std::lock_guard lock(mutex_);
+    promotion_callback_ = std::move(callback);
   }
 
  private:
@@ -1281,11 +1548,6 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     old_abort_handle_ = manager_->rpcs().InvalidHandle();
     rollback_heartbeat_handle_ = manager_->rpcs().InvalidHandle();
     old_rollback_heartbeat_handle_ = manager_->rpcs().InvalidHandle();
-
-    auto metric_entity = manager_->client()->metric_entity();
-    if (metric_entity) {
-      transaction_promotions_ = METRIC_transaction_promotions.Instantiate(metric_entity);
-    }
   }
 
   void CompleteInit(IsolationLevel isolation) {
@@ -1298,9 +1560,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     } else {
       metadata_.start_time = read_point_.Now();
     }
-    // TODO(wait-queues): Consider using metadata_.pg_txn_start_us here for consistency with
-    // wait queues. https://github.com/yugabyte/yugabyte-db/issues/20976
-    SetStartTimeIfNecessary();
+    // Time when the BEGIN statement was executed.
+    start_.store(metadata_.pg_txn_start_us, std::memory_order_release);
   }
 
   void SetReadTimeIfNeeded(bool do_it) {
@@ -1329,11 +1590,15 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     // If the last heartbeats to the old status tablet failed, it's possible that we have lost
     // connection to it. We can't commit until a PENDING heartbeat succeeds, because it's possible
     // that the transaction timed out on the old statuts tablet and a participant already cleaned
-    // up intents before receiving the UpdateTransactionStatusLocation RPC, so we send one last
+    // up intents before receiving the UpdateTransaction(PROMOTING) RPC, so we send one last
     // UpdateTransaction(PENDING) first, and abort instead if it fails.
     VLOG_WITH_PREFIX(1) << "Last heartbeat to old status tablet failed, resending before COMMIT";
+    // Include no origination info on this heartbeat, unlike the normal PENDING heartbeats sent by
+    // SendHeartbeat.  The commit meets the persistence gate at the new status tablet regardless,
+    // and the old status tablet's TServer, whose persistence block map may lag, should not fail a
+    // commit that gate would accept.
     return PrepareHeartbeatRPC(
-        deadline, old_status_tablet_, TransactionStatus::PENDING,
+        deadline, old_status_tablet_, TransactionStatus::PENDING, OriginationInfo(),
         [this, deadline, seal_only, transaction](
             const auto& status, const auto& req, const auto& resp) {
           UpdateClock(resp, manager_);
@@ -1358,7 +1623,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
   rpc::RpcCommandPtr PrepareHeartbeatRPC(
       CoarseTimePoint deadline, const internal::RemoteTabletPtr& status_tablet,
-      TransactionStatus status, UpdateTransactionCallback callback,
+      TransactionStatus status, const OriginationInfo& origination_info,
+      UpdateTransactionCallback callback,
       std::optional<SubtxnSet> aborted_set_for_rollback_heartbeat = std::nullopt,
       const TabletStates& tablets_with_locks = {},
       const std::optional<TransactionMetadata>& background_transaction = std::nullopt) {
@@ -1398,6 +1664,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
     if (background_transaction) {
       background_transaction->ToPB(state.mutable_background_transaction_meta());
+    }
+
+    // Send origination info so the coordinator can abort a pending transaction whose database is
+    // blocked.
+    if (status == TransactionStatus::PENDING && origination_info.IsSet()) {
+      origination_info.ToPB(state.mutable_origination_info());
     }
 
     return UpdateTransaction(
@@ -1443,6 +1715,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
     state.set_status(seal_only ? TransactionStatus::SEALED : TransactionStatus::COMMITTED);
     state.mutable_tablets()->Reserve(narrow_cast<int>(tablets_.size()));
+    if (origin_id_) {
+      state.set_xrepl_origin_id(origin_id_);
+    }
+    if (origination_info_.IsSet()) {
+      origination_info_.ToPB(state.mutable_origination_info());
+    }
     for (const auto& tablet : tablets_) {
       // If tablet does not have metadata it should not participate in commit.
       if (!seal_only && !tablet.second.has_metadata) {
@@ -1470,10 +1748,14 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       subtransaction_.get().aborted.ToPB(state.mutable_aborted()->mutable_set());
     }
 
+    auto* status_tablet = status_tablet_.get();
+    auto old_status_tablet = old_status_tablet_;
+    lock.unlock();
+
     manager_->rpcs().RegisterAndStart(
         UpdateTransaction(
             deadline,
-            status_tablet_.get(),
+            status_tablet,
             manager_->client(),
             &req,
             [this, transaction](const auto& status, const auto& req, const auto& resp) {
@@ -1481,8 +1763,6 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
             }),
         &commit_handle_);
 
-    auto old_status_tablet = old_status_tablet_;
-    lock.unlock();
     SendAbortToOldStatusTabletIfNeeded(deadline, transaction, old_status_tablet);
   }
 
@@ -1693,6 +1973,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       std::lock_guard lock(mutex_);
       cleanup_waiter_.swap(waiter);
       old_status_tablet_state_.store(OldTransactionState::kAborted, std::memory_order_release);
+      LOG_IF_WITH_PREFIX(DFATAL, promotion_callback_)
+          << "promotion callback not called yet at time of old transaction abort";
     }
 
     if (waiter) {
@@ -1719,6 +2001,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return;
     }
     VLOG_WITH_PREFIX(2) << "RequestStatusTablet()";
+    initial_heartbeat_deadline_.store(AdjustDeadline(deadline), std::memory_order_release);
     auto transaction = transaction_->shared_from_this();
     if (metadata_.status_tablet.empty()) {
       manager_->PickStatusTablet(
@@ -1780,7 +2063,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     auto status = HandleLookupTabletCases(result, &waiters, promoting);
 
     if (status == TransactionStatus::ABORTED) {
-      DCHECK(promoting);
+      DCHECK(!promoting);
       decltype(old_status_tablet_) old_status_tablet;
       {
         SharedLock lock(mutex_);
@@ -1790,12 +2073,14 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     } else {
       std::weak_ptr<YBTransaction> weak_transaction = transaction;
       auto send_new_heartbeat = [this, weak_transaction, status, promoting](const Status&) {
+        // TODO(#16670): start an independent span here, linked to the originating span.
+        auto detach_token = dist_trace::DetachTraceContext();
         if (auto transaction = weak_transaction.lock()) {
           SendHeartbeat(status, metadata_.transaction_id, transaction,
                         SendHeartbeatToNewTablet(promoting));
         }
       };
-      if (PREDICT_FALSE(FLAGS_TEST_new_txn_status_initial_heartbeat_delay_ms > 0)) {
+      if (PREDICT_FALSE(FLAGS_TEST_new_txn_status_initial_heartbeat_delay_ms > 0) && promoting) {
         manager_->client()->messenger()->scheduler().Schedule(
             std::move(send_new_heartbeat),
             std::chrono::milliseconds(FLAGS_TEST_new_txn_status_initial_heartbeat_delay_ms));
@@ -1845,7 +2130,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
                               : "n/a")
                           << " to tablet " << metadata_.status_tablet;
 
-      IncrementCounter(transaction_promotions_);
+      if (auto transaction_promotions = manager_->transaction_promotions_metric()) {
+        IncrementCounter(transaction_promotions);
+      }
     } else {
       // If status_tablet_ is set already, then this is the case where first-op promotion
       // finished before lookup of old status tablet.
@@ -1859,11 +2146,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       if (status_tablet_id.empty()) {
         // Initial status lookup, not pre-created.
         status_tablet_id = status_tablet_->tablet_id();
-        notify_waiters = false;
         status = TransactionStatus::CREATED;
       } else {
         // Pre-created transaction.
-        notify_waiters = true;
         status = TransactionStatus::PENDING;
       }
 
@@ -1877,11 +2162,12 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
           old_status_tablet_state_.store(OldTransactionState::kRunning, std::memory_order_release);
         }
 
-        notify_waiters = false;
-
         // Return status ABORTED here to trigger abort to old status tablet if needed.
         status = TransactionStatus::ABORTED;
       }
+      notify_waiters = !promotion_lookup_finished &&
+                       state_.load(std::memory_order_acquire) != TransactionState::kPromoting &&
+                       status == TransactionStatus::PENDING;
     }
 
     if (notify_waiters) {
@@ -1905,7 +2191,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     NotifyWaitersAndRelease(&lock, status, operation, set_ready);
   }
 
-  // Notify all waiters. The transaction will be aborted if it is running and status is not OK.
+  // Notify all waiters iff they can progress, that is either the transaction is ready_ or has
+  // failed. The transaction will be aborted if it is running and status is not OK.
   // `lock` will be released in this function. If `set_ready` is true and status is OK, `ready_`
   // must be false, and will be set to true.
   void NotifyWaitersAndRelease(UniqueLock<std::shared_mutex>* lock,
@@ -1927,7 +2214,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       DCHECK(!ready_);
       ready_ = true;
     }
-    waiters_.swap(waiters);
+    if (ready_ || !status.ok()) {
+      waiters_.swap(waiters);
+    }
 
     lock->unlock();
 
@@ -1959,6 +2248,11 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       return;
     }
 
+    if (auto s = CheckNotHistoricalReadTxn(); !s.ok()) {
+      LOG_WITH_PREFIX(DFATAL) << s;
+      return;
+    }
+
     auto current_state = state_.load(std::memory_order_acquire);
 
     if (!AllowHeartbeat(current_state, status)) {
@@ -1976,7 +2270,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
     MonoDelta timeout;
     if (status != TransactionStatus::CREATED && status != TransactionStatus::PROMOTED) {
-      if (GetAtomicFlag(&FLAGS_transaction_disable_heartbeat_in_tests)) {
+      if (FLAGS_transaction_disable_heartbeat_in_tests) {
         HeartbeatDone(Status::OK(), /* request= */ {}, /* response= */ {}, status, transaction,
                       send_to_new_tablet);
         return;
@@ -2009,7 +2303,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         }
       }
       rpc = PrepareHeartbeatRPC(
-          CoarseMonoClock::now() + timeout, status_tablet, status,
+          CoarseMonoClock::now() + timeout, status_tablet, status, origination_info_,
           std::bind(
               &Impl::HeartbeatDone, this, _1, _2, _3, status, transaction, send_to_new_tablet),
           std::nullopt, tablets_, background_transaction);
@@ -2094,7 +2388,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
                         << send_to_new_tablet << ")";
 
     if (!ShouldContinueHeartbeats(send_to_new_tablet)) {
-      // It could have happended that all UpdateTransactionStatusLocation requests went through
+      // It could have happended that all UpdateTransaction(PROMOTING) requests went through
       // and we issued an abort to the old status tablet. We should ignore any heartbeat response
       // we receive after that. Since the promotion went through, the involved txn participants
       // would check against the latest status tablet for any course of action. So we need not
@@ -2122,7 +2416,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
                 state != TransactionState::kAborted) {
               LOG_WITH_PREFIX(DFATAL) << "Transaction status promoted but not in promoting state";
             }
-            SendUpdateTransactionStatusLocationRpcs();
+            ExecutePromotionCallback();
+            SendUpdateTransactionPromotingRpcs();
           }
           FALLTHROUGH_INTENDED;
         case TransactionStatus::CREATED:
@@ -2136,7 +2431,6 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
           FALLTHROUGH_INTENDED;
         case TransactionStatus::PENDING:
           ASH_ENABLE_CONCURRENT_UPDATES();
-          SET_WAIT_STATUS(OnCpu_Passive);
           manager_->client()->messenger()->scheduler().Schedule(
               [this, weak_transaction, send_to_new_tablet, id = metadata_.transaction_id,
                   wait_state = wait_state_](
@@ -2165,9 +2459,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       LOG_WITH_PREFIX(WARNING) << "Send heartbeat failed: " << status << ", txn state: " << state;
 
       if (status.IsAborted() || status.IsExpired() || status.IsShutdownInProgress() ||
-          manager_->IsClosing()) {
+          status.IsDeleted() || manager_->IsClosing()) {
         // IsAborted/IsShutdownInProgress - Service is shutting down, no reason to retry.
         // IsExpired - Transaction expired.
+        // IsDeleted - Transaction was aborted remotely, and then status tablet was deleted.
         // We want to notify waiters for RUNNING if we are in kPromoting state -- this is heartbeat
         // to old status tablet during promotion, and SetError will cause the PROMOTED heartbeat to
         // new status tablet to be skipped if it has not started yet. It's OK even if it actually
@@ -2180,18 +2475,35 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
           SetError(status, "Heartbeat");
         }
         // If state is committed, then we should not cleanup.
-        if (status.IsExpired() &&
+        if ((status.IsExpired() || status.IsDeleted()) &&
             (state == TransactionState::kRunning || state == TransactionState::kPromoting)) {
+           std::function<void(void)> remote_abort_callback;
+          {
+            std::lock_guard lock(mutex_);
+            std::swap(remote_abort_callback_, remote_abort_callback);
+          }
+          if (remote_abort_callback) {
+            remote_abort_callback();
+          }
           DoAbortCleanup(transaction, CleanupType::kImmediate);
         }
         return;
       }
-      if (status.IsTryAgain() && status.ErrorData(AdvisoryLocksErrorTag::kCategory)) {
-        auto new_pg_session_req_version = AdvisoryLocksError(status).value();
+      if (const auto new_pg_session_req_version =
+          status.IsTryAgain() ? AdvisoryLocksError::ValueFromStatus(status) : std::nullopt;
+        new_pg_session_req_version) {
         LOG_WITH_PREFIX(INFO)
             << "PgSessionRequestVersion changed from " << pg_session_req_version_
-            << " to " << new_pg_session_req_version;
-        pg_session_req_version_ = new_pg_session_req_version;
+            << " to " << *new_pg_session_req_version;
+        pg_session_req_version_ = *new_pg_session_req_version;
+      }
+      // The CREATED heartbeat gates ready_, so retrying it forever leaves every waiter (the first
+      // write, the commit) blocked with no way to observe its own deadline. Give up once the
+      // requester that asked for the status tablet has run out of time.
+      if (transaction_status == TransactionStatus::CREATED && !send_to_new_tablet &&
+          CoarseMonoClock::now() >= initial_heartbeat_deadline_.load(std::memory_order_acquire)) {
+        NotifyWaiters(status, "Heartbeat", SetReady::kTrue);
+        return;
       }
       // Other errors could have different causes, but we should just retry sending heartbeat
       // in this case.
@@ -2199,32 +2511,72 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     }
   }
 
-  void SendUpdateTransactionStatusLocationRpcs() EXCLUDES(mutex_) {
+  void ExecutePromotionCallback() {
     TRACE_TO(trace_, __func__);
-    VLOG_WITH_PREFIX(2) << "SendUpdateTransactionStatusLocationRpcs()";
+    std::function<void(TabletId)> promotion_callback;
+    TabletId status_tablet;
+    {
+      std::lock_guard lock(mutex_);
+      if (!promotion_callback_) {
+        return;
+      }
+      promotion_callback.swap(promotion_callback_);
+      status_tablet = status_tablet_->tablet_id();
+    }
+    promotion_callback(std::move(status_tablet));
+  }
+
+  void SendUpdateTransactionPromotingRpcs() EXCLUDES(mutex_) {
+    TRACE_TO(trace_, __func__);
+    VLOG_WITH_PREFIX(2) << "SendUpdateTransactionPromotingRpcs()";
 
     std::shared_ptr<YBTransaction> transaction = transaction_->shared_from_this();
     manager_->client()->messenger()->scheduler().Schedule(
         [this, transaction = std::move(transaction), id = metadata_.transaction_id](const Status&) {
-          DoSendUpdateTransactionStatusLocationRpcs(std::move(transaction), id);
+          DoSendUpdateTransactionPromotingRpcs(std::move(transaction), id);
         },
         std::chrono::milliseconds(FLAGS_TEST_txn_status_moved_rpc_send_delay_ms));
   }
 
-  void DoSendUpdateTransactionStatusLocationRpcs(
+  // Stops waiting on the participants whose UpdateTransaction(PROMOTING) rpc is never going to be
+  // sent. DoSendUpdateTransactionPromotingRpcs() skips a participant until one of its batches
+  // completes, so a participant whose only batches failed keeps its entry in
+  // transaction_status_move_handles_ forever and the commit waits on an rpc that never goes out.
+  //
+  // Only safe at commit time: CheckCouldCommitUnlocked() rejects a commit with running requests, so
+  // no further batch can complete. Such a participant is not part of the commit either, since
+  // DoCommit() drops tablets without metadata.
+  void DropPendingStatusMovesWithoutMetadata() REQUIRES(mutex_) {
+    for (auto it = transaction_status_move_tablets_.begin();
+         it != transaction_status_move_tablets_.end();) {
+      const auto tablet_state = tablets_.find(*it);
+      CHECK(tablet_state != tablets_.end());
+      if (tablet_state->second.has_metadata) {
+        ++it;
+        continue;
+      }
+      VLOG_WITH_PREFIX(1) << "Tablet " << *it << " has no metadata, dropping its"
+                          << " UpdateTransaction(PROMOTING) rpc";
+      transaction_status_move_handles_.erase(*it);
+      it = transaction_status_move_tablets_.erase(it);
+    }
+  }
+
+  void DoSendUpdateTransactionPromotingRpcs(
       std::shared_ptr<YBTransaction> transaction, const TransactionId& id)
       EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
-    VLOG_WITH_PREFIX(2) << "DoSendUpdateTransactionStatusLocationRpcs()";
+    VLOG_WITH_PREFIX(2) << "DoSendUpdateTransactionPromotingRpcs()";
 
     std::vector<TabletId> participant_tablets;
-    std::function<void(const TabletId&)> start_location_update;
+    std::function<void(TabletId)> start_location_update;
+    tserver::UpdateTransactionRequestPB req;
     {
       UniqueLock lock(mutex_);
 
       if (state_.load(std::memory_order_acquire) == TransactionState::kPromoting) {
         VLOG_WITH_PREFIX(1) << "Initial heartbeat to new status tablet has not completed yet, "
-                            << "skipping UpdateTransactionStatusLocation rpcs for now";
+                            << "skipping UpdateTransaction(PROMOTING) rpcs for now";
         return;
       }
 
@@ -2243,7 +2595,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         if (tablet_state->second.num_completed_batches == 0) {
           VLOG_WITH_PREFIX(1) << "Tablet " << tablet_id
                               << " has no completed batches, skipping"
-                              << " UpdateTransactionStatusLocation rpc for now";
+                              << " UpdateTransaction(PROMOTING) rpc for now";
           continue;
         }
         participant_tablets.push_back(tablet_id);
@@ -2258,41 +2610,24 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         transaction_status_move_tablets_.erase(tablet_id);
       }
 
-      if (PREDICT_TRUE(GetAtomicFlag(&FLAGS_replicate_transaction_promotion))) {
-        tserver::UpdateTransactionRequestPB req;
-
-        auto& state = *req.mutable_state();
-        state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
-        state.set_status(TransactionStatus::PROMOTING);
-        state.add_tablets(status_tablet_->tablet_id());
-        state.set_start_time(start_.load(std::memory_order_acquire));
-
-        start_location_update = [&, req](const TabletId& tablet) {
-          LookupTabletForTransactionStatusLocationUpdate(transaction, id, req, tablet);
-        };
-      } else {
-        tserver::UpdateTransactionStatusLocationRequestPB req;
-        req.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
-        req.set_new_status_tablet_id(status_tablet_->tablet_id());
-
-        start_location_update = [&, req](const TabletId& tablet) {
-          LookupTabletForTransactionStatusLocationUpdate(transaction, id, req, tablet);
-        };
-      }
+      auto& state = *req.mutable_state();
+      state.set_transaction_id(metadata_.transaction_id.data(), metadata_.transaction_id.size());
+      state.set_status(TransactionStatus::PROMOTING);
+      state.add_tablets(status_tablet_->tablet_id());
+      state.set_start_time(start_.load(std::memory_order_acquire));
     }
 
     for (const auto& participant_tablet : participant_tablets) {
-      VLOG_WITH_PREFIX(2) << "SendUpdateTransactionStatusLocationRpcs() to tablet "
+      VLOG_WITH_PREFIX(2) << "SendUpdateTransactionPromotingRpcs() to tablet "
                           << participant_tablet;
-      start_location_update(participant_tablet);
+      LookupTabletForTransactionStatusLocationUpdate(transaction, id, req, participant_tablet);
     }
   }
 
-  template<typename RequestPB>
   void LookupTabletForTransactionStatusLocationUpdate(
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
-      const RequestPB& request_template,
+      const tserver::UpdateTransactionRequestPB& request_template,
       const TabletId& tablet_id) EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
     manager_->client()->LookupTabletById(
@@ -2303,7 +2638,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         TransactionRpcDeadline(),
         [this, transaction = std::move(transaction), id, request_template, tablet_id](
             const Result<internal::RemoteTabletPtr>& result) mutable {
-          LookupTabletForTransactionStatusLocationUpdateDone<RequestPB>(
+          LookupTabletForTransactionStatusLocationUpdateDone(
               result, std::move(transaction), id, request_template, tablet_id);
         },
         client::UseCache::kTrue);
@@ -2315,58 +2650,33 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     return &handle->second;
   }
 
-  template<typename RequestPB, typename Rpc>
-  rpc::RpcCommandPtr DoPrepareUpdateTransactionStatusLocationRpc(
+  rpc::RpcCommandPtr PrepareUpdateTransactionPromotingRpc(
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
       const TabletId &tablet_id,
       internal::RemoteTabletPtr participant_tablet,
-      const RequestPB& request_template,
-      Rpc rpc) {
-    RequestPB request = request_template;
+      const tserver::UpdateTransactionRequestPB& request_template) {
+    auto request = request_template;
     request.set_propagated_hybrid_time(manager_->Now().ToUint64());
     request.set_tablet_id(tablet_id);
 
-    return rpc(
+    return UpdateTransaction(
         TransactionRpcDeadline(),
         participant_tablet.get(),
         manager_->client(),
         &request,
         [this, transaction = std::move(transaction), id, tablet_id, participant_tablet,
          request_template](const Status& status, auto&&...) mutable {
-          UpdateTransactionStatusLocationDone(
+          UpdateTransactionPromotingDone(
               std::move(transaction), id, tablet_id, participant_tablet, status);
         });
   }
 
-  rpc::RpcCommandPtr PrepareUpdateTransactionStatusLocationRpc(
-      std::shared_ptr<YBTransaction> transaction,
-      const TransactionId& id,
-      const TabletId &tablet_id,
-      internal::RemoteTabletPtr participant_tablet,
-      const tserver::UpdateTransactionStatusLocationRequestPB& request_template) {
-    return DoPrepareUpdateTransactionStatusLocationRpc(
-        std::move(transaction), id, tablet_id, std::move(participant_tablet), request_template,
-        UpdateTransactionStatusLocation);
-  }
-
-  rpc::RpcCommandPtr PrepareUpdateTransactionStatusLocationRpc(
-      std::shared_ptr<YBTransaction> transaction,
-      const TransactionId& id,
-      const TabletId &tablet_id,
-      internal::RemoteTabletPtr participant_tablet,
-      const tserver::UpdateTransactionRequestPB& request_template) {
-    return DoPrepareUpdateTransactionStatusLocationRpc(
-        std::move(transaction), id, tablet_id, std::move(participant_tablet), request_template,
-        UpdateTransaction);
-  }
-
-  template<typename RequestPB>
   void LookupTabletForTransactionStatusLocationUpdateDone(
       const Result<internal::RemoteTabletPtr>& result,
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
-      const RequestPB& request_template,
+      const tserver::UpdateTransactionRequestPB& request_template,
       const TabletId& tablet_id) EXCLUDES(mutex_) {
     TRACE_TO(trace_, __func__);
     VLOG_WITH_PREFIX(1) << "Lookup tablet done: " << yb::ToString(result);
@@ -2379,14 +2689,14 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     UniqueLock lock(mutex_);
 
     auto handle = GetTransactionStatusMoveHandle(tablet_id);
-    auto rpc = PrepareUpdateTransactionStatusLocationRpc(
+    auto rpc = PrepareUpdateTransactionPromotingRpc(
         std::move(transaction), id, tablet_id, *result, request_template);
 
     lock.unlock();
     manager_->rpcs().RegisterAndStart(rpc, handle);
   }
 
-  void UpdateTransactionStatusLocationDone(
+  void UpdateTransactionPromotingDone(
       std::shared_ptr<YBTransaction> transaction,
       const TransactionId& id,
       const TabletId &tablet_id,
@@ -2426,16 +2736,17 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
         // the transaction prematurely, and we defer to the logic at commit time instead.
         if (!old_status_tablet) {
           VLOG_WITH_PREFIX(1) << "Initial status tablet lookup hasn't finished, not aborting yet";
-        } else if (last_old_heartbeat_failed_.load(std::memory_order_acquire)) {
+        } else if (last_old_heartbeat_failed_.load(std::memory_order_acquire) ||
+                   PREDICT_FALSE(FLAGS_TEST_simulate_failing_heartbeats_to_old_status_tablet)) {
           VLOG_WITH_PREFIX(1) << "Heartbeats to old status tablet are failing, not aborting early";
         } else {
-          auto transaction = transaction_->shared_from_this();
+          auto transaction_ptr = transaction_->shared_from_this();
           SendAbortToOldStatusTabletIfNeeded(
-              TransactionRpcDeadline(), transaction, old_status_tablet);
+              TransactionRpcDeadline(), transaction_ptr, old_status_tablet);
         }
       }
     }
-    // Early abort the transaction if any UpdateTransactionStatusLocation rpc(s) failed.
+    // Early abort the transaction if any UpdateTransaction(PROMOTING) rpc(s) failed.
     if (trigger_abort) {
       DoAbort(TransactionRpcDeadline(), transaction, status_tablet);
     }
@@ -2488,8 +2799,17 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
     callback(child_txn_data_pb);
   }
 
+  Status CheckNotHistoricalReadTxn() const {
+    RSTATUS_DCHECK(
+        !metadata_.is_read_only_historical_committed_txn, IllegalState,
+        "Commit, abort, and heartbeat are not allowed on a historical read-only transaction $0",
+        metadata_.transaction_id);
+    return Status::OK();
+  }
+
   Status CheckCouldCommitUnlocked(SealOnly seal_only) REQUIRES(mutex_) {
     RETURN_NOT_OK(CheckRunningUnlocked());
+    RETURN_NOT_OK(CheckNotHistoricalReadTxn());
     if (child_) {
       return STATUS(IllegalState, "Commit of child transaction is not allowed");
     }
@@ -2509,7 +2829,8 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
   // This is a pointer to the wait state that was created while
   // processing the inbound call, we use this to update the
-  // threadlocal wait state ptr when changing threads.
+  // threadlocal wait state ptr when changing threads. That call may still be in flight, so
+  // don't overwrite its wait status just to mark a pending timer.
   const ash::WaitStateInfoPtr wait_state_;
 
   std::atomic<MicrosTime> start_;
@@ -2534,6 +2855,9 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
       subtxn_table_mutation_counter_map_ GUARDED_BY(mutation_count_mutex_);
 
   std::atomic<bool> requested_status_tablet_{false};
+  // Deadline of the requester that triggered the initial status tablet request. Bounds the retries
+  // of the CREATED heartbeat, which gates ready_.
+  std::atomic<CoarseTimePoint> initial_heartbeat_deadline_{CoarseTimePoint::max()};
   internal::RemoteTabletPtr status_tablet_ GUARDED_BY(mutex_);
   internal::RemoteTabletPtr old_status_tablet_ GUARDED_BY(mutex_);
   std::atomic<TransactionState> state_{TransactionState::kRunning};
@@ -2577,7 +2901,7 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
 
   std::atomic<OldTransactionState> old_status_tablet_state_{OldTransactionState::kNone};
 
-  std::promise<Result<TransactionMetadata>> metadata_promise_ GUARDED_BY(mutex_);
+  std::shared_ptr<std::promise<Result<TransactionMetadata>>> metadata_promise_ GUARDED_BY(mutex_);
   std::shared_future<Result<TransactionMetadata>> metadata_future_ GUARDED_BY(mutex_);
   // As of 2021-04-05 running_requests_ reflects number of ops in progress within this transaction
   // only if no in-transaction operations have failed.
@@ -2590,10 +2914,10 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   // We might need to fix this before turning on transactions sealing.
   // https://github.com/yugabyte/yugabyte-db/issues/7984.
   size_t running_requests_ GUARDED_BY(mutex_) = 0;
+  // Flush failure that made this transaction abort itself, if any.
+  Status flush_abort_cause_ GUARDED_BY(mutex_);
   // Set to true after commit record is replicated. Used only during transaction sealing.
   bool commit_replicated_ GUARDED_BY(mutex_) = false;
-
-  scoped_refptr<Counter> transaction_promotions_;
 
   // Session level advisory lock requests launch a docdb distributed txn that lives for the lifetime
   // of the pg session. The below field keeps track of the active request version as seen on the
@@ -2606,13 +2930,26 @@ class YBTransaction::Impl final : public internal::TxnBatcherIf {
   // that transaction and is passed on to the session level txn's status tablet, which creates a
   // wait-on-dependency from session level transaction -> regular transaction. This is necessary to
   // detect deadlocks involving advisory locks and row-level locks (and object locks in future).
-  std::weak_ptr<YBTransaction> background_transaction_;
+  std::weak_ptr<YBTransaction> background_transaction_ GUARDED_BY(mutex_);
 
   mutable std::mutex async_write_query_mutex_;
   std::unordered_map<TabletId, AsyncWriteQuery> inflight_async_writes_
       GUARDED_BY(async_write_query_mutex_);
   StdStatusCallback async_write_commit_waiter_ GUARDED_BY(async_write_query_mutex_);
   Status async_write_status_ GUARDED_BY(async_write_query_mutex_);
+
+  // Ops this transaction has successfully flushed. If write_pipelining_abort_ is set, then these
+  // are reported as discarded work.
+  int64_t completed_read_ops_ GUARDED_BY(mutex_) = 0;
+  int64_t completed_write_ops_ GUARDED_BY(mutex_) = 0;
+  mutable std::atomic<bool> write_pipelining_abort_{false};
+
+  uint32_t origin_id_ GUARDED_BY(mutex_) = 0;
+
+  OriginationInfo origination_info_ GUARDED_BY(mutex_);
+
+  std::function<void(void)> remote_abort_callback_ GUARDED_BY(mutex_);
+  std::function<void(TabletId)> promotion_callback_ GUARDED_BY(mutex_);
 };
 
 CoarseTimePoint AdjustDeadline(CoarseTimePoint deadline) {
@@ -2633,6 +2970,17 @@ YBTransaction::YBTransaction(
 
 YBTransaction::YBTransaction(TransactionManager* manager, ChildTransactionData data)
     : impl_(new Impl(manager, this, std::move(data))) {
+}
+
+YBTransactionPtr YBTransaction::Fabricate(
+    TransactionManager* manager, const TransactionMetadata& metadata, SubtxnSet aborted) {
+  auto result = std::make_shared<YBTransaction>(manager, metadata, PrivateOnlyTag());
+  if (metadata.is_read_only_historical_committed_txn) {
+    result->impl_->MarkHistoricalReadReady(std::move(aborted));
+  } else {
+    DCHECK(aborted.IsEmpty());
+  }
+  return result;
 }
 
 YBTransaction::~YBTransaction() {
@@ -2670,7 +3018,8 @@ internal::TxnBatcherIf& YBTransaction::batcher_if() {
 
 void YBTransaction::Commit(
     CoarseTimePoint deadline, SealOnly seal_only, CommitCallback callback) {
-  impl_->Commit(AdjustDeadline(deadline), seal_only, std::move(callback));
+  // Impl::Commit adjusts the deadline after the async-write drain; pass it through unchanged.
+  impl_->Commit(deadline, seal_only, std::move(callback));
 }
 
 void YBTransaction::Commit(CoarseTimePoint deadline, CommitCallback callback) {
@@ -2700,7 +3049,8 @@ ConsistentReadPoint& YBTransaction::read_point() {
 std::future<Status> YBTransaction::CommitFuture(
     CoarseTimePoint deadline, SealOnly seal_only) {
   return MakeFuture<Status>([this, deadline, seal_only](auto callback) {
-    impl_->Commit(AdjustDeadline(deadline), seal_only, std::move(callback));
+    // Impl::Commit adjusts the deadline after the async-write drain; pass it through unchanged.
+    impl_->Commit(deadline, seal_only, std::move(callback));
   });
 }
 
@@ -2757,6 +3107,10 @@ Status YBTransaction::ApplyChildResult(const ChildTransactionResultPB& result) {
   return impl_->ApplyChildResult(result);
 }
 
+Status YBTransaction::ApplyChildResult(const LWChildTransactionResultPB& result) {
+  return impl_->ApplyChildResult(result);
+}
+
 std::string YBTransaction::ToString() const {
   return impl_->ToString();
 }
@@ -2781,16 +3135,33 @@ std::optional<SubTransactionMetadataPB> YBTransaction::GetSubTransactionMetadata
   return impl_->GetSubTransactionMetadataPB();
 }
 
-Status YBTransaction::RollbackToSubTransaction(SubTransactionId id, CoarseTimePoint deadline) {
-  return impl_->RollbackToSubTransaction(id, deadline);
+SubTransactionId YBTransaction::IncrementAndGetSubTransactionId() {
+  return impl_->IncrementAndGetSubTransactionId();
+}
+
+SubTransactionId YBTransaction::GetActiveSubTransactionId() const {
+  return impl_->GetActiveSubTransactionId();
+}
+
+Status YBTransaction::RollbackToSubTransaction(
+    SubTransactionId id, CoarseTimePoint deadline, bool* is_heartbeat_aborted_or_expired) {
+  return impl_->RollbackToSubTransaction(id, deadline, is_heartbeat_aborted_or_expired);
 }
 
 bool YBTransaction::HasSubTransaction(SubTransactionId id) {
   return impl_->HasSubTransaction(id);
 }
 
-Status YBTransaction::SetPgTxnStart(int64_t pg_txn_start_us) {
-  return impl_->SetPgTxnStart(pg_txn_start_us);
+Status YBTransaction::SetPgTxnStart(int64_t pg_txn_start_us, bool using_table_locks) {
+  return impl_->SetPgTxnStart(pg_txn_start_us, using_table_locks);
+}
+
+void YBTransaction::SetOriginationInfo(const OriginationInfo& origination_info) {
+  impl_->SetOriginationInfo(origination_info);
+}
+
+OriginationInfo YBTransaction::GetOriginationInfo() const {
+  return impl_->GetOriginationInfo();
 }
 
 void YBTransaction::IncreaseMutationCounts(
@@ -2831,12 +3202,22 @@ void YBTransaction::RecordAsyncWriteCompletion(
   return impl_->RecordAsyncWriteCompletion(tablet_id, op_id, status);
 }
 
-bool YBTransaction::HasPendingAsyncWrites(const TabletId& tablet_id) const {
-  return impl_->HasPendingAsyncWrites(tablet_id);
+Result<OpIds> YBTransaction::GetAsyncWriteOpIdsForReadCheck(const TabletId& tablet_id) const {
+  return impl_->GetAsyncWriteOpIdsForReadCheck(tablet_id);
 }
 
 void YBTransaction::WaitForAsyncWrites(const TabletId& tablet_id, StdStatusCallback&& callback) {
   return impl_->WaitForAsyncWrites(tablet_id, std::move(callback));
+}
+
+void YBTransaction::SetOriginId(uint32_t origin_id) { impl_->SetOriginId(origin_id); }
+
+void YBTransaction::RemoteAbortCallback(std::function<void(void)> callback) {
+  impl_->RemoteAbortCallback(std::move(callback));
+}
+
+void YBTransaction::PromotionCallback(std::function<void(TabletId)> callback) {
+  impl_->PromotionCallback(std::move(callback));
 }
 
 } // namespace client

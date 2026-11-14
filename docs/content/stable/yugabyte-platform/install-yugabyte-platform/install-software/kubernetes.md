@@ -3,7 +3,7 @@ title: Install YugabyteDB Anywhere software - Kubernetes
 headerTitle: Install YugabyteDB Anywhere
 linkTitle: Install YBA software
 description: Install YugabyteDB Anywhere software in your Kubernetes environment.
-headContent: Install YBA software in a Kubernetes environment
+headContent: Install YugabyteDB Anywhere in a Kubernetes environment
 menu:
   stable_yugabyte-platform:
     parent: install-yugabyte-platform
@@ -12,7 +12,7 @@ menu:
 type: docs
 ---
 
-For higher availability, you can install additional YugabyteDB Anywhere (YBA) instances, and configure them later to serve as passive warm standby servers. See [Enable High Availability](../../../administer-yugabyte-platform/high-availability/) for more information.
+For higher availability, you can install additional YugabyteDB Anywhere instances, and configure them later to serve as passive warm standby servers. See [Enable High Availability](../../../administer-yugabyte-platform/high-availability/) for more information.
 
 <ul class="nav nav-tabs-alt nav-tabs-yb">
 
@@ -29,6 +29,8 @@ For higher availability, you can install additional YugabyteDB Anywhere (YBA) in
 </ul>
 
 For information on installing YugabyteDB Anywhere on OpenShift, refer to [Install YugabyteDB Anywhere on OpenShift](../openshift/).
+
+For information on using the YugabyteDB Kubernetes Operator to install YugabyteDB Anywhere and manage universes, refer to [YugabyteDB Kubernetes Operator](../../../anywhere-automation/yb-kubernetes-operator/).
 
 ## Install YugabyteDB Anywhere
 
@@ -84,8 +86,6 @@ You install YugabyteDB Anywhere on a Kubernetes cluster as follows:
     ```
 
     You can enable TLS by following instructions provided in [Configure TLS](#configure-tls).
-
-    To install YugabyteDB Anywhere using the YugabyteDB Kubernetes Operator, see [Use YugabyteDB Kubernetes Operator to automate YugabyteDB Anywhere deployments](#use-yugabytedb-kubernetes-operator-to-automate-yba-deployments).
 
 1. Use the following command to check the service:
 
@@ -143,93 +143,17 @@ You can copy the preceding code block into a file called `yba-values.yaml` and t
 
 If you are looking for a customization which is not listed, you can view all the supported options and their default values by running the `helm show values yugabytedb/yugaware --version {{<yb-version version="stable" format="short">}}` command and copying the specific section to your own values file.
 
-### Use YugabyteDB Kubernetes Operator to automate YBA deployments
+{{< warning title="Do not change useYugabyteDB" >}}
 
-The [YugabyteDB Kubernetes Operator](../../../anywhere-automation/yb-kubernetes-operator/) automates the deployment, scaling, and management of YugabyteDB clusters in Kubernetes environments.
+When customizing the Helm chart, note that `useYugabyteDB` should always be set to `false`. _This is the chart default and must not be changed_.
 
-Note that for YugabyteDB Kubernetes Operator to work correctly, you need to set `rbac.create=true`, as the operator needs ClusterRoles to create its own providers.
-
-To install YugabyteDB Anywhere and a universe using the YugabyteDB Kubernetes Operator, do the following:
-
-1. Apply the following Custom Resource Definition:
-
-    ```sh
-    kubectl apply -f https://raw.github.com/yugabyte/charts/{{< yb-version version="stable" format="short">}}/crds/concatenated_crd.yaml
-    ```
-
-1. Run the following `helm install` command to set the parameters from the preceding YAML file to install the YugabyteDB Anywhere (`yugaware`) Helm chart:
-
-    ```sh
-    # Modify the fields kubernetesOperatorNamespace and defaultUser username, email and password fields as required
-    helm install yba yugabytedb/yugaware \
-      --version {{< yb-version version="stable" format="short">}} \
-      --namespace yb-platform \
-      --set yugaware.kubernetesOperatorEnabled=true \
-      --set yugaware.kubernetesOperatorNamespace='yb-platform-test' \
-      --set yugaware.defaultUser.enabled=true \
-      --set yugaware.defaultUser.username=yb_platform_user \
-      --set yugaware.defaultUser.email='yugabyte_k8s@yugabyte.com' \
-      --set yugaware.defaultUser.password='Password#Test123'
-    ```
-
-1. Verify that YBA is up, and the Kubernetes Operator is installed successfully using the following commands:
-
-    ```sh
-    kubectl get pods -n <yba_namespace>
-    ```
-
-1. Create the following custom resource, and save it as `demo-universe.yaml`.
-
-    ```yaml
-    # demo-universe.yaml
-    apiVersion: operator.yugabyte.io/v1alpha1
-    kind: YBUniverse
-    metadata:
-      name: demo-test
-    spec:
-      numNodes: 1
-      replicationFactor: 1
-      enableYSQL: true
-      enableNodeToNodeEncrypt: true
-      enableClientToNodeEncrypt: true
-      enableLoadBalancer: true
-      ybSoftwareVersion: "{{< yb-version version="stable" format="build">}}" <- This will be the YBA  version
-      enableYSQLAuth: false
-      enableYCQL: true
-      enableYCQLAuth: false
-      gFlags:
-        tserverGFlags: {}
-        masterGFlags: {}
-      deviceInfo:
-        volumeSize: 100
-        numVolumes: 1
-        storageClass: "yb-standard"
-    ```
-
-1. Create a universe using the custom resource `demo-universe.yaml` as follows:
-
-    ```sh
-    kubectl apply -f demo-universe.yaml -n yb-platform-test
-    ```
-
-1. Check the status of the universe as follows:
-
-    ```sh
-    kubectl get ybuniverse  -n yb-operator
-    ```
-
-    ```output
-    NAME        STATE   SOFTWARE VERSION
-    demo-test   Ready   {{< yb-version version="stable" format="build">}}
-    ```
-
-For more details, see [YugabyteDB Kubernetes Operator](../../../anywhere-automation/yb-kubernetes-operator/).
+{{< /warning >}}
 
 ### Customize the creation of an internal service account
 
 By default, the Helm chart will attempt to create a service account that has certain ClusterRoles listed [here](https://github.com/yugabyte/charts/blob/master/stable/yugaware/templates/rbac.yaml#L166). These roles are used to do the following:
 
-1. Enable YBA to collect resource metrics such as CPU and memory from the Kubernetes nodes.
+1. Enable YugabyteDB Anywhere to collect resource metrics such as CPU and memory from the Kubernetes nodes.
 1. Create YugabyteDB deployments in new namespaces.
 
 To customize this behavior (and potentially lose some functionality), you can set the `serviceAccount` value to a pre-existing service account that you've already created. It is recommended that you at least grant this service account the cluster roles listed in the "required to scrape" section of the [RBAC configuration file](https://github.com/yugabyte/charts/blob/master/stable/yugaware/templates/rbac.yaml#L166), along with a namespace admin role. To completely disable this behavior, set the `rbac.create` value to false. Note that without the ability to create new namespaces, YugabyteDB Anywhere must be [configured with a pre-created namespace](../../../configure-yugabyte-platform/kubernetes/#configure-region-and-zones).
@@ -372,6 +296,60 @@ tls:
   key: "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0t..."
 ```
 
+#### Use cert-manager
+
+You can use [cert-manager](https://cert-manager.io/) to issue and renew the TLS certificate for the YugabyteDB Anywhere UI. Before enabling this option, ensure that cert-manager is installed and running on your Kubernetes cluster. For more information, refer to [Install cert-manager](../../../prepare/server-nodes-software/software-kubernetes/#install-cert-manager).
+
+Set `tls.hostname` to the DNS name you use to access YugabyteDB Anywhere. The Helm chart uses this value as the certificate common name.
+
+To have the Helm chart create a self-signed Issuer and issue a certificate with cert-manager, add the following to your values file:
+
+```yaml
+# yba-values.yaml
+tls:
+  enabled: true
+  hostname: "yba.example.com"
+  certManager:
+    enabled: true
+    genSelfsigned: true
+```
+
+To use an existing ClusterIssuer, set `genSelfsigned` to `false`, enable `useClusterIssuer`, and provide the ClusterIssuer name:
+
+```yaml
+# yba-values.yaml
+tls:
+  enabled: true
+  hostname: "yba.example.com"
+  certManager:
+    enabled: true
+    genSelfsigned: false
+    useClusterIssuer: true
+    clusterIssuer: "cluster-ca"
+```
+
+To use an existing namespace-scoped Issuer, set `genSelfsigned` to `false`, leave `useClusterIssuer` as `false`, and provide the Issuer name:
+
+```yaml
+# yba-values.yaml
+tls:
+  enabled: true
+  hostname: "yba.example.com"
+  certManager:
+    enabled: true
+    genSelfsigned: false
+    useClusterIssuer: false
+    issuer: "yugaware-ca"
+```
+
+You can optionally customize certificate duration, renewal window, and key settings under `tls.certManager.configuration`.
+
+{{< note title="Note" >}}
+
+This configuration manages the TLS certificate for the YugabyteDB Anywhere UI. To use cert-manager for universe (node) certificates, refer to [Add cert-manager certificates](../../../security/enable-encryption-in-transit/add-certificate-kubernetes/).
+
+{{< /note >}}
+
 #### Change TLS versions
 
 When using TLS with YugabyteDB Anywhere, you can change the supported TLS versions, as follows:
@@ -471,14 +449,33 @@ postgres:
 
 ### Run containers as non-root
 
-The PostgreSQL and Nginx containers always run as non-root. To run the rest of the containers as non-root, you can set the following values:
+Starting in YugabyteDB Anywhere v2026.1.2, YugabyteDB Anywhere Docker images are STIG-compliant and hardened. These images now ship with a non-root user (UID: 10001) as the default.
+
+{{< note title="OpenShift" >}}
+
+This section does not apply to OpenShift. OpenShift always runs YugabyteDB Anywhere containers as non-root and enforces that policy itself, not through `securityContext`. Do not set or modify `securityContext` on OpenShift; doing so can cause the containers to fail. For OpenShift, see [Install YugabyteDB Anywhere on OpenShift](../openshift/).
+
+{{< /note >}}
+
+The PostgreSQL containers always run as non-root. In versions earlier than v2026.1.2, set the following values to run the remaining containers as non-root:
 
 ```yaml
 securityContext:
   enabled: true
 ```
 
-This value is not supported on OpenShift, which runs all the containers of YugabyteDB Anywhere as non-root by default. Modifying securityContext on OpenShift could cause the containers to fail.
+This is the default starting in v2026.1.2.
+
+If you upgrade a non-OpenShift installation to v2026.1.2 or later and you haven't pinned a user in `securityContext`, the pods migrate to the non-root user from the image. Disabling `securityContext` is not enough to keep running as root, because the image itself no longer defaults to root.
+
+To keep running as root on a non-OpenShift installation, add the following to your values file before you upgrade:
+
+```yaml
+securityContext:
+  enabled: true
+  runAsNonRoot: false
+  runAsUser: 0
+```
 
 ### Set pod labels and annotations
 
@@ -514,6 +511,30 @@ In addition, it is recommended to set a large initial storage size, because resi
 <!-- TODO: update this when we revisit the "Pull and push YugabyteDB Docker images to private container registry" section as part of PLAT-6797  -->
 <!-- ### Pull images from private registry -->
 
+## Enable FIPS
+
+Available in YugabyteDB Anywhere v2026.1.1.0 and later.
+
+You can install YugabyteDB Anywhere in FIPS-compliant mode on Kubernetes.
+
+To enable FIPS, add the following to your values file when you install YugabyteDB Anywhere:
+
+```yaml
+# yba-values.yaml
+yugaware:
+  fips:
+    enabled: true
+```
+
+After YugabyteDB Anywhere is installed in FIPS mode, create a Kubernetes provider configuration and create universes as usual. Universes are deployed with FIPS enabled automatically.
+
+Keep the following limitations in mind:
+
+- FIPS-enabled YugabyteDB Anywhere is only supported in Kubernetes environments.
+- Only the Kubernetes cloud provider supports FIPS-compliant universes.
+- A FIPS-enabled YugabyteDB Anywhere always creates FIPS-enabled universes. You can't create a non-FIPS universe from a FIPS-enabled YugabyteDB Anywhere.
+- You can't upgrade an existing YugabyteDB Anywhere installation or an existing universe to become FIPS-compliant. Only greenfield deployments are supported.
+
 ## Enable GKE service account-based IAM
 
 If you are using Google Cloud Storage (GCS) for backups, you can enable GKE service account-based IAM (GCP IAM) so that Kubernetes universes can access GCS.
@@ -523,7 +544,7 @@ Before enabling GCP IAM, ensure you have the prerequisites. Refer to [GCP IAM](.
 To enable GCP IAM, provide the following additional Helm values during installation to a version which supports this feature (v2.18.4 or later):
 
 - serviceAccount: Provide the name of the Kubernetes service account you created. Note that this service account should be present in the namespace being used for the YugabyteDB pod resources.
-- [nodeSelector](#nodeselector): Pass a node selector override to make sure YBA pods are scheduled on the GKE cluster's worker nodes which have a metadata server running.
+- [nodeSelector](#nodeselector): Pass a node selector override to make sure YugabyteDB Anywhere pods are scheduled on the GKE cluster's worker nodes which have a metadata server running.
 
     ```yaml
     yugaware:

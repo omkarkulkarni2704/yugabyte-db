@@ -14,6 +14,12 @@ type: docs
 
 Monitor performance metrics for your universe to ensure the universe configuration matches its performance requirements using the universe **Metrics** page.
 
+{{< tip title="Export metrics" >}}
+
+You can export universe metrics to third-party tools for analysis and customization. Refer to [Export metrics](../anywhere-metrics-export/).
+
+{{< /tip >}}
+
 The **Metrics** page displays graphs representing information on operations, latency, and other parameters accumulated over time. By examining specific metrics, you can diagnose and troubleshoot issues.
 
 You access metrics by navigating to **Universes > Universe-Name > Metrics**, as shown in the following illustration:
@@ -153,7 +159,7 @@ Resource metrics should be considered on a per-node basis.
 | --------------------- | ------------------------------------------------------------ | ------------------------------------------------------------ | --------------------------------- |
 | Total YSQL Ops / sec  | The number of various transaction control operations, such as BEGIN, COMMIT, ROLLBACK, as well as other operations through the YSQL API. | This metric is informational and should not be subject to alerting. You may consider this information while examining alerts on other metrics. | ![Total YSQL Ops / sec](/images/yp/metrics101.png) |
 | YSQL Op Latency (Avg) | The average time taken by various transaction control operations, such as BEGIN, COMMIT, ROLLBACK, as well as other operations through the YSQL API. | This metric is informational and should not be subject to alerting. You may consider this information while examining alerts on other metrics. | ![YSQL Op Latency (Avg)](/images/yp/metrics102.png) |
-| Catalog Cache Misses | During YSQL query processing, system catalog (pg_catalog) tables that live on the YB-Master are cached on the local YSQL backend. This metric counts the number of YSQL catalog cache misses, where the data had to be fetched from the YB-Master. Also broken down by pg_catalog table that triggered the misses. | This metric is informational and should not be subject to alerting. You may consider this information while examining alerts on other metrics. | ![Catalog Cache Misses](/images/yp/metrics114.png)
+| Catalog Cache Misses | During YSQL query processing, system catalog (pg_catalog) tables that live on the YB-Master are cached on the local YSQL backend. This metric counts the number of YSQL catalog cache misses, where the data had to be fetched from the YB-Master. Also broken down by pg_catalog table that triggered the misses. | This metric is informational and should not be subject to alerting. You may consider this information while examining alerts on other metrics. | ![Catalog Cache Misses](/images/yp/metrics114.png) |
 
 ### YCQL advanced
 
@@ -273,6 +279,49 @@ DocDB uses a highly customized version of [RocksDB](https://rocksdb.org/), a log
 | Async Replication Lag | The maximum lag across all tables in an xCluster replication deployment.<br>This time represents a delay from a Producer universe to a Consumer universe.<br>The value of this metric is only shown on the Producer universe, unless there is a bi-directional replication. | This metric is informational and should not be subject to alerting. You may consider this information while examining alerts on other metrics. | Example pending |
 
 -->
+
+## Advanced metrics
+
+[Advanced Observability](../cluster-load/) provides additional charts.
+
+To enable Advanced Observability for the universe:
+
+1. Open the universe and click **Actions > More > Enable Performance Monitoring**.
+
+1. Choose **Advanced** and click **Apply changes**.
+
+Advanced Observability is a licensed feature and available in v2026.1.3.0 and later. If you do not already have a license, contact {{% support-platform %}}.
+
+To view advanced metrics, open the universe **Performance** tab and select **Metrics**.
+
+The charts are grouped in the same way as the **Universe Metrics**, and you can filter by outlier nodes, tables, and databases.
+
+<!--
+You can filter by cluster, region, zone, or node. On a universe that mixes master-only and tablet-server nodes, you can also limit the view to masters or tablet servers.
+
+| Nodes | Groups |
+| :---- | :----- |
+| Masters | **Resource** (or **Container** on Kubernetes), **Master Server**, and **Master Server Advanced** |
+| Tablet servers | **YSQL**, **YCQL**, **Resource** (or **Container** on Kubernetes), **Per Process**, **Disk I/O**, **Tablet Server**, and **DocDB** |
+-->
+
+The following additional charts are provided in this view.
+
+### Tablet server
+
+| Graph | Description |
+| :---- | :---------- |
+| Tracked Memory | Memory the tablet server process reports through its memory trackers. This is separate from host memory usage and from **TCMalloc Stats**. |
+| DocDB Keys Found | Keys found during DocDB searches. **Keys Found** counts keys returned from RocksDB, including keys that are no longer valid. **Obsolete Keys Found** counts obsolete keys past the history cutoff. |
+
+### Master server
+
+| Graph | Description |
+| :---- | :---------- |
+| Tracked Memory | Memory the master process reports through its memory trackers. This is separate from host memory usage and from **TCMalloc Stats**. |
+| Tablet split candidates | Tablets the automatic split manager found eligible to split in the current run. |
+
+When you view outlier tables or outlier databases, **DocDB Keys Found** is included with the table charts.
 
 ## Command-line access to metrics
 

@@ -2,6 +2,7 @@
 
 package com.yugabyte.yw.common;
 
+import static com.yugabyte.yw.common.Util.HTTPS_SCHEME;
 import static org.apache.commons.lang3.exception.ExceptionUtils.getStackTrace;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.EXPECTATION_FAILED;
@@ -20,23 +21,33 @@ import com.yugabyte.yw.common.certmgmt.castore.CustomCAStoreManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data.RegionLocations;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URLEncoder;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -46,6 +57,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -66,6 +78,9 @@ import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
 import org.yb.ybc.CloudStoreSpec;
 import org.yb.ybc.CloudType;
 import org.yb.ybc.ProxySpec;
+import play.libs.ws.WSClient;
+import play.libs.ws.WSResponse;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
@@ -75,6 +90,7 @@ import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache.ProxyConfiguration;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.regions.providers.DefaultAwsRegionProviderChain;
 import software.amazon.awssdk.services.cloudtrail.CloudTrailClient;
@@ -93,6 +109,7 @@ import software.amazon.awssdk.services.ec2.model.Instance;
 import software.amazon.awssdk.services.ec2.model.InstanceType;
 import software.amazon.awssdk.services.ec2.model.SpotPrice;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.Bucket;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
@@ -107,11 +124,16 @@ import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityRequest;
+import software.amazon.awssdk.services.sts.model.AssumeRoleWithWebIdentityResponse;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 @Singleton
 @Slf4j
 public class AWSUtil implements CloudUtil {
   @Inject CustomCAStoreManager customCAStoreManager;
+  @Inject WSClient wsClient;
   @Inject RuntimeConfGetter runtimeConfGetter;
   @Inject AWSCloudImpl awsCloudImpl;
 
@@ -125,15 +147,24 @@ public class AWSUtil implements CloudUtil {
       "^s3(?:[a-zA-Z0-9.-]+)?[.]amazonaws[.]com$";
   public static final String AWS_DEFAULT_REGION = "us-east-1";
   public static final String AWS_DEFAULT_ENDPOINT = "s3.amazonaws.com";
+  // Captures the region out of a standard host base: 's3', a dot or hyphen, any intervening labels
+  // (dualstack, fips, control), then the region. The region group is deliberately narrow - a
+  // two-letter area, then words, then a digit - so that a label like 'website' in
+  // s3-website-us-west-2 cannot be mistaken for one.
+  private static final String AWS_HOST_BASE_REGION_PATTERN =
+      "^s3[.-](?:[a-z0-9-]+[.])*([a-z]{2}-[a-z-]+-\\d+)[.]amazonaws[.]com$";
 
   public static final String YBC_AWS_ACCESS_KEY_ID_FIELDNAME = "AWS_ACCESS_KEY_ID";
   public static final String YBC_AWS_SECRET_ACCESS_KEY_FIELDNAME = "AWS_SECRET_ACCESS_KEY";
   public static final String YBC_AWS_ENDPOINT_FIELDNAME = "AWS_ENDPOINT";
   public static final String YBC_AWS_DEFAULT_REGION_FIELDNAME = "AWS_DEFAULT_REGION";
   public static final String YBC_AWS_ACCESS_TOKEN_FIELDNAME = "AWS_ACCESS_TOKEN";
+  public static final String YBC_AWS_SDK_UA_APP_ID_FIELDNAME = "AWS_SDK_UA_APP_ID";
   public static final String YBC_USE_AWS_IAM_FIELDNAME = "USE_AWS_IAM";
   private static final Pattern standardHostBaseCompiled =
       Pattern.compile(AWS_STANDARD_HOST_BASE_PATTERN);
+  private static final Pattern hostBaseRegionCompiled =
+      Pattern.compile(AWS_HOST_BASE_REGION_PATTERN);
 
   @AllArgsConstructor
   @Data
@@ -174,6 +205,12 @@ public class AWSUtil implements CloudUtil {
       return true;
     }
     CustomerConfigStorageS3Data s3Data = (CustomerConfigStorageS3Data) configData;
+    if (isCrossCloudFederationConfig(s3Data)
+        && StringUtils.isBlank(s3Data.crossCloudFederationAudience)) {
+      // Cross-cloud federation with no audience resolved (config validation / no universe context):
+      // only the GCP node's own identity can reach the bucket, never YBA. Defer to the node/YBC.
+      return true;
+    }
     try {
       maybeDisableCertVerification();
       for (Map.Entry<String, String> entry : regionLocationsMap.entrySet()) {
@@ -185,6 +222,11 @@ public class AWSUtil implements CloudUtil {
           String prefix = cLInfo.cloudPath;
           tryListObjects(s3Client, bucketName, prefix);
         } catch (SdkClientException e) {
+          if (isCrossCloudFederationConfig(s3Data) && isFederationIdentityFailure(e)) {
+            // YBA (expected on GCP) can't mint the web-identity credential; defer to the node/YBC.
+            log.warn("Skipping cross-cloud federation list check: {}", e.getMessage());
+            continue;
+          }
           String msg = String.format("Cannot list objects in backup location %s", backupLocation);
           log.error(msg, e);
           return false;
@@ -199,6 +241,12 @@ public class AWSUtil implements CloudUtil {
   @Override
   public void checkListObjectsWithYbcSuccessMarkerCloudStore(
       CustomerConfigData configData, YbcBackupResponse.ResponseCloudStoreSpec csSpec) {
+    CustomerConfigStorageS3Data configS3Data = (CustomerConfigStorageS3Data) configData;
+    if (isCrossCloudFederationConfig(configS3Data)
+        && StringUtils.isBlank(configS3Data.crossCloudFederationAudience)) {
+      // No audience resolved: YBA can't list the bucket; node-side YBC validation covers it.
+      return;
+    }
     Map<String, ResponseCloudStoreSpec.BucketLocation> regionPrefixesMap =
         csSpec.getBucketLocationsMap();
     Map<String, String> configRegions = getRegionLocationsMap(configData);
@@ -217,6 +265,11 @@ public class AWSUtil implements CloudUtil {
           try (S3Client s3Client = createS3Client(s3Data, region)) {
             tryListObjects(s3Client, bucketName, prefix);
           } catch (SdkClientException e) {
+            if (isCrossCloudFederationConfig(s3Data) && isFederationIdentityFailure(e)) {
+              // YBA (expected on GCP) can't federate; node-side YBC validation covers it.
+              log.warn("Skipping cross-cloud federation marker check: {}", e.getMessage());
+              continue;
+            }
             String msg =
                 String.format(
                     "Cannot list objects in cloud location with bucket %s and cloud directory %s",
@@ -233,6 +286,11 @@ public class AWSUtil implements CloudUtil {
     } finally {
       maybeEnableCertVerification();
     }
+  }
+
+  @Override
+  public boolean isIamEnabled(CustomerConfig config) {
+    return ((CustomerConfigStorageS3Data) config.getDataObject()).isIAMInstanceProfile;
   }
 
   @Override
@@ -667,8 +725,8 @@ public class AWSUtil implements CloudUtil {
               .sorted((o1, o2) -> o2.lastModified().compareTo(o1.lastModified()))
               .collect(Collectors.toList());
       if (sortedBackups.isEmpty()) {
-        log.error("Could not find any backups to restore");
-        return null;
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Could not find YB Anywhere backup in S3 bucket");
       }
       // Iterate through until we find a backup
       S3Object backup = null;
@@ -684,8 +742,18 @@ public class AWSUtil implements CloudUtil {
       }
 
       if (backup == null) {
-        log.error("Could not find matching backup, aborting restore.");
-        return null;
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Could not find matching YB Anywhere backup in S3 bucket");
+      }
+
+      // Validate backup file is less than 1 day old
+      if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.allowYbaRestoreWithOldBackup)) {
+        if (backup.lastModified().isBefore(Instant.now().minus(1, ChronoUnit.DAYS))) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              "YB Anywhere restore is not allowed when backup file is more than 1 day old, enable"
+                  + " runtime flag yb.yba_backup.allow_restore_with_old_backup to continue");
+        }
       }
 
       // Construct full local filepath with same name as remote backup
@@ -707,29 +775,31 @@ public class AWSUtil implements CloudUtil {
         }
 
       } catch (Exception e) {
-        log.error("Error writing S3 object to file: {}", e.getMessage());
-        return null;
+        throw new PlatformServiceException(
+            INTERNAL_SERVER_ERROR, "Error writing S3 object to file: " + e.getMessage());
       }
 
       if (!localFile.exists() || localFile.length() == 0) {
-        log.error("Local file does not exist or is empty, aborting restore.");
-        return null;
+        throw new PlatformServiceException(
+            INTERNAL_SERVER_ERROR, "Local file does not exist or is empty, aborting restore.");
       }
 
       log.info("Downloaded file from S3 to {}", localFile.getCanonicalPath());
       return localFile;
     } catch (S3Exception e) {
-      log.error(
-          "Error occurred while getting object in S3: {}", e.awsErrorDetails().errorMessage());
-    } catch (Exception e) {
-      log.error("Unexpected exception while getting object in S3: {}", e.getMessage());
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR,
+          "AWS error downloading YB Anywhere backup: " + e.awsErrorDetails().errorMessage());
+    } catch (IOException e) {
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR,
+          "IO error occurred while downloading object from S3: " + e.getMessage());
     } finally {
       maybeEnableCertVerification();
       if (client != null) {
         client.close();
       }
     }
-    return null;
   }
 
   @Override
@@ -880,7 +950,17 @@ public class AWSUtil implements CloudUtil {
     S3Client client = null;
     var builder = S3Client.builder();
 
-    if (s3Data.isIAMInstanceProfile) {
+    if (isCrossCloudFederationConfig(s3Data)
+        && StringUtils.isNotBlank(s3Data.crossCloudFederationRoleArn)
+        && StringUtils.isNotBlank(s3Data.crossCloudFederationAudience)) {
+      // Cross-cloud federation (S3-on-GCP): YBA (on GCP) exchanges its GCE identity token for
+      // temporary AWS creds via AssumeRoleWithWebIdentity, using the role/audience resolved from
+      // the provider. Only reached at backup/delete time, once those transients are stamped. Let a
+      // metadata-unreachable SdkClientException propagate so callers can classify it (YBA not on
+      // GCP) and defer to the node; a real STS/auth error surfaces as an AwsServiceException.
+      builder.credentialsProvider(
+          StaticCredentialsProvider.create(getCrossCloudFederationCredentials(s3Data)));
+    } else if (s3Data.isIAMInstanceProfile) {
       // Using credential chaining here.
       // This first looks for K8s service account IAM role,
       // then IAM user,
@@ -903,24 +983,29 @@ public class AWSUtil implements CloudUtil {
     if (s3Data.isPathStyleAccess) {
       builder.forcePathStyle(true);
     }
-
-    //  Use region specific hostbase
-    AWSHostBase hostBase = getRegionHostBaseMap(s3Data).get(region);
-    String endpoint = hostBase.awsHostBase;
-    boolean globalFlag = hostBase.globalBucketAccess;
-    String clientRegion = getClientRegion(hostBase.signingRegion);
-    if (globalFlag && (StringUtils.isBlank(endpoint) || isHostBaseS3Standard(endpoint))) {
-      // Use global bucket access only for standard S3.
-      builder.crossRegionAccessEnabled(true);
-    }
-    if (StringUtils.isNotBlank(endpoint)) {
-      builder.endpointOverride(URI.create("https://" + endpoint));
-    }
-    // Need to set region because region-chaining may
-    // fail if correct environment variables not found.
-    builder.region(Region.of(clientRegion));
-
+    // Apply chunked encoding setting (some S3-compatible storage services don't support it)
+    builder.serviceConfiguration(
+        S3Configuration.builder().chunkedEncodingEnabled(s3Data.useChunkedEncoding).build());
     try {
+      //  Use region specific hostbase
+      AWSHostBase hostBase = getRegionHostBaseMap(s3Data).get(region);
+      String endpoint = hostBase.awsHostBase;
+      boolean globalFlag = hostBase.globalBucketAccess;
+      String clientRegion = getClientRegion(hostBase.signingRegion);
+      if (globalFlag && (StringUtils.isBlank(endpoint) || isHostBaseS3Standard(endpoint))) {
+        // Use global bucket access only for standard S3.
+        builder.crossRegionAccessEnabled(true);
+      } else if (StringUtils.isNotBlank(endpoint)) {
+        URI uri = new URI(endpoint);
+        if (uri.getScheme() == null) {
+          uri = new URI(HTTPS_SCHEME + endpoint);
+        }
+        builder.endpointOverride(uri);
+      }
+      // Need to set region because region-chaining may
+      // fail if correct environment variables not found.
+      builder.region(Region.of(clientRegion));
+
       Boolean caStoreEnabled = customCAStoreManager.isEnabled();
       Boolean caCertUploaded = customCAStoreManager.areCustomCAsPresent();
       // Adding enforce certification check as well so customers don't fail scheduled backups
@@ -976,7 +1061,7 @@ public class AWSUtil implements CloudUtil {
         log.trace("Skipping first bucket region fetch error: {}", e.getMessage());
       }
       return client;
-    } catch (SdkClientException e) {
+    } catch (SdkClientException | URISyntaxException e) {
       throw new PlatformServiceException(
           BAD_REQUEST, String.format("Failed to create S3 client, error: %s", e.getMessage()));
     }
@@ -1047,6 +1132,18 @@ public class AWSUtil implements CloudUtil {
     return standardHostBaseCompiled.matcher(hostBase).matches();
   }
 
+  /**
+   * Extracts {@code <region>} from host bases like {@code s3.<region>.amazonaws.com}, or null when
+   * the host base names no region (plain {@code s3.amazonaws.com}, or a non-AWS endpoint).
+   */
+  static String extractRegionFromHostBase(String hostBase) {
+    if (StringUtils.isBlank(hostBase)) {
+      return null;
+    }
+    Matcher matcher = hostBaseRegionCompiled.matcher(hostBase);
+    return matcher.matches() ? matcher.group(1) : null;
+  }
+
   public String getOrCreateHostBase(
       CustomerConfigStorageS3Data s3Data, String bucketName, String bucketRegion, String region) {
     Map<String, AWSHostBase> hostBaseMap = getRegionHostBaseMap(s3Data);
@@ -1056,6 +1153,150 @@ public class AWSUtil implements CloudUtil {
       hostBase = createBucketRegionSpecificHostBase(bucketName, bucketRegion);
     }
     return hostBase;
+  }
+
+  // Cross-cloud federation (S3-on-GCP) helpers. A federation S3 config is marked by its own
+  // credential source (the on-node AWS_PROFILE credential_process), analogous to a GCS useGcpIam
+  // config. The role ARN and audience are not persisted on the config; they are resolved from the
+  // universe's provider at backup/delete time and stamped onto the transient fields on s3Data.
+
+  /** True when the S3 config is set up for cross-cloud federated IAM. */
+  public static boolean isCrossCloudFederationConfig(CustomerConfigStorageS3Data s3Data) {
+    return s3Data != null && s3Data.useCrossCloudFederation;
+  }
+
+  /**
+   * Builds temporary AWS credentials for a cross-cloud federation S3 config: fetches a GCP OIDC
+   * identity token for the resolved audience from the GCE metadata server, then exchanges it for
+   * AWS credentials via STS AssumeRoleWithWebIdentity using the resolved role ARN. Requires YBA to
+   * run on GCP with a service account the AWS role's trust policy accepts.
+   */
+  /**
+   * Apache client builder carrying the storage config's proxy, if one is set. STS is a public
+   * endpoint, so an install that only reaches AWS through a proxy needs it here; the GCE metadata
+   * call deliberately does not go through it, being link-local.
+   */
+  private static ApacheHttpClient.Builder apacheClientWithConfiguredProxy(
+      CustomerConfigStorageS3Data s3Data) {
+    ApacheHttpClient.Builder builder = ApacheHttpClient.builder();
+    CustomerConfigStorageS3Data.ProxySetting proxy = s3Data.proxySetting;
+    if (proxy == null || StringUtils.isBlank(proxy.proxy)) {
+      return builder;
+    }
+    StringBuilder endpoint = new StringBuilder();
+    if (!proxy.proxy.contains("://")) {
+      endpoint.append("http://");
+    }
+    endpoint.append(proxy.proxy);
+    if (proxy.port > 0) {
+      endpoint.append(":").append(proxy.port);
+    }
+    ProxyConfiguration.Builder proxyBuilder =
+        ProxyConfiguration.builder().endpoint(URI.create(endpoint.toString()));
+    if (StringUtils.isNotBlank(proxy.username)) {
+      proxyBuilder.username(proxy.username);
+      if (StringUtils.isNotBlank(proxy.password)) {
+        proxyBuilder.password(proxy.password);
+      }
+    }
+    return builder.proxyConfiguration(proxyBuilder.build());
+  }
+
+  private AwsCredentials getCrossCloudFederationCredentials(CustomerConfigStorageS3Data s3Data) {
+    String token = fetchGcpIdentityToken(s3Data.crossCloudFederationAudience);
+    try (StsClient sts =
+        StsClient.builder()
+            .region(Region.AWS_GLOBAL)
+            .credentialsProvider(AnonymousCredentialsProvider.create())
+            .httpClientBuilder(apacheClientWithConfiguredProxy(s3Data))
+            .build()) {
+      AssumeRoleWithWebIdentityResponse resp =
+          sts.assumeRoleWithWebIdentity(
+              AssumeRoleWithWebIdentityRequest.builder()
+                  .roleArn(s3Data.crossCloudFederationRoleArn)
+                  .webIdentityToken(token)
+                  .roleSessionName("yba-cross-cloud-federation")
+                  .build());
+      return AwsSessionCredentials.create(
+          resp.credentials().accessKeyId(),
+          resp.credentials().secretAccessKey(),
+          resp.credentials().sessionToken());
+    } catch (StsException e) {
+      // StsException is a service exception, so it is not an SdkClientException and would escape
+      // the credential-failure handling around createS3Client, surfacing as a 500 instead of a
+      // validation error. Re-raise it as the client-side credential failure it is from the S3
+      // client's point of view; no cause is attached, so it is not mistaken for unreachability.
+      throw SdkClientException.create(
+          "STS refused AssumeRoleWithWebIdentity for the configured role ARN: " + e.getMessage());
+    }
+  }
+
+  /**
+   * Fetches a full-format GCP identity token for the given audience from the GCE metadata server.
+   *
+   * <p>Distinguishes two failures that must not be conflated: the metadata server being unreachable
+   * (YBA is not on GCP - callers defer to the node), versus it answering with an HTTP error (YBA
+   * <i>is</i> on GCP but the audience or the VM's service account is wrong - a real
+   * misconfiguration that must surface). {@link #isFederationIdentityFailure} tells them apart by
+   * the cause type, so only the first is ever skipped.
+   */
+  private String fetchGcpIdentityToken(String audience) {
+    String url =
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/"
+            + "default/identity?format=full&audience="
+            + URLEncoder.encode(audience, StandardCharsets.UTF_8);
+    WSResponse response;
+    try {
+      response =
+          wsClient
+              .url(url)
+              .addHeader("Metadata-Flavor", "Google")
+              .setRequestTimeout(Duration.ofSeconds(5))
+              .get()
+              .toCompletableFuture()
+              .get(10, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw SdkClientException.create("Interrupted fetching the GCP identity token", e);
+    } catch (Exception e) {
+      // Cause is preserved: isFederationIdentityFailure classifies on it.
+      throw SdkClientException.create(
+          "Unable to reach the GCE metadata server to fetch a GCP identity token: "
+              + e.getMessage()
+              + ". Cross-cloud federated IAM requires YBA itself to run on GCP for the operations"
+              + " it performs directly, such as deleting a backup.",
+          e);
+    }
+    if (response.getStatus() != 200) {
+      // The metadata server answered, so this is a misconfiguration, not an absent one. No cause
+      // is attached, so isFederationIdentityFailure will not treat it as unreachable.
+      throw SdkClientException.create(
+          "GCE metadata server rejected the identity token request (HTTP "
+              + response.getStatus()
+              + "). Check the VM's service account and the configured federation audience.");
+    }
+    return response.getBody().trim();
+  }
+
+  /**
+   * True only when a failure is YBA being unable to mint the web-identity credential (not on GCP /
+   * cannot reach the compute metadata server). Real S3 errors (NoSuchBucket, AccessDenied) do not
+   * match, so the precheck stays strict on them.
+   */
+  private static boolean isFederationIdentityFailure(Throwable t) {
+    for (Throwable c = t; c != null; c = c.getCause()) {
+      // Classified by cause type rather than message text: only a genuine connectivity failure to
+      // the metadata server means "YBA is not on GCP". An HTTP error from a metadata server that
+      // did answer is a misconfiguration (wrong audience or service account) and must surface
+      // rather than be skipped - matching on wording could not tell the two apart.
+      if (c instanceof UnknownHostException
+          || c instanceof ConnectException
+          || c instanceof NoRouteToHostException
+          || c instanceof SocketTimeoutException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Override
@@ -1131,15 +1372,68 @@ public class AWSUtil implements CloudUtil {
           GetObjectRequest.builder().bucket(bucketName).key(objectPrefix).build();
       ResponseInputStream<GetObjectResponse> objectStream = s3Client.getObject(getObjectRequest);
       if (objectStream == null) {
+        maybeEnableCertVerification();
+        s3Client.close();
+        s3Client = null; // Set to null to prevent double cleanup in catch block
         throw new PlatformServiceException(
             INTERNAL_SERVER_ERROR, "No object was found at the specified location: " + cloudPath);
       }
-      return objectStream;
-    } finally {
-      maybeEnableCertVerification();
+      // Capture s3Client in a final variable for use in the anonymous class
+      final S3Client finalS3Client = s3Client;
+      // Clear the reference so we don't close it in the catch block
+      s3Client = null;
+      // Wrap the stream to ensure S3Client is closed when the stream is closed.
+      // The S3Client must remain open while the stream is in use, otherwise the stream
+      // becomes unusable since it's tied to the client's HTTP connection.
+      return new FilterInputStream(objectStream) {
+        private volatile boolean closed = false;
+
+        @Override
+        public void close() throws IOException {
+          if (closed) {
+            return;
+          }
+          closed = true;
+          try {
+            // Close the ResponseInputStream first. If the stream has already reached EOF,
+            // the underlying HTTP connection may have been auto-closed, which can cause
+            // a SocketException. We catch and ignore this since it's harmless.
+            try {
+              super.close();
+            } catch (java.net.SocketException e) {
+              // Socket already closed - this is harmless and can happen when the stream
+              // reaches EOF before explicit close. Log at trace level for debugging.
+              log.trace("Socket already closed when closing ResponseInputStream", e);
+            }
+          } finally {
+            maybeEnableCertVerification();
+            try {
+              finalS3Client.close();
+            } catch (Exception e) {
+              // Log but don't propagate - client close failures shouldn't prevent cleanup
+              log.warn("Error closing S3Client", e);
+            }
+          }
+        }
+      };
+    } catch (PlatformServiceException e) {
+      // Re-throw PlatformServiceException as-is
+      // Clean up if client was created but stream wasn't returned
       if (s3Client != null) {
+        maybeEnableCertVerification();
         s3Client.close();
       }
+      throw e;
+    } catch (Exception e) {
+      // Handle any other exceptions and ensure cleanup
+      if (s3Client != null) {
+        maybeEnableCertVerification();
+        s3Client.close();
+      } else {
+        maybeEnableCertVerification();
+      }
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR, "Failed to get cloud file input stream: " + e.getMessage());
     }
   }
 
@@ -1150,6 +1444,12 @@ public class AWSUtil implements CloudUtil {
       String fileName,
       boolean checkExistsOnAll) {
 
+    CustomerConfigStorageS3Data fedCheckData = (CustomerConfigStorageS3Data) configData;
+    if (isCrossCloudFederationConfig(fedCheckData)
+        && StringUtils.isBlank(fedCheckData.crossCloudFederationAudience)) {
+      // Federation backups are always YBC and validated node-side; report present.
+      return true;
+    }
     // TODO: Note other invocations of this function are in the try block
     // s3Client could not be declared outside try block as it is used in the map function
     maybeDisableCertVerification();
@@ -1180,6 +1480,11 @@ public class AWSUtil implements CloudUtil {
               })
           .anyMatch(i -> checkExistsOnAll ? (i.get() == locations.size()) : (i.get() == 1));
     } catch (SdkClientException e) {
+      if (isCrossCloudFederationConfig(fedCheckData) && isFederationIdentityFailure(e)) {
+        // YBA (expected on GCP) can't federate; the backup is validated node-side. Report present.
+        log.warn("Skipping cross-cloud federation file-exists check: {}", e.getMessage());
+        return true;
+      }
       throw new RuntimeException("Error checking files on locations", e);
     } finally {
       maybeEnableCertVerification();
@@ -1265,7 +1570,12 @@ public class AWSUtil implements CloudUtil {
       CustomerConfigData configData, String bucket, String region, Universe universe) {
     CustomerConfigStorageS3Data s3Data = (CustomerConfigStorageS3Data) configData;
     Map<String, String> s3CredsMap = new HashMap<>();
-    if (s3Data.isIAMInstanceProfile) {
+    boolean isFederation = isCrossCloudFederationConfig(s3Data);
+    if (isFederation) {
+      // GCP DB node -> S3 federation: YBC uses the node's AWS credential chain (the AWS_PROFILE
+      // credential_process deployed by node-agent), so route it to IAM rather than static keys.
+      s3CredsMap.put(YBC_USE_AWS_IAM_FIELDNAME, "true");
+    } else if (s3Data.isIAMInstanceProfile) {
       boolean useDbIAM =
           runtimeConfGetter.getConfForScope(universe, UniverseConfKeys.useDBNodesIAMRoleForBackup);
       if (useDbIAM) {
@@ -1278,18 +1588,45 @@ public class AWSUtil implements CloudUtil {
       s3CredsMap.put(YBC_AWS_SECRET_ACCESS_KEY_FIELDNAME, s3Data.awsSecretAccessKey);
     }
     String bucketRegion = null;
-    try {
-      bucketRegion = getBucketRegion(bucket, s3Data, region);
-    } catch (SdkClientException e) {
-      throw new PlatformServiceException(
-          INTERNAL_SERVER_ERROR,
-          String.format(
-              "Failed to retrieve region of Bucket %s, error: %s", bucket, e.getMessage()));
+    if (isFederation) {
+      // getBucketRegion needs a signed client, which a federation config has no credentials for, so
+      // take the signing region and otherwise read it off the host base, which already carries the
+      // region for standard endpoints. YBC gets this verbatim and has no cross-region redirect
+      // handling, so the wrong region here surfaces as an opaque HTTP 301.
+      bucketRegion =
+          StringUtils.isNotBlank(s3Data.fallbackRegion)
+              ? s3Data.fallbackRegion
+              : extractRegionFromHostBase(s3Data.awsHostBase);
+      if (StringUtils.isBlank(bucketRegion)) {
+        log.warn(
+            "Host base '{}' names no region; defaulting to {}. Set SIGNING_REGION if the bucket"
+                + " is elsewhere.",
+            s3Data.awsHostBase,
+            AWS_DEFAULT_REGION);
+        bucketRegion = AWS_DEFAULT_REGION;
+      }
+    } else {
+      try {
+        bucketRegion = getBucketRegion(bucket, s3Data, region);
+      } catch (SdkClientException e) {
+        throw new PlatformServiceException(
+            INTERNAL_SERVER_ERROR,
+            String.format(
+                "Failed to retrieve region of Bucket %s, error: %s", bucket, e.getMessage()));
+      }
     }
     String hostBase = getOrCreateHostBase(s3Data, bucket, bucketRegion, region);
     s3CredsMap.put(YBC_AWS_ENDPOINT_FIELDNAME, hostBase);
     s3CredsMap.put(YBC_AWS_DEFAULT_REGION_FIELDNAME, bucketRegion);
+    String appId = getAwsSdkUaAppId();
+    if (StringUtils.isNotBlank(appId)) {
+      s3CredsMap.put(YBC_AWS_SDK_UA_APP_ID_FIELDNAME, appId);
+    }
     return s3CredsMap;
+  }
+
+  public String getAwsSdkUaAppId() {
+    return System.getenv(YBC_AWS_SDK_UA_APP_ID_FIELDNAME);
   }
 
   private void fillMapWithIAMCreds(
@@ -1446,6 +1783,16 @@ public class AWSUtil implements CloudUtil {
   public void validate(CustomerConfigData configData, List<ExtraPermissionToValidate> permissions)
       throws Exception {
     CustomerConfigStorageS3Data s3data = (CustomerConfigStorageS3Data) configData;
+    if (isCrossCloudFederationConfig(s3data)
+        && StringUtils.isBlank(s3data.crossCloudFederationAudience)) {
+      // Cross-cloud federation with no audience resolved. The audience and role ARN are stamped
+      // from the universe's provider at backup/delete time, so they are absent whenever the config
+      // itself is being saved - there is no universe to resolve them from. YBA therefore cannot
+      // mint the web-identity credential here, and falling through would drop into the default AWS
+      // chain and fail on a YBA that is not on AWS. The node/YBC does the authoritative check.
+      log.info("Skipping YBA-side validation of a cross-cloud federation S3 config");
+      return;
+    }
     if (StringUtils.isEmpty(s3data.awsAccessKeyId)
         || StringUtils.isEmpty(s3data.awsSecretAccessKey)) {
       if (!s3data.isIAMInstanceProfile) {
@@ -1467,7 +1814,12 @@ public class AWSUtil implements CloudUtil {
       }
     }
 
-    validateOnLocation(s3Client, YbcBackupUtil.DEFAULT_REGION_STRING, configData, permissions);
+    validateOnLocation(
+        s3Client,
+        YbcBackupUtil.DEFAULT_REGION_STRING,
+        configData,
+        permissions,
+        s3data.immutableStorage);
 
     if (s3data.regionLocations != null) {
       for (RegionLocations location : s3data.regionLocations) {
@@ -1478,7 +1830,8 @@ public class AWSUtil implements CloudUtil {
         s3Client = null;
         try {
           s3Client = createS3Client(s3data, location.region);
-          validateOnLocation(s3Client, location.region, configData, permissions);
+          validateOnLocation(
+              s3Client, location.region, configData, permissions, s3data.immutableStorage);
         } catch (SdkClientException e) {
           exceptionMsg = e.getMessage();
           throw new RuntimeException(exceptionMsg);
@@ -1496,9 +1849,10 @@ public class AWSUtil implements CloudUtil {
       S3Client client,
       String region,
       CustomerConfigData configData,
-      List<ExtraPermissionToValidate> permissions) {
+      List<ExtraPermissionToValidate> permissions,
+      boolean skipDelete) {
     CloudLocationInfo cLInfo = getCloudLocationInfo(region, configData, null);
-    validateOnBucket(client, cLInfo.bucket, cLInfo.cloudPath, permissions);
+    validateOnBucket(client, cLInfo.bucket, cLInfo.cloudPath, permissions, skipDelete);
   }
 
   /**
@@ -1509,7 +1863,8 @@ public class AWSUtil implements CloudUtil {
       S3Client client,
       String bucketName,
       String prefix,
-      List<ExtraPermissionToValidate> permissions) {
+      List<ExtraPermissionToValidate> permissions,
+      boolean skipDelete) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -1542,8 +1897,10 @@ public class AWSUtil implements CloudUtil {
       log.debug("S3: Test object listed");
     }
 
-    validateDeleteObject(client, bucketName, completeObjectPath);
-    log.debug("S3: Test object deleted");
+    if (!skipDelete) {
+      validateDeleteObject(client, bucketName, completeObjectPath);
+      log.debug("S3: Test object deleted");
+    }
   }
 
   private void createObject(S3Client client, String bucketName, String content, String fileName) {
@@ -1584,9 +1941,16 @@ public class AWSUtil implements CloudUtil {
           EXPECTATION_FAILED,
           "Created object " + objectName + " was not found in bucket " + bucketName);
     } catch (S3Exception e) {
-      throw new PlatformServiceException(
-          EXPECTATION_FAILED,
-          "Error reading test object " + objectName + ", exception occurred: " + getStackTrace(e));
+      PlatformServiceException error =
+          new PlatformServiceException(
+              EXPECTATION_FAILED,
+              "Error reading test object "
+                  + objectName
+                  + ", exception occurred: "
+                  + getStackTrace(e));
+      // Lets the v2 storage config API classify the error by S3's answer.
+      error.initCause(e);
+      throw error;
     }
   }
 
@@ -1619,33 +1983,16 @@ public class AWSUtil implements CloudUtil {
     }
   }
 
-  public UniverseInterruptionResult spotInstanceUniverseStatus(Universe universe) {
-    UniverseInterruptionResult result = new UniverseInterruptionResult(universe.getName());
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    Provider primaryClusterProvider =
-        Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
-    UUID primaryClusterUUID = universe.getUniverseDetails().getPrimaryCluster().uuid;
-
-    // For nodes in primary cluster
-    for (final NodeDetails nodeDetails : universe.getNodesInCluster(primaryClusterUUID)) {
-      result.addNodeStatus(
-          nodeDetails.nodeName,
-          isSpotInstanceInterrupted(nodeDetails, primaryClusterProvider)
-              ? InterruptionStatus.Interrupted
-              : InterruptionStatus.NotInterrupted);
-    }
-    // For nodes in read replicas
-    for (Cluster cluster : universe.getUniverseDetails().getReadOnlyClusters()) {
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
-      for (final NodeDetails nodeDetails : universe.getNodesInCluster(cluster.uuid)) {
-        result.addNodeStatus(
-            nodeDetails.nodeName,
-            isSpotInstanceInterrupted(nodeDetails, provider)
-                ? InterruptionStatus.Interrupted
-                : InterruptionStatus.NotInterrupted);
-      }
-    }
-    return result;
+  public void addSpotInstanceUniverseStatus(
+      UniverseInterruptionResult result,
+      NodeDetails nodeDetails,
+      Universe universe,
+      Provider provider) {
+    result.addNodeStatus(
+        nodeDetails.nodeName,
+        isSpotInstanceInterrupted(nodeDetails, provider)
+            ? InterruptionStatus.Interrupted
+            : InterruptionStatus.NotInterrupted);
   }
 
   private boolean isSpotInstanceInterrupted(NodeDetails nodeDetails, Provider provider) {

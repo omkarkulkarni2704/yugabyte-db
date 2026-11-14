@@ -3,14 +3,14 @@ title: pg_partman extension
 headerTitle: Partition manager extension
 linkTitle: pg_partman
 description: Using the pg_partman extension in YugabyteDB
-tags:
-  feature: early-access
 menu:
   stable:
     identifier: extension-pgpartman
     parent: pg-extensions
     weight: 20
 type: docs
+aliases:
+  - /stable/explore/ysql-language-features/pg-extensions/extension-pgpartman
 ---
 
 PostgreSQL Partition Manager (pg_partman) is an extension to create and manage both time-based and serial-based table partition sets. pg_partman simplifies managing table partitions based on time or serial IDs, automating their creation and maintenance. While it includes many options, only a few are typically needed, making it user-friendly.
@@ -169,7 +169,7 @@ These limitations ensure that pg_partman features align with the capabilities an
 
 ### Supported partitioning methods
 
-Only native partitioning is supported in YugabyteDB. Non-native partitioning, which uses table inheritance and triggers to route data to the appropriate child tables, is not supported because YugabyteDB does not support table inheritance.
+Only native partitioning is supported in YugabyteDB. Non-native partitioning, which uses table inheritance and triggers to route data to the appropriate child tables, is not supported.
 
 Versions of pg_partman later than v4.7.4 have deprecated non-native partitioning, so migrating partition sets from non-native to native partitioning methods can be challenging.
 
@@ -177,14 +177,6 @@ The following example shows an unsupported operation using non-native partitioni
 
 ```sql
 CREATE SCHEMA partman;
-
-CREATE EXTENSION pg_partman WITH SCHEMA partman;
-
-CREATE TABLE orders (
-  order_id SERIAL,
-  order_date DATE NOT NULL,
-  customer_id INT
-) PARTITION BY RANGE (order_date);
 
 CREATE EXTENSION pg_partman WITH SCHEMA partman;
 
@@ -212,7 +204,7 @@ The pg_partman `create_parent()` function requires an access exclusive lock on t
 
 ### Advisory locks
 
-[Advisory locks](../../../explore/transactions/explicit-locking/#advisory-locks), used in some pg_partman functions to create or drop/delete partitioned tables, are not currently supported in pg_partman in YugabyteDB. Attempts to acquire these locks are disabled.
+[Advisory locks](../../../architecture/transactions/concurrency-control/#advisory-locks), used in some pg_partman functions to create or drop/delete partitioned tables, are not currently supported in pg_partman in YugabyteDB. Attempts to acquire these locks are disabled.
 
 ### Background worker process
 
@@ -343,14 +335,14 @@ For more information on xCluster limitations, refer to [Limitations](../../../ar
 
 **Automatic mode**
 
-The pg_partman maintenance cron job can only be enabled on the xCluster primary. Disable it on the xCluster standby.
+In v2025.1.1 and later, pg_cron only executes on the Primary universe. On switchover, pg_cron automatically switches over to the new Primary universe as well.
+
+In versions earlier than v2025.1.1, the pg_partman maintenance cron job can only be enabled on the xCluster primary. Disable it on the xCluster standby.
 
 During disaster recovery switchover (or failover and repair):
 
 1. Disable the pg_partman cron job on the original xCluster primary before initiating switchover.
 1. After switchover or failover, enable the pg_partman cron job on the new primary.
-
-In v2025.1.1 and later, pg_cron will only execute on the Primary universe. On switchover, pg_cron will automatically switch over to the new Primary universe as well.
 
 **Semi-automatic mode**
 
@@ -396,6 +388,6 @@ Although not recommended, it is possible to use pg_partman using the following s
 
 During normal operations, as DDLs occur on the source universe, monitor the pg_audit log (on the source universe) to detect partition-related DDLs.
 
-When you detect partition-related DDLs, follow the instructions in [Handling DDL changes](/preview/deploy/multi-dc/async-replication/async-deployment/#handling-ddl-changes) to issue the same DDL command on the replica universe and include the table in xCluster replication.
+When you detect partition-related DDLs, follow the instructions in [Handling DDL changes](/stable/deploy/multi-dc/async-replication/async-deployment/#handling-ddl-changes) to issue the same DDL command on the replica universe and include the table in xCluster replication.
 
 Note that the sequence of operations can vary by DDL command (for example, CREATE partition and DROP partition require different follow-up actions in different orders).

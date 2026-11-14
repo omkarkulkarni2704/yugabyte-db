@@ -32,6 +32,7 @@
 
 #include "yb/server/server_base.proxy.h"
 
+#include "yb/util/format.h"
 #include "yb/util/random_util.h"
 #include "yb/util/status_log.h"
 #include "yb/util/flags.h"
@@ -78,13 +79,14 @@ void TabletServerIntegrationTestBase::CreateCluster(
   opts.num_tablet_servers = FLAGS_num_tablet_servers;
   opts.data_root = GetTestPath(data_root_path);
   opts.enable_ysql = enable_ysql;
+  opts.replication_factor = FLAGS_num_replicas;
 
   // If the caller passed no flags use the default ones, where we stress consensus by setting
   // low timeouts and frequent cache misses.
   if (non_default_ts_flags.empty()) {
     opts.extra_tserver_flags.push_back("--log_cache_size_limit_mb=10");
-    opts.extra_tserver_flags.push_back(strings::Substitute("--consensus_rpc_timeout_ms=$0",
-                                                           FLAGS_consensus_rpc_timeout_ms));
+    opts.extra_tserver_flags.push_back(Format("--consensus_rpc_timeout_ms=$0",
+                                              FLAGS_consensus_rpc_timeout_ms));
   } else {
     for (const std::string& flag : non_default_ts_flags) {
       opts.extra_tserver_flags.push_back(flag);
@@ -93,7 +95,6 @@ void TabletServerIntegrationTestBase::CreateCluster(
   // Disable load balancer for master by default for these tests. You can override this through
   // setting flags in the passed in non_default_master_flags argument.
   opts.extra_master_flags.push_back("--enable_load_balancing=false");
-  opts.extra_master_flags.push_back(yb::Format("--replication_factor=$0", FLAGS_num_replicas));
   for (const std::string& flag : non_default_master_flags) {
     opts.extra_master_flags.push_back(flag);
   }
@@ -370,8 +371,8 @@ Status TabletServerIntegrationTestBase::RestartServerWithUUID(const std::string&
 // are alive.
 Status TabletServerIntegrationTestBase::CheckTabletServersAreAlive(size_t num_tablet_servers) {
   size_t live_count = 0;
-  std::string error = strings::Substitute("Fewer than $0 TabletServers were alive. Dead TSs: ",
-                                          num_tablet_servers);
+  std::string error = Format("Fewer than $0 TabletServers were alive. Dead TSs: ",
+                             num_tablet_servers);
   rpc::RpcController controller;
   for (const itest::TabletServerMap::value_type& entry : tablet_servers_) {
     controller.Reset();

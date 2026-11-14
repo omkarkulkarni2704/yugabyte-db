@@ -12,6 +12,7 @@ import com.azure.core.http.rest.PagedIterable;
 import com.azure.core.http.rest.PagedResponse;
 import com.azure.core.util.BinaryData;
 import com.azure.core.util.IterableStream;
+import com.azure.identity.DefaultAzureCredentialBuilder;
 import com.azure.resourcemanager.AzureResourceManager;
 import com.azure.resourcemanager.monitor.fluent.models.EventDataInner;
 import com.azure.storage.blob.BlobClient;
@@ -36,10 +37,9 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse.
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.utils.Pair;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -67,7 +67,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -92,9 +91,15 @@ public class AZUtil implements CloudUtil {
 
   public static final String AZURE_STORAGE_SAS_TOKEN_FIELDNAME = "AZURE_STORAGE_SAS_TOKEN";
 
+  public static final String AZURE_CLIENT_ID_FIELDNAME = "AZURE_CLIENT_ID";
+
   public static final String YBC_AZURE_STORAGE_SAS_TOKEN_FIELDNAME = "AZURE_STORAGE_SAS_TOKEN";
 
   public static final String YBC_AZURE_STORAGE_END_POINT_FIELDNAME = "AZURE_STORAGE_END_POINT";
+
+  public static final String YBC_USE_AZURE_IAM_FIELDNAME = "USE_AZURE_IAM";
+
+  public static final String YBC_AZURE_CLIENT_ID_FIELDNAME = "AZURE_CLIENT_ID";
 
   private static final String PRICING_JSON_URL =
       "https://prices.azure.com/api/retail/prices?$filter=";
@@ -133,6 +138,11 @@ public class AZUtil implements CloudUtil {
   }
 
   @Override
+  public boolean isIamEnabled(CustomerConfig config) {
+    return ((CustomerConfigStorageAzureData) config.getDataObject()).useAzureIam;
+  }
+
+  @Override
   public CloudLocationInfo getCloudLocationInfo(
       String region, CustomerConfigData configData, @Nullable String backupLocation) {
     CustomerConfigStorageAzureData s3Data = (CustomerConfigStorageAzureData) configData;
@@ -155,14 +165,11 @@ public class AZUtil implements CloudUtil {
         (CloudLocationInfoAzure)
             getCloudLocationInfo(
                 YbcBackupUtil.DEFAULT_REGION_STRING, configData, defaultBackupLocation);
-    String azureUrl = cLInfo.azureUrl;
-    String container = cLInfo.bucket;
     String blob = cLInfo.cloudPath;
     String keyLocation = blob.substring(0, blob.lastIndexOf('/')) + KEY_LOCATION_SUFFIX;
-    String sasToken = azData.azureSasToken;
     try {
       BlobContainerClient blobContainerClient =
-          createBlobContainerClient(azureUrl, sasToken, container);
+          createBlobContainerClient(azData, YbcBackupUtil.DEFAULT_REGION_STRING);
       ListBlobsOptions blobsOptions = new ListBlobsOptions().setPrefix(keyLocation);
       PagedIterable<BlobItem> pagedIterable =
           blobContainerClient.listBlobs(blobsOptions, Duration.ofHours(4));
@@ -224,23 +231,11 @@ public class AZUtil implements CloudUtil {
       return true;
     }
     CustomerConfigStorageAzureData azData = (CustomerConfigStorageAzureData) configData;
-    Map<String, String> containerTokenMap = getContainerTokenMap(azData);
     for (Map.Entry<String, String> entry : regionLocationsMap.entrySet()) {
       String region = entry.getKey();
       String location = entry.getValue();
-      CloudLocationInfoAzure cLInfo =
-          (CloudLocationInfoAzure) getCloudLocationInfo(region, configData, location);
-      String azureUrl = cLInfo.azureUrl;
-      String container = cLInfo.bucket;
-      String containerEndpoint = String.format("%s/%s", azureUrl, container);
-      String sasToken = containerTokenMap.get(containerEndpoint);
-      if (StringUtils.isEmpty(sasToken)) {
-        log.error("No SAS token for given location {}", location);
-        return false;
-      }
       try {
-        BlobContainerClient blobContainerClient =
-            createBlobContainerClient(azureUrl, sasToken, container);
+        BlobContainerClient blobContainerClient = createBlobContainerClient(azData, region);
         tryListObjects(blobContainerClient, null);
       } catch (Exception e) {
         log.error(
@@ -260,31 +255,21 @@ public class AZUtil implements CloudUtil {
         csSpec.getBucketLocationsMap();
     Map<String, String> configRegions = getRegionLocationsMap(configData);
     CustomerConfigStorageAzureData azData = (CustomerConfigStorageAzureData) configData;
-    Map<String, String> containerTokenMap = getContainerTokenMap(azData);
     for (Map.Entry<String, ResponseCloudStoreSpec.BucketLocation> regionPrefix :
         regionPrefixesMap.entrySet()) {
-      if (configRegions.containsKey(regionPrefix.getKey())) {
+      String region = regionPrefix.getKey();
+      if (configRegions.containsKey(region)) {
         // Use "cloudDir" of success marker as object prefix
         String prefix = regionPrefix.getValue().cloudDir;
-        // Use config's Azure Url and container
-        CloudLocationInfoAzure cLInfo =
-            (CloudLocationInfoAzure) getCloudLocationInfo(regionPrefix.getKey(), configData, null);
-        String container = cLInfo.bucket;
-        String azureUrl = cLInfo.azureUrl;
-        String containerEndpoint = String.format("%s/%s", azureUrl, container);
-        String sasToken = containerTokenMap.get(containerEndpoint);
-        log.debug(
-            "Trying object listing with Azure URL {} and prefix {}", containerEndpoint, prefix);
+        String location = configRegions.get(region);
+        log.debug("Trying object listing with location {} and prefix {}", location, prefix);
         try {
-          BlobContainerClient blobContainerClient =
-              createBlobContainerClient(azureUrl, sasToken, container);
+          BlobContainerClient blobContainerClient = createBlobContainerClient(azData, region);
           tryListObjects(blobContainerClient, prefix);
         } catch (Exception e) {
           String msg =
               String.format(
-                  "Cannot list objects in cloud location with container endpoint %s and cloud"
-                      + " directory %s",
-                  containerEndpoint, prefix);
+                  "Cannot list objects in cloud location %s with prefix %s", location, prefix);
           log.error(msg, e);
           throw new PlatformServiceException(
               PRECONDITION_FAILED, msg + ": " + e.getLocalizedMessage());
@@ -312,37 +297,70 @@ public class AZUtil implements CloudUtil {
     return createBlobContainerClient(azureUrl, sasToken, container);
   }
 
+  private BlobContainerClient createBlobContainerClientWithIam(
+      String azureUrl, String container, @Nullable String azureClientId)
+      throws BlobStorageException {
+    DefaultAzureCredentialBuilder credentialBuilder = new DefaultAzureCredentialBuilder();
+    if (StringUtils.isNotBlank(azureClientId)) {
+      credentialBuilder.managedIdentityClientId(azureClientId);
+    }
+    return new BlobContainerClientBuilder()
+        .endpoint(azureUrl)
+        .credential(credentialBuilder.build())
+        .containerName(container)
+        .buildClient();
+  }
+
+  public BlobContainerClient createBlobContainerClient(
+      CustomerConfigStorageAzureData configData, String region) throws BlobStorageException {
+    CloudLocationInfoAzure cLInfo =
+        (CloudLocationInfoAzure) getCloudLocationInfo(region, configData, null);
+    String azureUrl = cLInfo.azureUrl;
+    String container = cLInfo.bucket;
+    if (configData.useAzureIam) {
+      return createBlobContainerClientWithIam(azureUrl, container, configData.azureClientId);
+    } else {
+      Map<String, String> containerTokenMap = getContainerTokenMap(configData);
+      String containerEndpoint = String.format("%s/%s", azureUrl, container);
+      String sasToken = containerTokenMap.get(containerEndpoint);
+      if (StringUtils.isEmpty(sasToken)) {
+        sasToken = configData.azureSasToken;
+      }
+      return createBlobContainerClient(azureUrl, sasToken, container);
+    }
+  }
+
+  public BlobContainerClient createBlobContainerClient(
+      CustomerConfigStorageAzureData configData, String azureUrl, String container)
+      throws BlobStorageException {
+    if (configData.useAzureIam) {
+      return createBlobContainerClientWithIam(azureUrl, container, configData.azureClientId);
+    } else {
+      return createBlobContainerClient(azureUrl, configData.azureSasToken, container);
+    }
+  }
+
   @Override
   public boolean deleteStorage(
       CustomerConfigData configData, Map<String, List<String>> backupRegionLocationsMap) {
     CustomerConfigStorageAzureData azData = (CustomerConfigStorageAzureData) configData;
-    Map<String, String> containerTokenMap = getContainerTokenMap(azData);
+    Map<String, String> regionLocationsMap = getRegionLocationsMap(configData);
     for (Map.Entry<String, List<String>> backupRegionLocations :
         backupRegionLocationsMap.entrySet()) {
       String region = backupRegionLocations.getKey();
       try {
-        CloudLocationInfoAzure cLInfo =
-            (CloudLocationInfoAzure) getCloudLocationInfo(region, configData, "");
-        String azureUrl = cLInfo.azureUrl;
-        String container = cLInfo.bucket;
-        String containerEndpoint = String.format("%s/%s", azureUrl, container);
-        String sasToken = containerTokenMap.get(containerEndpoint);
-        if (StringUtils.isEmpty(sasToken)) {
-          log.error("No SAS token for given region {}, container {}", region, container);
-        }
-        BlobContainerClient blobContainerClient =
-            createBlobContainerClient(azureUrl, sasToken, container);
+        BlobContainerClient blobContainerClient = createBlobContainerClient(azData, region);
         for (String backupLocation : backupRegionLocations.getValue()) {
           try {
-            cLInfo =
+            CloudLocationInfoAzure backupCLInfo =
                 (CloudLocationInfoAzure) getCloudLocationInfo(region, configData, backupLocation);
-            String blob = cLInfo.cloudPath;
+            String blob = backupCLInfo.cloudPath;
             ListBlobsOptions blobsOptions = new ListBlobsOptions().setPrefix(blob);
             PagedIterable<BlobItem> pagedIterable =
                 blobContainerClient.listBlobs(blobsOptions, Duration.ofHours(4));
             Iterator<PagedResponse<BlobItem>> pagedResponse =
                 pagedIterable.iterableByPage().iterator();
-            log.debug("Retrieved blobs info for container " + container + " with prefix " + blob);
+            log.debug("Retrieved blobs info for location {} with prefix {}", backupLocation, blob);
             retrieveAndDeleteObjects(pagedResponse, blobContainerClient);
           } catch (RuntimeException e) {
             log.error(
@@ -460,20 +478,32 @@ public class AZUtil implements CloudUtil {
         (CloudLocationInfoAzure) getCloudLocationInfo(region, configData, "");
     String azureUrl = csInfoAzure.azureUrl;
     String container = csInfoAzure.bucket;
-    Map<String, String> containerTokenMap = getContainerTokenMap(azData);
-    String containerEndpoint = String.format("%s/%s", azureUrl, container);
-    String azureSasToken = containerTokenMap.get(containerEndpoint);
-    Map<String, String> azCredsMap = createCredsMapYbc(azureSasToken, azureUrl);
+    Map<String, String> azCredsMap = createCredsMapYbc(azData, azureUrl, container);
     return new Pair<String, Map<String, String>>(container, azCredsMap);
   }
 
-  private Map<String, String> createCredsMapYbc(String azureSasToken, String azureContainerUrl) {
+  private Map<String, String> createCredsMapYbc(
+      CustomerConfigStorageAzureData azData, String azureUrl, String container) {
     Map<String, String> azCredsMap = new HashMap<>();
-    if (!azureSasToken.startsWith("?")) {
-      azureSasToken = "?" + azureSasToken;
+    Map<String, String> containerTokenMap = getContainerTokenMap(azData);
+    String containerEndpoint = String.format("%s/%s", azureUrl, container);
+    String azureSasToken = containerTokenMap.get(containerEndpoint);
+    if (StringUtils.isNotBlank(azureSasToken)) {
+      if (!azureSasToken.startsWith("?")) {
+        azureSasToken = "?" + azureSasToken;
+      }
+      azCredsMap.put(YBC_AZURE_STORAGE_SAS_TOKEN_FIELDNAME, azureSasToken);
+    } else if (azData.useAzureIam) {
+      azCredsMap.put(YBC_USE_AZURE_IAM_FIELDNAME, "true");
+    } else {
+      throw new RuntimeException(
+          "Neither 'AZURE_STORAGE_SAS_TOKEN' nor 'USE_AZURE_IAM' are present in the backup"
+              + " config.");
     }
-    azCredsMap.put(YBC_AZURE_STORAGE_SAS_TOKEN_FIELDNAME, azureSasToken);
-    azCredsMap.put(YBC_AZURE_STORAGE_END_POINT_FIELDNAME, azureContainerUrl);
+    if (StringUtils.isNotBlank(azData.azureClientId)) {
+      azCredsMap.put(YBC_AZURE_CLIENT_ID_FIELDNAME, azData.azureClientId);
+    }
+    azCredsMap.put(YBC_AZURE_STORAGE_END_POINT_FIELDNAME, azureUrl);
     return azCredsMap;
   }
 
@@ -513,15 +543,15 @@ public class AZUtil implements CloudUtil {
     try {
       CustomerConfigStorageAzureData azData = (CustomerConfigStorageAzureData) configData;
       BlobContainerClient blobContainerClient =
-          createBlobContainerClient(azData.azureSasToken, azData.backupLocation);
+          createBlobContainerClient(azData, YbcBackupUtil.DEFAULT_REGION_STRING);
       AtomicInteger count = new AtomicInteger(0);
       return locations.stream()
           .map(
               l -> {
-                CloudLocationInfoAzure cLInfo =
+                CloudLocationInfoAzure locationCLInfo =
                     (CloudLocationInfoAzure)
                         getCloudLocationInfo(YbcBackupUtil.DEFAULT_REGION_STRING, configData, l);
-                String blob = cLInfo.cloudPath;
+                String blob = locationCLInfo.cloudPath;
 
                 // objectSuffix is the exact suffix with file name
                 String objectSuffix =
@@ -548,13 +578,14 @@ public class AZUtil implements CloudUtil {
   public void validate(CustomerConfigData configData, List<ExtraPermissionToValidate> permissions)
       throws Exception {
     CustomerConfigStorageAzureData azData = (CustomerConfigStorageAzureData) configData;
-    if (!StringUtils.isEmpty(azData.azureSasToken)) {
+    if (azData.useAzureIam || !StringUtils.isEmpty(azData.azureSasToken)) {
       CloudLocationInfoAzure cLInfo =
           (CloudLocationInfoAzure)
               getCloudLocationInfo(
                   YbcBackupUtil.DEFAULT_REGION_STRING, azData, azData.backupLocation);
-      String cloudPath = cLInfo.cloudPath;
-      validateTokenAndLocation(azData.azureSasToken, azData.backupLocation, cloudPath, permissions);
+      BlobContainerClient client =
+          createBlobContainerClient(azData, YbcBackupUtil.DEFAULT_REGION_STRING);
+      validateOnBlobContainerClient(client, cLInfo.cloudPath, permissions, azData.immutableStorage);
       if (CollectionUtils.isNotEmpty(azData.regionLocations)) {
         azData.regionLocations.stream()
             .forEach(
@@ -562,15 +593,17 @@ public class AZUtil implements CloudUtil {
                   CloudLocationInfoAzure cLInfoRegion =
                       (CloudLocationInfoAzure)
                           getCloudLocationInfo(location.region, azData, location.location);
-                  String regionalCloudPath = cLInfoRegion.cloudPath;
-                  validateTokenAndLocation(
-                      location.azureSasToken, location.location, regionalCloudPath, permissions);
+                  BlobContainerClient regionClient =
+                      createBlobContainerClient(azData, location.region);
+                  validateOnBlobContainerClient(
+                      regionClient, cLInfoRegion.cloudPath, permissions, azData.immutableStorage);
                 });
       }
     } else {
       throw new PlatformServiceException(
           BAD_REQUEST,
-          "Not carrying out Azure Storage Config validation because sas token is empty!");
+          "Not carrying out Azure Storage Config validation because neither SAS token nor IAM is"
+              + " configured!");
     }
   }
 
@@ -581,7 +614,8 @@ public class AZUtil implements CloudUtil {
   public void validateOnBlobContainerClient(
       BlobContainerClient blobContainerClient,
       String cloudPath,
-      List<ExtraPermissionToValidate> permissions) {
+      List<ExtraPermissionToValidate> permissions,
+      boolean skipDelete) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -611,20 +645,9 @@ public class AZUtil implements CloudUtil {
       validateListBlobs(blobContainerClient, completeObjectPath);
     }
 
-    validateDelete(blobContainerClient, completeObjectPath);
-  }
-
-  /**
-   * Validates create permissions on an azure sas token and location, apart from read, list or
-   * delete permissions if specified.
-   */
-  private void validateTokenAndLocation(
-      String sasToken,
-      String location,
-      String cloudPath,
-      List<ExtraPermissionToValidate> permissions) {
-    BlobContainerClient blobContainerClient = createBlobContainerClient(sasToken, location);
-    validateOnBlobContainerClient(blobContainerClient, cloudPath, permissions);
+    if (!skipDelete) {
+      validateDelete(blobContainerClient, completeObjectPath);
+    }
   }
 
   /**
@@ -692,9 +715,13 @@ public class AZUtil implements CloudUtil {
     try (BlobInputStream blobIS = blobClient.openInputStream()) {
       blobIS.read(data);
     } catch (IOException e) {
-      throw new PlatformServiceException(
-          EXPECTATION_FAILED,
-          "Error reading test blob " + fileName + ", exception occurred: " + getStackTrace(e));
+      PlatformServiceException error =
+          new PlatformServiceException(
+              EXPECTATION_FAILED,
+              "Error reading test blob " + fileName + ", exception occurred: " + getStackTrace(e));
+      // Lets the v2 storage config API classify the error by Azure's answer.
+      error.initCause(e);
+      throw error;
     }
     return new String(data);
   }
@@ -726,34 +753,17 @@ public class AZUtil implements CloudUtil {
     return Double.NaN;
   }
 
-  public UniverseInterruptionResult spotInstanceUniverseStatus(Universe universe) {
-    UniverseInterruptionResult result = new UniverseInterruptionResult(universe.getName());
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    Provider primaryClusterProvider =
-        Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+  public void addSpotInstanceUniverseStatus(
+      UniverseInterruptionResult result,
+      NodeDetails nodeDetails,
+      Universe universe,
+      Provider provider) {
     String startTime = universe.getCreationDate().toInstant().toString();
-    UUID primaryClusterUUID = universe.getUniverseDetails().getPrimaryCluster().uuid;
-
-    // For nodes in primary cluster
-    for (final NodeDetails nodeDetails : universe.getNodesInCluster(primaryClusterUUID)) {
-      result.addNodeStatus(
-          nodeDetails.nodeName,
-          isSpotInstanceInterrupted(nodeDetails.nodeName, primaryClusterProvider, startTime)
-              ? InterruptionStatus.Interrupted
-              : InterruptionStatus.NotInterrupted);
-    }
-    // For nodes in read replicas
-    for (Cluster cluster : universe.getUniverseDetails().getReadOnlyClusters()) {
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
-      for (final NodeDetails nodeDetails : universe.getNodesInCluster(cluster.uuid)) {
-        result.addNodeStatus(
-            nodeDetails.nodeName,
-            isSpotInstanceInterrupted(nodeDetails.nodeName, provider, startTime)
-                ? InterruptionStatus.Interrupted
-                : InterruptionStatus.NotInterrupted);
-      }
-    }
-    return result;
+    result.addNodeStatus(
+        nodeDetails.nodeName,
+        isSpotInstanceInterrupted(nodeDetails.nodeName, provider, startTime)
+            ? InterruptionStatus.Interrupted
+            : InterruptionStatus.NotInterrupted);
   }
 
   private boolean isSpotInstanceInterrupted(String nodeName, Provider provider, String startTime) {
@@ -1126,8 +1136,21 @@ public class AZUtil implements CloudUtil {
       }
 
       if (mostRecentBackup == null) {
-        log.warn("Could not find YB Anywhere backup in Azure container {}", container);
-        return null;
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Could not find YB Anywhere backup in Azure container");
+      }
+
+      // Validate backup file is less than 1 day old
+      if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.allowYbaRestoreWithOldBackup)) {
+        if (mostRecentBackup
+            .getProperties()
+            .getLastModified()
+            .isBefore(OffsetDateTime.now().minusDays(1))) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              "YB Anywhere restore is not allowed when backup file is more than 1 day old, enable"
+                  + " runtime flag yb.yba_backup.allow_restore_with_old_backup to continue");
+        }
       }
 
       log.info("Downloading backup {}/{}", container, mostRecentBackup.getName());
@@ -1141,11 +1164,13 @@ public class AZUtil implements CloudUtil {
       return localFile;
 
     } catch (BlobStorageException e) {
-      log.error("Azure error downloading YB Anywhere backup: {}", e.getMessage(), e);
-    } catch (Exception e) {
-      log.error("Unexpected exception downloading YB Anywhere backup: {}", e.getMessage(), e);
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR, "Azure error downloading YB Anywhere backup: " + e.getMessage());
+    } catch (IOException e) {
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR,
+          "IO error occurred while downloading YB Anywhere backup: " + e.getMessage());
     }
-    return null;
   }
 
   @Override

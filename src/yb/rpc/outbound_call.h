@@ -38,11 +38,14 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
 #include <boost/functional/hash.hpp>
+#include "opentelemetry/nostd/shared_ptr.h"
+
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 
@@ -69,12 +72,15 @@
 #include "yb/util/memory/memory_usage.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/sockaddr.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/object_pool.h"
 #include "yb/util/ref_cnt_buffer.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/slice.h"
-#include "yb/util/status_fwd.h"
+#include "yb/util/status.h"
 #include "yb/util/trace.h"
+
+using namespace std::literals;
 
 namespace google {
 namespace protobuf {
@@ -82,8 +88,7 @@ class Message;
 }  // namespace protobuf
 }  // namespace google
 
-namespace yb {
-namespace rpc {
+namespace yb::rpc {
 
 // Used to key on Connection information.
 // For use as a key in an unordered STL collection, use ConnectionIdHash and ConnectionIdEqual.
@@ -184,6 +189,10 @@ class CallResponse {
 
   size_t DynamicMemoryUsage() const {
     return DynamicMemoryUsageOf(header_, response_data_, sidecars_);
+  }
+
+  const RefCntBuffer& data_holder() const {
+    return response_data_.holder();
   }
 
  private:
@@ -340,6 +349,11 @@ class OutboundCall : public RpcCall {
   void SetConnectionId(const ConnectionId& value, const std::string* hostname) {
     conn_id_ = value;
     hostname_ = hostname;
+    if (otel_span_) {
+      const auto& remote = value.remote();
+      otel_span_->SetAttribute("network.peer.address", remote.address().to_string());
+      otel_span_->SetAttribute("network.peer.port", static_cast<int64_t>(remote.port()));
+    }
   }
 
   void SetThreadPoolFailure(const Status& status) EXCLUDES(mtx_) {
@@ -439,6 +453,8 @@ class OutboundCall : public RpcCall {
  protected:
   friend class RpcController;
 
+  void DoSetTimedOut(Status status) EXCLUDES(mtx_);
+
   // See appropriate comments in CallResponse.
   virtual Result<RefCntSlice> ExtractSidecar(size_t idx) const;
   virtual size_t GetSidecarsCount() const;
@@ -463,6 +479,10 @@ class OutboundCall : public RpcCall {
   // before the call is queued, so no synchronization is needed.
   ConnectionId conn_id_;
 
+  // OpenTelemetry span for this call, created at start (if a trace context is active) and ended at
+  // completion.
+  opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> otel_span_;
+
  private:
   friend class RpcController;
 
@@ -472,7 +492,7 @@ class OutboundCall : public RpcCall {
 
   void NotifyTransferred(const Status& status, const ConnectionPtr& conn) override;
 
-  MUST_USE_RESULT bool SetState(State new_state);
+  MUST_USE_RESULT bool SetState(State new_state, const Status& status = Status::OK());
   State state() const;
 
   // return current status
@@ -586,6 +606,10 @@ class OutboundCall : public RpcCall {
 
   std::unique_ptr<MetadataSerializer> metadata_serializer_;
 
+  // The trace context active when this call was constructed -- its PARENT, re-activated around the
+  // completion callback so follow-on RPCs nest as SIBLINGS of this call.
+  dist_trace::TraceParent trace_parent_;
+
   // InvokeCallbackTask should be able to call InvokeCallbackSync and we don't want other that
   // method to be public.
   friend class InvokeCallbackTask;
@@ -595,14 +619,13 @@ class OutboundCall : public RpcCall {
 
 class RpcErrorTag : public IntegralErrorTag<ErrorStatusPB::RpcErrorCodePB> {
  public:
-  static constexpr uint8_t kCategory = 15;
+  static constexpr CategoryDescriptor kCategory{15, "rpc error"sv};
 
   static std::string ToMessage(Value value) {
     return ErrorStatusPB::RpcErrorCodePB_Name(value);
   }
 };
 
-typedef StatusErrorCodeImpl<RpcErrorTag> RpcError;
+using RpcError = StatusErrorCodeImpl<RpcErrorTag>;
 
-}  // namespace rpc
-}  // namespace yb
+}  // namespace yb::rpc

@@ -20,13 +20,21 @@
 #include "yb/master/catalog_manager_util.h"
 #include "yb/master/xcluster/xcluster_manager.h"
 
+#include "yb/util/async_util.h"
+
+#include "yb/util/format.h"
+#include "yb/yql/pgwrapper/libpq_utils.h"
+
 DECLARE_uint32(xcluster_ysql_statement_timeout_sec);
+DECLARE_bool(enable_xcluster_wal_anchor_stream_infra);
+DECLARE_bool(enable_xcluster_wal_anchor_stream);
 
 namespace yb::master {
 
 static const auto kXClusterDDLExtensionName = xcluster::kDDLQueuePgSchemaName;
 
-bool IsTableEligibleForXClusterReplication(const master::TableInfo& table) {
+bool IsTableEligibleForXClusterReplication(
+    const master::TableInfo& table, bool is_automatic_ddl_mode) {
   if (!table.LockForRead()->visible_to_client()) {
     // Ignore dropped tables.
     return false;
@@ -44,9 +52,10 @@ bool IsTableEligibleForXClusterReplication(const master::TableInfo& table) {
     return true;
   }
 
-  if (table.is_matview()) {
-    // Materialized views need not be replicated, since they are not modified. Every time the view
-    // is refreshed, new tablets are created. The same refresh can just run on the target universe.
+  if (table.is_matview() && !is_automatic_ddl_mode) {
+    // For non-automatic modes, materialized views are not replicated, since they are not modified
+    // after creation. Refresh materialized view will recreate the view, and needs to be rerun on
+    // the target.
     return false;
   }
 
@@ -98,22 +107,22 @@ std::string TableDesignator::name() const { return table_info->name(); }
 std::string TableDesignator::pgschema_name() const { return table_info->pgschema_name(); }
 
 std::string TableDesignator::ToString() const {
-  return strings::Substitute("$0.$1 [id=$2]", pgschema_name(), name(), id);
+  return Format("$0.$1 [id=$2]", pgschema_name(), name(), id);
 }
 
 Result<std::vector<TableDesignator>> GetTablesEligibleForXClusterReplication(
     const CatalogManager& catalog_manager, const NamespaceId& namespace_id,
-    bool include_sequences_data) {
+    bool automatic_ddl_mode) {
   auto table_infos = VERIFY_RESULT(catalog_manager.GetTableInfosForNamespace(namespace_id));
 
   std::vector<TableDesignator> table_designators{};
   for (const auto& table_info : table_infos) {
-    if (IsTableEligibleForXClusterReplication(*table_info)) {
+    if (IsTableEligibleForXClusterReplication(*table_info, automatic_ddl_mode)) {
       table_designators.emplace_back(table_info);
     }
   }
 
-  if (include_sequences_data) {
+  if (automatic_ddl_mode) {
     auto sequence_table_info = catalog_manager.GetTableInfo(kPgSequencesDataTableId);
     if (sequence_table_info) {
       // Due to a bug with the CreateTable code, it is possible for GetTableInfo to return a
@@ -127,6 +136,10 @@ Result<std::vector<TableDesignator>> GetTablesEligibleForXClusterReplication(
     }
   }
   return table_designators;
+}
+
+bool IsXClusterWalAnchorStreamEnabled() {
+  return FLAGS_enable_xcluster_wal_anchor_stream_infra && FLAGS_enable_xcluster_wal_anchor_stream;
 }
 
 bool IsDbScoped(const SysUniverseReplicationEntryPB& replication_info) {
@@ -147,16 +160,28 @@ Status SetupDDLReplicationExtension(
             << namespace_id << " (" << namespace_name << ")";
 
   auto statement = Format("CREATE EXTENSION IF NOT EXISTS $0", kXClusterDDLExtensionName);
+  // ExecutePgsqlStatements is asynchronous.  Block until it actually completes so that we only
+  // change the xCluster role after the extension has been successfully created.  This runs on an
+  // async-task-pool thread (never the reactor), so blocking here is safe -- the inbound setup path
+  // relies on the same pattern.
+  Synchronizer sync;
   RETURN_NOT_OK(ExecutePgsqlStatements(
       namespace_name, {statement}, catalog_manager,
       CoarseMonoClock::now() + MonoDelta::FromSeconds(FLAGS_xcluster_ysql_statement_timeout_sec),
-      std::move(callback)));
+      sync.AsStdStatusCallback(), pgwrapper::YbInternalConnKindWireName::kXClusterSetup));
+  auto status = sync.Wait();
+  if (!status.ok()) {
+    callback(status);
+    return Status::OK();
+  }
 
   auto* xcluster_manager = catalog_manager.GetXClusterManagerImpl();
-  return xcluster_manager->SetXClusterRole(catalog_manager.GetLeaderEpochInternal(),
+  status = xcluster_manager->SetXClusterRole(catalog_manager.GetLeaderEpochInternal(),
       namespace_id, role == XClusterDDLReplicationRole::kSource
                         ? XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_SOURCE
                         : XClusterNamespaceInfoPB_XClusterRole_AUTOMATIC_TARGET);
+  callback(status);
+  return Status::OK();
 }
 
 Status DropDDLReplicationExtensionIfExists(
@@ -176,7 +201,7 @@ Status DropDDLReplicationExtensionIfExists(
   return ExecutePgsqlStatements(
       namespace_name, {statement}, catalog_manager,
       CoarseMonoClock::now() + MonoDelta::FromSeconds(FLAGS_xcluster_ysql_statement_timeout_sec),
-      std::move(callback));
+      std::move(callback), pgwrapper::YbInternalConnKindWireName::kXClusterSetup);
 }
 
 }  // namespace yb::master

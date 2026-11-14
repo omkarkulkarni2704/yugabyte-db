@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,7 +22,7 @@
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
 #include "yb/util/result.h"
-#include "yb/util/status.h"
+#include "yb/util/status_fwd.h"
 
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_wrapper.h"
@@ -30,6 +31,7 @@ namespace yb::pgwrapper {
 
 class PgMiniTestBase : public MiniClusterTestWithClient<MiniCluster> {
  protected:
+  // Use TS-0 IP for PG server. YBC process and PG auto analyze service use this IP.
   constexpr static size_t kPgTsIndex = 0;
 
   // This allows modifying flags before we start the postgres process in SetUp.
@@ -68,12 +70,6 @@ class PgMiniTestBase : public MiniClusterTestWithClient<MiniCluster> {
 
   Status RestartMaster();
 
-  void StopPostgres();
-
-  Status StartPostgres();
-
-  Status RestartPostgres();
-
   const HostPort& pg_host_port() const {
     return pg_host_port_;
   }
@@ -89,15 +85,30 @@ class PgMiniTestBase : public MiniClusterTestWithClient<MiniCluster> {
 
   void EnableFailOnConflict();
 
-  virtual void StartPgSupervisor(uint16_t pg_port, const int pg_ts_idx);
+  // Reads an integer field (e.g. "VmHWM:", "PPid:", "Pss:") from a /proc file
+  // whose lines look like "Key:  <int> [unit]". Returns the int in its native
+  // unit (kB for Vm*/Pss).
+  static Result<int64_t> ProcFileValue(const std::string& path, const char* key);
 
-  Status SetupPGCallbacksAndStartPG(uint16_t pg_port, int pg_ts_idx, bool wait_for_pg = true);
+  // Peak resident set size (VmHWM, the lifetime high-water mark) in MB.
+  static Result<int64_t> PeakRssMb(int pid);
+
+  // Total proportional set size (PSS) in MB across the postmaster and its
+  // children. PSS avoids multiply-counting shared pages mapped by several PG
+  // processes, unlike a naive RSS sum.
+  static Result<int64_t> ClusterPgPssMb(int postmaster_pid);
+
+  Status SetupPGCallbacksAndStartPG(uint16_t pg_port, size_t pg_ts_idx);
+
+  Status RestartPostgres();
 
   std::unique_ptr<PgSupervisor> pg_supervisor_;
 
  private:
   Result<PgProcessConf> CreatePgProcessConf(uint16_t port, size_t ts_idx);
   Status RecreatePgSupervisor();
+  void StopPostgres();
+  Status StartPostgres();
 
   HostPort pg_host_port_;
 };

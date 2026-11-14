@@ -36,7 +36,7 @@
 #include "yb/util/varint.h"
 #include "yb/util/flags.h"
 
-using yb::operator"" _MB;
+using yb::operator""_MB;
 
 // Maximumum value size is 64MB
 DEFINE_UNKNOWN_int32(yql_max_value_size, 64_MB,
@@ -51,15 +51,19 @@ using std::vector;
 using util::Decimal;
 using common::Jsonb;
 
-template<typename T>
-static int GenericCompare(const T& lhs, const T& rhs) {
-  if (lhs < rhs) return -1;
-  if (lhs > rhs) return 1;
-  return 0;
+template <class T1, class T2>
+static int GenericCompare(const T1& lhs, const T2& rhs) {
+  return OrderingToInt(lhs <=> rhs);
 }
 
-template <class PB>
-int TupleCompare(const PB& lhs, const PB& rhs);
+// kLegacyUuidOrder: compare UUIDs, at any nesting level, with CompareInLegacyOrder. Frozen set
+// elements and frozen map keys are stored sorted, so their order is part of the key and its hash,
+// and must stay the order from before #28566, or rows written earlier can no longer be found.
+template <bool kLegacyUuidOrder = false, class PB1, class PB2>
+int TupleCompare(const PB1& lhs, const PB2& rhs);
+
+template <bool kLegacyUuidOrder = false, class PB1, class PB2>
+int DoCompare(const PB1& lhs, const PB2& rhs);
 
 //------------------------- instance methods for abstract QLValue class -----------------------
 
@@ -293,7 +297,7 @@ Status QLValue::Deserialize(
     return Status::OK();
   }
   if (len > FLAGS_yql_max_value_size) {
-    return STATUS_SUBSTITUTE(NotSupported,
+    return STATUS_FORMAT(NotSupported,
         "Value size ($0) is longer than max value size supported ($1)",
         len, FLAGS_yql_max_value_size);
   }
@@ -464,7 +468,7 @@ Status QLValue::Deserialize(
       const auto& type = ql_type->param_type(0);
       switch (type->main()) {
         case DataType::MAP: {
-          std::map<QLValue, QLValue> map_values;
+          std::map<QLValue, QLValue, FrozenCollectionLess> map_values;
           const shared_ptr<QLType> &keys_type = type->param_type(0);
           const shared_ptr<QLType> &values_type = type->param_type(1);
           int32_t nr_elems = 0;
@@ -490,7 +494,7 @@ Status QLValue::Deserialize(
           const shared_ptr<QLType> &elems_type = type->param_type(0);
           int32_t nr_elems = 0;
 
-          std::set<QLValue> set_values;
+          std::set<QLValue, FrozenCollectionLess> set_values;
           RETURN_NOT_OK(CQLDecodeNum(sizeof(nr_elems), NetworkByteOrder::Load32, data, &nr_elems));
           for (int i = 0; i < nr_elems; i++) {
             QLValue elem;
@@ -889,33 +893,29 @@ bool EitherIsNull(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
   return IsNull(lhs) || IsNull(rhs);
 }
 
-bool BothNotNull(const QLValuePB& lhs, const QLValuePB& rhs) {
+template <class PB1, class PB2>
+bool BothNotNull(const PB1& lhs, const PB2& rhs) {
   return !IsNull(lhs) && !IsNull(rhs);
 }
 
-bool BothNull(const QLValuePB& lhs, const QLValuePB& rhs) {
+template <class PB1, class PB2>
+bool BothNull(const PB1& lhs, const PB2& rhs) {
   return IsNull(lhs) && IsNull(rhs);
 }
 
-bool BothNull(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
-  return IsNull(lhs) && IsNull(rhs);
+bool IsVirtual(const QLValuePB& lhs) {
+  return lhs.value_case() == QLValuePB::kVirtualValue;
 }
 
-bool EitherIsVirtual(const QLValuePB& lhs, const QLValuePB& rhs) {
-  return lhs.value_case() == QLValuePB::kVirtualValue ||
-         rhs.value_case() == QLValuePB::kVirtualValue;
+bool IsVirtual(const LWQLValuePB& lhs) {
+  return lhs.value_case() == QLValuePB::kVirtualValue;
 }
 
-bool EitherIsVirtual(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
-  return lhs.value_case() == QLValuePB::kVirtualValue ||
-         rhs.value_case() == QLValuePB::kVirtualValue;
-}
-
-template <class PB>
-bool DoComparable(const PB& lhs, const PB& rhs) {
-  return (lhs.value_case() == rhs.value_case() ||
-          EitherIsNull(lhs, rhs) ||
-          EitherIsVirtual(lhs, rhs));
+template <class PB1, class PB2>
+bool DoComparable(const PB1& lhs, const PB2& rhs) {
+  return lhs.value_case() == rhs.value_case() ||
+         IsNull(lhs) || IsNull(rhs) ||
+         IsVirtual(lhs) || IsVirtual(rhs);
 }
 
 bool Comparable(const QLValuePB& lhs, const QLValuePB& rhs) {
@@ -940,45 +940,13 @@ bool Comparable(const QLValuePB& lhs, const QLValue& rhs) {
           EitherIsVirtual(lhs, rhs));
 }
 
-bool BothNotNull(const QLValuePB& lhs, const QLValue& rhs) {
-  return !IsNull(lhs) && !rhs.IsNull();
-}
-
-bool BothNotNull(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
-  return !IsNull(lhs) && !IsNull(rhs);
-}
-
-bool BothNull(const QLValuePB& lhs, const QLValue& rhs) {
-  return IsNull(lhs) && rhs.IsNull();
-}
-
-template <class PB>
-int TupleCompare(const PB& lhs_tuple, const PB& rhs_tuple) {
-  DCHECK(lhs_tuple.elems().size() == rhs_tuple.elems().size());
-  auto li = lhs_tuple.elems().begin();
-  auto ri = rhs_tuple.elems().begin();
-  for (auto i = lhs_tuple.elems().size(); i > 0; --i, ++li, ++ri) {
-    if (IsNull(*li)) {
-      if (!IsNull(*ri)) {
-        return -1;
-      }
-    } else {
-      if (IsNull(*ri)) {
-        return 1;
-      }
-      int result = Compare(*li, *ri);
-      if (result != 0) {
-        return result;
-      }
-    }
-  }
-  return 0;
-}
-
-template <class Seq>
-int SeqCompare(const Seq& lhs, const Seq& rhs) {
+// kLegacyUuidOrder: compare UUIDs, at any nesting level, with CompareInLegacyOrder. Frozen set
+// elements and frozen map keys are stored sorted, so their order is part of the key and its hash,
+// and must stay the order from before #28566, or rows written earlier can no longer be found.
+template <bool kLegacyUuidOrder = false, class Seq1, class Seq2>
+int SeqCompare(const Seq1& lhs, const Seq2& rhs) {
   // Compare elements one by one.
-  auto min_size = std::min(lhs.elems().size(), rhs.elems().size());
+  auto min_size = std::min<size_t>(lhs.elems().size(), rhs.elems().size());
   auto li = lhs.elems().begin();
   auto ri = rhs.elems().begin();
   for (auto i = min_size; i > 0; --i, ++li, ++ri) {
@@ -990,7 +958,7 @@ int SeqCompare(const Seq& lhs, const Seq& rhs) {
       if (IsNull(*ri)) {
         return 1;
       }
-      int result = DoCompare(*li, *ri);
+      int result = DoCompare<kLegacyUuidOrder>(*li, *ri);
       if (result != 0) {
         return result;
       }
@@ -998,14 +966,46 @@ int SeqCompare(const Seq& lhs, const Seq& rhs) {
   }
 
   // If elements are equal, compare lengths.
-  return GenericCompare(lhs.elems().size(), rhs.elems().size());
+  return GenericCompare(
+      static_cast<size_t>(lhs.elems().size()), static_cast<size_t>(rhs.elems().size()));
 }
 
-template <class PB>
-int DoCompare(const PB& lhs, const PB& rhs) {
+template <bool kLegacyUuidOrder, class PB1, class PB2>
+int TupleCompare(const PB1& lhs_tuple, const PB2& rhs_tuple) {
+  DCHECK_EQ(lhs_tuple.elems().size(), rhs_tuple.elems().size());
+  return SeqCompare<kLegacyUuidOrder>(lhs_tuple, rhs_tuple);
+}
+
+namespace {
+
+// The UUID order before #28566, which compared boost's version(): versions 0 and 6+ were all
+// version_unknown (-1), so such UUIDs sort before v1..v5 and, whatever their version, by raw bytes
+// among themselves. The version is taken from the raw nibble, not from boost's version(), since
+// newer boost reports versions 6..8.
+int CompareInLegacyOrder(const Uuid& lhs, const Uuid& rhs) {
+  auto legacy_version = [](const Uuid& uuid) {
+    const auto version = static_cast<int>(uuid.version_raw());
+    return version >= 1 && version <= 5 ? version : -1;
+  };
+  const auto lhs_version = legacy_version(lhs);
+  const auto rhs_version = legacy_version(rhs);
+  if (lhs_version != rhs_version) {
+    return lhs_version < rhs_version ? -1 : 1;
+  }
+  if (lhs_version != -1) {
+    return GenericCompare(lhs, rhs);
+  }
+  const auto result = memcmp(lhs.data(), rhs.data(), kUuidSize);
+  return (result > 0) - (result < 0);
+}
+
+} // namespace
+
+template <bool kLegacyUuidOrder, class PB1, class PB2>
+int DoCompare(const PB1& lhs, const PB2& rhs) {
   if (rhs.value_case() == QLValuePB::kVirtualValue &&
       lhs.value_case() != QLValuePB::kVirtualValue) {
-    return -DoCompare(rhs, lhs);
+    return -DoCompare<kLegacyUuidOrder>(rhs, lhs);
   }
   CHECK(DoComparable(lhs, rhs));
   CHECK(BothNotNull(lhs, rhs));
@@ -1047,13 +1047,16 @@ int DoCompare(const PB& lhs, const PB& rhs) {
     case QLValuePB::kJsonbValue:
       return GenericCompare(lhs.jsonb_value(), rhs.jsonb_value());
     case QLValuePB::kUuidValue:
+      if constexpr (kLegacyUuidOrder) {
+        return CompareInLegacyOrder(QLValue::uuid_value(lhs), QLValue::uuid_value(rhs));
+      }
       return GenericCompare(QLValue::uuid_value(lhs), QLValue::uuid_value(rhs));
     case QLValuePB::kTimeuuidValue:
       return GenericCompare(QLValue::timeuuid_value(lhs), QLValue::timeuuid_value(rhs));
     case QLValuePB::kFrozenValue:
-      return SeqCompare(lhs.frozen_value(), rhs.frozen_value());
+      return SeqCompare<kLegacyUuidOrder>(lhs.frozen_value(), rhs.frozen_value());
     case QLValuePB::kTupleValue:
-      return TupleCompare(lhs.tuple_value(), rhs.tuple_value());
+      return TupleCompare<kLegacyUuidOrder>(lhs.tuple_value(), rhs.tuple_value());
     case QLValuePB::kMapValue: FALLTHROUGH_INTENDED;
     case QLValuePB::kSetValue: FALLTHROUGH_INTENDED;
     case QLValuePB::kListValue:
@@ -1248,8 +1251,31 @@ bool operator ==(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
   return !IsNull(rhs) && DoCompare(lhs, rhs) == 0;
 }
 
+bool operator ==(const QLValuePB& lhs, const LWQLValuePB& rhs) {
+  if (IsNull(lhs)) {
+    return IsNull(rhs);
+  }
+  return !IsNull(rhs) && DoCompare(lhs, rhs) == 0;
+}
+
+bool operator ==(const LWQLValuePB& lhs, const QLValuePB& rhs) {
+  return rhs == lhs;
+}
+
 bool operator !=(const LWQLValuePB& lhs, const LWQLValuePB& rhs) {
   return !(lhs == rhs);
+}
+
+bool FrozenCollectionLess::operator()(const QLValuePB& lhs, const QLValuePB& rhs) const {
+  return BothNotNull(lhs, rhs) && DoCompare</* kLegacyUuidOrder= */ true>(lhs, rhs) < 0;
+}
+
+bool FrozenCollectionLess::operator()(const LWQLValuePB& lhs, const LWQLValuePB& rhs) const {
+  return BothNotNull(lhs, rhs) && DoCompare</* kLegacyUuidOrder= */ true>(lhs, rhs) < 0;
+}
+
+bool FrozenCollectionLess::operator()(const QLValue& lhs, const QLValue& rhs) const {
+  return (*this)(lhs.value(), rhs.value());
 }
 
 void ConcatStrings(const std::string& lhs, const std::string& rhs, QLValuePB* result) {
@@ -1265,6 +1291,14 @@ void ConcatStrings(const Slice& lhs, const Slice& rhs, LWQLValuePB* result) {
   memcpy(data, lhs.cdata(), lhs.size());
   memcpy(data + lhs.size(), rhs.cdata(), rhs.size());
   result->ref_string_value(Slice(data, lhs.size() + rhs.size()));
+}
+
+void SetStringValue(QLValuePB& key, std::string_view value) {
+  key.set_string_value(value.data(), value.size());
+}
+
+void SetStringValue(LWQLValuePB& key, std::string_view value) {
+  key.dup_string_value(value);
 }
 
 } // namespace yb

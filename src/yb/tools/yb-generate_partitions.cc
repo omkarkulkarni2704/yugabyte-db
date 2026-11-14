@@ -20,11 +20,13 @@
 #include "yb/client/yb_op.h"
 
 #include "yb/common/common.pb.h"
-#include "yb/common/ql_protocol.pb.h"
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
 
 #include "yb/master/master_client.pb.h"
+
+#include "yb/server/clock.h"
 
 #include "yb/util/enums.h"
 #include "yb/util/status.h"
@@ -91,12 +93,12 @@ Status YBPartitionGenerator::LookupTabletIdWithTokenizer(const CsvTokenizer& tok
   const Schema &schema = table_->InternalSchema();
   size_t ncolumns = std::distance(tokenizer.begin(), tokenizer.end());
   if (ncolumns < schema.num_hash_key_columns()) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "row doesn't have enough columns for primary "
+    return STATUS_FORMAT(InvalidArgument, "row doesn't have enough columns for primary "
         "key, found: $0 need atleast $1", ncolumns, schema.num_hash_key_columns());
   }
 
-  std::unique_ptr<client::YBqlReadOp> yb_op(table_->NewQLRead());
-  QLReadRequestPB* ql_read = yb_op->mutable_request();
+  std::unique_ptr<client::YBqlReadOp> yb_op(table_->NewQLRead(SharedThreadSafeArena()));
+  auto* ql_read = yb_op->mutable_request();
 
   // Set the hash column values to compute the partition key.
   auto it = tokenizer.begin();
@@ -106,7 +108,7 @@ Status YBPartitionGenerator::LookupTabletIdWithTokenizer(const CsvTokenizer& tok
       continue;
     }
     if (IsNull(*it)) {
-      return STATUS_SUBSTITUTE(IllegalState, "Primary key cannot be null: $0", *it);
+      return STATUS_FORMAT(IllegalState, "Primary key cannot be null: $0", *it);
     }
 
     DataType column_type = schema.column(i).type_info()->type;
@@ -118,7 +120,7 @@ Status YBPartitionGenerator::LookupTabletIdWithTokenizer(const CsvTokenizer& tok
       YB_SET_INT_VALUE(value_pb, *it, 32);
       YB_SET_INT_VALUE(value_pb, *it, 64);
       case DataType::STRING:
-        value_pb->set_string_value(*it);
+        value_pb->dup_string_value(*it);
         break;
       case DataType::TIMESTAMP: {
         auto ts = TimestampFromString(*it);
@@ -145,8 +147,8 @@ Status YBPartitionGenerator::LookupTabletIdWithTokenizer(const CsvTokenizer& tok
   // Find the appropriate table.
   auto iter = tablet_map_.upper_bound(*partition_key);
   if (iter == tablet_map_.begin()) {
-    return STATUS_SUBSTITUTE(IllegalState, "Couldn't find partition key $0 in tablet map",
-                             *partition_key);
+    return STATUS_FORMAT(IllegalState, "Couldn't find partition key $0 in tablet map",
+                         *partition_key);
   }
   --iter;
   *tablet_id = iter->second.tablet_id();

@@ -3,16 +3,34 @@
 package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
@@ -21,6 +39,7 @@ import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -60,6 +79,31 @@ public class KubernetesUtilTest extends FakeDBApplication {
     Map<String, String> universeConfig = new HashMap<>();
     universeConfig.put(Universe.LABEL_K8S_RESOURCES, "true");
     return universeConfig;
+  }
+
+  @Test
+  public void testIsMCSEnabled() {
+    // AWS universe: user intent is not kubernetes, so this returns false
+    // without looking up a provider.
+    Universe vmUniverse = ModelFactory.createUniverse("vm-universe", customer.getId());
+    assertFalse(KubernetesUtil.isMCSEnabled(vmUniverse));
+
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false /* createRR */);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    params.setUniverseUUID(UUID.randomUUID());
+    Universe k8sUniverse = Universe.create(params, customer.getId());
+
+    // Zones exist, but none has a pod address template.
+    assertFalse(KubernetesUtil.isMCSEnabled(k8sUniverse));
+
+    pair.getSecond()
+        .get(0)
+        .updateConfig(
+            ImmutableMap.of(
+                "KUBE_POD_ADDRESS_TEMPLATE", "{pod_name}.{namespace}.svc.{cluster_domain}"));
+    pair.getSecond().get(0).save();
+    assertTrue(KubernetesUtil.isMCSEnabled(k8sUniverse));
   }
 
   @Test
@@ -368,5 +412,420 @@ public class KubernetesUtilTest extends FakeDBApplication {
               universeParams.getPrimaryCluster().userIntent, finalAzOverrides, node);
       assertEquals(expected, coreCount, 0.1);
     }
+  }
+
+  @Test
+  public void testCoreCountParsesMilliCoresAndDefaultsAMissingSpec() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false /* createRR */);
+    UniverseDefinitionTaskParams universeParams = pair.getFirst();
+    UserIntent userIntent = universeParams.getPrimaryCluster().userIntent;
+    userIntent.tserverK8SNodeResourceSpec = null;
+    userIntent.masterK8SNodeResourceSpec = null;
+    Map<UUID, Map<String, Object>> milliCoreOverrides =
+        KubernetesUtil.getFinalOverrides(
+            universeParams.getPrimaryCluster(),
+            "resource:\n  tserver:\n    requests:\n      cpu: 500m\n",
+            userIntent.azOverrides);
+    double defaultCores = new UserIntent.K8SNodeResourceSpec().cpuCoreCount;
+    for (NodeDetails node : universeParams.nodeDetailsSet) {
+      assertEquals(
+          defaultCores, KubernetesUtil.getCoreCountForUniverseForServer(userIntent, null, node), 0);
+      assertEquals(
+          node.isTserver ? 0.5 : defaultCores,
+          KubernetesUtil.getCoreCountForUniverseForServer(userIntent, milliCoreOverrides, node),
+          0.001);
+    }
+  }
+
+  @Test
+  public void testNeedsFullMoveSameDeviceInfo() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    Cluster currCluster = params.getPrimaryCluster();
+    Cluster newCluster = Json.fromJson(Json.toJson(currCluster), Cluster.class);
+    assertFalse(KubernetesUtil.needsFullMove(currCluster, newCluster));
+  }
+
+  @Test
+  public void testNeedsFullMoveOnlyVolumeSizeIncreased() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    Cluster currCluster = params.getPrimaryCluster();
+    if (currCluster.userIntent.deviceInfo.volumeSize == null) {
+      currCluster.userIntent.deviceInfo.volumeSize = 100;
+      currCluster.userIntent.deviceInfo.numVolumes = 1;
+    }
+    Cluster newCluster = Json.fromJson(Json.toJson(currCluster), Cluster.class);
+    // Only increase volume size - allowed without full move
+    newCluster.userIntent.deviceInfo.volumeSize = currCluster.userIntent.deviceInfo.volumeSize + 10;
+    assertFalse(KubernetesUtil.needsFullMove(currCluster, newCluster));
+  }
+
+  @Test
+  public void testNeedsFullMoveStorageClassChanged() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    Cluster currCluster = params.getPrimaryCluster();
+    currCluster.userIntent.deviceInfo.volumeSize = 100;
+    Cluster newCluster = Json.fromJson(Json.toJson(currCluster), Cluster.class);
+    newCluster.userIntent.deviceInfo.storageClass = "fast";
+    assertTrue(KubernetesUtil.needsFullMove(currCluster, newCluster));
+  }
+
+  @Test
+  public void testNeedsFullMoveNumVolumesChanged() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    Cluster currCluster = params.getPrimaryCluster();
+    currCluster.userIntent.deviceInfo.volumeSize = 100;
+    Cluster newCluster = Json.fromJson(Json.toJson(currCluster), Cluster.class);
+    if (newCluster.userIntent.deviceInfo.numVolumes == null) {
+      newCluster.userIntent.deviceInfo.numVolumes = 1;
+    }
+    currCluster.userIntent.deviceInfo.numVolumes = 1;
+    newCluster.userIntent.deviceInfo.numVolumes = 2;
+    assertTrue(KubernetesUtil.needsFullMove(currCluster, newCluster));
+  }
+
+  @Test
+  public void testNeedsFullMoveVolumeSizeDecreased() throws IOException {
+    Pair<UniverseDefinitionTaskParams, List<AvailabilityZone>> pair =
+        addClusterAndNodeDetailsK8s("2024.2.0.0-b2", false);
+    UniverseDefinitionTaskParams params = pair.getFirst();
+    Cluster currCluster = params.getPrimaryCluster();
+    if (currCluster.userIntent.deviceInfo.volumeSize == null) {
+      currCluster.userIntent.deviceInfo.volumeSize = 100;
+      currCluster.userIntent.deviceInfo.numVolumes = 1;
+    }
+    Cluster newCluster = Json.fromJson(Json.toJson(currCluster), Cluster.class);
+    newCluster.userIntent.deviceInfo.volumeSize = 50;
+    // Decreasing volume size is a device change (not only volume size increase)
+    assertTrue(KubernetesUtil.needsFullMove(currCluster, newCluster));
+  }
+
+  /*--- Tests for KubernetesUtil.generateVolumeOverridesForUserIntent ---*/
+
+  /**
+   * Helper: creates a kubernetes AZ and sets {@code STORAGE_CLASS} on its provider config so that
+   * {@code CloudInfoInterface.fetchEnvVars(zone)} surfaces it - this is what the fallback path of
+   * {@code generateVolumeOverridesForUserIntent} reads from.
+   */
+  private AvailabilityZone createK8sAZWithStorageClass(
+      Region region, String code, String storageClass) {
+    AvailabilityZone az =
+        AvailabilityZone.createOrThrow(region, code, code.toUpperCase(), "subnet-" + code);
+    if (storageClass != null) {
+      Map<String, String> azConfig = new HashMap<>();
+      azConfig.put("STORAGE_CLASS", storageClass);
+      CloudInfoInterface.setCloudProviderInfoFromConfig(az, azConfig);
+      az.save();
+    }
+    return az;
+  }
+
+  /**
+   * Helper: builds a UserIntentOverrides with a single tserver per-AZ deviceInfo entry for the
+   * given {@code azUuid}.
+   */
+  private UserIntentOverrides buildExistingTserverOverride(
+      UUID azUuid, int volumeSize, String storageClass) {
+    UserIntentOverrides overrides = new UserIntentOverrides();
+    Map<UUID, AZOverrides> azMap = new HashMap<>();
+    AZOverrides azOv = new AZOverrides();
+    Map<ServerType, PerProcessDetails> perProcess = new HashMap<>();
+    PerProcessDetails ppd = new PerProcessDetails();
+    DeviceInfo di = new DeviceInfo();
+    di.volumeSize = volumeSize;
+    di.numVolumes = 1;
+    di.storageClass = storageClass;
+    ppd.setDeviceInfo(di);
+    perProcess.put(ServerType.TSERVER, ppd);
+    azOv.setPerProcess(perProcess);
+    azMap.put(azUuid, azOv);
+    overrides.setAzOverrides(azMap);
+    return overrides;
+  }
+
+  @Test
+  public void testGenerateVolumeOverridesPopulatedAZOverrideIsPreserved() {
+    Provider provider = ModelFactory.kubernetesProvider(customer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = createK8sAZWithStorageClass(region, "az-1", "provider-az1-sc");
+    AvailabilityZone az2 = createK8sAZWithStorageClass(region, "az-2", "provider-az2-sc");
+
+    // Existing override for az1 with a custom storageClass and volumeSize. Even though
+    // provider STORAGE_CLASS and a conflicting azOverrides string-map entry are configured for
+    // az1, the per-AZ deviceInfo on userIntentOverrides should remain authoritative on a
+    // per-field basis - neither source should overwrite values that are already set.
+    UserIntentOverrides existing =
+        buildExistingTserverOverride(az1.getUuid(), 500, "custom-az1-sc");
+
+    Map<String, String> azOverridesMap = new HashMap<>();
+    azOverridesMap.put("az-1", "storage:\n  tserver:\n    storageClass: should-not-overwrite\n");
+
+    UserIntentOverrides result =
+        KubernetesUtil.generateVolumeOverridesForUserIntent(
+            existing,
+            new HashSet<>(Set.of(az1.getUuid(), az2.getUuid())),
+            null /* universeOverridesStr */,
+            azOverridesMap,
+            null /* skipAZs */);
+
+    assertNotNull(result);
+    Map<UUID, AZOverrides> azOverrides = result.getAzOverrides();
+    assertNotNull(azOverrides);
+
+    // az1 TSERVER: existing override values must be preserved. Provider STORAGE_CLASS and the
+    // azOverrides string-map entry for az-1 must NOT override the populated fields.
+    AZOverrides az1Ov = azOverrides.get(az1.getUuid());
+    assertNotNull(az1Ov);
+    assertNotNull(az1Ov.getPerProcess());
+    PerProcessDetails az1Tserver = az1Ov.getPerProcess().get(ServerType.TSERVER);
+    assertNotNull(az1Tserver);
+    DeviceInfo az1Di = az1Tserver.getDeviceInfo();
+    assertNotNull(az1Di);
+    assertEquals("custom-az1-sc", az1Di.storageClass);
+    assertEquals(500, az1Di.volumeSize.intValue());
+    assertEquals(1, az1Di.numVolumes.intValue());
+
+    // az2 had no existing override, so it gets a freshly built override from the provider
+    // STORAGE_CLASS for both server types.
+    AZOverrides az2Ov = azOverrides.get(az2.getUuid());
+    assertNotNull(az2Ov);
+    assertNotNull(az2Ov.getPerProcess());
+    PerProcessDetails az2Tserver = az2Ov.getPerProcess().get(ServerType.TSERVER);
+    assertNotNull(az2Tserver);
+    assertEquals("provider-az2-sc", az2Tserver.getDeviceInfo().storageClass);
+    PerProcessDetails az2Master = az2Ov.getPerProcess().get(ServerType.MASTER);
+    assertNotNull(az2Master);
+    assertEquals("provider-az2-sc", az2Master.getDeviceInfo().storageClass);
+  }
+
+  @Test
+  public void testGenerateVolumeOverridesUsesProviderStorageClassAndAzOverridesMap() {
+    Provider provider = ModelFactory.kubernetesProvider(customer);
+    Region region = Region.create(provider, "region-1", "Region 1", "default-image");
+    AvailabilityZone az1 = createK8sAZWithStorageClass(region, "az-1", "provider-az1-sc");
+    AvailabilityZone az2 = createK8sAZWithStorageClass(region, "az-2", "provider-az2-sc");
+
+    // The userIntent.azOverrides map is keyed by AZ code (e.g. "az-1"). For az-1 we override
+    // the tserver storageClass via a YAML snippet matching the storage.<server>.storageClass
+    // structure that fetchDeviceInfo expects. az-2 has no entry, so it should fall through to
+    // just the provider STORAGE_CLASS.
+    Map<String, String> azOverridesMap = new HashMap<>();
+    azOverridesMap.put("az-1", "storage:\n  tserver:\n    storageClass: az1-tserver-special\n");
+
+    UserIntentOverrides result =
+        KubernetesUtil.generateVolumeOverridesForUserIntent(
+            null /* userIntentOverrides */,
+            new HashSet<>(Set.of(az1.getUuid(), az2.getUuid())),
+            null /* universeOverridesStr */,
+            azOverridesMap,
+            null /* skipAZs */);
+
+    assertNotNull(result);
+    Map<UUID, AZOverrides> azOverrides = result.getAzOverrides();
+    assertNotNull(azOverrides);
+
+    // az1 tserver: azOverrides string-map entry wins over provider STORAGE_CLASS.
+    AZOverrides az1Ov = azOverrides.get(az1.getUuid());
+    assertNotNull(az1Ov);
+    assertNotNull(az1Ov.getPerProcess());
+    PerProcessDetails az1Tserver = az1Ov.getPerProcess().get(ServerType.TSERVER);
+    assertNotNull(az1Tserver);
+    assertEquals("az1-tserver-special", az1Tserver.getDeviceInfo().storageClass);
+    // az1 master: no master entry in azOverrides, so provider STORAGE_CLASS is used.
+    PerProcessDetails az1Master = az1Ov.getPerProcess().get(ServerType.MASTER);
+    assertNotNull(az1Master);
+    assertEquals("provider-az1-sc", az1Master.getDeviceInfo().storageClass);
+
+    // az2: not in azOverrides at all - both server types pick up the provider STORAGE_CLASS.
+    AZOverrides az2Ov = azOverrides.get(az2.getUuid());
+    assertNotNull(az2Ov);
+    assertNotNull(az2Ov.getPerProcess());
+    PerProcessDetails az2Tserver = az2Ov.getPerProcess().get(ServerType.TSERVER);
+    assertNotNull(az2Tserver);
+    assertEquals("provider-az2-sc", az2Tserver.getDeviceInfo().storageClass);
+    PerProcessDetails az2Master = az2Ov.getPerProcess().get(ServerType.MASTER);
+    assertNotNull(az2Master);
+    assertEquals("provider-az2-sc", az2Master.getDeviceInfo().storageClass);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Non-root-by-default detection, which gates the pg_data ownership reconcile on a rollback.
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void testIsNonRootDbByDefaultStableLine() {
+    // The chart started defaulting the DB to a non-root user in 2026.1.2.
+    assertTrue(KubernetesUtil.isNonRootDbByDefault("2026.1.2.0-b0"));
+    assertTrue(KubernetesUtil.isNonRootDbByDefault("2026.1.2.1-b5"));
+    assertTrue(KubernetesUtil.isNonRootDbByDefault("2026.2.0.0-b1"));
+    // Everything below it runs the DB as root and has no reconcile of its own.
+    assertFalse(KubernetesUtil.isNonRootDbByDefault("2026.1.1.0-b10"));
+    assertFalse(KubernetesUtil.isNonRootDbByDefault("2026.1.0.0-b0"));
+    assertFalse(KubernetesUtil.isNonRootDbByDefault("2025.2.5.1-b1"));
+    assertFalse(KubernetesUtil.isNonRootDbByDefault("2024.2.3.0-b1"));
+  }
+
+  @Test
+  public void testIsNonRootDbByDefaultPreviewLine() {
+    assertTrue(KubernetesUtil.isNonRootDbByDefault("2.31.0.0-b0"));
+    assertTrue(KubernetesUtil.isNonRootDbByDefault("2.31.1.0-b7"));
+    assertFalse(KubernetesUtil.isNonRootDbByDefault("2.29.0.0-b603"));
+  }
+
+  private Map<String, Object> securityContextValues(
+      Boolean podEnabled,
+      Object podRunAsUser,
+      Boolean containerEnabled,
+      Object containerRunAsUser,
+      Boolean ocpEnabled) {
+    Map<String, Object> values = new HashMap<>();
+    if (podEnabled != null) {
+      Map<String, Object> pod = new HashMap<>();
+      pod.put("enabled", podEnabled);
+      pod.put("runAsUser", podRunAsUser);
+      values.put("podSecurityContext", pod);
+    }
+    if (containerEnabled != null) {
+      Map<String, Object> container = new HashMap<>();
+      container.put("enabled", containerEnabled);
+      container.put("runAsUser", containerRunAsUser);
+      values.put("containerSecurityContext", container);
+    }
+    if (ocpEnabled != null) {
+      values.put("ocpCompatibility", ImmutableMap.of("enabled", ocpEnabled));
+    }
+    return values;
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserNonRootChartDefaults() {
+    // 2026.1 defaults: pod level enabled, containers inherit 10001.
+    assertEquals(
+        Integer.valueOf(10001),
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(true, 10001, false, 10001, false)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserRootChartDefaults() {
+    // Pre-2026.1 defaults: nothing enabled, so the containers run as the image USER, which is root.
+    assertEquals(
+        Integer.valueOf(0),
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(false, 10001, null, null, false)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserContainerContextWins() {
+    // containerSecurityContext is applied per container and overrides the pod level one.
+    assertEquals(
+        Integer.valueOf(12345),
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(true, 10001, true, 12345, false)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserOcpIsUnknown() {
+    // OpenShift assigns a UID from the namespace range, so the pod level block is not rendered.
+    assertNull(
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(true, 10001, null, null, true)));
+    // containerSecurityContext is not gated on ocpCompatibility, so it still decides.
+    assertEquals(
+        Integer.valueOf(10001),
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(true, 10001, true, 10001, true)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserAcceptsQuotedNumbers() {
+    // A quoted number renders into the pod spec as a plain int, so the chart behaves the same way.
+    assertEquals(
+        Integer.valueOf(10001),
+        KubernetesUtil.getEffectiveDbRunAsUser(
+            securityContextValues(true, "10001", null, null, false)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserIsNullOnlyWhenTrulyUnknowable() {
+    assertNull(KubernetesUtil.getEffectiveDbRunAsUser(new HashMap<>()));
+    assertNull(KubernetesUtil.getEffectiveDbRunAsUser(null));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserRejectsMalformedValues() {
+    // Enabled but no usable runAsUser - the chart declares it required, so this is malformed input
+    // rather than something to silently skip.
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            KubernetesUtil.getEffectiveDbRunAsUser(
+                securityContextValues(true, null, null, null, false)));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            KubernetesUtil.getEffectiveDbRunAsUser(
+                securityContextValues(true, "not-a-uid", null, null, false)));
+  }
+
+  @Test
+  public void testGetEffectiveDbRunAsUserRejectsNonBooleanEnabled() {
+    // A quoted "false" is truthy to Go templates but false to Boolean.parseBoolean - coercing it
+    // would make us disagree with what the chart actually deployed.
+    Map<String, Object> values = new HashMap<>();
+    Map<String, Object> pod = new HashMap<>();
+    pod.put("enabled", "false");
+    pod.put("runAsUser", 10001);
+    values.put("podSecurityContext", pod);
+    assertThrows(IllegalStateException.class, () -> KubernetesUtil.getEffectiveDbRunAsUser(values));
+  }
+
+  private RuntimeConfGetter confGetterWithSidecarKey(boolean enabled) {
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    when(confGetter.getConfForScope(
+            any(Universe.class), eq(UniverseConfKeys.k8sNodeExporterEnabled)))
+        .thenReturn(enabled);
+    return confGetter;
+  }
+
+  @Test
+  public void testIsNodeExporterSidecarEnabled() {
+    Universe universe =
+        ModelFactory.createUniverse("k8s-sidecar", customer.getId(), CloudType.kubernetes);
+    RuntimeConfGetter keyOn = confGetterWithSidecarKey(true);
+    assertTrue(KubernetesUtil.isNodeExporterSidecarEnabled("2026.2.0.0-b1", universe, keyOn));
+    assertTrue(KubernetesUtil.isNodeExporterSidecarEnabled("2026.2.1.0-b5", universe, keyOn));
+    assertFalse(KubernetesUtil.isNodeExporterSidecarEnabled("2026.1.2.0-b100", universe, keyOn));
+    assertTrue(KubernetesUtil.isNodeExporterSidecarEnabled("2.31.0.0-b615", universe, keyOn));
+    assertFalse(KubernetesUtil.isNodeExporterSidecarEnabled("2.31.0.0-b614", universe, keyOn));
+    // A version that does not parse is treated as supported.
+    assertTrue(KubernetesUtil.isNodeExporterSidecarEnabled("not-a-version", universe, keyOn));
+    assertFalse(KubernetesUtil.isNodeExporterSidecarEnabled(null, universe, keyOn));
+    assertFalse(
+        KubernetesUtil.isNodeExporterSidecarEnabled(
+            "2026.2.0.0-b1", universe, confGetterWithSidecarKey(false)));
+  }
+
+  @Test
+  public void testIsNodeExporterSidecarEnabledReadsTheKeyForThatUniverse() {
+    Universe universe =
+        ModelFactory.createUniverse("k8s-sidecar-scope", customer.getId(), CloudType.kubernetes);
+    Universe other =
+        ModelFactory.createUniverse("k8s-sidecar-other", customer.getId(), CloudType.kubernetes);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    when(confGetter.getConfForScope(eq(universe), eq(UniverseConfKeys.k8sNodeExporterEnabled)))
+        .thenReturn(true);
+    when(confGetter.getConfForScope(eq(other), eq(UniverseConfKeys.k8sNodeExporterEnabled)))
+        .thenReturn(false);
+    assertTrue(KubernetesUtil.isNodeExporterSidecarEnabled("2026.2.0.0-b1", universe, confGetter));
+    assertFalse(KubernetesUtil.isNodeExporterSidecarEnabled("2026.2.0.0-b1", other, confGetter));
   }
 }

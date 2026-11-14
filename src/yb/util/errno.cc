@@ -41,6 +41,7 @@
 #endif
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/status.h"
 
 DEFINE_UNKNOWN_bool(suicide_on_eio, true,
@@ -68,11 +69,6 @@ void ErrnoToCString(int err, char *buf, size_t buf_len) {
   }
 #endif
 }
-
-static const std::string kErrnoCategoryName = "system error";
-
-static StatusCategoryRegisterer errno_category_registerer(
-    StatusCategoryDescription::Make<ErrnoTag>(&kErrnoCategoryName));
 
 namespace internal {
 

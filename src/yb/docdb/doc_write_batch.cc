@@ -30,6 +30,7 @@
 #include "yb/dockv/doc_ttl_util.h"
 #include "yb/dockv/doc_vector_id.h"
 #include "yb/dockv/schema_packing.h"
+#include "yb/dockv/value.h"
 #include "yb/dockv/subdocument.h"
 #include "yb/dockv/value_type.h"
 
@@ -44,12 +45,26 @@
 #include "yb/util/checked_narrow_cast.h"
 #include "yb/util/enums.h"
 #include "yb/util/fast_varint.h"
+#include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
 using std::numeric_limits;
 using std::string;
+
+// An AutoFlag because the new encoding must not be written until the upgrade is finalized: the
+// transaction loader of an older binary can crash on the new key, and an older follower ignores
+// the replicated choice and keeps the old key. Hidden because it only gates an on-disk format:
+// turning it off later brings back the same-transaction vector bug.
+// Read by the leader only, the choice is replicated in the write batch.
+DEFINE_RUNTIME_AUTO_bool(vector_index_delete_list_after_rows, kLocalPersisted, false, true,
+    "Encode the reverse index key of a transaction's vector delete list like the keys of its "
+    "intents, so that the delete list is applied right after the rows of its batch.");
+TAG_FLAG(vector_index_delete_list_after_rows, hidden);
+
+DECLARE_bool(ysql_enable_cdr_metadata);
 
 namespace yb {
 namespace docdb {
@@ -65,7 +80,7 @@ using dockv::ValueEntryType;
 // Lazily creates iterator on demand.
 struct DocWriteBatch::LazyIterator {
  public:
-  std::unique_ptr<IntentAwareIterator> iterator;
+  IntentAwareIteratorPtr iterator;
   const DocDB* doc_db;
   const DocPath* doc_path;
   const ReadOperationData* read_operation_data;
@@ -91,7 +106,8 @@ DocWriteBatch::DocWriteBatch(const DocDB& doc_db,
     : doc_db_(doc_db),
       init_marker_behavior_(init_marker_behavior),
       pending_op_(pending_op),
-      monotonic_counter_(monotonic_counter) {}
+      monotonic_counter_(monotonic_counter),
+      cdr_enabled_(FLAGS_ysql_enable_cdr_metadata) {}
 
 Status DocWriteBatch::SeekToKeyPrefix(LazyIterator* iter, HasAncestor has_ancestor) {
   subdoc_exists_ = false;
@@ -320,7 +336,7 @@ Status DocWriteBatch::SetPrimitiveInternal(
 
   // The write_id is always incremented by one for each new element of the write batch.
   if (put_batch_.size() > numeric_limits<IntraTxnWriteId>::max()) {
-    return STATUS_SUBSTITUTE(
+    return STATUS_FORMAT(
         NotSupported,
         "Trying to add more than $0 key/value pairs in the same single-shard txn.",
         numeric_limits<IntraTxnWriteId>::max());
@@ -484,7 +500,7 @@ Status DocWriteBatch::SetPrimitive(
     const DocPath& doc_path,
     const ValueControlFields& control_fields,
     const ValueRef& value,
-    std::unique_ptr<IntentAwareIterator> intent_iter) {
+    IntentAwareIteratorPtr intent_iter) {
   LazyIterator iter = {
     .iterator = std::move(intent_iter),
     .doc_db = nullptr,
@@ -501,6 +517,10 @@ Status DocWriteBatch::DoSetPrimitive(
     const ValueRef& value,
     LazyIterator* iter,
     std::optional<IntraTxnWriteId> write_id) {
+  VLOG_WITH_FUNC(4)
+      << "doc_path: " << AsString(doc_path) << ", control_fields: " << AsString(control_fields)
+      << ", value: " << AsString(value) << ", write_id: " << AsString(write_id);
+
   DOCDB_DEBUG_LOG("Called SetPrimitive with doc_path=$0, value=$1",
                   doc_path.ToString(), value.ToString());
   current_entry_.doc_hybrid_time.Assign(EncodedDocHybridTime::kMin);
@@ -555,6 +575,10 @@ Status DocWriteBatch::ExtendSubDocument(
     rocksdb::QueryId query_id,
     MonoDelta ttl,
     UserTimeMicros user_timestamp) {
+  VLOG_WITH_FUNC(4)
+      << "doc_path: " << AsString(doc_path) << ", value: " << AsString(value) << ", query_id: "
+      << query_id << ", ttl: " << ttl << ", user_timestamp: " << user_timestamp;
+
   if (value.is_array()) {
     return ExtendList(doc_path, value, read_operation_data, query_id, ttl, user_timestamp);
   }
@@ -573,10 +597,9 @@ Status DocWriteBatch::ExtendSubDocument(
   }
   if (value.is_map()) {
     const auto& map_value = value.value_pb().map_value();
-    int size = map_value.keys().size();
-    for (int i = 0; i != size; ++i) {
+    auto value_it = map_value.values().begin();
+    for (const auto& key : map_value.keys()) {
       DocPath child_doc_path = doc_path;
-      const auto& key = map_value.keys(i);
       if (key.value_case() != QLValuePB::kVirtualValue ||
           key.virtual_value() != QLVirtualValuePB::ARRAY) {
         auto sorting_type =
@@ -591,7 +614,7 @@ Status DocWriteBatch::ExtendSubDocument(
       }
       RETURN_NOT_OK(ExtendSubDocument(
           child_doc_path,
-          ValueRef(map_value.values(i), value),
+          ValueRef(*value_it++, value),
           read_operation_data, query_id, ttl, user_timestamp));
     }
     return Status::OK();
@@ -643,12 +666,12 @@ Status DocWriteBatch::ExtendList(
   int64_t index = std::atomic_fetch_add(monotonic_counter_, static_cast<int64_t>(array.size()));
   // PREPEND - adding in reverse order with negated index
   if (value.list_extend_order() == dockv::ListExtendOrder::PREPEND_BLOCK) {
-    for (auto i = array.size(); i-- > 0;) {
+    for (const auto& elem : std::views::reverse(array)) {
       DocPath child_doc_path = doc_path;
       index++;
       child_doc_path.AddSubKey(KeyEntryValue::ArrayIndex(-index));
       RETURN_NOT_OK(ExtendSubDocument(
-          child_doc_path, ValueRef(array.Get(i), value), read_operation_data, query_id,
+          child_doc_path, ValueRef(elem, value), read_operation_data, query_id,
           ttl, user_timestamp));
     }
   } else {
@@ -708,7 +731,7 @@ Status DocWriteBatch::ReplaceRedisInList(
       valid = key_data && key_data.key.starts_with(key_prefix_);
     }
     if (!valid) {
-      return STATUS_SUBSTITUTE(Corruption,
+      return STATUS_FORMAT(Corruption,
           "Index Error: $0, reached beginning of list with size $1",
           index - 1, // YQL layer list index starts from 0, not 1 as in DocDB.
           current_index);
@@ -821,7 +844,7 @@ Status DocWriteBatch::ReplaceCqlInList(
       valid = key_data && key_data.key.starts_with(key_prefix_);
     }
     if (!valid) {
-      return STATUS_SUBSTITUTE(
+      return STATUS_FORMAT(
           QLError,
           "Unable to replace items into list, expecting index $0, reached end of list with size $1",
           target_cql_index,
@@ -869,14 +892,28 @@ Status DocWriteBatch::DeleteSubDoc(
     const ReadOperationData& read_operation_data,
     rocksdb::QueryId query_id,
     UserTimeMicros user_timestamp) {
+  auto control_fields = RowControlFields();
+  control_fields.timestamp = user_timestamp;
   return SetPrimitive(
-      doc_path, ValueRef(ValueEntryType::kTombstone), read_operation_data, query_id,
-      user_timestamp);
+      doc_path, control_fields, ValueRef(ValueEntryType::kTombstone), read_operation_data,
+      query_id);
 }
 
 void DocWriteBatch::Clear() {
   put_batch_.clear();
   cache_.Clear();
+  row_control_fields_ = {};
+}
+
+void DocWriteBatch::SetCdrMetadata(const CdrMetadata& cdr_metadata) {
+  DCHECK_NE(cdr_metadata.source_origin, dockv::ValueControlFields::kInvalidSourceOrigin);
+  DCHECK(cdr_metadata.source_write_ht.is_valid());
+
+  row_control_fields_ = {};
+  if (!cdr_enabled_) {
+    return;
+  }
+  row_control_fields_.cdr_metadata = cdr_metadata;
 }
 
 void DocWriteBatch::MoveLocksToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb, bool is_lock) const {
@@ -904,8 +941,12 @@ void DocWriteBatch::MoveToWriteBatchPB(LWKeyValueWriteBatchPB *kv_pb) const {
       kv_pair->set_pk_is_known(static_cast<bool>(entry.pk_is_known));
     }
   }
-  if (!delete_vector_ids_.empty()) {
+  // Empty ids only mark the vector deletion, see MarkVectorDeletion.
+  if (has_vector_deletion_) {
     kv_pb->dup_delete_vector_ids(delete_vector_ids_.AsSlice());
+    if (FLAGS_vector_index_delete_list_after_rows) {
+      kv_pb->set_delete_vector_ids_after_rows(true);
+    }
   }
   MoveLocksToWriteBatchPB(kv_pb, /* is_lock= */ true);
   if (has_ttl()) {
@@ -922,6 +963,22 @@ void DocWriteBatch::RollbackReservedWriteId(IntraTxnWriteId write_id) {
   LOG_IF(DFATAL, write_id != narrow_cast<IntraTxnWriteId>(put_batch_.size()) - 1)
       << "Rollback unexpected write ID: " << write_id << ", expected: " << put_batch_.size() - 1;
   put_batch_.pop_back();
+}
+
+Status DocWriteBatch::TEST_SetPrimitive(
+    const dockv::DocPath& doc_path,
+    const QLValuePB& value) {
+  auto arena = SharedThreadSafeArena();
+  return SetPrimitive(doc_path, ValueRef(*arena->NewArenaObject<LWQLValuePB>(value)));
+}
+
+Status DocWriteBatch::TEST_SetPrimitive(
+    const dockv::DocPath& doc_path,
+    const dockv::ValueControlFields& control_fields,
+    const QLValuePB& value) {
+  auto arena = SharedThreadSafeArena();
+  return SetPrimitive(
+      doc_path, control_fields, ValueRef(*arena->NewArenaObject<LWQLValuePB>(value)));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -977,19 +1034,22 @@ Result<std::string> WriteBatchToString(
 
 namespace {
 
-const QLValuePB kNullValuePB;
+const LWQLValuePB kNullValuePB(nullptr);
 
 }
 
 ValueRef::ValueRef(ValueEntryType value_type) : value_pb_(&kNullValuePB), value_type_(value_type) {
 }
 
+ValueRef::ValueRef(std::reference_wrapper<const Slice> encoded_value)
+    : value_pb_(&kNullValuePB), encoded_value_(&encoded_value.get()) {}
+
 ValueRef::ValueRef(std::reference_wrapper<const dockv::DocVectorValue> vector_value,
                    SortingType sorting_type)
-      : value_pb_(&(vector_value.get().value())),
-        sorting_type_(sorting_type),
-        value_type_(dockv::ValueEntryType::kInvalid),
-        vector_value_(&vector_value.get()) {
+    : value_pb_(&vector_value.get().value()),
+      sorting_type_(sorting_type),
+      value_type_(dockv::ValueEntryType::kInvalid),
+      vector_value_(&vector_value.get()) {
 }
 
 std::string ValueRef::ToString() const {

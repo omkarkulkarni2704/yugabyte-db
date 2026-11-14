@@ -17,8 +17,7 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/util/result.h"
 
-namespace yb {
-namespace docdb {
+namespace yb::docdb {
 
 Result<dockv::SubDocKey> YQLRowwiseIteratorIf::GetSubDocKey(ReadKey read_key) {
   return dockv::SubDocKey();
@@ -34,12 +33,16 @@ Slice YQLRowwiseIteratorIf::GetRowKey() const {
   return Slice();
 }
 
-void YQLRowwiseIteratorIf::SeekTuple(Slice tuple_id) {
+void YQLRowwiseIteratorIf::SeekTuple(Slice tuple_id, UpdateFilterKey update_filter_key) {
   LOG(DFATAL) << "This iterator cannot seek by tuple id";
 }
 
 void YQLRowwiseIteratorIf::SeekToDocKeyPrefix(Slice doc_key_prefix) {
   LOG(DFATAL) << "This iterator cannot seek to doc key prefix";
+}
+
+void YQLRowwiseIteratorIf::SetUpperBound(Slice upper_bound) {
+  LOG(DFATAL) << "This iterator cannot set upper bound";
 }
 
 
@@ -51,9 +54,4 @@ Result<bool> YQLRowwiseIteratorIf::FetchTuple(Slice tuple_id, qlexpr::QLTableRow
   return STATUS(NotSupported, "This iterator cannot fetch tuple id");
 }
 
-Result<Slice> YQLRowwiseIteratorIf::FetchDirect(Slice key) {
-  return STATUS(NotSupported, "FetchDirect not supported");
-}
-
-}  // namespace docdb
-}  // namespace yb
+}  // namespace yb::docdb

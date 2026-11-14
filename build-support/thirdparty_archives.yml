@@ -1,121 +1,107 @@
-sha: cd08ec4a550433ac7b83b69937c57aa300ef8872
+sha: 2e9e2b4d550a01aeb0233b8e8a7044f8da5f1da1
 archives:
 
-  - os_type: almalinux8
-    architecture: aarch64
-    compiler_type: clang17
-    tag: v20250926211322-cd08ec4a55-almalinux8-aarch64-clang17
-
-  - os_type: almalinux8
-    architecture: aarch64
-    compiler_type: clang17
-    lto_type: full
-    tag: v20250926211215-cd08ec4a55-almalinux8-aarch64-clang17-full-lto
 
   - os_type: almalinux8
     architecture: aarch64
     compiler_type: clang19
-    tag: v20250926211011-cd08ec4a55-almalinux8-aarch64-clang19
+    tag: v20261102085028-2e9e2b4d55-almalinux8-aarch64-clang19
 
   - os_type: almalinux8
     architecture: aarch64
     compiler_type: clang19
     lto_type: full
-    tag: v20250926211309-cd08ec4a55-almalinux8-aarch64-clang19-full-lto
+    tag: v20261102085003-2e9e2b4d55-almalinux8-aarch64-clang19-full-lto
 
   - os_type: almalinux8
-    architecture: x86_64
-    compiler_type: clang17
-    tag: v20250926211630-cd08ec4a55-almalinux8-x86_64-clang17
+    architecture: aarch64
+    compiler_type: clang21
+    tag: v20261102084948-2e9e2b4d55-almalinux8-aarch64-clang21
 
   - os_type: almalinux8
-    architecture: x86_64
-    compiler_type: clang17
+    architecture: aarch64
+    compiler_type: clang21
     lto_type: full
-    tag: v20250926211151-cd08ec4a55-almalinux8-x86_64-clang17-full-lto
+    tag: v20261102084955-2e9e2b4d55-almalinux8-aarch64-clang21-full-lto
 
   - os_type: almalinux8
     architecture: x86_64
     compiler_type: clang19
-    tag: v20250926211149-cd08ec4a55-almalinux8-x86_64-clang19
+    tag: v20261102085017-2e9e2b4d55-almalinux8-x86_64-clang19
 
   - os_type: almalinux8
     architecture: x86_64
     compiler_type: clang19
     lto_type: full
-    tag: v20250926211247-cd08ec4a55-almalinux8-x86_64-clang19-full-lto
+    tag: v20261102084955-2e9e2b4d55-almalinux8-x86_64-clang19-full-lto
 
   - os_type: almalinux8
     architecture: x86_64
-    compiler_type: gcc11
-    tag: v20250926211149-cd08ec4a55-almalinux8-x86_64-gcc11
+    compiler_type: clang21
+    tag: v20261102085013-2e9e2b4d55-almalinux8-x86_64-clang21
 
   - os_type: almalinux8
     architecture: x86_64
-    compiler_type: gcc12
-    tag: v20250926211202-cd08ec4a55-almalinux8-x86_64-gcc12
+    compiler_type: clang21
+    lto_type: full
+    tag: v20261102084952-2e9e2b4d55-almalinux8-x86_64-clang21-full-lto
 
   - os_type: almalinux8
     architecture: x86_64
-    compiler_type: gcc13
-    tag: v20250926211332-cd08ec4a55-almalinux8-x86_64-gcc13
+    compiler_type: gcc15
+    tag: v20261102084946-2e9e2b4d55-almalinux8-x86_64-gcc15
 
   - os_type: almalinux9
     architecture: x86_64
     compiler_type: clang19
-    tag: v20250926211410-cd08ec4a55-almalinux9-x86_64-clang19
+    tag: v20261102084932-2e9e2b4d55-almalinux9-x86_64-clang19
 
   - os_type: almalinux9
     architecture: x86_64
-    compiler_type: gcc12
-    tag: v20250926211214-cd08ec4a55-almalinux9-x86_64-gcc12
+    compiler_type: clang21
+    tag: v20261102085011-2e9e2b4d55-almalinux9-x86_64-clang21
 
   - os_type: almalinux9
     architecture: x86_64
-    compiler_type: gcc13
-    tag: v20250926211316-cd08ec4a55-almalinux9-x86_64-gcc13
+    compiler_type: gcc15
+    tag: v20261102085017-2e9e2b4d55-almalinux9-x86_64-gcc15
 
   - os_type: macos
     architecture: arm64
-    compiler_type: clang
-    tag: v20250926210926-cd08ec4a55-macos-arm64
+    compiler_type: clang21
+    tag: v20261102084739-2e9e2b4d55-macos-arm64-clang21
 
   - os_type: macos
     architecture: x86_64
-    compiler_type: clang
-    tag: v20250926211322-cd08ec4a55-macos-x86_64
-
-  - os_type: ubuntu22.04
-    architecture: x86_64
-    compiler_type: clang17
-    tag: v20250926211228-cd08ec4a55-ubuntu2204-x86_64-clang17
+    compiler_type: clang21
+    tag: v20261102084843-2e9e2b4d55-macos-x86_64-clang21
 
   - os_type: ubuntu22.04
     architecture: x86_64
     compiler_type: clang19
-    tag: v20250926211230-cd08ec4a55-ubuntu2204-x86_64-clang19
+    tag: v20261102084936-2e9e2b4d55-ubuntu2204-x86_64-clang19
 
   - os_type: ubuntu22.04
     architecture: x86_64
-    compiler_type: gcc11
-    tag: v20250926211639-cd08ec4a55-ubuntu2204-x86_64-gcc11
+    compiler_type: clang21
+    tag: v20261102084902-2e9e2b4d55-ubuntu2204-x86_64-clang21
 
   - os_type: ubuntu22.04
     architecture: x86_64
-    compiler_type: gcc12
-    tag: v20250926211738-cd08ec4a55-ubuntu2204-x86_64-gcc12
-
-  - os_type: ubuntu24.04
-    architecture: x86_64
-    compiler_type: clang17
-    tag: v20250926211518-cd08ec4a55-ubuntu2404-x86_64-clang17
+    compiler_type: gcc15
+    tag: v20261102084948-2e9e2b4d55-ubuntu2204-x86_64-gcc15
 
   - os_type: ubuntu24.04
     architecture: x86_64
     compiler_type: clang19
-    tag: v20250926211316-cd08ec4a55-ubuntu2404-x86_64-clang19
+    tag: v20261102084957-2e9e2b4d55-ubuntu2404-x86_64-clang19
 
   - os_type: ubuntu24.04
     architecture: x86_64
-    compiler_type: gcc13
-    tag: v20250926211303-cd08ec4a55-ubuntu2404-x86_64-gcc13
+    compiler_type: clang21
+    tag: v20261102084904-2e9e2b4d55-ubuntu2404-x86_64-clang21
+
+  - os_type: ubuntu24.04
+    architecture: x86_64
+    compiler_type: gcc15
+    tag: v20261102085037-2e9e2b4d55-ubuntu2404-x86_64-gcc15

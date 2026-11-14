@@ -14,17 +14,20 @@ import com.yugabyte.yw.cloud.aws.AWSInitializer;
 import com.yugabyte.yw.commissioner.AutoMasterFailoverScheduler;
 import com.yugabyte.yw.commissioner.BackupGarbageCollector;
 import com.yugabyte.yw.commissioner.CallHome;
+import com.yugabyte.yw.commissioner.GcpCapacityReservationGC;
 import com.yugabyte.yw.commissioner.HealthChecker;
 import com.yugabyte.yw.commissioner.NodeAgentEnabler;
 import com.yugabyte.yw.commissioner.NodeAgentPoller;
 import com.yugabyte.yw.commissioner.PerfAdvisorGarbageCollector;
 import com.yugabyte.yw.commissioner.PerfAdvisorScheduler;
 import com.yugabyte.yw.commissioner.PitrConfigPoller;
+import com.yugabyte.yw.commissioner.RedactSecretsFromAudit;
 import com.yugabyte.yw.commissioner.RefreshKmsService;
 import com.yugabyte.yw.commissioner.SetUniverseKey;
 import com.yugabyte.yw.commissioner.SlowQueriesAggregator;
 import com.yugabyte.yw.commissioner.SupportBundleCleanup;
 import com.yugabyte.yw.commissioner.TaskGarbageCollector;
+import com.yugabyte.yw.commissioner.UniverseArchitectureBackfill;
 import com.yugabyte.yw.commissioner.UpdateProviderMetadata;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
 import com.yugabyte.yw.commissioner.YbcUpgrade;
@@ -34,14 +37,20 @@ import com.yugabyte.yw.common.alerts.AlertDestinationService;
 import com.yugabyte.yw.common.alerts.AlertsGarbageCollector;
 import com.yugabyte.yw.common.alerts.QueryAlerts;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
+import com.yugabyte.yw.common.certmgmt.castore.CustomCAStoreManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.diagnostics.ThreadDumpPublisher;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.ha.PlatformReplicationManager;
+import com.yugabyte.yw.common.idempotency.IdempotencyService;
+import com.yugabyte.yw.common.logging.LegacyLogArchiveCleanup;
+import com.yugabyte.yw.common.logging.LogUtil;
 import com.yugabyte.yw.common.metrics.PlatformMetricsProcessor;
 import com.yugabyte.yw.common.metrics.SwamperTargetsFileUpdater;
 import com.yugabyte.yw.common.operator.KubernetesOperator;
+import com.yugabyte.yw.common.pa.PACollectorSync;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.common.services.FileDataService;
 import com.yugabyte.yw.models.Customer;
@@ -61,16 +70,14 @@ import com.yugabyte.yw.scheduler.Scheduler;
 import db.migration.default_.common.R__Sync_System_Roles;
 import io.ebean.DB;
 import io.ebean.PagedList;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
-import io.prometheus.client.hotspot.DefaultExports;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.security.Provider;
 import java.security.Security;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.bouncycastle.crypto.CryptoServicesRegistrar;
@@ -86,10 +93,10 @@ public class AppInit {
   private static final long MAX_APP_INITIALIZATION_TIME = 30;
 
   public static final Gauge INIT_TIME =
-      Gauge.build("yba_init_time_seconds", "Last YBA startup time in seconds.")
-          .register(CollectorRegistry.defaultRegistry);
-
-  private static final AtomicBoolean IS_H2_DB = new AtomicBoolean(false);
+      Gauge.builder()
+          .name("yba_init_time_seconds")
+          .help("Last YBA startup time in seconds.")
+          .register(PrometheusRegistry.defaultRegistry);
 
   @Inject
   public AppInit(
@@ -106,8 +113,10 @@ public class AppInit {
       AutoMasterFailoverScheduler autoMasterFailoverScheduler,
       TaskGarbageCollector taskGC,
       SetUniverseKey setUniverseKey,
+      RedactSecretsFromAudit redactSecretsFromAudit,
       RefreshKmsService refreshKmsService,
       BackupGarbageCollector backupGC,
+      GcpCapacityReservationGC gcpCapacityReservationGC,
       PerfAdvisorScheduler perfAdvisorScheduler,
       PlatformReplicationManager replicationManager,
       AlertsGarbageCollector alertsGC,
@@ -124,6 +133,7 @@ public class AppInit {
       ShellLogsManager shellLogsManager,
       Config config,
       SupportBundleCleanup supportBundleCleanup,
+      IdempotencyService idempotencyService,
       NodeAgentPoller nodeAgentPoller,
       YbcUpgrade ybcUpgrade,
       XClusterScheduler xClusterScheduler,
@@ -138,19 +148,27 @@ public class AppInit {
       ReleasesUtils releasesUtils,
       JobScheduler jobScheduler,
       NodeAgentEnabler nodeAgentEnabler,
+      UniverseArchitectureBackfill universeArchitectureBackfill,
       RoleBindingUtil roleBindingUtil,
-      SlowQueriesAggregator slowQueriesAggregator)
+      SlowQueriesAggregator slowQueriesAggregator,
+      PACollectorSync paCollectorSync,
+      SettableRuntimeConfigFactory sConfigFactory,
+      LegacyLogArchiveCleanup legacyLogArchiveCleanup,
+      CustomCAStoreManager customCAStoreManager)
       throws ReflectiveOperationException {
     try {
       log.info("Yugaware Application has started");
       setYbaVersion(ConfigHelper.getCurrentVersion(environment));
-      if (environment.isTest()) {
-        String dbDriverKey = "db.default.driver";
-        if (config.hasPath(dbDriverKey)) {
-          String driver = config.getString(dbDriverKey);
-          IS_H2_DB.set(driver.contains("org.h2.Driver"));
-        }
-      } else {
+      String displayVersion = Util.getYbaVersion();
+      if (config.getBoolean(CommonUtils.FIPS_ENABLED)) {
+        displayVersion = displayVersion + " (FIPS)";
+      }
+      log.info("YBA version: {}", displayVersion);
+      if (!environment.isTest()) {
+        // Reapply persisted logging settings before anything else logs, since logback only reads
+        // them from system properties at parse time and would otherwise use the XML defaults.
+        LogUtil.applyPersistedLoggingConfig(sConfigFactory, config);
+
         // only start thread dump collection for YBM at this time
         if (config.getBoolean("yb.cloud.enabled")) {
           threadDumpPublisher.start();
@@ -175,7 +193,7 @@ public class AppInit {
           for (Users user : Users.find.all()) {
             Principal principal = Principal.get(user.getUuid());
             if (principal == null) {
-              log.info("Adding Principal entry for user with email: " + user.getEmail());
+              log.info("Adding Principal entry for user with uuid: " + user.getUuid());
               new Principal(user).save();
             }
             ResourceGroup resourceGroup =
@@ -193,7 +211,7 @@ public class AppInit {
                 "Created system role binding for user '{}' (email '{}') of customer '{}', "
                     + "with role '{}' (name '{}'), and default role binding '{}'.",
                 user.getUuid(),
-                user.getEmail(),
+                RedactingService.SECRET_REPLACEMENT,
                 customer.getUuid(),
                 newRbacRole.getRoleUUID(),
                 newRbacRole.getName(),
@@ -210,6 +228,10 @@ public class AppInit {
         }
         // yb.fixPaths has a specific, limited use case. This should run always.
         releasesUtils.releaseUploadPathFixup();
+        // Must run before importLocalReleases picks up restored uploads in the releases dir.
+        if (Util.restoreTaskInfoExists()) {
+          releasesUtils.restoredUploadPathFixup();
+        }
 
         boolean ywFileDataSynced =
             Boolean.parseBoolean(
@@ -218,6 +240,8 @@ public class AppInit {
                     .getOrDefault("synced", "false")
                     .toString());
         fileDataService.syncFileData(storagePath, ywFileDataSynced);
+        // Needs the trust store and CA files that syncFileData restores.
+        customCAStoreManager.addMissingTrustStoreCertificates(storagePath);
 
         String devopsHome = config.getString("yb.devops.home");
         if (devopsHome == null || devopsHome.length() == 0) {
@@ -282,9 +306,6 @@ public class AppInit {
                 });
         flagsThread.start();
 
-        // initialize prometheus exports
-        DefaultExports.initialize();
-
         // Handle incomplete tasks
         taskManager.handleRestoreTask();
         taskManager.handleAllPendingTasks();
@@ -304,6 +325,9 @@ public class AppInit {
         perfRecGC.start();
 
         setUniverseKey.start();
+
+        // Start the background task to redact secrets from audit table.
+        redactSecretsFromAudit.start();
         // Refreshes all the KMS providers. Useful for renewing tokens, ttls, etc.
         refreshKmsService.start();
 
@@ -313,10 +337,16 @@ public class AppInit {
         // Cleanup orphan snapshots
         snapshotCleanup.start();
 
+        // Cleanup used GCP capacity reservations
+        gcpCapacityReservationGC.start();
+
         perfAdvisorScheduler.start();
 
         // Cleanup old support bundles
         supportBundleCleanup.start();
+
+        // Cleanup expired API idempotency keys
+        idempotencyService.start();
 
         slowQueriesAggregator.start();
         platformMetricsProcessor.start();
@@ -331,6 +361,7 @@ public class AppInit {
         queryAlerts.start();
         healthChecker.initialize();
         shellLogsManager.startLogsGC();
+        legacyLogArchiveCleanup.start();
         nodeAgentPoller.init();
         pitrConfigPoller.start();
         autoMasterFailoverScheduler.init();
@@ -343,6 +374,7 @@ public class AppInit {
 
         ybcUpgrade.start();
         nodeAgentEnabler.init();
+        universeArchitectureBackfill.start();
 
         prometheusConfigManager.updateK8sScrapeConfigs();
 
@@ -356,6 +388,8 @@ public class AppInit {
 
         // Add checksums for all certificates that don't have a checksum.
         CertificateHelper.createChecksums();
+
+        paCollectorSync.start();
 
         long elapsed = (System.currentTimeMillis() - startupTime) / 1000;
         String elapsedStr = String.valueOf(elapsed);
@@ -399,11 +433,6 @@ public class AppInit {
       log.error("caught error during app init ", t);
       throw t;
     }
-  }
-
-  // Workaround for some tests with H2 database.
-  public static boolean isH2Db() {
-    return IS_H2_DB.get();
   }
 
   private void updateSensitiveGflagsforRedaction(GFlagsValidation gFlagsValidation) {

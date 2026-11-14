@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1284
+aliases:
+  - /stable/api/cassandra/ddl_revoke_role
+  - /stable/api/ycql/ddl_revoke_role
 type: docs
 ---
 
@@ -48,9 +51,9 @@ ycqlsh:example> REVOKE ROLE project_y from diana;
 
 ## See also
 
-- [`ALTER ROLE`](../ddl_alter_role)
-- [`DROP ROLE`](../ddl_drop_role)
-- [`CREATE ROLE`](../ddl_create_role)
-- [`GRANT ROLE`](../ddl_grant_role)
-- [`GRANT PERMISSION`](../ddl_grant_permission)
-- [`REVOKE PERMISSION`](../ddl_revoke_permission)
+- [ALTER ROLE](../ddl_alter_role)
+- [DROP ROLE](../ddl_drop_role)
+- [CREATE ROLE](../ddl_create_role)
+- [GRANT ROLE](../ddl_grant_role)
+- [GRANT PERMISSION](../ddl_grant_permission)
+- [REVOKE PERMISSION](../ddl_revoke_permission)

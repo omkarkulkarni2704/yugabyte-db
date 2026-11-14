@@ -17,7 +17,7 @@ type: indexpage
 
   {{<index/item
     title="Advanced capabilities"
-    body="Deploy advanced capabilities for your YugabyteDB universe."
+    body="Enable and configure capabilities that extend your YugabyteDB universe."
     href="../additional-features/"
     icon="fa-thin fa-raygun">}}
 
@@ -34,9 +34,15 @@ type: indexpage
     icon="fa-thin fa-chart-column">}}
 
   {{<index/item
+    title="Best practices"
+    body="Operations tips for YugabyteDB databases."
+    href="../best-practices-operations/"
+    icon="fa-thin fa-thumbs-up">}}
+
+  {{<index/item
     title="Troubleshoot"
     body="Diagnose and solve YugabyteDB cluster and node issues."
-    href="/preview/troubleshoot/"
+    href="/stable/troubleshoot/"
     icon="fa-thin fa-toolbox">}}
 
 {{</index/block>}}

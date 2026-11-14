@@ -16,7 +16,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
-import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -34,9 +36,9 @@ import com.yugabyte.yw.common.TestHelper;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
+import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Region;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.XClusterConfig;
@@ -56,7 +58,7 @@ import org.yb.cdc.CdcConsumer;
 import org.yb.client.DeleteUniverseReplicationResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass;
 import play.libs.Json;
@@ -72,7 +74,7 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
 
   private AvailabilityZone az1, az2, az3;
 
-  private YBClient mockClient;
+  private YBClientApi mockClient;
 
   @Before
   public void setUp() {
@@ -145,6 +147,7 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
 
   private static final List<TaskType> KUBERNETES_DESTROY_UNIVERSE_TASKS =
       ImmutableList.of(
+          TaskType.UnregisterUniverseFromPaCollector,
           TaskType.DestroyEncryptionAtRest,
           TaskType.KubernetesCommandExecutor,
           TaskType.KubernetesCommandExecutor,
@@ -155,6 +158,7 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
 
   private static final List<JsonNode> KUBERNETES_DESTROY_UNIVERSE_EXPECTED_RESULTS =
       ImmutableList.of(
+          Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           // This will not be used because currently all tests are old naming based
           Json.toJson(ImmutableMap.of("commandType", CommandType.NAMESPACED_SVC_DELETE.name())),
@@ -250,7 +254,7 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
   @Test
   public void testDestroyKubernetesUniverseSuccessAndPromoteAutoFlagsOnOthers() {
     setupUniverse(false);
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
     try {
@@ -278,7 +282,8 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
     defaultUniverse.save();
     Universe xClusterUniv = ModelFactory.createUniverse("univ-2");
     TestHelper.updateUniverseVersion(xClusterUniv, "2.17.0.0-b1");
-    RuntimeConfigEntry.upsert(xClusterUniv, "yb.upgrade.auto_flag_update_sleep_time_ms", "0ms");
+
+    factory.forUniverse(xClusterUniv).setValue("yb.upgrade.auto_flag_update_sleep_time_ms", "0ms");
     XClusterConfig xClusterConfig1 =
         XClusterConfig.create(
             "test-2", defaultUniverse.getUniverseUUID(), xClusterUniv.getUniverseUUID());
@@ -303,7 +308,7 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
 
     Universe xClusterUniv2 = ModelFactory.createUniverse("univ-3");
     TestHelper.updateUniverseVersion(xClusterUniv2, "2.17.0.0-b1");
-    RuntimeConfigEntry.upsert(xClusterUniv2, "yb.upgrade.auto_flag_update_sleep_time_ms", "0ms");
+    factory.forUniverse(xClusterUniv2).setValue("yb.upgrade.auto_flag_update_sleep_time_ms", "0ms");
     XClusterConfig.create(
         "test-3", xClusterUniv.getUniverseUUID(), xClusterUniv2.getUniverseUUID());
     DestroyKubernetesUniverse.Params taskParams = new DestroyKubernetesUniverse.Params();
@@ -489,6 +494,28 @@ public class DestroyKubernetesUniverseTest extends CommissionerBaseTest {
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertTaskSequence(subTasksByPosition, 3, true);
     assertEquals(Success, taskInfo.getTaskState());
+    assertFalse(defaultCustomer.getUniverseUUIDs().contains(defaultUniverse.getUniverseUUID()));
+  }
+
+  @Test
+  public void testDestroyKubernetesUniverseRetries() {
+    setupUniverse(false);
+    defaultUniverse.updateConfig(
+        ImmutableMap.of(Universe.HELM2_LEGACY, Universe.HelmLegacy.V3.toString()));
+    defaultUniverse.save();
+    DestroyKubernetesUniverse.Params taskParams = new DestroyKubernetesUniverse.Params();
+    taskParams.isForceDelete = false;
+    taskParams.isDeleteBackups = false;
+    taskParams.customerUUID = defaultCustomer.getUuid();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    super.verifyTaskRetries(
+        defaultCustomer,
+        CustomerTask.TaskType.Delete,
+        CustomerTask.TargetType.Universe,
+        defaultUniverse.getUniverseUUID(),
+        TaskType.DestroyKubernetesUniverse,
+        taskParams,
+        false);
     assertFalse(defaultCustomer.getUniverseUUIDs().contains(defaultUniverse.getUniverseUUID()));
   }
 }

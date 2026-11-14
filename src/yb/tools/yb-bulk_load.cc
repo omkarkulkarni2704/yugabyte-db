@@ -22,15 +22,16 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/jsonb.h"
-#include "yb/common/ql_protocol.pb.h"
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_value.h"
-#include "yb/dockv/partition.h"
 #include "yb/common/schema.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/docdb/cql_operation.h"
 #include "yb/docdb/doc_operation.h"
 #include "yb/docdb/doc_read_context.h"
+
+#include "yb/dockv/partition.h"
 
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_util.h"
@@ -50,6 +51,7 @@
 
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status.h"
@@ -70,7 +72,7 @@ using yb::client::YBTable;
 using yb::client::YBTableName;
 using yb::docdb::DocWriteBatch;
 using yb::docdb::InitMarkerBehavior;
-using yb::operator"" _GB;
+using yb::operator""_GB;
 
 DEFINE_NON_RUNTIME_string(master_addresses, "",
     "Comma-separated list of YB Master server addresses");
@@ -95,8 +97,7 @@ DEFINE_NON_RUNTIME_bool(export_files, false,
     "Whether or not the files should be exported to a production "
     "cluster.");
 DEFINE_NON_RUNTIME_int32(bulk_load_num_threads, 16, "Number of threads to use for bulk load");
-DEFINE_NON_RUNTIME_int32(bulk_load_threadpool_queue_size, 10000,
-             "Maximum number of entries to queue in the threadpool");
+DEPRECATE_FLAG(int32, bulk_load_threadpool_queue_size, "05_2026");
 DEFINE_NON_RUNTIME_int32(bulk_load_num_memtables, 3, "Number of memtables to use for rocksdb");
 DEFINE_NON_RUNTIME_int32(bulk_load_max_background_flushes, 2,
     "Number of flushes to perform in the background");
@@ -119,7 +120,7 @@ class BulkLoadTask : public Runnable {
  private:
   Status PopulateColumnValue(const string &column,
                              const DataType data_type,
-                             QLExpressionPB *column_value);
+                             QLExpressionMsg *column_value);
   Status InsertRow(const string &row,
                    const Schema &schema,
                    uint32_t schema_version,
@@ -210,13 +211,13 @@ void BulkLoadTask::Run() {
       /* decode_dockey */ false, /* increment_write_id */ false));
 
   if (FLAGS_flush_batch_for_tests) {
-    CHECK_OK(db_fixture_->FlushRocksDbAndWait());
+    CHECK_OK(db_fixture_->FlushRocksDbAndWait(rocksdb::FlushReason::kYbBulkLoadTool));
   }
 }
 
 Status BulkLoadTask::PopulateColumnValue(const string &column,
                                          const DataType data_type,
-                                         QLExpressionPB *column_value) {
+                                         QLExpressionMsg *column_value) {
   auto ql_valuepb = column_value->mutable_value();
   switch (data_type) {
     YB_SET_INT_VALUE(ql_valuepb, column, 8);
@@ -236,13 +237,13 @@ Status BulkLoadTask::PopulateColumnValue(const string &column,
       break;
     }
     case DataType::STRING: {
-      ql_valuepb->set_string_value(column);
+      ql_valuepb->dup_string_value(column);
       break;
     }
     case DataType::JSONB: {
       common::Jsonb jsonb;
       RETURN_NOT_OK(jsonb.FromString(column));
-      ql_valuepb->set_jsonb_value(jsonb.MoveSerializedJsonb());
+      ql_valuepb->dup_jsonb_value(jsonb.MoveSerializedJsonb());
       break;
     }
     case DataType::TIMESTAMP: {
@@ -252,7 +253,7 @@ Status BulkLoadTask::PopulateColumnValue(const string &column,
       break;
     }
     case DataType::BINARY: {
-      ql_valuepb->set_binary_value(column);
+      ql_valuepb->dup_binary_value(column);
       break;
     }
     default:
@@ -272,12 +273,13 @@ Status BulkLoadTask::InsertRow(const string &row,
   CsvTokenizer tokenizer = Tokenize(row);
   size_t ncolumns = std::distance(tokenizer.begin(), tokenizer.end());
   if (ncolumns != schema.num_columns()) {
-    return STATUS_SUBSTITUTE(IllegalState, "row '$0' has $1 columns, need exactly $2", row,
-                             ncolumns, schema.num_columns());
+    return STATUS_FORMAT(IllegalState, "row '$0' has $1 columns, need exactly $2", row,
+                         ncolumns, schema.num_columns());
   }
 
-  QLResponsePB resp;
-  QLWriteRequestPB req;
+  auto arena = SharedThreadSafeArena();
+  auto& resp = *arena->NewArenaObject<LWQLResponsePB>();
+  auto& req = *arena->NewArenaObject<LWQLWriteRequestPB>();
   req.set_type(QLWriteRequestPB_QLStmtType_QL_STMT_INSERT);
   req.set_client(YQL_CLIENT_CQL);
 
@@ -289,10 +291,10 @@ Status BulkLoadTask::InsertRow(const string &row,
       continue;
     }
     if (IsNull(*it)) {
-      return STATUS_SUBSTITUTE(IllegalState, "Primary key cannot be null: $0", *it);
+      return STATUS_FORMAT(IllegalState, "Primary key cannot be null: $0", *it);
     }
 
-    QLExpressionPB *column_value = nullptr;
+    QLExpressionMsg *column_value = nullptr;
     if (schema.is_hash_key_column(i)) {
       column_value = req.add_hashed_column_values();
     } else {
@@ -308,7 +310,7 @@ Status BulkLoadTask::InsertRow(const string &row,
     if (skipped_cols_.find(col_id) != skipped_cols_.end()) {
       continue;
     }
-    QLColumnValuePB *column_value = req.add_column_values();
+    auto *column_value = req.add_column_values();
     column_value->set_column_id(narrow_cast<int32_t>(kFirstColumnId + i));
     if (IsNull(*it)) {
       // Use empty value for null.
@@ -426,7 +428,7 @@ Status BulkLoad::FinishTabletProcessing(const TabletId &tablet_id,
   thread_pool_->Wait();
 
   // Now flush the DB.
-  RETURN_NOT_OK(db_fixture_->FlushRocksDbAndWait());
+  RETURN_NOT_OK(db_fixture_->FlushRocksDbAndWait(rocksdb::FlushReason::kYbBulkLoadTool));
 
   // Perform the necessary compactions.
   RETURN_NOT_OK(CompactFiles());
@@ -471,7 +473,7 @@ Status BulkLoad::FinishTabletProcessing(const TabletId &tablet_id,
     vector<string> tokens;
     boost::split(tokens, line, boost::is_any_of(","));
     if (tokens.size() != 2) {
-      return STATUS_SUBSTITUTE(InvalidArgument, "Invalid line $0", line);
+      return STATUS_FORMAT(InvalidArgument, "Invalid line $0", line);
     }
     const string &replica_host = tokens[0];
     const string &directory = tokens[1];
@@ -531,7 +533,6 @@ Status BulkLoad::InitYBBulkLoad() {
       ThreadPoolBuilder("bulk_load_tasks")
           .set_min_threads(FLAGS_bulk_load_num_threads)
           .set_max_threads(FLAGS_bulk_load_num_threads)
-          .set_max_queue_size(FLAGS_bulk_load_threadpool_queue_size)
           .set_idle_timeout(MonoDelta::FromMilliseconds(5000))
           .Build(&thread_pool_));
   return Status::OK();
@@ -552,7 +553,7 @@ Status BulkLoad::RunBulkLoad() {
     // Get the key and value.
     std::size_t index = line.find("\t");
     if (index == std::string::npos) {
-      return STATUS_SUBSTITUTE(IllegalState, "Invalid line: $0", line);
+      return STATUS_FORMAT(IllegalState, "Invalid line: $0", line);
     }
     const TabletId tablet_id = line.substr(0, index);
     const string row = line.substr(index + 1, line.size() - (index + 1));

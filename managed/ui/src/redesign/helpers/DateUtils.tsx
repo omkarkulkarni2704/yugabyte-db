@@ -17,7 +17,8 @@ export const YBTimeFormats = {
   YB_DATE_ONLY_TIMESTAMP: 'MMM-DD-YYYY',
   YB_HOURS_FIRST_TIMESTAMP: 'HH:mm:ss MMM-DD-YYYY [UTC]ZZ',
   YB_ISO8601_TIMESTAMP: 'YYYY-MM-DD[T]HH:mm:ssZZ',
-  YB_TIME_ONLY_TIMESTAMP: 'HH:mm:ss'
+  YB_TIME_ONLY_TIMESTAMP: 'HH:mm:ss',
+  YB_LONG_DATETIME: 'MMM D, YYYY h:mm A [UTC]ZZ'
 } as const;
 
 export type YBTimeFormats = typeof YBTimeFormats[keyof typeof YBTimeFormats];
@@ -67,6 +68,21 @@ export const formatDatetime = (
 ): string => {
   const momentObj = getMomentObject(date, inputTimeFormat);
   return timezone ? momentObj.tz(timezone).format(timeFormat) : momentObj.format(timeFormat);
+};
+
+/**
+ * Custom hook that returns a function to format datetime with user timezone from Redux
+ */
+export const useFormatDatetime = () => {
+  const userTimezone = useSelector((state: any) => state.customer?.currentUser?.data?.timezone);
+
+  return (
+    date: moment.MomentInput,
+    timeFormat: YBTimeFormats = YBTimeFormats.YB_DEFAULT_TIMESTAMP,
+    inputTimeFormat?: string
+  ): string => {
+    return formatDatetime(date, timeFormat, userTimezone, inputTimeFormat);
+  };
 };
 
 type FormatDateProps = {

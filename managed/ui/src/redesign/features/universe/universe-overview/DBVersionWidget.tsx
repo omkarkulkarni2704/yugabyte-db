@@ -1,171 +1,204 @@
 import { FC, useState } from 'react';
-import _ from 'lodash';
-import { useSelector } from 'react-redux';
-import { useTranslation } from 'react-i18next';
-import { Box, Typography, Link } from '@material-ui/core';
-import { YBTooltip } from '../../../components';
-import { YBWidget } from '../../../../components/panels';
+import { Box, Link, Typography } from '@material-ui/core';
 import clsx from 'clsx';
-import { YBLoadingCircleIcon } from '../../../../components/common/indicators';
-import { DBUpgradeModal } from '../universe-actions/rollback-upgrade/DBUpgradeModal';
-import { isNonEmptyObject } from '../../../../utils/ObjectUtils';
+import { useTranslation } from 'react-i18next';
+import { useQuery } from 'react-query';
+import { useSelector } from 'react-redux';
+import { YBTooltip } from '@yugabyte-ui-library/core';
+
+import { DEFAULT_RUNTIME_GLOBAL_SCOPE } from '@app/actions/customers';
+import { YBWidget } from '@app/components/panels';
 import {
   getUniverseStatus,
-  SoftwareUpgradeState,
-  getUniversePendingTask,
-  UniverseState,
-  SoftwareUpgradeTaskType
-} from '../../../../components/universes/helpers/universeHelpers';
+  UniverseState
+} from '@app/components/universes/helpers/universeHelpers';
+import { getLatestSoftwareUpgradeLockingTaskForUniverse } from '@app/redesign/features/tasks/TaskUtils';
+import { DBUpgradeModal as LegacyDBUpgradeModal } from '@app/redesign/features/universe/universe-actions/rollback-upgrade/DBUpgradeModal';
+import { DbUpgradeModal } from '@app/redesign/features/universe/universe-actions/software-upgrade/DbUpgradeModal';
+import { Universe } from '@app/redesign/features/universe/universe-form/utils/dto';
+import { api, runtimeConfigQueryKey, universeQueryKey } from '@app/redesign/helpers/api';
+import { isK8OperatorApiBlocked } from '@app/redesign/helpers/k8OperatorResourceUtils';
+import { formatYbSoftwareVersionString } from '@app/utils/Formatters';
+import { getUniverse } from '@app/v2/api/universe/universe';
+import { UniverseInfoSoftwareUpgradeState } from '@app/v2/api/yugabyteDBAnywhereV2APIs.schemas';
+
+import { DbVersionWidgetTag } from './DbVersionWidgetTag';
 import { dbVersionWidgetStyles } from './DBVersionWidgetStyles';
-import { getPrimaryCluster } from '../../../../utils/UniverseUtils';
-import { TaskObject } from '../universe-actions/rollback-upgrade/utils/types';
-//icons
-import UpgradeArrow from '../../../assets/upgrade-arrow.svg';
-import WarningExclamation from '../../../assets/warning-triangle.svg';
+
+import UpgradeArrow from '@app/redesign/assets/upgrade-arrow.svg?img';
+import { TaskState } from '../../tasks/dtos';
 
 interface DBVersionWidgetProps {
+  universeUuid: string;
+  /** Legacy universe payload for the non-canary upgrade modal only. */
+  universeDataForLegacyDbUpgrade: Universe;
   higherVersionCount: number;
   isRollBackFeatureEnabled: boolean;
-  failedTaskDetails: TaskObject;
+  isCanaryUpgradeEnabled: boolean;
 }
 
 export const DBVersionWidget: FC<DBVersionWidgetProps> = ({
+  universeUuid,
+  universeDataForLegacyDbUpgrade,
   higherVersionCount,
   isRollBackFeatureEnabled,
-  failedTaskDetails
+  isCanaryUpgradeEnabled
 }) => {
-  const { t } = useTranslation();
+  const [isDbUpgradeModalOpen, setIsDbUpgradeModalOpen] = useState(false);
   const classes = dbVersionWidgetStyles();
-  const currentUniverse = useSelector((state: any) => state.universe.currentUniverse.data);
   const tasks = useSelector((state: any) => state.tasks);
-  const [openUpgradeModal, setUpgradeModal] = useState(false);
-  const primaryCluster = getPrimaryCluster(currentUniverse?.universeDetails?.clusters);
-  const dbVersionValue = primaryCluster?.userIntent?.ybSoftwareVersion;
-  const minifiedCurrentVersion = dbVersionValue?.split('-')[0];
-  const upgradeState = currentUniverse?.universeDetails?.softwareUpgradeState;
-  const previousDBVersion = currentUniverse?.universeDetails?.prevYBSoftwareConfig?.softwareVersion;
-  const isUniversePaused = currentUniverse?.universeDetails?.universePaused;
-  const universeStatus = getUniverseStatus(currentUniverse);
-  const universePendingTask = getUniversePendingTask(
-    currentUniverse?.universeUUID,
-    tasks?.customerTaskList
+  const { t } = useTranslation('translation', {
+    keyPrefix: 'universeActions.dbUpgrade.clusterWidget'
+  });
+  const universeQuery = useQuery(
+    universeQueryKey.detailsV2(universeUuid),
+    () => getUniverse(universeUuid),
+    {
+      enabled: !!universeUuid
+    }
   );
-  const failedTaskTargetVersion = failedTaskDetails?.details?.versionNumbers?.ybSoftwareVersion;
+  const runtimeConfigsQuery = useQuery(runtimeConfigQueryKey.globalScope(), () =>
+    api.fetchRuntimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE)
+  );
 
-  const upgradingVersion = universePendingTask?.details?.versionNumbers?.ybSoftwareVersion;
+  const v2UniverseInfo = universeQuery.data?.info;
+  const v2UniverseSpec = universeQuery.data?.spec;
+  const rawYbSoftwareVersion = v2UniverseSpec?.yb_software_version ?? '';
+  const dbVersionLabel = rawYbSoftwareVersion
+    ? formatYbSoftwareVersionString(rawYbSoftwareVersion)
+    : '';
 
-  let statusDisplay = (
-    <Box display="flex" flexDirection={'row'} alignItems={'center'}>
-      <Typography className={classes.versionText}>v{minifiedCurrentVersion}</Typography>
-      &nbsp;
-      {isRollBackFeatureEnabled &&
-        higherVersionCount > 0 &&
-        universeStatus.state === UniverseState.GOOD &&
-        !isUniversePaused &&
-        _.isEmpty(universePendingTask) && (
-          <>
-            <img src={UpgradeArrow} height="14px" width="14px" alt="--" /> &nbsp;
-            <Link
-              component={'button'}
-              underline="always"
-              onClick={() => setUpgradeModal(true)}
-              className={classes.upgradeLink}
-            >
-              {t('universeActions.dbRollbackUpgrade.widget.upgradeAvailable')}
-            </Link>
-          </>
-        )}
-      {upgradeState === SoftwareUpgradeState.PRE_FINALIZE && (
-        <YBTooltip title="Pending upgrade Finalization">
-          <img src={WarningExclamation} height={'14px'} width="14px" alt="--" />
-        </YBTooltip>
+  const softwareUpgradeState = v2UniverseInfo?.software_upgrade_state;
+  const isK8OperatorUpgradeBlocked = isK8OperatorApiBlocked(
+    v2UniverseInfo?.is_kubernetes_operator_controlled,
+    runtimeConfigsQuery.data?.configEntries
+  );
+
+  const universeStatus = getUniverseStatus(
+    v2UniverseInfo
+      ? {
+          universeDetails: {
+            updateInProgress: v2UniverseInfo.update_in_progress,
+            updateSucceeded: v2UniverseInfo.update_succeeded,
+            universePaused: v2UniverseInfo.universe_paused,
+            placementModificationTaskUuid: v2UniverseInfo.placement_modification_task_uuid,
+            errorString: ''
+          }
+        }
+      : undefined
+  );
+  const latestSoftwareUpgradeLockingTask = getLatestSoftwareUpgradeLockingTaskForUniverse(
+    tasks?.customerTaskList,
+    universeUuid
+  );
+  const shouldShowDbVersionLabel =
+    (universeStatus.state === UniverseState.GOOD ||
+      universeStatus.state === UniverseState.PAUSED ||
+      universeStatus.state === UniverseState.PENDING) &&
+    latestSoftwareUpgradeLockingTask?.status !== TaskState.RUNNING;
+  const shouldShowUpgradeAvailableLink =
+    universeStatus.state === UniverseState.GOOD &&
+    latestSoftwareUpgradeLockingTask?.status !== TaskState.RUNNING &&
+    isRollBackFeatureEnabled &&
+    higherVersionCount > 0 &&
+    softwareUpgradeState === UniverseInfoSoftwareUpgradeState.Ready;
+
+  const upgradeAvailableLink = (
+    <div className={classes.upgradeAvailableLinkContainer}>
+      <img src={UpgradeArrow} height="14px" width="14px" alt="--" /> &nbsp;
+      <Link
+        component="button"
+        underline="always"
+        aria-disabled={isK8OperatorUpgradeBlocked}
+        onClick={() => {
+          if (isK8OperatorUpgradeBlocked) {
+            return;
+          }
+          setIsDbUpgradeModalOpen(true);
+        }}
+        className={clsx(classes.upgradeLink, isK8OperatorUpgradeBlocked && classes.upgradeLinkDisabled)}
+      >
+        {t('upgradeAvailable')}
+      </Link>
+    </div>
+  );
+
+  const statusDisplay = (
+    <Box display="flex" gridGap={8} alignItems="center">
+      {shouldShowDbVersionLabel && (
+        <Typography variant="h4" className={classes.text}>
+          {dbVersionLabel}
+        </Typography>
       )}
-      {[SoftwareUpgradeState.FINALIZE_FAILED, SoftwareUpgradeState.UPGRADE_FAILED].includes(
-        upgradeState && universeStatus.state !== UniverseState.GOOD
-      ) && (
+      {shouldShowUpgradeAvailableLink && (
         <YBTooltip
           title={
-            upgradeState === SoftwareUpgradeState.FINALIZE_FAILED
-              ? `Failed to finalize upgrade to v${failedTaskTargetVersion}`
-              : `Failed to upgrade database version to v${failedTaskTargetVersion}`
+            isK8OperatorUpgradeBlocked
+              ? t('blockedByKubernetesOperator', { keyPrefix: 'universeActions' })
+              : ''
           }
         >
-          <span>
-            <i className={`fa fa-warning ${classes.errorIcon}`} />
+          <span
+            className={clsx(
+              classes.upgradeAvailableLinkTarget,
+              isK8OperatorUpgradeBlocked && classes.upgradeAvailableLinkTargetDisabled
+            )}
+          >
+            {upgradeAvailableLink}
           </span>
         </YBTooltip>
       )}
-      {upgradeState === SoftwareUpgradeState.ROLLBACK_FAILED && (
-        <YBTooltip title={`Failed to rollback to v${failedTaskTargetVersion}`}>
-          <span>
-            <i className={`fa fa-warning ${classes.errorIcon}`} />
-          </span>
-        </YBTooltip>
+      {universeStatus.state !== UniverseState.PAUSED && (
+        <DbVersionWidgetTag
+          latestSoftwareUpgradeLockingTask={latestSoftwareUpgradeLockingTask}
+          softwareUpgradeState={softwareUpgradeState}
+        />
       )}
     </Box>
   );
 
-  if (
-    universeStatus.state === UniverseState.PENDING &&
-    isNonEmptyObject(universePendingTask) &&
-    upgradeState !== SoftwareUpgradeState.READY
-  ) {
-    statusDisplay = (
-      <Box display={'flex'} flexDirection={'row'} alignItems="baseline">
-        <YBLoadingCircleIcon size="inline" variant="primary" />
-        <Typography variant="body2" className={classes.blueText}>
-          {universePendingTask.type === SoftwareUpgradeTaskType.ROLLBACK_UPGRADE &&
-            (t('universeActions.dbRollbackUpgrade.widget.rollingBackTooltip', {
-              version: previousDBVersion
-            }) as string)}
-          {universePendingTask.type === SoftwareUpgradeTaskType.FINALIZE_UPGRADE &&
-            (t('universeActions.dbRollbackUpgrade.widget.finalizingTooltip', {
-              version: minifiedCurrentVersion
-            }) as string)}
-          {universePendingTask.type === SoftwareUpgradeTaskType.SOFTWARE_UPGRADE &&
-            (t('universeActions.dbRollbackUpgrade.widget.upgradingTooltip', {
-              version: upgradingVersion
-            }) as string)}
-        </Typography>
-      </Box>
-    );
-  }
-
   return (
     <div key="dbVersion">
-      {
-        <YBWidget
-          noHeader
-          noMargin
-          size={1}
-          className={clsx('overview-widget-database', classes.versionContainer)}
-          body={
-            <Box
-              display={'flex'}
-              flexDirection={'row'}
-              pt={3}
-              pl={2}
-              pr={2}
-              width="100%"
-              height={'100%'}
-              justifyContent={'space-between'}
-              alignItems={'center'}
-            >
-              <Typography variant="body1">
-                {t('universeActions.dbRollbackUpgrade.widget.versionLabel')}
-              </Typography>
-              {statusDisplay}
-            </Box>
-          }
-        />
-      }
-      <DBUpgradeModal
-        open={openUpgradeModal}
-        onClose={() => {
-          setUpgradeModal(false);
-        }}
-        universeData={currentUniverse}
+      <YBWidget
+        noHeader
+        noMargin
+        size={1}
+        className={clsx('overview-widget-database', classes.versionContainer)}
+        body={
+          <Box
+            display={'flex'}
+            flexDirection={'row'}
+            pt={3}
+            pl={2}
+            pr={2}
+            width="100%"
+            height={'100%'}
+            justifyContent={'space-between'}
+            alignItems={'center'}
+          >
+            <Typography variant="body1">{t('version')}</Typography>
+            {statusDisplay}
+          </Box>
+        }
       />
+      {isDbUpgradeModalOpen &&
+        (isCanaryUpgradeEnabled ? (
+          <DbUpgradeModal
+            universeUuid={universeUuid}
+            modalProps={{
+              open: isDbUpgradeModalOpen,
+              onClose: () => setIsDbUpgradeModalOpen(false)
+            }}
+          />
+        ) : (
+          <LegacyDBUpgradeModal
+            open={isDbUpgradeModalOpen}
+            onClose={() => {
+              setIsDbUpgradeModalOpen(false);
+            }}
+            universeData={universeDataForLegacyDbUpgrade}
+          />
+        ))}
     </div>
   );
 };

@@ -76,16 +76,20 @@
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master.h"
 #include "yb/master/master_auto_flags_manager.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/master_snapshot_coordinator.h"
 #include "yb/master/master_util.h"
 #include "yb/master/sys_catalog_writer.h"
+#include "yb/master/xcluster/xcluster_manager.h"
 #include "yb/master/ysql/ysql_manager_if.h"
 
 #include "yb/qlexpr/index.h"
 
+#include "yb/rpc/messenger.h"
 #include "yb/rpc/thread_pool.h"
 
 #include "yb/tablet/operations/change_metadata_operation.h"
+#include "yb/tablet/persistence_gate.h"
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_metadata.h"
@@ -95,7 +99,7 @@
 
 #include "yb/tserver/tablet_memory_manager.h"
 #include "yb/tserver/ts_tablet_manager.h"
-#include "yb/tserver/tserver.pb.h"
+#include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/format.h"
@@ -122,7 +126,6 @@ using yb::consensus::RaftConfigPB;
 using yb::consensus::RaftPeerPB;
 using yb::log::Log;
 using yb::tserver::WriteResponsePB;
-using strings::Substitute;
 using yb::consensus::StateChangeContext;
 using yb::consensus::StateChangeReason;
 
@@ -145,6 +148,7 @@ METRIC_DEFINE_counter(
 DECLARE_bool(create_initial_sys_catalog_snapshot);
 DECLARE_int32(master_discovery_timeout_ms);
 DECLARE_int32(retryable_request_timeout_secs);
+DECLARE_int32(snapshot_cleanup_pool_size);
 DECLARE_bool(TEST_check_catalog_version_overflow);
 
 DEFINE_UNKNOWN_int32(sys_catalog_write_timeout_ms, 60000, "Timeout for writes into system catalog");
@@ -205,6 +209,12 @@ Status SysCatalogTable::Start(ElectedLeaderCallback leader_cb) {
     .name = "raft_notifications",
     .max_workers = rpc::ThreadPoolOptions::kUnlimitedWorkers
   });
+  SCHECK_GT(FLAGS_snapshot_cleanup_pool_size, 0, InvalidArgument,
+            "snapshot_cleanup_pool_size must be positive");
+  RETURN_NOT_OK(ThreadPoolBuilder("snapshot-cleanup")
+                    .set_min_threads(1)
+                    .set_max_threads(FLAGS_snapshot_cleanup_pool_size)
+                    .Build(&snapshot_cleanup_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("prepare").set_min_threads(1).Build(&tablet_prepare_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("append").set_min_threads(1).Build(&append_pool_));
   RETURN_NOT_OK(ThreadPoolBuilder("log-sync").set_min_threads(1).Build(&log_sync_pool_));
@@ -217,12 +227,21 @@ Status SysCatalogTable::Start(ElectedLeaderCallback leader_cb) {
 }
 
 void SysCatalogTable::StartShutdown() {
+  // A removed master going into shell mode (GoIntoShellMode) can race with process shutdown
+  // (CatalogManager::StartShutdown / CompleteShutdown). Both drive the tablet peer's two-phase
+  // shutdown, so the controller makes each phase run at most once and in order.
+  auto scope = shutdown_controller_.CheckedStartShutdown();
+  if (!scope) {
+    return;
+  }
+
   if (mem_manager_) {
     mem_manager_->Shutdown();
   }
   auto peer = tablet_peer();
   if (peer) {
-    CHECK(peer->StartShutdown());
+    CHECK(peer->StartShutdown(
+        tablet::DisableFlushOnShutdown::kFalse, tablet::AbortOps::kFalse));
   }
 
   if (multi_raft_manager_) {
@@ -231,11 +250,17 @@ void SysCatalogTable::StartShutdown() {
 }
 
 void SysCatalogTable::CompleteShutdown() {
+  auto scope = shutdown_controller_.CheckedCompleteShutdown();
+  if (!scope) {
+    return;
+  }
+
   auto peer = tablet_peer();
   if (peer) {
-    peer->CompleteShutdown(tablet::DisableFlushOnShutdown::kFalse, tablet::AbortOps::kFalse);
+    peer->CompleteShutdown();
   }
   inform_removed_master_pool_->Shutdown();
+  snapshot_cleanup_pool_->Shutdown();
   raft_pool_->Shutdown();
   tablet_prepare_pool_->Shutdown();
   if (multi_raft_manager_) {
@@ -340,7 +365,7 @@ Status SysCatalogTable::Load(FsManager* fs_manager) {
       return STATUS(IllegalState, "Loaded consesnsus metadata, but peer did not have a uuid");
     }
     if (peer.permanent_uuid() != fs_manager->uuid()) {
-      return STATUS(IllegalState, Substitute(
+      return STATUS(IllegalState, Format(
           "Loaded consensus metadata, but peer uuid ($0) was different than our uuid ($1)",
           peer.permanent_uuid(), fs_manager->uuid()));
     }
@@ -363,7 +388,9 @@ Status SysCatalogTable::CreateNew(FsManager *fs_manager) {
 
   auto table_info = std::make_shared<tablet::TableInfo>(
       consensus::MakeTabletLogPrefix(kSysCatalogTabletId, fs_manager->uuid()),
-      tablet::Primary::kTrue, kSysCatalogTableId, "", table_name(), TableType::YQL_TABLE_TYPE,
+      tablet::Primary::kTrue, kSysCatalogTableId, "" /* namespace_name */, kSystemNamespaceId,
+      table_name(),
+      TableType::YQL_TABLE_TYPE,
       schema, qlexpr::IndexMap(), std::nullopt /* index_info */, 0 /* schema_version */,
       partition_schema, OpId{}, HybridTime{}, "" /* pg_table_id */,
       tablet::SkipTableTombstoneCheck::kTrue);
@@ -398,7 +425,7 @@ Status SysCatalogTable::SetupConfig(const MasterOptions& options,
   // starting up, so this should be fine to do.
   DCHECK(master_->messenger());
   RaftConfigPB resolved_config;
-  resolved_config.set_opid_index(consensus::kInvalidOpIdIndex);
+  resolved_config.set_committed_op_index(consensus::kInvalidOpIdIndex);
 
   ScopedDnsTracker dns_tracker(setup_config_dns_stats_);
   for (const auto& list : *options.GetMasterAddresses()) {
@@ -460,7 +487,11 @@ void SysCatalogTable::SysCatalogStateChanged(
       (context->reason == StateChangeReason::NEW_LEADER_ELECTED ||
        (cstate.config().peers_size() == 1 &&
         context->reason == StateChangeReason::TABLET_PEER_STARTED))) {
-    CHECK_OK(leader_cb_.Run());
+    // A single master can win its first election before TABLET_PEER_STARTED is reported, so both
+    // notifications see it as leader of the same term. Load the sys catalog only once per term.
+    if (leader_cb_term_.exchange(cstate.current_term()) != cstate.current_term()) {
+      CHECK_OK(leader_cb_.Run());
+    }
   }
 
   if (context->reason == StateChangeReason::NEW_LEADER_ELECTED) {
@@ -525,14 +556,14 @@ void SysCatalogTable::SysCatalogStateChanged(
       WARN_NOT_OK(GetRaftConfigMember(context->change_record.old_config(),
                                       context->remove_uuid,
                                       &peer),
-                  Substitute("Could not find uuid=$0 in config.", context->remove_uuid));
+                  Format("Could not find uuid=$0 in config.", context->remove_uuid));
       WARN_NOT_OK(
           inform_removed_master_pool_->SubmitFunc(
               [this, host_port = DesiredHostPort(peer, master_->MakeCloudInfoPB())]() {
             WARN_NOT_OK(master_->InformRemovedMaster(host_port),
                         "Failed to inform removed master " + host_port.ShortDebugString());
           }),
-          Substitute("Error submitting removal task for uuid=$0", context->remove_uuid));
+          Format("Error submitting removal task for uuid=$0", context->remove_uuid));
     }
   } else {
     VLOG(2) << "Reason '" << context->ToString() << "' provided in state change context, "
@@ -556,6 +587,7 @@ Status SysCatalogTable::GoIntoShellMode() {
   std::atomic_store(&tablet_peer_, null_tablet_peer);
   inform_removed_master_pool_.reset();
   raft_pool_.reset();
+  snapshot_cleanup_pool_.reset();
   tablet_prepare_pool_.reset();
 
   return Status::OK();
@@ -568,14 +600,28 @@ void SysCatalogTable::SetupTabletPeer(const scoped_refptr<tablet::RaftGroupMetad
                                                                       &master_->proxy_cache(),
                                                                       local_peer_pb_.cloud_info());
 
+  if (!persistence_gate_) {
+    // With the op's term: a catalog write admitted while this master was ready in an earlier term
+    // can be appended in a later one before that term's catalog load has refreshed the map.  Such
+    // a write gets LeaderNotReadyToServe, which the client retries.
+    persistence_gate_ = std::make_unique<tablet::PersistenceGate>(
+        [xcluster_manager = master_->catalog_manager_impl()->GetXClusterManagerImpl()](
+            int64_t op_term, uint32_t database_oid) {
+          return xcluster_manager->GetPersistenceBlockedThrough(op_term, database_oid);
+        },
+        metric_entity_);
+  }
+
   // TODO: handle crash mid-creation of tablet? do we ever end up with a
   // partially created tablet here?
   auto tablet_peer = std::make_shared<tablet::TabletPeer>(
       metadata, local_peer_pb_, scoped_refptr<server::Clock>(master_->clock()),
       metadata->fs_manager()->uuid(),
       Bind(&SysCatalogTable::SysCatalogStateChanged, Unretained(this), metadata->raft_group_id()),
-      metric_registry_, nullptr /* tablet_splitter */, master_->client_future());
+      metric_registry_, /*tablet_splitter=*/nullptr, persistence_gate_.get(),
+      master_->client_future());
 
+  leader_cb_term_ = -1;
   std::atomic_store(&tablet_peer_, tablet_peer);
 }
 
@@ -597,7 +643,7 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
 
   consensus::RetryableRequests retryable_requests(master_->mem_tracker(), LogPrefix());
   retryable_requests.SetServerClock(master_->clock());
-  retryable_requests.SetRequestTimeout(GetAtomicFlag(&FLAGS_retryable_request_timeout_secs));
+  retryable_requests.SetRequestTimeout(FLAGS_retryable_request_timeout_secs);
 
   RETURN_NOT_OK(tablet_peer()->SetBootstrapping());
   tablet::TabletOptions tablet_options;
@@ -619,13 +665,16 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
       .client_future = master_->client_future(),
       .clock = scoped_refptr<server::Clock>(master_->clock()),
       .parent_mem_tracker = mem_manager_->tablets_overhead_mem_tracker(),
-      .block_based_table_mem_tracker = mem_manager_->block_based_table_mem_tracker(),
+      .parent_block_based_table_mem_tracker = mem_manager_->block_based_table_mem_tracker(),
+      .parent_block_based_table_builder_mem_tracker =
+          mem_manager_->block_based_table_builder_mem_tracker(),
       .read_wal_mem_tracker = mem_manager_->read_wal_mem_tracker(),
       .metric_registry = metric_registry_,
       .log_anchor_registry = tablet_peer()->log_anchor_registry(),
       .tablet_options = tablet_options,
       .mutable_tablet_options = tablet::MutableTabletOptions{},
       .log_prefix_suffix = " P " + tablet_peer()->permanent_uuid(),
+      .tablet_context = tablet_peer().get(),
       .transaction_participant_context = tablet_peer().get(),
       .local_tablet_filter = client::LocalTabletFilter(),
       // This is only required if the sys catalog tablet is also acting as a transaction status
@@ -647,8 +696,10 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
       // We won't be doing full compactions on the catalog tablet.
       .full_compaction_pool = nullptr,
       .admin_triggered_compaction_pool = nullptr,
+      .intent_cleanup_pool = raft_pool(),
       // We don't support splitting the catalog tablet, this field is unneeded.
       .post_split_compaction_added = nullptr,
+      .tier_migration_hooks = nullptr,
       // Metadata cache is not used on master.
       .metadata_cache = nullptr,
   };
@@ -672,11 +723,13 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
           tablet,
           master_->mem_tracker(),
           master_->messenger(),
+          master_->messenger()->ThreadPoolPtr(),
           &master_->proxy_cache(),
           log,
           tablet->GetTableMetricsEntity(),
           tablet->GetTabletMetricsEntity(),
           raft_pool(),
+          snapshot_cleanup_pool(),
           raft_notifications_pool(),
           tablet_prepare_pool(),
           &retryable_requests,
@@ -697,10 +750,10 @@ Status SysCatalogTable::OpenTablet(const scoped_refptr<tablet::RaftGroupMetadata
 }
 
 std::string SysCatalogTable::LogPrefix() const {
-  return Substitute("T $0 P $1 [$2]: ",
-                    tablet_peer()->tablet_id(),
-                    tablet_peer()->permanent_uuid(),
-                    table_name());
+  return Format("T $0 P $1 [$2]: ",
+                tablet_peer()->tablet_id(),
+                tablet_peer()->permanent_uuid(),
+                table_name());
 }
 
 Status SysCatalogTable::WaitUntilRunning() {
@@ -730,7 +783,8 @@ Status SysCatalogTable::SyncWrite(SysCatalogWriter* writer) {
     return STATUS(InternalError, "Injected random failure for testing.");
   }
 
-  auto resp = std::make_shared<tserver::WriteResponsePB>();
+  auto arena = SharedThreadSafeArena();
+  auto resp = arena->NewArenaObject<tserver::WriteResponseMsg>();
   // If this is a PG write, them the pgsql write batch is not empty.
   //
   // If this is a QL write, then it is a normal sys_catalog write, so ignore writes that might
@@ -744,9 +798,10 @@ Status SysCatalogTable::SyncWrite(SysCatalogWriter* writer) {
   auto latch = std::make_shared<CountDownLatch>(1);
   auto query = std::make_unique<tablet::WriteQuery>(
       writer->leader_term(), CoarseTimePoint::max(), tablet_peer().get(),
-      tablet, nullptr, resp.get());
+      tablet, /* rpc_context= */ nullptr, resp);
   query->set_client_request(writer->req());
-  query->set_callback(tablet::MakeLatchOperationCompletionCallback(latch, resp));
+  query->set_callback(tablet::MakeLatchOperationCompletionCallback(
+      latch, SharedField(arena, resp)));
 
   tablet_peer()->WriteAsync(std::move(query));
   peer_write_count->Increment();
@@ -774,7 +829,7 @@ Status SysCatalogTable::SyncWrite(SysCatalogWriter* writer) {
     return StatusFromPB(resp->error().status());
   }
   if (resp->per_row_errors_size() > 0) {
-    for (const WriteResponsePB::PerRowErrorPB& error : resp->per_row_errors()) {
+    for (const auto& error : resp->per_row_errors()) {
       LOG(WARNING) << "row " << error.row_index() << ": " << StatusFromPB(error.error()).ToString();
     }
     return STATUS(Corruption, "One or more rows failed to write");
@@ -826,10 +881,7 @@ Status SysCatalogTable::GetTableSchema(
   QLConditionPB cond;
   cond.set_op(QL_OP_AND);
   QLAddInt8Condition(&cond, schema.column_id(type_col_idx), QL_OP_EQUAL, SysRowEntryType::TABLE);
-  const dockv::KeyEntryValues empty_hash_components;
-  docdb::DocQLScanSpec spec(
-      schema, /*hash_code=*/std::nullopt, /*max_hash_code=*/std::nullopt, empty_hash_components,
-      &cond, /*if_req=*/nullptr, rocksdb::kDefaultQueryId);
+  docdb::DocQLScanSpec spec(schema, &cond);
   auto request_scope = VERIFY_RESULT(tablet->CreateRequestScope());
   RETURN_NOT_OK(doc_iter->Init(spec));
 
@@ -903,6 +955,7 @@ Status SysCatalogTable::Visit(VisitorBase* visitor) {
   }));
 
   auto duration = CoarseMonoClock::Now() - start;
+  std::lock_guard metrics_lock(visitor_duration_metrics_mutex_);
   string id = Format("num_entries_with_type_$0_loaded", std::to_string(visitor->entry_type()));
   if (visitor_duration_metrics_.find(id) == visitor_duration_metrics_.end()) {
     string description = id + " metric for SysCatalogTable::Visit";
@@ -930,7 +983,8 @@ Status SysCatalogTable::Visit(VisitorBase* visitor) {
 }
 
 Status SysCatalogTable::ReadWithRestarts(
-    const ReadRestartFn& read_fn, tablet::RequireLease require_lease) const {
+    const ReadRestartFn& read_fn, tablet::RequireLease require_lease,
+    HybridTime* out_read_ht) const {
   ReadHybridTime read_time;
   auto tablet = tablet_peer()->shared_tablet_maybe_null();
   if (!tablet) {
@@ -953,6 +1007,9 @@ Status SysCatalogTable::ReadWithRestarts(
     }
     RETURN_NOT_OK(read_fn(read_time, &read_restart_ht));
   } while (read_restart_ht.is_valid());
+  if (out_read_ht) {
+    *out_read_ht = read_time.read;
+  }
   return Status::OK();
 }
 
@@ -975,11 +1032,12 @@ Status SysCatalogTable::ReadYsqlDBCatalogVersion(
 }
 
 Status SysCatalogTable::ReadYsqlAllDBCatalogVersions(
-    const TableId& ysql_catalog_table_id, DbOidToCatalogVersionMap* versions) {
+    const TableId& ysql_catalog_table_id, DbOidToCatalogVersionMap* versions,
+    HybridTime* out_read_ht) {
   TRACE_EVENT0("master", "ReadYsqlAllDBCatalogVersions");
   return ReadYsqlDBCatalogVersionImpl(
       ysql_catalog_table_id, kInvalidOid, /*catalog_version=*/nullptr,
-      /*last_breaking_version=*/nullptr, versions);
+      /*last_breaking_version=*/nullptr, versions, out_read_ht);
 }
 
 Status SysCatalogTable::ReadYsqlDBCatalogVersionImpl(
@@ -987,14 +1045,16 @@ Status SysCatalogTable::ReadYsqlDBCatalogVersionImpl(
     uint32_t db_oid,
     uint64_t* catalog_version,
     uint64_t* last_breaking_version,
-    DbOidToCatalogVersionMap* versions) {
+    DbOidToCatalogVersionMap* versions,
+    HybridTime* out_read_ht) {
   return ReadWithRestarts(
       [this, ysql_catalog_table_id, db_oid, catalog_version, last_breaking_version, versions](
           const ReadHybridTime& read_ht, HybridTime* read_restart_ht) -> Status {
         return SysCatalogTable::ReadYsqlDBCatalogVersionImplWithReadTime(
             ysql_catalog_table_id, db_oid, read_ht, read_restart_ht, catalog_version,
             last_breaking_version, versions);
-      });
+      },
+      tablet::RequireLease::kTrue, out_read_ht);
 }
 
 Status SysCatalogTable::ReadYsqlDBCatalogVersionImplWithReadTime(
@@ -1045,13 +1105,10 @@ Status SysCatalogTable::ReadYsqlDBCatalogVersionImplWithReadTime(
     cond.add_operands()->set_column_id(db_oid_id);
     cond.set_op(QL_OP_EQUAL);
     cond.add_operands()->mutable_value()->set_uint32_value(db_oid);
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        &cond, std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   } else {
-    iter->InitForTableType(read_data.table_info->table_type);
+    RETURN_NOT_OK(iter->InitForTableType(read_data.table_info->table_type));
   }
 
   while (VERIFY_RESULT(iter->FetchNext(&source_row))) {
@@ -1292,10 +1349,7 @@ Status SysCatalogTable::ReadPgClassInfo(
     // catalog tables. They can be skipped, as tablespace information is relevant only for user
     // created tables.
     cond.add_operands()->mutable_value()->set_uint32_value(kPgFirstNormalObjectId);
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        &cond, std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1391,7 +1445,7 @@ Result<PgOidToOidMap> SysCatalogTable::ReadPgClassColumnWithOidValueMap(
   auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgClassTableOid, ReadHybridTime()));
   const auto& schema = read_data.schema();
 
-  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kPgClassOidColumnName)).rep();
+  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
   const auto result_col_idx = VERIFY_RESULT(schema.ColumnIndexByName(column_name));
   const auto result_col_id = schema.column_id(result_col_idx).rep();
   const auto result_col_type = schema.column(result_col_idx).type()->main();
@@ -1402,10 +1456,7 @@ Result<PgOidToOidMap> SysCatalogTable::ReadPgClassColumnWithOidValueMap(
   auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
   auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
   {
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        /*condition=*/nullptr, /*hash_code=*/std::nullopt, /*max_hash_code=*/std::nullopt);
+    docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
 
     RETURN_NOT_OK(iter->Init(spec));
   }
@@ -1440,7 +1491,7 @@ Result<PgOid> SysCatalogTable::ReadPgClassColumnWithOidValue(
   auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgClassTableOid, read_time));
   const auto& schema = read_data.schema();
 
-  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kPgClassOidColumnName)).rep();
+  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
   const auto result_col_idx = VERIFY_RESULT(schema.ColumnIndexByName(column_name));
   const auto result_col_id = schema.column_id(result_col_idx).rep();
   const auto result_col_type = schema.column(result_col_idx).type()->main();
@@ -1455,10 +1506,7 @@ Result<PgOid> SysCatalogTable::ReadPgClassColumnWithOidValue(
     cond.add_operands()->set_column_id(oid_col_id);
     cond.set_op(QL_OP_EQUAL);
     cond.add_operands()->mutable_value()->set_uint32_value(table_oid);
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        &cond, std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1479,6 +1527,41 @@ Result<PgOid> SysCatalogTable::ReadPgClassColumnWithOidValue(
   return oid;
 }
 
+Result<bool> SysCatalogTable::ReadPgIndexBoolColumn(
+    const PgOid database_oid, const PgOid index_oid, const string& column_name,
+    const ReadHybridTime& read_time) {
+  TRACE_EVENT0("master", "ReadPgIndexBoolColumn");
+
+  auto read_data = VERIFY_RESULT(TableReadData(database_oid, kPgIndexTableOid, read_time));
+  const auto& schema = read_data.schema();
+
+  const auto indexrelid_col_id = VERIFY_RESULT(schema.ColumnIdByName("indexrelid")).rep();
+  const auto result_col_idx = VERIFY_RESULT(schema.ColumnIndexByName(column_name));
+  const auto result_col_id = schema.column_id(result_col_idx).rep();
+
+  dockv::ReaderProjection projection(schema, {indexrelid_col_id, result_col_id});
+  auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  {
+    PgsqlConditionPB cond;
+    cond.add_operands()->set_column_id(indexrelid_col_id);
+    cond.set_op(QL_OP_EQUAL);
+    cond.add_operands()->mutable_value()->set_uint32_value(index_oid);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
+    RETURN_NOT_OK(iter->Init(spec));
+  }
+
+  bool value = false;
+  qlexpr::QLTableRow row;
+  if (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto& result_col = row.GetValue(result_col_id);
+    SCHECK(result_col, Corruption, "Could not read " + column_name + " column from pg_index");
+    value = result_col->get().bool_value();
+  }
+
+  return value;
+}
+
 Result<PgOidToStringMap> SysCatalogTable::ReadPgNamespaceNspnameMap(const PgOid database_oid) {
   TRACE_EVENT0("master", "ReadPgNamespaceNspnameMap");
 
@@ -1492,10 +1575,7 @@ Result<PgOidToStringMap> SysCatalogTable::ReadPgNamespaceNspnameMap(const PgOid 
   auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
   auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
   {
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        /*condition=*/nullptr, /*hash_code=*/std::nullopt, /*max_hash_code=*/std::nullopt);
+    docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1540,10 +1620,7 @@ Result<string> SysCatalogTable::ReadPgNamespaceNspname(const PgOid database_oid,
     cond.add_operands()->set_column_id(oid_col_id);
     cond.set_op(QL_OP_EQUAL);
     cond.add_operands()->mutable_value()->set_uint32_value(relnamespace_oid);
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        &cond, std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1587,9 +1664,7 @@ Result<std::unordered_map<string, uint32_t>> SysCatalogTable::ReadPgAttNameTypid
     cond.set_op(QL_OP_EQUAL);
     cond.add_operands()->mutable_value()->set_uint32_value(table_oid);
     const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components, &cond,
-        std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1651,10 +1726,7 @@ Result<std::unordered_map<uint32_t, string>> SysCatalogTable::ReadPgEnum(
   auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
   auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
   {
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        /*condition=*/nullptr, /*hash_code=*/std::nullopt, /*max_hash_code=*/std::nullopt);
+    docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1707,10 +1779,7 @@ Result<std::unordered_map<uint32_t, PgTypeInfo>> SysCatalogTable::ReadPgTypeInfo
       seq_value->add_elems()->set_uint32_value(type_oid);
     }
 
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components, &cond,
-        std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -1811,13 +1880,9 @@ Result<MaxOidPerSpace> SysCatalogTable::ReadHighestPreservableOids(uint32_t data
 
     auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
     {
-      const dockv::KeyEntryValues empty_key_components;
       // We are doing a full table scan in the forward direction here because there is no index for
       // relfilenode.
-      docdb::DocPgsqlScanSpec spec(
-          schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-          /*condition=*/nullptr, /*hash_code=*/std::nullopt,
-          /*max_hash_code=*/std::nullopt);
+      docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
       RETURN_NOT_OK(iter->Init(spec));
     }
 
@@ -1928,7 +1993,7 @@ Status SysCatalogTable::WriteBatchIfNeeded(size_t max_batch_bytes,
   if (max_batch_bytes == 0 || (rows_so_far % 128) != 0) {
     return Status::OK();
   }
-  auto batch_bytes = writer->req().ByteSizeLong();
+  auto batch_bytes = writer->req().SpaceUsedLong();
   if (batch_bytes > max_batch_bytes) {
     RETURN_NOT_OK(SyncWrite(writer.get()));
 
@@ -1948,7 +2013,7 @@ Status SysCatalogTable::FinishWrite(std::unique_ptr<SysCatalogWriter>& writer,
                                     size_t& batch_count) {
   if (writer->req().pgsql_write_batch_size() > 0) {
     RETURN_NOT_OK(SyncWrite(writer.get()));
-    auto batch_bytes = writer->req().ByteSizeLong();
+    auto batch_bytes = writer->req().SpaceUsedLong();
     total_bytes += batch_bytes;
     ++batch_count;
     LOG(INFO) << "FinishWrite: Batch# " << batch_count << " wrote "
@@ -2105,10 +2170,7 @@ Result<RelIdToAttributesMap> SysCatalogTable::ReadPgAttributeInfo(
     for (auto const table_oid : table_oids) {
       list_values->add_elems()->set_uint32_value(table_oid);
     }
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components, &cond,
-        std::nullopt /* hash_code */, std::nullopt /* max_hash_code */);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -2215,10 +2277,7 @@ Result<RelTypeOIDMap> SysCatalogTable::ReadCompositeTypeFromPgClass(
   auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
   auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
   {
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(
-        schema, rocksdb::kDefaultQueryId, empty_key_components, empty_key_components,
-        /*condition=*/nullptr, /*hash_code=*/std::nullopt, /*max_hash_code=*/std::nullopt);
+    docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
     RETURN_NOT_OK(iter->Init(spec));
   }
 
@@ -2291,6 +2350,132 @@ Status SysCatalogTable::ForceWrite(
   auto writer = NewWriter(leader_term);
   RETURN_NOT_OK(writer->Mutate(type, item_id, pb, op_type));
   return SyncWrite(writer.get());
+}
+
+Result<int64_t> SysCatalogTable::CountPgYbMigrationRows(
+    uint32_t database_oid, const ReadHybridTime& read_time) {
+  auto read_data = VERIFY_RESULT(
+      TableReadData(database_oid, kPgYbMigrationTableOid, read_time));
+  const auto& schema = read_data.schema();
+  dockv::ReaderProjection projection(schema);
+  auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  {
+    docdb::DocPgsqlScanSpec spec(schema, /*condition=*/nullptr);
+    RETURN_NOT_OK(iter->Init(spec));
+  }
+  qlexpr::QLTableRow row;
+  int64_t count = 0;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    ++count;
+  }
+  return count;
+}
+
+Result<PgOid> SysCatalogTable::GetYsqlDatabaseOid(const NamespaceName& ns_name) {
+  TRACE_EVENT0("master", __func__);
+  auto read_data =
+      VERIFY_RESULT(TableReadData(kTemplate1Oid, kPgDatabaseTableOid, ReadHybridTime()));
+  const auto& schema = read_data.schema();
+
+  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
+  const auto datname_col_id =
+      VERIFY_RESULT(schema.ColumnIdByName(kPgDatabaseDatNameColumnName)).rep();
+  dockv::ReaderProjection projection(schema, {oid_col_id, datname_col_id});
+
+  auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  {
+    docdb::DocPgsqlScanSpec spec(schema, /* condition= */ nullptr);
+    RETURN_NOT_OK(iter->Init(spec));
+  }
+
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto oid_col = row.GetValue(oid_col_id);
+    const auto datname_col = row.GetValue(datname_col_id);
+    if (!oid_col) {
+      return STATUS(Corruption, "Could not read 'oid' column from pg_database");
+    }
+    if (!datname_col) {
+      return STATUS(Corruption, "Could not read 'datname' column from pg_database");
+    }
+    if (datname_col->get().string_value() == ns_name) {
+      return oid_col->get().uint32_value();
+    }
+  }
+  return kPgInvalidOid;
+}
+
+// Fetch the oid and relfilenode from pg_class of yb_system database for the given relnamespace
+// and table_name. This function services the request sent by PG backends (connected to dbs other
+// than yb_system) to fetch info for tables in yb_system. There's no reason for these backends to
+// use this API to fetch catalog table info as that remains the same across dbs. Hence, as an
+// optimization, only consider oid > kPgFirstNormalObjectId when scanning pg_class.
+Result<bool> SysCatalogTable::GetYsqlYbSystemTableInfo(
+    PgOid relnamespace, const TableName& table_name, PgOid* oid, PgOid* relfilenode) {
+  TRACE_EVENT0("master", __func__);
+  auto db_oid = VERIFY_RESULT(GetYsqlDatabaseOid(kYbSystemDbName));
+
+  auto read_data = VERIFY_RESULT(TableReadData(db_oid, kPgClassTableOid, ReadHybridTime()));
+  const auto& schema = read_data.schema();
+
+  const auto oid_col_id = VERIFY_RESULT(schema.ColumnIdByName(kOidColumnName)).rep();
+  const auto relname_col_id = VERIFY_RESULT(schema.ColumnIdByName(kPgClassRelNameColumnName)).rep();
+  const auto relnamespace_col_id =
+      VERIFY_RESULT(schema.ColumnIdByName(kPgClassRelNamespaceColumnName)).rep();
+  const auto relfilenode_col_id =
+      VERIFY_RESULT(schema.ColumnIdByName(kPgClassRelFileNodeColumnName)).rep();
+
+  dockv::ReaderProjection projection(
+      schema, {oid_col_id, relname_col_id, relnamespace_col_id, relfilenode_col_id});
+
+  auto iter = VERIFY_RESULT(read_data.NewUninitializedIterator(projection));
+  auto request_scope = VERIFY_RESULT(VERIFY_RESULT(Tablet())->CreateRequestScope());
+  {
+    PgsqlConditionPB cond;
+    cond.add_operands()->set_column_id(oid_col_id);
+    cond.set_op(QL_OP_GREATER_THAN_EQUAL);
+    cond.add_operands()->mutable_value()->set_uint32_value(kPgFirstNormalObjectId);
+    docdb::DocPgsqlScanSpec spec(schema, &cond);
+    RETURN_NOT_OK(iter->Init(spec));
+  }
+
+  qlexpr::QLTableRow row;
+  while (VERIFY_RESULT(iter->FetchNext(&row))) {
+    const auto oid_col = row.GetValue(oid_col_id);
+    const auto relname_col = row.GetValue(relname_col_id);
+    const auto relnamespace_col = row.GetValue(relnamespace_col_id);
+    const auto relfilenode_col = row.GetValue(relfilenode_col_id);
+
+    if (!oid_col) {
+      return STATUS_FORMAT(
+          Corruption, "Could not read 'oid' column from pg_class in yb_system database");
+    }
+    if (!relname_col) {
+      return STATUS_FORMAT(
+          Corruption, "Could not read 'relname' column from pg_class in yb_system database");
+    }
+    if (!relnamespace_col) {
+      return STATUS_FORMAT(
+          Corruption, "Could not read 'relnamespace' column from pg_class in yb_system database");
+    }
+    if (!relfilenode_col) {
+      return STATUS_FORMAT(
+          Corruption, "Could not read 'relfilenode' column from pg_class in yb_system database");
+    }
+    if (relname_col->get().string_value() == table_name &&
+        relnamespace_col->get().uint32_value() == relnamespace) {
+      *oid = oid_col->get().uint32_value();
+      *relfilenode = relfilenode_col->get().uint32_value();
+      return true;
+    }
+  }
+
+  LOG(INFO) << Format(
+      "Could not find table '$0' in namespace $1 in yb_system database", table_name, relnamespace);
+
+  return false;
 }
 
 const Schema& PgTableReadData::schema() const {

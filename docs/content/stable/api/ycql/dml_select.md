@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1310
+aliases:
+  - /stable/api/cassandra/dml_select
+  - /stable/api/ycql/dml_select
 type: docs
 ---
 
@@ -305,8 +308,8 @@ SELECT * FROM sensor_data WHERE device_id = 1 ORDER BY sensor_id ASC, ts ASC;
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
-- [`INSERT`](../dml_insert)
-- [`UPDATE`](../dml_update/)
-- [`DELETE`](../dml_delete/)
-- [`Expression`](..#expressions)
+- [CREATE TABLE](../ddl_create_table)
+- [INSERT](../dml_insert)
+- [UPDATE](../dml_update/)
+- [DELETE](../dml_delete/)
+- [Expression](..#expressions)

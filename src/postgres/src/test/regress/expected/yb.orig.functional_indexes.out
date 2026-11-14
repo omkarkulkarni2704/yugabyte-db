@@ -1,3 +1,11 @@
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)'
 CREATE TABLE test_with_pk (a INT PRIMARY KEY, h INT);
 INSERT INTO test_with_pk SELECT x, x FROM generate_series(1, 10) x;
 -- This test verifies:
@@ -22,6 +30,10 @@ INSERT INTO test_with_pk SELECT x, x FROM generate_series(1, 10) x;
 ---- PRIMARY KEY ----
 SET enable_seqscan = false;
 -- we can pushdown the yb_hash_code call to the pk index
+\set query ':P SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -36,6 +48,10 @@ SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;
 (1 row)
 
 -- we can pushdown the yb_hash_code call to the pk index
+\set query ':P SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -49,6 +65,10 @@ SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -62,6 +82,10 @@ SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
@@ -77,6 +101,10 @@ SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;
 
 SET enable_seqscan = true;
 -- we can pushdown the yb_hash_code call to the pk index
+\set query ':P SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -91,6 +119,10 @@ SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) < 4000;
 (1 row)
 
 -- we can pushdown the yb_hash_code call to the pk index
+\set query ':P SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -104,6 +136,10 @@ SELECT yb_hash_code(a) FROM test_with_pk WHERE yb_hash_code(a) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -117,6 +153,10 @@ SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
@@ -134,6 +174,10 @@ SELECT cbrt(a) FROM test_with_pk WHERE cbrt(a) = 1;
 SET enable_seqscan = false;
 -- for these queries, we use seqscan (even when disabled)
 -- because there is no other option
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -148,6 +192,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
          2675
 (1 row)
 
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -162,6 +210,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -175,6 +227,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
@@ -192,6 +248,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
 CREATE INDEX t_b_hash_idx ON test_with_pk(h);
 SET enable_seqscan = false;
 -- we can pushdown yb_hash_code(h) on a hash index on h because the index is ordered by hash code
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -207,6 +267,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- we can pushdown yb_hash_code(h) on a hash index on h because the index is ordered by hash code
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -221,6 +285,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -235,6 +303,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -251,6 +323,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
 
 SET enable_seqscan = true;
 -- we prefer using the index over a seq scan
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -266,6 +342,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- we prefer using the index over a seq scan
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -280,6 +360,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -293,6 +377,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
@@ -311,6 +399,10 @@ DROP INDEX t_b_hash_idx;
 CREATE INDEX t_b_asc_idx ON test_with_pk(h ASC);
 SET enable_seqscan = false;
 -- cannot pushdown a range yb_hash_code(h) clause on a ascending index on h because the index is not ordered by hash code
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -327,6 +419,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- cannot pushdown an equality yb_hash_code(h) clause on a ascending index on h because the index is not ordered by hash code
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -342,6 +438,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -356,6 +456,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -372,6 +476,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
 
 SET enable_seqscan = true;
 -- we prefer filtering rows from the seq scan instead of the index scan
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -387,6 +495,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- we prefer filtering rows from the seq scan instead of the index scan
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -401,6 +513,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -414,6 +530,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
@@ -433,6 +553,10 @@ CREATE INDEX t_b_hash_code_idx ON test_with_pk(yb_hash_code(h));
 CREATE INDEX t_b_cbrt_idx ON test_with_pk(cbrt(h));
 SET enable_seqscan = false;
 -- cannot use a hash index for a range clause on yb_hash_code(h) because it's ordered by yb_hash_code(yb_hash_code(h))
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -448,6 +572,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- can use a hash index on yb_hash_code for a yb_hash_code equality clause
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -462,6 +590,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
 (1 row)
 
 -- cannot use a hash index on cbrt for a cbrt range clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -476,6 +608,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
 (1 row)
 
 -- can use a hash index on cbrt for a cbrt equality clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -491,6 +627,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
 
 SET enable_seqscan = true;
 -- cannot use a hash index for a range clause on yb_hash_code(h) because it's ordered by yb_hash_code(yb_hash_code(h))
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -506,6 +646,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- can use a hash index on yb_hash_code for a yb_hash_code equality clause
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                  QUERY PLAN                                 
 ----------------------------------------------------------------------------
@@ -520,6 +664,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
 (1 row)
 
 -- cannot use a hash index on cbrt for a cbrt range clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -534,6 +682,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
 (1 row)
 
 -- can use a hash index on cbrt for a cbrt equality clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -554,6 +706,10 @@ CREATE INDEX t_b_hash_code_asc_idx ON test_with_pk(yb_hash_code(h) ASC);
 CREATE INDEX t_b_cbrt_asc_idx ON test_with_pk(cbrt(h) ASC);
 SET enable_seqscan = false;
 -- can use the ascending index on yb_hash_code for an equality clause
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
@@ -568,6 +724,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
 (1 row)
 
 -- can use the ascending index on yb_hash_code for an equality clause
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
@@ -582,6 +742,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
 (1 row)
 
 -- can use the ascending index on cbrt for an equality clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -596,6 +760,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
 (1 row)
 
 -- can use the ascending index on cbrt for an equality clause
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -611,6 +779,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
 
 SET enable_seqscan = true;
 -- for each case, we prefer to use the indexes instead of a seq scan
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
@@ -624,6 +796,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) < 4000;
          2675
 (1 row)
 
+\set query ':P SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
@@ -637,6 +813,10 @@ SELECT yb_hash_code(h) FROM test_with_pk WHERE yb_hash_code(h) = 2675;
          2675
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
@@ -650,6 +830,10 @@ SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) < 1.2;
     1
 (1 row)
 
+\set query ':P SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT cbrt(h) FROM test_with_pk WHERE cbrt(h) = 1;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------

@@ -21,7 +21,9 @@
 
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 
-DECLARE_bool(vector_index_disable_compactions);
+DECLARE_bool(enable_tablet_split_of_tables_with_vector_index);
+DECLARE_bool(vector_index_enable_compactions);
+DECLARE_uint32(vector_index_num_compactions_limit);
 
 using namespace std::literals;
 
@@ -32,14 +34,18 @@ constexpr auto kBackfillSleepSec = 10 * kTimeMultiplier;
 class PgVectorIndexITest : public LibPqTestBase {
  public:
   void SetUp() override {
-    FLAGS_vector_index_disable_compactions = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_enable_compactions) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_vector_index_num_compactions_limit) = 0;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_tablet_split_of_tables_with_vector_index) = false;
     LibPqTestBase::SetUp();
   }
 
-  Result<PGConn> ConnectAndInit(std::optional<int> num_tablets = std::nullopt) {
+  Result<PGConn> ConnectAndInit(std::optional<int> num_tablets = std::nullopt, bool desc = false) {
     auto conn = VERIFY_RESULT(Connect());
     RETURN_NOT_OK(conn.Execute("CREATE EXTENSION vector"));
-    std::string stmt = "CREATE TABLE test (id INT PRIMARY KEY, embedding vector(1))";
+    std::string stmt = Format(
+        "CREATE TABLE test (id INT, embedding vector(1), PRIMARY KEY (id $0))",
+        desc ? "DESC" : "HASH");
     if (num_tablets) {
       stmt += Format(" SPLIT INTO $0 TABLETS", *num_tablets);
     }
@@ -202,17 +208,33 @@ TEST_F_EX(PgVectorIndexITest, Backfill, PgVectorIndexBackfillITest) {
   ASSERT_LT(writer.max_time_without_inserts, 1s * kBackfillSleepSec);
   SCOPED_TRACE(Format("Total rows: $0", writer.counter.load()));
 
-  // VerifyVectorIndexes does not take intents into account, so could produce false failure.
+  // The check covers only the applied rows, so let every write reach it.
   ASSERT_OK(cluster_->WaitForAllIntentsApplied(30s * kTimeMultiplier));
 
   for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
-    tserver::VerifyVectorIndexesRequestPB req;
-    tserver::VerifyVectorIndexesResponsePB resp;
-    rpc::RpcController controller;
-    controller.set_timeout(30s);
     auto proxy = cluster_->tablet_server(i)->Proxy<tserver::TabletServerServiceProxy>();
-    ASSERT_OK(proxy->VerifyVectorIndexes(req, &resp, &controller));
+    tserver::VerifyVectorIndexesResponsePB resp;
+    // CREATE INDEX waits only for the leader backfills, a follower one could still be queued.
+    ASSERT_OK(WaitFor([&proxy, &resp]() -> Result<bool> {
+      tserver::VerifyVectorIndexesRequestPB req;
+      rpc::RpcController controller;
+      controller.set_timeout(30s);
+      resp.Clear();
+      RETURN_NOT_OK(proxy->VerifyVectorIndexes(req, &resp, &controller));
+      for (const auto& check : resp.checks()) {
+        if (check.has_status() && check.status().code() == AppStatusPB::TRY_AGAIN_CODE) {
+          LOG(INFO) << "Retry check: " << check.ShortDebugString();
+          return false;
+        }
+      }
+      return true;
+    }, 2s * kBackfillSleepSec, "Vector index check"));
     ASSERT_FALSE(resp.has_error()) << resp.ShortDebugString();
+    ASSERT_GT(resp.checks_size(), 0);
+    for (const auto& check : resp.checks()) {
+      ASSERT_FALSE(check.has_status()) << check.ShortDebugString();
+      ASSERT_EQ(check.result().inconsistencies_size(), 0) << check.ShortDebugString();
+    }
   }
   writer.Verify(conn);
 }
@@ -272,6 +294,15 @@ TEST_F(PgVectorIndexITest, Truncate) {
     LOG(INFO) << "Iteration: " << i;
     ASSERT_OK(conn.Execute("TRUNCATE test"));
   }
+}
+
+TEST_F(PgVectorIndexITest, BackwardScan) {
+  auto conn = ASSERT_RESULT(ConnectAndInit(std::nullopt, true));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1, '[2.3]')"));
+  ASSERT_OK(CreateIndex(conn));
+
+  auto rows = ASSERT_RESULT(conn.FetchAllAsString("SELECT id FROM test ORDER BY id"));
+  ASSERT_EQ(rows, "1");
 }
 
 } // namespace yb::pgwrapper

@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_alter_matview
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_alter_matview/
 type: docs
 ---
 
@@ -58,5 +60,5 @@ yugabyte=# DETAIL:  Data movement is a long running asynchronous process and can
 
 ## See also
 
-- [`CREATE MATERIALZIED VIEW`](../ddl_create_matview)
-- [`DROP MATERIALIZED VIEW`](../ddl_drop_matview)
+- [CREATE MATERIALZIED VIEW](../ddl_create_matview)
+- [DROP MATERIALIZED VIEW](../ddl_drop_matview)

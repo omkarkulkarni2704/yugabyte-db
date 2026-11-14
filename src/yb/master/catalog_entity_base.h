@@ -19,8 +19,28 @@
 #include "yb/master/master_types.pb.h"
 #include "yb/server/monitored_task.h"
 #include "yb/util/cow_object.h"
+#include "yb/util/format.h"
+#include "yb/util/result.h"
+#include "yb/util/status_format.h"
 
 namespace yb::master {
+
+#define DECLARE_SINGLETON_LOADER_CLASS(name, key_type, entry_pb_name) \
+  template <typename CatalogEntityWrapper> \
+  class BOOST_PP_CAT(name, Loader) \
+      : public Visitor<BOOST_PP_CAT(BOOST_PP_CAT(Persistent, name), Info)> { \
+   public: \
+    explicit BOOST_PP_CAT(name, Loader)(CatalogEntityWrapper & catalog_entity_wrapper) \
+        : catalog_entity_wrapper_(catalog_entity_wrapper) {} \
+\
+   private: \
+    Status Visit(const key_type& key, const entry_pb_name& metadata) override { \
+      catalog_entity_wrapper_.Load(metadata); \
+      return Status::OK(); \
+    } \
+    CatalogEntityWrapper& catalog_entity_wrapper_; \
+    DISALLOW_COPY_AND_ASSIGN(BOOST_PP_CAT(name, Loader)); \
+  };
 
 #define DECLARE_MULTI_INSTANCE_LOADER_CLASS(name, key_type, entry_pb_name) \
   class BOOST_PP_CAT(name, Loader) \
@@ -86,6 +106,22 @@ class MetadataCowWrapper {
 
   WriteLock LockForWrite() { return WriteLock(mutable_metadata()); }
 
+  Result<ReadLock> TryLockForRead(CoarseTimePoint deadline) const {
+    ReadLock lock(&metadata(), deadline);
+    if (!lock.locked()) {
+      return STATUS_FORMAT(TimedOut, "Timed out acquiring read lock on $0", ToString());
+    }
+    return lock;
+  }
+
+  Result<WriteLock> TryLockForWrite(CoarseTimePoint deadline) {
+    WriteLock lock(mutable_metadata(), deadline);
+    if (!lock.locked()) {
+      return STATUS_FORMAT(TimedOut, "Timed out acquiring write lock on $0", ToString());
+    }
+    return lock;
+  }
+
   const auto& old_pb() const { return metadata_.state().pb; }
 
   const auto& new_pb() const { return metadata_.dirty().pb; }
@@ -132,6 +168,9 @@ class CatalogEntityWithTasks {
   std::unordered_set<server::MonitoredTaskPtr> GetTasks() const EXCLUDES(mutex_);
 
   void AddTask(server::MonitoredTaskPtr task) EXCLUDES(mutex_);
+  // Adds a task only if there are no other tasks with the same task type.
+  // Returns true if the task was added successfully.
+  bool AddTaskIfNotPresent(server::MonitoredTaskPtr task) EXCLUDES(mutex_);
 
   // Returns true if no running tasks left.
   bool RemoveTask(const server::MonitoredTaskPtr& task) EXCLUDES(mutex_);
@@ -160,6 +199,9 @@ class CatalogEntityWithTasks {
   }
 
  private:
+  bool AddTaskInternal(server::MonitoredTaskPtr task, bool allow_multiple_of_same_type)
+      EXCLUDES(mutex_);
+
   void AbortTasksAndCloseIfRequested(
       bool close, bool call_task_finisher,
       const std::unordered_set<server::MonitoredTaskType>& tasks_to_ignore = {}) EXCLUDES(mutex_);

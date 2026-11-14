@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_database
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_database/
 type: docs
 ---
 
@@ -34,4 +36,4 @@ Specify the name of the database.
 
 ## See also
 
-- [`CREATE DATABASE`](../ddl_create_database)
+- [CREATE DATABASE](../ddl_create_database)

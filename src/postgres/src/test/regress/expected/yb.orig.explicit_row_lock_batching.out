@@ -1,3 +1,11 @@
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)'
 --
 -- YB tests for lock batching
 --
@@ -10,8 +18,11 @@ INSERT INTO yb_locks_t2 SELECT x, x + 1, x + 2, x + 3 FROM generate_series(1, 13
 CREATE TABLE yb_locks_tasc(k INT, PRIMARY KEY (k ASC));
 INSERT INTO yb_locks_tasc SELECT i FROM generate_series(1, 3) AS i;
 -- Test plain (unlocked case).
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5;
                                QUERY PLAN                               
 ------------------------------------------------------------------------
  Index Scan using yb_locks_t_pkey on yb_locks_t (actual rows=1 loops=1)
@@ -33,8 +44,11 @@ SELECT * FROM yb_locks_t WHERE k = 5;
 (1 row)
 
 -- Test single-RPC select+lock (no LockRows node).
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -57,8 +71,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
 (1 row)
 
 -- Test other types of locking.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR SHARE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR SHARE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR SHARE;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -80,8 +97,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR SHARE;
  5
 (1 row)
 
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR NO KEY UPDATE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR NO KEY UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR NO KEY UPDATE;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -103,8 +123,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR NO KEY UPDATE;
  5
 (1 row)
 
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR KEY SHARE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR KEY SHARE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR KEY SHARE;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -127,8 +150,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR KEY SHARE;
 (1 row)
 
 -- Test LockRows node (more RPCs), and scan is unlocked.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE;
                       QUERY PLAN                       
 -------------------------------------------------------
  LockRows (actual rows=15 loops=1)
@@ -164,8 +190,11 @@ SELECT * FROM yb_locks_t FOR UPDATE;
 (15 rows)
 
 -- Test NOWAIT (should batch)
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE NOWAIT;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE NOWAIT;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE NOWAIT;
                       QUERY PLAN                       
 -------------------------------------------------------
  LockRows (actual rows=15 loops=1)
@@ -201,8 +230,11 @@ SELECT * FROM yb_locks_t FOR UPDATE NOWAIT;
 (15 rows)
 
 -- Test SKIP LOCKED (shouldn't batch)
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE SKIP LOCKED;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE SKIP LOCKED;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE SKIP LOCKED;
                       QUERY PLAN                       
 -------------------------------------------------------
  LockRows (actual rows=15 loops=1)
@@ -240,8 +272,11 @@ SELECT * FROM yb_locks_t FOR UPDATE SKIP LOCKED;
 -- Test different values of yb_explicit_row_locking_batch_size
 -- Disabled
 SET yb_explicit_row_locking_batch_size = 1;
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE;
                       QUERY PLAN                       
 -------------------------------------------------------
  LockRows (actual rows=15 loops=1)
@@ -281,8 +316,11 @@ SET yb_explicit_row_locking_batch_size = 0;
 ERROR:  0 is outside the valid range for parameter "yb_explicit_row_locking_batch_size" (1 .. 2147483647)
 -- Value greater than write buffer and maximum number of rows read in an RPC
 SET yb_explicit_row_locking_batch_size = 10000;
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE;
                       QUERY PLAN                       
 -------------------------------------------------------
  LockRows (actual rows=15 loops=1)
@@ -320,8 +358,11 @@ SELECT * FROM yb_locks_t FOR UPDATE;
 -- Revert back to original recommended value
 SET yb_explicit_row_locking_batch_size = 1024;
 -- Test with multi-column primary key.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 AND k3 = 3 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 AND k3 = 3 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 AND k3 = 3 FOR UPDATE;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -344,8 +385,11 @@ SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 AND k3 = 3 FOR UPDATE;
 (1 row)
 
 -- Test with partial column set for primary key (should use LockRows).
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 FOR UPDATE;
                                    QUERY PLAN                                   
 --------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -368,8 +412,11 @@ SELECT * FROM yb_locks_t2 WHERE k1 = 1 AND k2 = 2 FOR UPDATE;
 (1 row)
 
 -- Test LockRows node is used for join.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
  LockRows (actual rows=4 loops=1)
@@ -401,8 +448,11 @@ SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UP
 (4 rows)
 
 -- Test simple join with top-level locking
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t JOIN yb_locks_t2 ON yb_locks_t.k = yb_locks_t2.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t JOIN yb_locks_t2 ON yb_locks_t.k = yb_locks_t2.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t JOIN yb_locks_t2 ON yb_locks_t.k = yb_locks_t2.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5 FOR UPDATE;
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
  LockRows (actual rows=2 loops=1)
@@ -433,8 +483,11 @@ SELECT * FROM yb_locks_t JOIN yb_locks_t2 ON yb_locks_t.k = yb_locks_t2.k1 WHERE
 (2 rows)
 
 -- Test join with leaf-level locking (sub-query)
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t JOIN (SELECT * FROM yb_locks_t2 FOR UPDATE) AS z ON yb_locks_t.k = z.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5;
+\set query ':P SELECT * FROM yb_locks_t JOIN (SELECT * FROM yb_locks_t2 FOR UPDATE) AS z ON yb_locks_t.k = z.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t JOIN (SELECT * FROM yb_locks_t2 FOR UPDATE) AS z ON yb_locks_t.k = z.k1 WHERE yb_locks_t.k > 0 AND yb_locks_t.k <= 5;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  YB Batched Nested Loop Join (actual rows=2 loops=1)
@@ -448,9 +501,9 @@ SELECT * FROM yb_locks_t JOIN (SELECT * FROM yb_locks_t2 FOR UPDATE) AS z ON yb_
    ->  Index Scan using yb_locks_t_pkey on yb_locks_t (actual rows=2 loops=1)
          Index Cond: (k = ANY (ARRAY[z.k1, $2, $3, ..., $1024]))
          Storage Filter: ((k > 0) AND (k <= 5))
-         Storage Table Read Requests: 1
-         Storage Table Read Ops: 2
-         Storage Table Rows Scanned: 4
+         Storage Table Read Requests: 2
+         Storage Table Read Ops: 4
+         Storage Table Rows Scanned: 8
  Storage Read Requests: 3
  Storage Read Ops: 7
  Storage Rows Scanned: 12
@@ -466,8 +519,11 @@ SELECT * FROM yb_locks_t JOIN (SELECT * FROM yb_locks_t2 FOR UPDATE) AS z ON yb_
 (2 rows)
 
 -- Test when limit returns less than filtered query
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE yb_locks_t.k < 6 FOR UPDATE LIMIT 3;
+\set query ':P SELECT * FROM yb_locks_t WHERE yb_locks_t.k < 6 FOR UPDATE LIMIT 3;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE yb_locks_t.k < 6 FOR UPDATE LIMIT 3;
                          QUERY PLAN                         
 ------------------------------------------------------------
  Limit (actual rows=3 loops=1)
@@ -493,8 +549,11 @@ SELECT * FROM yb_locks_t WHERE yb_locks_t.k < 6 FOR UPDATE LIMIT 3;
 (3 rows)
 
 -- Test limit with a Sort plan node between LockRows and Scan node
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t ORDER BY k LIMIT 13 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t ORDER BY k LIMIT 13 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t ORDER BY k LIMIT 13 FOR UPDATE;
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Limit (actual rows=13 loops=1)
@@ -532,8 +591,11 @@ SELECT * FROM yb_locks_t ORDER BY k LIMIT 13 FOR UPDATE;
 (13 rows)
 
 -- Test when multiple limit nodes
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM (SELECT * FROM yb_locks_t LIMIT 13 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1;
+\set query ':P SELECT * FROM (SELECT * FROM yb_locks_t LIMIT 13 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM (SELECT * FROM yb_locks_t LIMIT 13 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1;
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  Hash Join (actual rows=3 loops=1)
@@ -551,11 +613,11 @@ SELECT * FROM (SELECT * FROM yb_locks_t LIMIT 13 FOR UPDATE) AS y JOIN (SELECT *
                ->  Limit (actual rows=3 loops=1)
                      ->  LockRows (actual rows=3 loops=1)
                            ->  Seq Scan on yb_locks_t2 (actual rows=3 loops=1)
-                                 Storage Table Read Requests: 1
-                                 Storage Table Read Ops: 3
-                                 Storage Table Rows Scanned: 4
- Storage Read Requests: 3
- Storage Read Ops: 10
+                                 Storage Table Read Requests: 2
+                                 Storage Table Read Ops: 4
+                                 Storage Table Rows Scanned: 5
+ Storage Read Requests: 4
+ Storage Read Ops: 11
  Storage Rows Scanned: 35
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -570,8 +632,11 @@ SELECT * FROM (SELECT * FROM yb_locks_t LIMIT 13 FOR UPDATE) AS y JOIN (SELECT *
 (3 rows)
 
 -- Test when FOR UPDATE is supposed to acquire less locks than the limit (1 row on yb_locks_t, but all limited rows on yb_locks_t2)
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 ORDER BY k1 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1 LIMIT 1;
+\set query ':P SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 ORDER BY k1 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1 LIMIT 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOIN (SELECT * FROM yb_locks_t2 ORDER BY k1 LIMIT 3 FOR UPDATE) AS z ON y.k = z.k1 LIMIT 1;
                                         QUERY PLAN                                         
 -------------------------------------------------------------------------------------------
  Limit (actual rows=1 loops=1)
@@ -584,9 +649,9 @@ SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOI
                                  Sort Key: yb_locks_t.k
                                  Sort Method: quicksort
                                  ->  Seq Scan on yb_locks_t (actual rows=15 loops=1)
-                                       Storage Table Read Requests: 1
-                                       Storage Table Read Ops: 3
-                                       Storage Table Rows Scanned: 15
+                                       Storage Table Read Requests: 2
+                                       Storage Table Read Ops: 5
+                                       Storage Table Rows Scanned: 18
          ->  Hash (actual rows=3 loops=1)
                Buckets: 1024 (originally 1024)  Original Batches: 1
                ->  Subquery Scan on z (actual rows=3 loops=1)
@@ -599,7 +664,7 @@ SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOI
                                              Storage Table Read Requests: 1
                                              Storage Table Read Ops: 3
                                              Storage Table Rows Scanned: 4
- Storage Read Requests: 3
+ Storage Read Requests: 4
  Storage Read Ops: 9
  Storage Rows Scanned: 23
  Storage Write Requests: 0
@@ -613,8 +678,11 @@ SELECT * FROM (SELECT * FROM yb_locks_t ORDER BY k LIMIT 10 FOR UPDATE) AS y JOI
 (1 row)
 
 -- Test with CTE subquery locking
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-WITH cte AS (SELECT * FROM yb_locks_t FOR UPDATE) SELECT * FROM cte;
+\set query ':P WITH cte AS (SELECT * FROM yb_locks_t FOR UPDATE) SELECT * FROM cte;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) WITH cte AS (SELECT * FROM yb_locks_t FOR UPDATE) SELECT * FROM cte;
                           QUERY PLAN                           
 ---------------------------------------------------------------
  CTE Scan on cte (actual rows=15 loops=1)
@@ -652,8 +720,11 @@ WITH cte AS (SELECT * FROM yb_locks_t FOR UPDATE) SELECT * FROM cte;
 (15 rows)
 
 -- Test with multiple CTE subquery locking
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;
+\set query ':P WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Limit (actual rows=2 loops=1)
@@ -666,16 +737,16 @@ WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS
    CTE cte_yb_locks_t2
      ->  LockRows (actual rows=4 loops=1)
            ->  Seq Scan on yb_locks_t2 (actual rows=4 loops=1)
-                 Storage Table Read Requests: 2
-                 Storage Table Read Ops: 4
-                 Storage Table Rows Scanned: 4
+                 Storage Table Read Requests: 4
+                 Storage Table Read Ops: 7
+                 Storage Table Rows Scanned: 8
    ->  Nested Loop (actual rows=2 loops=1)
          Join Filter: (cte_yb_locks_t.k = cte_yb_locks_t2.k1)
          Rows Removed by Join Filter: 4
          ->  CTE Scan on cte_yb_locks_t (actual rows=2 loops=1)
          ->  CTE Scan on cte_yb_locks_t2 (actual rows=3 loops=2)
- Storage Read Requests: 4
- Storage Read Ops: 10
+ Storage Read Requests: 6
+ Storage Read Ops: 12
  Storage Rows Scanned: 16
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -689,8 +760,11 @@ WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS
 (2 rows)
 
 -- Test top level limit with multiple CTE subquery locking
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;
+\set query ':P WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS (SELECT * FROM yb_locks_t2 FOR UPDATE) SELECT * FROM cte_yb_locks_t JOIN cte_yb_locks_t2 ON cte_yb_locks_t.k = cte_yb_locks_t2.k1 LIMIT 2;
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Limit (actual rows=2 loops=1)
@@ -703,16 +777,16 @@ WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS
    CTE cte_yb_locks_t2
      ->  LockRows (actual rows=4 loops=1)
            ->  Seq Scan on yb_locks_t2 (actual rows=4 loops=1)
-                 Storage Table Read Requests: 2
-                 Storage Table Read Ops: 4
-                 Storage Table Rows Scanned: 4
+                 Storage Table Read Requests: 4
+                 Storage Table Read Ops: 7
+                 Storage Table Rows Scanned: 8
    ->  Nested Loop (actual rows=2 loops=1)
          Join Filter: (cte_yb_locks_t.k = cte_yb_locks_t2.k1)
          Rows Removed by Join Filter: 4
          ->  CTE Scan on cte_yb_locks_t (actual rows=2 loops=1)
          ->  CTE Scan on cte_yb_locks_t2 (actual rows=3 loops=2)
- Storage Read Requests: 4
- Storage Read Ops: 10
+ Storage Read Requests: 6
+ Storage Read Ops: 12
  Storage Rows Scanned: 16
  Storage Write Requests: 0
  Storage Flush Requests: 0
@@ -726,8 +800,12 @@ WITH cte_yb_locks_t AS (SELECT * FROM yb_locks_t FOR UPDATE), cte_yb_locks_t2 AS
 (2 rows)
 
 -- Test LockRows node is used with ASC table when YB Sequential Scan is used.
-/*+ SeqScan(yb_locks_tasc) */ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_tasc WHERE k = 1 FOR UPDATE;
+\set Q1 '/*+ SeqScan(yb_locks_tasc) */'
+\set query ':P :Q1 SELECT * FROM yb_locks_tasc WHERE k = 1 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ SeqScan(yb_locks_tasc) */ SELECT * FROM yb_locks_tasc WHERE k = 1 FOR UPDATE;
                        QUERY PLAN                        
 ---------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -752,8 +830,11 @@ SELECT * FROM yb_locks_tasc WHERE k = 1 FOR UPDATE;
 -- In isolation level SERIALIZABLE, all locks are done during scans.
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 -- Test same locking as for REPEATABLE READ (default isolation).
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
                                             QUERY PLAN                                            
 --------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=1 loops=1)
@@ -776,8 +857,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
 (1 row)
 
 -- Test no LockRows node for sequential scan.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t FOR UPDATE;
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
  LockRows (no-op) (actual rows=15 loops=1)
@@ -813,8 +897,11 @@ SELECT * FROM yb_locks_t FOR UPDATE;
 (15 rows)
 
 -- Test no LockRows node for join.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UPDATE;
                                                QUERY PLAN                                               
 --------------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=4 loops=1)
@@ -847,8 +934,12 @@ SELECT * FROM yb_locks_t2, yb_locks_t WHERE yb_locks_t2.k1 = yb_locks_t.k FOR UP
 
 -- Test locking, and no LockRows node, when using an ASC table and YB Sequential Scan.
 -- (No WHERE clause.)
-/*+ SeqScan(yb_locks_tasc) */ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_tasc FOR UPDATE;
+\set Q1 '/*+ SeqScan(yb_locks_tasc) */'
+\set query ':P :Q1 SELECT * FROM yb_locks_tasc FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) /*+ SeqScan(yb_locks_tasc) */ SELECT * FROM yb_locks_tasc FOR UPDATE;
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
  LockRows (no-op) (actual rows=3 loops=1)
@@ -872,8 +963,11 @@ SELECT * FROM yb_locks_tasc FOR UPDATE;
 (3 rows)
 
 -- For an ASC table, should lock inline, with no LockRows node.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_tasc ORDER BY k FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_tasc ORDER BY k FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_tasc ORDER BY k FOR UPDATE;
                                                QUERY PLAN                                               
 --------------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=3 loops=1)
@@ -899,8 +993,11 @@ SELECT * FROM yb_locks_tasc ORDER BY k FOR UPDATE;
 COMMIT;
 -- Test with single-RPC select+lock turned off.
 SET yb_lock_pk_single_rpc TO OFF;
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -925,8 +1022,11 @@ SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
 -- Test that with the yb_lock_pk_single_rpc off, SERIALIZABLE still locks during the scan
 -- (no LockRows).
 BEGIN ISOLATION LEVEL SERIALIZABLE;
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t WHERE k = 5 FOR UPDATE;
                                             QUERY PLAN                                            
 --------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=1 loops=1)
@@ -952,8 +1052,11 @@ COMMIT;
 SET yb_lock_pk_single_rpc TO ON;
 CREATE INDEX ON yb_locks_t2 (v);
 -- Test with an index. We use a LockRows node for an index.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
                                    QUERY PLAN                                    
 ---------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -979,8 +1082,11 @@ SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
 (1 row)
 
 -- Test only the indexed column.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT v FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
+\set query ':P SELECT v FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT v FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
                                    QUERY PLAN                                    
 ---------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -1007,8 +1113,11 @@ SELECT v FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
 
 -- Isolation level SERIALIZABLE still locks with the scan though (no LockRows).
 BEGIN ISOLATION LEVEL SERIALIZABLE;
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
+\set query ':P SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_t2 WHERE v = 4 FOR UPDATE;
                                              QUERY PLAN                                              
 -----------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=1 loops=1)
@@ -1039,10 +1148,10 @@ CREATE TABLE yb_locks_partition(a char PRIMARY KEY) PARTITION BY LIST (a);
 CREATE TABLE yb_locks_partition_default PARTITION OF yb_locks_partition DEFAULT;
 CREATE TABLE yb_locks_partition_a PARTITION OF yb_locks_partition FOR VALUES IN ('a');
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_partition WHERE a = 'a' FOR UPDATE;
-                                                     QUERY PLAN                                                      
----------------------------------------------------------------------------------------------------------------------
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
  LockRows (actual rows=0 loops=1)
-   ->  Index Scan using yb_locks_partition_a_pkey on yb_locks_partition_a yb_locks_partition (actual rows=0 loops=1)
+   ->  Index Scan using yb_locks_partition_a_pkey on yb_locks_partition_a yb_locks_partition_1 (actual rows=0 loops=1)
          Index Cond: (a = 'a'::bpchar)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -1054,10 +1163,10 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_partition WHERE 
 (10 rows)
 
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_partition WHERE a = 'b' FOR UPDATE;
-                                                           QUERY PLAN                                                            
----------------------------------------------------------------------------------------------------------------------------------
+                                                            QUERY PLAN                                                             
+-----------------------------------------------------------------------------------------------------------------------------------
  LockRows (actual rows=0 loops=1)
-   ->  Index Scan using yb_locks_partition_default_pkey on yb_locks_partition_default yb_locks_partition (actual rows=0 loops=1)
+   ->  Index Scan using yb_locks_partition_default_pkey on yb_locks_partition_default yb_locks_partition_1 (actual rows=0 loops=1)
          Index Cond: (a = 'b'::bpchar)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -1070,10 +1179,10 @@ EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_partition WHERE 
 
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) SELECT * FROM yb_locks_partition WHERE a = 'a' FOR UPDATE;
-                                                               QUERY PLAN                                                                
------------------------------------------------------------------------------------------------------------------------------------------
+                                                                QUERY PLAN                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=0 loops=1)
-   ->  Index Scan (Locked FOR UPDATE) using yb_locks_partition_a_pkey on yb_locks_partition_a yb_locks_partition (actual rows=0 loops=1)
+   ->  Index Scan (Locked FOR UPDATE) using yb_locks_partition_a_pkey on yb_locks_partition_a yb_locks_partition_1 (actual rows=0 loops=1)
          Index Cond: (a = 'a'::bpchar)
          Storage Table Read Requests: 1
          Storage Table Read Ops: 1
@@ -1126,15 +1235,16 @@ SET yb_lock_pk_single_rpc TO OFF;
 -- Store prepared plans right away.
 SET yb_test_planner_custom_plan_threshold to 1;
 PREPARE yb_locks_plan_rr(INT) AS SELECT * FROM yb_locks_t WHERE k = $1 FOR UPDATE;
-EXECUTE yb_locks_plan_rr(1);
+\set query 'EXECUTE yb_locks_plan_rr(1);'
+:query
  k 
 ---
  1
 (1 row)
 
 -- The $1 in the EXPLAIN output tells you it's a stored plan.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-EXECUTE yb_locks_plan_rr(1);
+\set query ':explain EXECUTE yb_locks_plan_rr(1);'
+:query
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  LockRows (actual rows=1 loops=1)
@@ -1151,15 +1261,12 @@ EXECUTE yb_locks_plan_rr(1);
 (11 rows)
 
 BEGIN ISOLATION LEVEL SERIALIZABLE;
-EXECUTE yb_locks_plan_rr(1);
- k 
----
- 1
-(1 row)
-
 -- The LockRows node has a "no-op" annotation.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-EXECUTE yb_locks_plan_rr(1);
+\set query ':P EXECUTE yb_locks_plan_rr(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) EXECUTE yb_locks_plan_rr(1);
                                             QUERY PLAN                                            
 --------------------------------------------------------------------------------------------------
  LockRows (no-op) (actual rows=1 loops=1)
@@ -1175,9 +1282,16 @@ EXECUTE yb_locks_plan_rr(1);
  Storage Flush Requests: 0
 (11 rows)
 
--- In JSON mode, the LockRows node has an "Executes" field set to false.
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF, FORMAT JSON)
 EXECUTE yb_locks_plan_rr(1);
+ k 
+---
+ 1
+(1 row)
+
+-- In JSON mode, the LockRows node has an "Executes" field set to false.
+\set query 'EXECUTE yb_locks_plan_rr(1);'
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF, FORMAT JSON)
+:query
                   QUERY PLAN                   
 -----------------------------------------------
  [                                            +
@@ -1227,18 +1341,15 @@ COMMIT;
 SET yb_lock_pk_single_rpc TO ON;
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 PREPARE yb_locks_plan_ser(INT) AS SELECT * FROM yb_locks_t WHERE k = $1 FOR UPDATE;
-EXECUTE yb_locks_plan_ser(1);
- k 
----
- 1
-(1 row)
-
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-EXECUTE yb_locks_plan_ser(1);
+\set query ':P EXECUTE yb_locks_plan_ser(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) EXECUTE yb_locks_plan_ser(1);
                                          QUERY PLAN                                         
 --------------------------------------------------------------------------------------------
  Index Scan (Locked FOR UPDATE) using yb_locks_t_pkey on yb_locks_t (actual rows=1 loops=1)
-   Index Cond: (k = $1)
+   Index Cond: (k = 1)
    Storage Table Read Requests: 1
    Storage Table Read Ops: 1
    Storage Table Rows Scanned: 1
@@ -1248,16 +1359,19 @@ EXECUTE yb_locks_plan_ser(1);
  Storage Write Requests: 0
  Storage Flush Requests: 0
 (10 rows)
+
+EXECUTE yb_locks_plan_ser(1);
+ k 
+---
+ 1
+(1 row)
 
 COMMIT;
-EXECUTE yb_locks_plan_ser(1);
- k 
----
- 1
-(1 row)
-
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-EXECUTE yb_locks_plan_ser(1);
+\set query ':P EXECUTE yb_locks_plan_ser(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) EXECUTE yb_locks_plan_ser(1);
                                          QUERY PLAN                                         
 --------------------------------------------------------------------------------------------
  Index Scan (Locked FOR UPDATE) using yb_locks_t_pkey on yb_locks_t (actual rows=1 loops=1)
@@ -1271,11 +1385,36 @@ EXECUTE yb_locks_plan_ser(1);
  Storage Write Requests: 0
  Storage Flush Requests: 0
 (10 rows)
+
+EXECUTE yb_locks_plan_ser(1);
+ k 
+---
+ 1
+(1 row)
 
 -- Test that prepared statements made in isolation level SERIALIZABLE, for a non-PK, have
 -- a LockRows node that functions in RR and RC.
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 PREPARE yb_locks_plan_ser_all(INT) AS SELECT * FROM yb_locks_t FOR UPDATE;
+\set query ':P EXECUTE yb_locks_plan_ser_all(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF) EXECUTE yb_locks_plan_ser_all(1);
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ LockRows (no-op) (actual rows=15 loops=1)
+   ->  Seq Scan (Locked FOR UPDATE) on yb_locks_t (actual rows=15 loops=1)
+         Storage Table Read Requests: 1
+         Storage Table Read Ops: 3
+         Storage Table Rows Scanned: 15
+ Storage Read Requests: 1
+ Storage Read Ops: 3
+ Storage Rows Scanned: 15
+ Storage Write Requests: 0
+ Storage Flush Requests: 0
+(10 rows)
+
 EXECUTE yb_locks_plan_ser_all(1);
  k  
 ----
@@ -1295,22 +1434,6 @@ EXECUTE yb_locks_plan_ser_all(1);
  14
   3
 (15 rows)
-
-EXPLAIN (ANALYZE ON, DIST ON, COSTS OFF)
-EXECUTE yb_locks_plan_ser_all(1);
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
- LockRows (no-op) (actual rows=15 loops=1)
-   ->  Seq Scan (Locked FOR UPDATE) on yb_locks_t (actual rows=15 loops=1)
-         Storage Table Read Requests: 1
-         Storage Table Read Ops: 3
-         Storage Table Rows Scanned: 15
- Storage Read Requests: 1
- Storage Read Ops: 3
- Storage Rows Scanned: 15
- Storage Write Requests: 0
- Storage Flush Requests: 0
-(10 rows)
 
 COMMIT;
 EXECUTE yb_locks_plan_ser_all(1);

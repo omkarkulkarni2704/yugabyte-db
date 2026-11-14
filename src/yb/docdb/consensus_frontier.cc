@@ -20,6 +20,8 @@
 #include "yb/gutil/casts.h"
 #include "yb/gutil/stl_util.h"
 
+#include "yb/util/format.h"
+#include "yb/util/result.h"
 #include "yb/util/tostring.h"
 
 namespace yb {
@@ -55,7 +57,15 @@ void MakeAtLeast(uint32_t other_value, uint32_t* this_value) {
   *this_value = std::max(*this_value, other_value);
 }
 
+void MakeAtLeast(uint64_t other_value, uint64_t* this_value) {
+  *this_value = std::max(*this_value, other_value);
+}
+
 void MakeAtMost(uint32_t other_value, uint32_t* this_value) {
+  *this_value = std::min(*this_value, other_value);
+}
+
+void MakeAtMost(uint64_t other_value, uint64_t* this_value) {
   *this_value = std::min(*this_value, other_value);
 }
 
@@ -107,6 +117,12 @@ void ConsensusFrontier::ToPB(google::protobuf::Any* any) const {
   if (has_vector_deletion_) {
     pb.set_has_vector_deletion(has_vector_deletion_);
   }
+  if (split_generation_) {
+    pb.set_split_generation(split_generation_);
+  }
+  if (split_min_chunk_serial_no_) {
+    pb.set_split_min_chunk_serial_no(split_min_chunk_serial_no_);
+  }
   VLOG(3) << "ConsensusFrontierPB: " << pb.ShortDebugString();
   any->PackFrom(pb);
 }
@@ -156,6 +172,8 @@ Status ConsensusFrontier::FromPB(const google::protobuf::Any& any) {
   backfill_done_ = pb.backfill_done();
   backfill_key_ = pb.backfill_key();
   has_vector_deletion_ = pb.has_vector_deletion();
+  split_generation_ = pb.split_generation();
+  split_min_chunk_serial_no_ = pb.split_min_chunk_serial_no();
   VLOG(3) << "ConsensusFrontier: " << ToString();
   return Status::OK();
 }
@@ -207,6 +225,12 @@ std::string ConsensusFrontier::ToString() const {
   }
   if (has_vector_deletion_) {
     fields += Format("has_vector_deletion: $0 ", has_vector_deletion_);
+  }
+  if (split_generation_) {
+    fields += Format("split_generation: $0 ", split_generation_);
+  }
+  if (split_min_chunk_serial_no_) {
+    fields += Format("split_min_chunk_serial_no: $0 ", split_min_chunk_serial_no_);
   }
   return Format("{$0}", fields);
 }
@@ -279,38 +303,38 @@ namespace {
 // then there is no error.
 template<typename T>
 bool IsUpdateValidForField(
-    const T& this_value, const T& updated_value, rocksdb::UpdateUserValueType update_type) {
+    const T& this_value, const T& updated_value, storage::UpdateUserValueType update_type) {
   if (!this_value || !updated_value) {
     // If any of the two values is undefined, we don't treat this as an error.
     return true;
   }
   switch (update_type) {
-    case rocksdb::UpdateUserValueType::kLargest:
+    case storage::UpdateUserValueType::kLargest:
       return updated_value >= this_value;
-    case rocksdb::UpdateUserValueType::kSmallest:
+    case storage::UpdateUserValueType::kSmallest:
       return updated_value <= this_value;
   }
-  FATAL_INVALID_ENUM_VALUE(rocksdb::UpdateUserValueType, update_type);
+  FATAL_INVALID_ENUM_VALUE(storage::UpdateUserValueType, update_type);
 }
 
 template<typename T>
 void UpdateField(
-    T* this_value, const T& new_value, rocksdb::UpdateUserValueType update_type) {
+    T* this_value, const T& new_value, storage::UpdateUserValueType update_type) {
   switch (update_type) {
-    case rocksdb::UpdateUserValueType::kLargest:
+    case storage::UpdateUserValueType::kLargest:
       MakeAtLeast(new_value, this_value);
       return;
-    case rocksdb::UpdateUserValueType::kSmallest:
+    case storage::UpdateUserValueType::kSmallest:
       MakeAtMost(new_value, this_value);
       return;
   }
-  FATAL_INVALID_ENUM_VALUE(rocksdb::UpdateUserValueType, update_type);
+  FATAL_INVALID_ENUM_VALUE(storage::UpdateUserValueType, update_type);
 }
 
 } // anonymous namespace
 
 void ConsensusFrontier::Update(
-    const rocksdb::UserFrontier& pre_rhs, rocksdb::UpdateUserValueType update_type) {
+    const storage::UserFrontier& pre_rhs, storage::UpdateUserValueType update_type) {
   const ConsensusFrontier& rhs = down_cast<const ConsensusFrontier&>(pre_rhs);
   UpdateField(&op_id_, rhs.op_id_, update_type);
   UpdateField(&hybrid_time_, rhs.hybrid_time_, update_type);
@@ -331,7 +355,7 @@ void ConsensusFrontier::Update(
       UpdateField(&it->second, p.second, update_type);
     }
   }
-  if (update_type == rocksdb::UpdateUserValueType::kLargest) {
+  if (update_type == storage::UpdateUserValueType::kLargest) {
     if (rhs.backfill_done_) {
       SetBackfillDone();
     } else if (rhs.backfill_key_ > backfill_key_) {
@@ -340,6 +364,12 @@ void ConsensusFrontier::Update(
     if (rhs.has_vector_deletion_) {
       SetHasVectorDeletion();
     }
+    UpdateField(
+        &split_generation_, rhs.split_generation_,
+        storage::UpdateUserValueType::kLargest);
+    UpdateField(
+        &split_min_chunk_serial_no_, rhs.split_min_chunk_serial_no_,
+        storage::UpdateUserValueType::kLargest);
   }
 }
 
@@ -357,7 +387,7 @@ void ConsensusFrontier::CotablesFilter(
 }
 
 bool ConsensusFrontier::IsUpdateValid(
-    const rocksdb::UserFrontier& pre_rhs, rocksdb::UpdateUserValueType update_type) const {
+    const storage::UserFrontier& pre_rhs, storage::UpdateUserValueType update_type) const {
   const ConsensusFrontier& rhs = down_cast<const ConsensusFrontier&>(pre_rhs);
 
   // We don't check history cutoff here, because it is not an error when the the history cutoff
@@ -368,7 +398,7 @@ bool ConsensusFrontier::IsUpdateValid(
 }
 
 void ConsensusFrontier::UpdateSchemaVersion(
-    const Uuid& table_id, SchemaVersion version, rocksdb::UpdateUserValueType type) {
+    const Uuid& table_id, SchemaVersion version, storage::UpdateUserValueType type) {
   if (table_id.IsNil()) {
     UpdateField(&primary_schema_version_, std::optional(version), type);
   } else {
@@ -409,7 +439,7 @@ bool ConsensusFrontier::UpdateCoTableId(const Uuid& cotable_id, const Uuid& new_
 }
 
 void ConsensusFrontier::MakeExternalSchemaVersionsAtMost(
-    std::unordered_map<Uuid, SchemaVersion>* min_schema_versions) const {
+    CotableSchemaVersionMap* min_schema_versions) const {
   if (primary_schema_version_) {
     yb::MakeAtMost(Uuid::Nil(), *primary_schema_version_, min_schema_versions);
   }
@@ -429,6 +459,14 @@ void ConsensusFrontier::SetBackfillPosition(Slice key) {
 
 void ConsensusFrontier::SetHasVectorDeletion() {
   has_vector_deletion_ = true;
+}
+
+void ConsensusFrontier::SetSplitGeneration(uint64_t split_generation) {
+  split_generation_ = split_generation;
+}
+
+void ConsensusFrontier::SetSplitMinChunkSerialNo(uint64_t serial_no) {
+  split_min_chunk_serial_no_ = serial_no;
 }
 
 void AddTableSchemaVersion(

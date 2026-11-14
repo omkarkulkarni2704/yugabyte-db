@@ -13,7 +13,9 @@
 
 #include <string>
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/integration-tests/external_mini_cluster.h"
+#include "yb/util/json_document.h"
 #include "yb/util/slice.h"
 #include "yb/util/status.h"
 #include "yb/util/test_macros.h"
@@ -28,21 +30,16 @@ class PgHintTableTest : public LibPqTestBase {
  public:
   // Given an EXPLAIN plan in JSON format, returns the node type
   // of the root plan node. For this test, that's the join type.
-  static std::string GetRootNodeType(const rapidjson::Document& plan_json) {
-    return std::string(plan_json[0]["Plan"]["Node Type"].GetString());
-  }
-
-  static std::string GetJoinType(const std::string& explain_json) {
-    rapidjson::Document plan_json;
-    plan_json.Parse(explain_json.c_str());
-    return GetRootNodeType(plan_json);
+  static Result<std::string> GetRootNodeType(const JsonValue& plan_json) {
+    return plan_json[0]["Plan"]["Node Type"].GetString();
   }
 
   static Result<std::string> ExecuteExplainAndGetJoinType(
       PGConn *conn,
       const std::string& explain_query) {
     auto explain_str = VERIFY_RESULT(conn->FetchRow<std::string>(explain_query));
-    return GetJoinType(explain_str);
+    JsonDocument doc;
+    return GetRootNodeType(VERIFY_RESULT(doc.Parse(explain_str)));
   }
 
   // The query ID is determined via a fingerprint of the query's post-rewrite AST.
@@ -92,6 +89,11 @@ class PgHintTableTest : public LibPqTestBase {
     LOG(INFO) << "Completed " << num_queries << " queries";
     return std::make_pair(std::move(conn_query), std::move(conn_hint));
   }
+
+  bool IsTransactionalDdlEnabled(pgwrapper::PGConn& conn) const {
+    auto txn_ddl_enabled = conn.FetchRow<std::string>("SHOW yb_ddl_transaction_block_enabled;");
+    return txn_ddl_enabled.ok() && *txn_ddl_enabled == "on";
+  }
 };
 
 class PgHintTableTestWithoutHintCache : public PgHintTableTest {
@@ -122,15 +124,15 @@ TEST_F(PgHintTableTest, ForceBatchedNestedLoop) {
   const std::string before_plan_str =
       ASSERT_RESULT(conn1.FetchRow<std::string>("EXPLAIN (HINTS, VERBOSE, FORMAT JSON) " + query));
   LOG(INFO) << "Plan before hint str: " << before_plan_str;
-  rapidjson::Document before_plan_json;
-  before_plan_json.Parse(before_plan_str.c_str());
-  ASSERT_STR_EQ("Hash Join", GetRootNodeType(before_plan_json));
+  JsonDocument doc;
+  auto before_plan_json = ASSERT_RESULT(doc.Parse(before_plan_str.c_str()));
+  ASSERT_STR_EQ("Hash Join", ASSERT_RESULT(GetRootNodeType(before_plan_json)));
 
   // ----------------------------------------------------------------------------------------------
   // 3. On the second connection, insert a hint to force a Hash Join
   // ----------------------------------------------------------------------------------------------
   // Extract the query ID from the JSON plan
-  auto plan_query_id = before_plan_json[0]["Query Identifier"].GetInt64();
+  auto plan_query_id = ASSERT_RESULT(before_plan_json[0]["Query Identifier"].GetInt64());
   LOG(INFO) << "Query ID from plan: " << plan_query_id;
   ASSERT_EQ(query_id, plan_query_id);
 
@@ -166,6 +168,11 @@ TEST_F(PgHintTableTest, ForceBatchedNestedLoop) {
 
 TEST_F(PgHintTableTest, SimpleConcurrencyTest) {
   auto conn_explain = ASSERT_RESULT(ConnectWithHintTable());
+  // The planner refreshes the hint cache by scanning hint_plan.hints within the statement's read
+  // snapshot, so the concurrent hint updates below can force a read restart. EXPLAIN is not query
+  // layer retriable by default; opt it in so the restart is handled transparently, as it is for a
+  // plain SELECT.
+  ASSERT_OK(conn_explain.Execute("SET yb_extra_commands_to_retry TO 'EXPLAIN'"));
   auto conn_hint1 = ASSERT_RESULT(ConnectWithHintTable());
   auto conn_hint2 = ASSERT_RESULT(ConnectWithHintTable());
 
@@ -272,19 +279,8 @@ class PgHintTableTestTableLocksDisabled : public PgHintTableTest {
     // TODO(#28742): Enabling ysql_yb_ddl_transaction_block_enabled causes the test to fail with
     // "could not serialize access due to concurrent update" errors.
     PgHintTableTest::UpdateMiniClusterOptions(options);
-    options->extra_tserver_flags.push_back("--enable_object_locking_for_table_locks=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "enable_object_locking_for_table_locks");
-    options->extra_master_flags.push_back("--enable_object_locking_for_table_locks=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_master_flags, "enable_object_locking_for_table_locks");
-
-    options->extra_tserver_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "ysql_yb_ddl_transaction_block_enabled");
-    options->extra_master_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_master_flags, "ysql_yb_ddl_transaction_block_enabled");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
   }
 };
 
@@ -458,11 +454,19 @@ TEST_F(PgHintTableTest, PreparedStatementHintCacheRefresh) {
   int64_t hint_insertion_hits = GetMetricValue(hint_insertion_metrics, "HintCacheHits");
   ASSERT_EQ(hint_insertion_hits - generic_plan_hits, 0);
 
-  // During hint insertion, we do 3 hint table lookups.
-  // One for the INSERT itself, and 2 for the 2 queries that are executed as part of the
-  // yb_increment_db_catalog_version_with_inval_messages function (one DELETE, one INSERT).
+  // During hint insertion, we do 1 hint table lookups when transactional ddl is enabled and 3
+  // otherwise.
+  //
+  // When transactional DDL is disabled, we get one for the INSERT itself, and 2 for the 2 queries
+  // that are executed as part of the yb_increment_db_catalog_version_with_inval_messages function
+  // (one DELETE, one INSERT).
+  //
+  // When transactional DDL is enabled, the insert and the 2 queries of
+  // yb_increment_db_catalog_version_with_inval_messages function are executed in a single
+  // transaction, leading to a single cache miss.
   int64_t hint_insertion_misses = GetMetricValue(hint_insertion_metrics, "HintCacheMisses");
-  ASSERT_EQ(hint_insertion_misses - generic_plan_misses, 3);
+  ASSERT_EQ(
+      hint_insertion_misses - generic_plan_misses, IsTransactionalDdlEnabled(conn_hint) ? 1 : 3);
 
   // ----------------------------------------------------------------------------------------------
   // 5. Re-execute the prepared statement and verify the cache gets refreshed and the new hint is

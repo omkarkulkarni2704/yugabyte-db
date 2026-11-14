@@ -18,6 +18,7 @@
 
 #include "yb/common/pgsql_error.h"
 
+#include "yb/yql/pggate/pg_op.h"
 #include "yb/yql/pggate/pg_session.h"
 
 namespace yb::pggate {
@@ -69,12 +70,17 @@ Result<PerformFuture::Data> PerformFuture::Get(PgSession& session) {
   // Make sure Valid method will return false before thread will be blocked on call future.get()
   // This requirement is not necessary after fixing of #12884.
   auto future = std::move(future_);
-  auto result = future.Get();
+  auto result = VERIFY_RESULT(future.Get());
   RETURN_NOT_OK(PatchStatus(result.status, relations_));
   session.TrySetCatalogReadPoint(result.catalog_read_time);
-  return Data{
-      .response = std::move(result.response),
-      .used_in_txn_limit = result.used_in_txn_limit};
+  auto& metrics = session.metrics();
+  for (const auto& op : result.operations) {
+    const auto* response = op->response();
+    if (response && response->has_metrics()) {
+      metrics.RecordRequestMetrics(response->metrics(), op->is_read());
+    }
+  }
+  return Data{std::move(result.response), result.used_in_txn_limit};
 }
 
 } // namespace yb::pggate

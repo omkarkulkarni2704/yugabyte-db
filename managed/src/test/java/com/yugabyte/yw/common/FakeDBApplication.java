@@ -10,6 +10,7 @@ import static play.inject.Bindings.bind;
 import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.commissioner.RedactSecretsFromAudit;
 import com.yugabyte.yw.commissioner.SetUniverseKey;
 import com.yugabyte.yw.commissioner.TaskQueue;
 import com.yugabyte.yw.commissioner.XClusterScheduler;
@@ -19,6 +20,7 @@ import com.yugabyte.yw.common.alerts.AlertDefinitionService;
 import com.yugabyte.yw.common.alerts.AlertService;
 import com.yugabyte.yw.common.backuprestore.BackupHelper;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
 import com.yugabyte.yw.common.gflags.AutoFlagUtil;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.common.kms.EncryptionAtRestManager;
@@ -43,7 +45,7 @@ import org.pac4j.core.context.session.SessionStore;
 import org.pac4j.play.CallbackController;
 import org.pac4j.play.store.PlayCacheSessionStore;
 import org.yb.client.GetTableSchemaResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import play.Application;
 import play.inject.guice.GuiceApplicationBuilder;
 import play.libs.Json;
@@ -58,6 +60,7 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
   public TelemetryProviderService mockTelemetryProviderService =
       mock(TelemetryProviderService.class);
   public SetUniverseKey mockSetUniverseKey = mock(SetUniverseKey.class);
+  public RedactSecretsFromAudit mockRedactSecretsFromAudit = mock(RedactSecretsFromAudit.class);
   public CallbackController mockCallbackController = mock(CallbackController.class);
   public PlayCacheSessionStore mockSessionStore = mock(PlayCacheSessionStore.class);
   public AccessManager mockAccessManager = mock(AccessManager.class);
@@ -65,9 +68,10 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
   public TemplateManager mockTemplateManager = mock(TemplateManager.class);
   public MetricQueryHelper mockMetricQueryHelper = spy(MetricQueryHelper.class);
   public CloudQueryHelper mockCloudQueryHelper = mock(CloudQueryHelper.class);
+  public HostCloudDetector mockHostCloudDetector = mock(HostCloudDetector.class);
   public CloudAPI.Factory mockCloudAPIFactory = mock(CloudAPI.Factory.class);
   public ReleaseManager mockReleaseManager = mock(ReleaseManager.class);
-  public YBClientService mockService = mock(YBClientService.class);
+  public YBClientService mockService = TestHelper.mockYBClientService();
   public DnsManager mockDnsManager = mock(DnsManager.class);
   public NetworkManager mockNetworkManager = mock(NetworkManager.class);
   public YamlWrapper mockYamlWrapper = mock(YamlWrapper.class);
@@ -85,12 +89,13 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
   public AWSUtil mockAWSUtil = mock(AWSUtil.class);
   public GCPUtil mockGCPUtil = mock(GCPUtil.class);
   public AZUtil mockAZUtil = mock(AZUtil.class);
+  public OCIUtil mockOCIUtil = mock(OCIUtil.class);
   public JsonFieldsValidator mockJsonFieldValidator = mock(JsonFieldsValidator.class);
   public NFSUtil mockNfsUtil = mock(NFSUtil.class);
   public YbcClientService mockYbcClientService = mock(YbcClientService.class);
   public YbcUpgrade mockYbcUpgrade = mock(YbcUpgrade.class);
   public YbcManager mockYbcManager = mock(YbcManager.class);
-  public YBClient mockYBClient = mock(YBClient.class);
+  public YBClientApi mockYBClient = mock(YBClientApi.class);
   public SwamperHelper mockSwamperHelper = mock(SwamperHelper.class);
   public FileHelperService mockFileHelperService = mock(FileHelperService.class);
   public PrometheusConfigManager mockPrometheusConfigManager = mock(PrometheusConfigManager.class);
@@ -100,11 +105,13 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
   public ReleasesUtils mockReleasesUtils = mock(ReleasesUtils.class);
   public XClusterScheduler mockXClusterScheduler = mock(XClusterScheduler.class);
   public SoftwareUpgradeHelper mockSoftwareUpgradeHelper = mock(SoftwareUpgradeHelper.class);
+  public YsqlQueryExecutor mockYsqlQueryExecutor = mock(YsqlQueryExecutor.class);
 
   public MetricService metricService;
   public AlertService alertService;
   public AlertDefinitionService alertDefinitionService;
   public AlertConfigurationService alertConfigurationService;
+  public SettableRuntimeConfigFactory mutableConfigFactory;
 
   @Override
   protected Application provideApplication() {
@@ -119,11 +126,34 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
   public Application provideApplication(
       Function<GuiceApplicationBuilder, GuiceApplicationBuilder> overrides) {
     GuiceApplicationBuilder guiceApplicationBuilder =
-        new GuiceApplicationBuilder().disable(GuiceModule.class);
+        new GuiceApplicationBuilder().disable(GuiceModule.class).configure(testDatabase());
+    // Apply caller-provided overrides AFTER the default test database config so a caller can point
+    // the application at a different database (e.g. an isolated one for a secondary YBA instance).
     guiceApplicationBuilder = overrides.apply(guiceApplicationBuilder);
+    return applyMockOverrides(guiceApplicationBuilder).build();
+  }
+
+  /**
+   * Builds a throwaway application whose only purpose is to migrate the shared embedded Postgres
+   * {@code yba_template} database exactly once (see {@link TestPostgres}). It is wired identically
+   * to a normal test application (same mock overrides) but takes an explicit database config
+   * instead of {@link TestHelper#testDatabase()} - crucially avoiding the reentrancy where
+   * testDatabase() calls back into {@link TestPostgres#ensureStarted()} while it is still
+   * initializing. Some migrations run through Ebean's default server (e.g. {@code
+   * R__Sync_System_Roles}), so the template must be migrated by a real application (Ebean's default
+   * server pointed at the template) rather than by a standalone flyway run.
+   */
+  public static Application buildMigrationApp(Map<String, Object> dbConfig) {
+    FakeDBApplication fake = new FakeDBApplication();
+    GuiceApplicationBuilder builder =
+        new GuiceApplicationBuilder().disable(GuiceModule.class).configure(dbConfig);
+    return fake.applyMockOverrides(builder).build();
+  }
+
+  private GuiceApplicationBuilder applyMockOverrides(
+      GuiceApplicationBuilder guiceApplicationBuilder) {
     return configureApplication(
             guiceApplicationBuilder
-                .configure(testDatabase())
                 .overrides(bind(ApiHelper.class).toInstance(mockApiHelper))
                 .overrides(bind(Commissioner.class).toInstance(mockCommissioner))
                 .overrides(bind(TaskQueue.class).toInstance(mockTaskQueue))
@@ -136,6 +166,8 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
                 .overrides(
                     bind(TelemetryProviderService.class).toInstance(mockTelemetryProviderService))
                 .overrides(bind(SetUniverseKey.class).toInstance(mockSetUniverseKey))
+                .overrides(
+                    bind(RedactSecretsFromAudit.class).toInstance(mockRedactSecretsFromAudit))
                 .overrides(bind(ShellKubernetesManager.class).toInstance(mockKubernetesManager))
                 .overrides(bind(CallbackController.class).toInstance(mockCallbackController))
                 .overrides(bind(SessionStore.class).toInstance(mockSessionStore))
@@ -145,9 +177,10 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
                 .overrides(bind(TemplateManager.class).toInstance(mockTemplateManager))
                 .overrides(bind(MetricQueryHelper.class).toInstance(mockMetricQueryHelper))
                 .overrides(bind(CloudQueryHelper.class).toInstance(mockCloudQueryHelper))
+                .overrides(bind(HostCloudDetector.class).toInstance(mockHostCloudDetector))
                 .overrides(bind(ReleaseManager.class).toInstance(mockReleaseManager))
                 .overrides(bind(YBClientService.class).toInstance(mockService))
-                .overrides(bind(YBClient.class).toInstance(mockYBClient))
+                .overrides(bind(YBClientApi.class).toInstance(mockYBClient))
                 .overrides(bind(NetworkManager.class).toInstance(mockNetworkManager))
                 .overrides(bind(DnsManager.class).toInstance(mockDnsManager))
                 .overrides(bind(YamlWrapper.class).toInstance(mockYamlWrapper))
@@ -179,7 +212,7 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
         .overrides(bind(FileHelperService.class).toInstance(mockFileHelperService))
         .overrides(bind(XClusterScheduler.class).toInstance(mockXClusterScheduler))
         .overrides(bind(SoftwareUpgradeHelper.class).toInstance(mockSoftwareUpgradeHelper))
-        .build();
+        .overrides(bind(YsqlQueryExecutor.class).toInstance(mockYsqlQueryExecutor));
   }
 
   protected boolean isSwaggerEnabled() {
@@ -196,6 +229,7 @@ public class FakeDBApplication extends PlatformGuiceApplicationBaseTest {
     alertService = app.injector().instanceOf(AlertService.class);
     alertDefinitionService = app.injector().instanceOf(AlertDefinitionService.class);
     alertConfigurationService = app.injector().instanceOf(AlertConfigurationService.class);
+    mutableConfigFactory = app.injector().instanceOf(SettableRuntimeConfigFactory.class);
   }
 
   public static UUID buildTaskInfo(UUID parentUUID, TaskType taskType) {

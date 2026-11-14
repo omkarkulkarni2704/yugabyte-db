@@ -12,6 +12,7 @@
 //
 
 #include "yb/tserver/service_util.h"
+#include <utility>
 
 #include "yb/common/wire_protocol.h"
 
@@ -29,6 +30,7 @@
 #include "yb/tserver/tserver_types.messages.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 
@@ -240,8 +242,7 @@ Status CheckPeerIsReady(
                       tablet->tablet_id(),
                       TabletDataState_Name(tablet_data_state)),
                TabletServerError(TabletServerErrorPB::TABLET_SPLIT))
-        .CloneAndAddErrorCode(SplitChildTabletIdsData(
-            std::vector<TabletId>(split_child_tablet_ids.begin(), split_child_tablet_ids.end())));
+        .CloneAndAddErrorCode(SplitChildTabletIdsData(split_child_tablet_ids));
     // TODO(tsplit): If we get FS corruption on 1 node, we can just delete that tablet copy and
     // bootstrap from a good leader. If there's a way that all peers replicated the SPLIT and
     // modified their data state, but all had some failures (code bug?).
@@ -273,12 +274,10 @@ std::shared_ptr<TabletConsensusInfoPB> GetTabletConsensusInfoFromTabletPeer(
   return nullptr;
 }
 
-namespace {
-
-template <class Key>
-Result<TabletPeerTablet> DoLookupTabletPeer(
+Result<TabletPeerTablet> LookupTabletPeer(
     TabletPeerLookupIf* tablet_manager,
-    const Key& tablet_id) {
+    TabletIdView tablet_id) {
+  ash::WaitStateInfo::UpdateCurrentTabletId(tablet_id);
   TabletPeerTablet result;
   auto tablet_peer_result = tablet_manager->GetServingTablet(tablet_id);
   if (PREDICT_FALSE(!tablet_peer_result.ok())) {
@@ -306,26 +305,10 @@ Result<TabletPeerTablet> DoLookupTabletPeer(
   return result;
 }
 
-} // namespace
-
-Result<TabletPeerTablet> LookupTabletPeer(
-    TabletPeerLookupIf* tablet_manager,
-    const TabletId& tablet_id) {
-  ash::WaitStateInfo::UpdateCurrentTabletId(tablet_id);
-  return DoLookupTabletPeer(tablet_manager, tablet_id);
-}
-
-Result<TabletPeerTablet> LookupTabletPeer(
-    TabletPeerLookupIf* tablet_manager,
-    const Slice& tablet_id) {
-  ash::WaitStateInfo::UpdateCurrentTabletId(tablet_id.ToBuffer());
-  return DoLookupTabletPeer(tablet_manager, tablet_id);
-}
-
 Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
-    TabletPeerLookupIf* tablet_manager, const TabletId& tablet_id,
+    TabletPeerLookupIf* tablet_manager, TabletIdView tablet_id,
     tablet::TabletPeerPtr tablet_peer, YBConsistencyLevel consistency_level,
-    AllowSplitTablet allow_split_tablet, ReadResponsePB* resp) {
+    AllowSplitTablet allow_split_tablet, ReadResponseMsg* resp) {
   tablet::TabletPtr tablet_ptr = nullptr;
   if (tablet_peer) {
     DCHECK_EQ(tablet_peer->tablet_id(), tablet_id);
@@ -359,8 +342,10 @@ Result<std::shared_ptr<tablet::AbstractTablet>> GetTablet(
       if (FLAGS_max_stale_read_bound_time_ms > 0) {
         // TODO(hector): This safe time could be reused by the read operation.
         auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
-        auto safe_time = tablet->mvcc_manager()->SafeTimeForFollower(
+        auto safe_time_result = tablet->mvcc_manager()->SafeTimeForFollower(
             HybridTime::kMin, CoarseTimePoint::min());
+        auto safe_time =
+            safe_time_result.ok() ? *safe_time_result : HybridTime::kInvalid;
         auto now = tablet_peer->clock_ptr()->Now();
         auto follower_staleness = now.PhysicalDiff(safe_time);
         if (follower_staleness > MonoDelta::FromMilliseconds(FLAGS_max_stale_read_bound_time_ms)) {
@@ -413,7 +398,7 @@ Status RejectWrite(
       ServiceUnavailable, message, TabletServerDelay(std::chrono::milliseconds(delay_ms)));
   YB_LOG_EVERY_N_SECS(WARNING, 1)
       << "T " << tablet_peer->tablet_id() << " P " << tablet_peer->permanent_uuid()
-      << ": Rejecting Write request, " << status << THROTTLE_MSG;
+      << ": Rejecting Write request, " << status;
   return status;
 }
 
@@ -424,15 +409,15 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
   auto soft_limit_exceeded_result = tablet->mem_tracker()->AnySoftLimitExceeded(score);
   if (soft_limit_exceeded_result.exceeded) {
     tablet->metrics()->Increment(tablet::TabletCounters::kLeaderMemoryPressureRejections);
-    string msg = StringPrintf(
-        "Soft memory limit exceeded for %s (at %.2f%% of capacity), score: %.2f",
-        soft_limit_exceeded_result.tracker_path.c_str(),
-        soft_limit_exceeded_result.current_capacity_pct, score);
+    string msg = Format(
+        "Soft memory limit exceeded for $0 (at $1% of capacity), score: $2",
+        soft_limit_exceeded_result.tracker_path,
+        FixedPoint(soft_limit_exceeded_result.current_capacity_pct, 2), FixedPoint(score, 2));
     if (soft_limit_exceeded_result.current_capacity_pct >=
             FLAGS_memory_limit_warn_threshold_percentage) {
-      YB_LOG_EVERY_N_SECS(WARNING, 1) << "Rejecting Write request: " << msg << THROTTLE_MSG;
+      YB_LOG_EVERY_N_SECS(WARNING, 1) << "Rejecting Write request: " << msg;
     } else {
-      YB_LOG_EVERY_N_SECS(INFO, 1) << "Rejecting Write request: " << msg << THROTTLE_MSG;
+      YB_LOG_EVERY_N_SECS(INFO, 1) << "Rejecting Write request: " << msg;
     }
     return STATUS(ServiceUnavailable, msg);
   }
@@ -465,16 +450,16 @@ Status CheckWriteThrottling(double score, tablet::TabletPeer* tablet_peer) {
   return Status::OK();
 }
 
-uint64_t CatalogVersionChecker::GetLastBreakingVersion(DbOid db_oid) const {
-  uint64_t last_breaking_catalog_version;
+std::pair<uint64_t, uint64_t> CatalogVersionChecker::GetCatalogVersion(DbOid db_oid) const {
+  uint64_t last_breaking_catalog_version, catalog_version;
   if (db_oid) {
     tablet_server_.get_ysql_db_catalog_version(
-        *db_oid, nullptr /* current_version */, &last_breaking_catalog_version);
+        *db_oid, &catalog_version, &last_breaking_catalog_version, use_cache_);
   } else {
     tablet_server_.get_ysql_catalog_version(
-        nullptr /* current_version */, &last_breaking_catalog_version);
+        &catalog_version, &last_breaking_catalog_version, use_cache_);
   }
-  return last_breaking_catalog_version;
+  return std::make_pair(catalog_version, last_breaking_catalog_version);
 }
 
 } // namespace tserver

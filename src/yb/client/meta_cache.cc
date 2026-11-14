@@ -34,6 +34,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <list>
 #include <memory>
@@ -58,9 +59,10 @@
 #include "yb/common/wire_protocol.h"
 #include "yb/common/ysql_utils.h"
 
+#include "yb/consensus/metadata.messages.h"
+
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/ref_counted.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/master/master_client.proxy.h"
 #include "yb/master/sys_catalog_constants.h"
@@ -74,6 +76,7 @@
 #include "yb/util/atomic.h"
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
@@ -86,41 +89,43 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/shared_lock.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/unique_lock.h"
 
 using std::map;
 using std::shared_ptr;
 using std::string;
-using strings::Substitute;
 using namespace std::literals;
 using namespace std::placeholders;
 
 DEFINE_UNKNOWN_int32(max_concurrent_master_lookups, 500,
-             "Maximum number of concurrent tablet location lookups from YB client to master");
+    "Maximum number of concurrent tablet location lookups from YB client to master");
 
 DEFINE_test_flag(bool, verify_all_replicas_alive, false,
-                 "If set, when a RemoteTablet object is destroyed, we will verify that all its "
-                 "replicas are not marked as failed");
+    "If set, when a RemoteTablet object is destroyed, we will verify that all its "
+    "replicas are not marked as failed");
 
 DEFINE_UNKNOWN_int32(retry_failed_replica_ms, 3600 * 1000,
-             "Time in milliseconds to wait for before retrying a failed replica");
+    "Time in milliseconds to wait for before retrying a failed replica");
 
 DEFINE_UNKNOWN_int64(meta_cache_lookup_throttling_step_ms, 5,
-             "Step to increment delay between calls during lookup throttling.");
+    "Step to increment delay between calls during lookup throttling.");
 
 DEFINE_UNKNOWN_int64(meta_cache_lookup_throttling_max_delay_ms, 1000,
-             "Max delay between calls during lookup throttling.");
+    "Max delay between calls during lookup throttling.");
 
 DEFINE_test_flag(bool, force_master_lookup_all_tablets, false,
-                 "If set, force the client to go to the master for all tablet lookup "
-                 "instead of reading from cache.");
+    "If set, force the client to go to the master for all tablet lookup "
+    "instead of reading from cache.");
 
 DEFINE_test_flag(int32, sleep_before_metacache_lookup_ms, 0,
-                 "If set, will sleep in LookupTabletByKey for a random amount up to this value.");
+    "If set, will sleep in LookupTabletByKey for a random amount up to this value.");
+
 DEFINE_test_flag(double, simulate_lookup_timeout_probability, 0,
-                 "If set, mark an RPC as failed and force retry on the first attempt.");
+    "If set, mark an RPC as failed and force retry on the first attempt.");
+
 DEFINE_test_flag(double, simulate_lookup_partition_list_mismatch_probability, 0,
-                 "Probability for simulating the partition list mismatch error on tablet lookup.");
+    "Probability for simulating the partition list mismatch error on tablet lookup.");
 
 METRIC_DEFINE_event_stats(
   server, dns_resolve_latency_during_init_proxy,
@@ -159,6 +164,10 @@ const size_t kPartitionGroupSize = 4;
 
 std::atomic<int64_t> lookup_serial_{1};
 
+const Status kPartitionNotYetRunningStatus = STATUS(
+    TryAgain, "Tablet for requested partition is not yet running",
+    ClientError(ClientErrorCode::kTabletNotYetRunning));
+
 } // namespace
 
 int64_t TEST_GetLookupSerial() {
@@ -178,6 +187,11 @@ RemoteTabletServer::RemoteTabletServer(const master::TSInformationPB& pb)
 }
 
 RemoteTabletServer::RemoteTabletServer(const consensus::RaftPeerPB& raft_peer)
+    : uuid_(raft_peer.permanent_uuid()) {
+  UpdateFromRaftPeer(raft_peer);
+}
+
+RemoteTabletServer::RemoteTabletServer(const consensus::LWRaftPeerPB& raft_peer)
     : uuid_(raft_peer.permanent_uuid()) {
   UpdateFromRaftPeer(raft_peer);
 }
@@ -258,16 +272,23 @@ void RemoteTabletServer::Update(const master::TSInformationPB& pb) {
   cloud_info_pb_ = pb.registration().common().cloud_info();
 }
 
-void RemoteTabletServer::UpdateFromRaftPeer(const consensus::RaftPeerPB& raft_peer) {
+template <class PB>
+void RemoteTabletServer::UpdateFromRaftPeer(const PB& raft_peer) {
   if (raft_peer.permanent_uuid() != uuid_) {
     VLOG(1) << "RemoteTabletServer " << raft_peer.permanent_uuid()
             << " cannot be updated because the raft_peer has a wrong permanent_uuid";
     return;
   }
   std::lock_guard lock(mutex_);
-  private_rpc_hostports_ = raft_peer.last_known_private_addr();
-  public_rpc_hostports_ = raft_peer.last_known_broadcast_addr();
-  cloud_info_pb_ = raft_peer.cloud_info();
+  if constexpr (rpc::IsGoogleProtobuf<PB>) {
+    private_rpc_hostports_ = raft_peer.last_known_private_addr();
+    public_rpc_hostports_ = raft_peer.last_known_broadcast_addr();
+    cloud_info_pb_ = raft_peer.cloud_info();
+  } else {
+    raft_peer.last_known_private_addr().ToGoogleProtobuf(&private_rpc_hostports_);
+    raft_peer.last_known_broadcast_addr().ToGoogleProtobuf(&public_rpc_hostports_);
+    raft_peer.cloud_info().ToGoogleProtobuf(&cloud_info_pb_);
+  }
 }
 
 bool RemoteTabletServer::IsLocal() const {
@@ -374,10 +395,39 @@ RemoteTablet::~RemoteTablet() {
   }
 }
 
-Status RemoteTablet::RefreshFromRaftConfig(
-    const TabletServerMap& tservers, const consensus::RaftConfigPB& raft_config,
-    const consensus::ConsensusStatePB& consensus_state) {
+template <class ConsensusPB>
+Status RemoteTablet::CheckRaftConfigIsNewerUnlocked(const ConsensusPB& consensus_state) const {
+  const auto tablet_opid = raft_config_opid_index_.load();
+  const auto incoming_opid = consensus_state.config().committed_op_index();
+  SCHECK(
+      incoming_opid >= tablet_opid, Incomplete,
+      "TabletConsensusInfo contains a staler opid than the remote tablet");
+
+  // If the opid_index of the incoming ConsensusInfo is the same as the current remote tablet, we
+  // can only proceed if the leader_uuid is different from the current one. This is because if the
+  // tablet we just requested is a hidden tablet, it is possible that it returns a NOT_THE_LEADER
+  // error, but in the consensus info it returned it is still the leader, so we will end up in a
+  // loop.
+  SCHECK(
+      !(incoming_opid == tablet_opid && current_leader_uuid_ == consensus_state.leader_uuid()),
+      Incomplete,
+      "Incoming consensus information contains the same leader and participants as the remote "
+      "tablet so no need for refresh.");
+  return Status::OK();
+}
+
+template <class ConsensusPB>
+Status RemoteTablet::CheckRaftConfigIsNewer(const ConsensusPB& consensus_state) const {
+  SharedLock lock(mutex_);
+  return CheckRaftConfigIsNewerUnlocked(consensus_state);
+}
+
+template <class RaftPB, class ConsensusPB>
+Status RemoteTablet::RefreshFromRaftConfigIfNewer(
+    const TabletServerMap& tservers, const RaftPB& raft_config,
+    const ConsensusPB& consensus_state) {
   std::lock_guard lock(mutex_);
+  RETURN_NOT_OK(CheckRaftConfigIsNewerUnlocked(consensus_state));
   std::vector<std::shared_ptr<RemoteReplica>> new_replicas;
   std::string leader_uuid = "";
   for (const auto& peer : raft_config.peers()) {
@@ -390,8 +440,9 @@ Status RemoteTablet::RefreshFromRaftConfig(
     new_replicas.emplace_back(std::make_shared<RemoteReplica>((*tserver).get(), role));
   }
   replicas_ = std::move(new_replicas);
-  raft_config_opid_index_ = consensus_state.config().opid_index();
-  VLOG(1) << "Raft config refresh succeeded with opid_index: " << raft_config_opid_index_
+  const auto new_opid_index = consensus_state.config().committed_op_index();
+  raft_config_opid_index_.store(new_opid_index);
+  VLOG(1) << "Raft config refresh succeeded with opid_index: " << new_opid_index
             << " for tablet: " << tablet_id_
             << ", replicas are now: " << ReplicasAsStringUnlocked();
   current_leader_uuid_ = leader_uuid;
@@ -514,7 +565,7 @@ void RemoteTablet::SetAliveReplicas(int alive_live_replicas, int alive_read_repl
 
 void RemoteTablet::SetRaftConfigOpIdIndex(int64_t raft_config_opid_index) {
   std::lock_guard lock(mutex_);
-  raft_config_opid_index_ = raft_config_opid_index;
+  raft_config_opid_index_.store(raft_config_opid_index);
 }
 
 RemoteTabletServer* RemoteTablet::LeaderTServer() const {
@@ -525,6 +576,14 @@ RemoteTabletServer* RemoteTablet::LeaderTServer() const {
     }
   }
   return nullptr;
+}
+
+RemoteTabletServer* RemoteTablet::LeaderTServer(MarkStaleOnFailure mark_stale_on_failure) {
+  auto* result = LeaderTServer();
+  if (!result && mark_stale_on_failure) {
+    MarkStale();
+  }
+  return result;
 }
 
 bool RemoteTablet::HasLeader() const {
@@ -666,7 +725,7 @@ bool RemoteTablet::MarkTServerAsLeader(const RemoteTabletServer* server) {
   return found;
 }
 
-void RemoteTablet::MarkTServerAsFollower(const RemoteTabletServer* server) {
+bool RemoteTablet::MarkTServerAsFollower(const RemoteTabletServer* server) {
   bool found = false;
   std::lock_guard lock(mutex_);
   for (auto& replica : replicas_) {
@@ -676,8 +735,7 @@ void RemoteTablet::MarkTServerAsFollower(const RemoteTabletServer* server) {
     }
   }
   VLOG_WITH_PREFIX(3) << "Latest replicas: " << ReplicasAsStringUnlocked();
-  DCHECK(found) << "Tablet " << tablet_id_ << ": Specified server not found: "
-                << server->ToString() << ". Replicas: " << ReplicasAsStringUnlocked();
+  return found;
 }
 
 std::string RemoteTablet::current_leader_uuid() const {
@@ -748,15 +806,7 @@ void LookupCallbackVisitor::operator()(const LookupTabletCallback& tablet_callba
     tablet_callback(*error_status_);
     return;
   }
-  auto remote_tablet = boost::get<RemoteTabletPtr>(param_);
-  if (remote_tablet == nullptr) {
-    static const Status error_status = STATUS(
-        TryAgain, "Tablet for requested partition is not yet running",
-        ClientError(ClientErrorCode::kTabletNotYetRunning));
-    tablet_callback(error_status);
-    return;
-  }
-  tablet_callback(remote_tablet);
+  tablet_callback(boost::get<RemoteTabletPtr>(param_));
 }
 
 void LookupCallbackVisitor::operator()(
@@ -783,6 +833,7 @@ MetaCache::~MetaCache() {
 void MetaCache::SetLocalTabletServer(const string& permanent_uuid,
                                      const shared_ptr<TabletServerServiceProxy>& proxy,
                                      const LocalTabletServer* local_tserver) {
+  std::lock_guard lock(mutex_);
   const auto entry = ts_cache_.emplace(permanent_uuid,
                                        std::make_unique<RemoteTabletServer>(permanent_uuid,
                                                                             proxy,
@@ -803,17 +854,24 @@ void MetaCache::UpdateTabletServerUnlocked(const master::TSInfoPB& pb) {
   CHECK(ts_cache_.emplace(permanent_uuid, std::make_unique<RemoteTabletServer>(pb)).second);
 }
 
-Status MetaCache::UpdateTabletServerWithRaftPeerUnlocked(const consensus::RaftPeerPB& pb) {
-  const std::string& permanent_uuid = pb.permanent_uuid();
-  auto it = ts_cache_.find(permanent_uuid);
-  if (it != ts_cache_.end()) {
-    it->second->UpdateFromRaftPeer(pb);
-    return Status::OK();
+template <class RaftPB>
+void MetaCache::UpdateCachedTabletServersWithRaftPeersUnlocked(const RaftPB& raft_config) {
+  for (const auto& peer : raft_config.peers()) {
+    std::string_view permanent_uuid(peer.permanent_uuid());
+    if (auto it = ts_cache_.find(permanent_uuid); it != ts_cache_.end()) {
+      it->second->UpdateFromRaftPeer(peer);
+    }
   }
-  VLOG_WITH_PREFIX(1) << "Client caching new TabletServer from Raft Peer " << permanent_uuid;
-  SCHECK(
-      ts_cache_.emplace(permanent_uuid, std::make_unique<RemoteTabletServer>(pb)).second,
-      IllegalState, "Failed to emplace a remote tablet server into tablet server cache");
+}
+
+template <class RaftPB>
+Status MetaCache::InsertMissingTabletServersFromRaftPeersUnlocked(const RaftPB& raft_config) {
+  for (const auto& peer : raft_config.peers()) {
+    std::string_view permanent_uuid(peer.permanent_uuid());
+    if (ts_cache_.emplace(permanent_uuid, std::make_unique<RemoteTabletServer>(peer)).second) {
+      VLOG_WITH_PREFIX(1) << "Client caching new TabletServer from Raft Peer " << permanent_uuid;
+    }
+  }
   return Status::OK();
 }
 
@@ -857,10 +915,10 @@ class LookupRpc : public internal::ClientMasterRpcBase, public RequestCleanup {
   // as we add to the to_notify set.
   virtual void AddCallbacksToBeNotified(
       const ProcessedTablesMap& processed_tables,
-      std::unordered_map<TableId, TableData>* tables,
+      UnorderedStringMap<TableId, TableData>* tables,
       std::vector<std::pair<LookupCallback, LookupCallbackVisitor>>* to_notify) = 0;
 
-  // When looking up by key or full table, update the processe table with the returned location.
+  // When looking up by key or full table, update the processed table with the returned location.
   virtual void UpdateProcessedTable(const TabletLocationsPB& loc,
                                     RemoteTabletPtr remote,
                                     ProcessedTablesMap::mapped_type* processed_table) = 0;
@@ -973,7 +1031,7 @@ void LookupRpc::DoProcessResponse(const Status& status, const Response& resp) {
   }
   if (!new_status.ok()) {
     YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 1) << new_status;
-    new_status = new_status.CloneAndPrepend(Substitute("$0 failed", ToString()));
+    new_status = new_status.CloneAndPrepend(Format("$0 failed", ToString()));
     NotifyFailure(new_status);
   }
 }
@@ -1025,10 +1083,9 @@ class FullTableLookup : public ToStringable {
 
 Status MetaCache::ProcessTabletLocations(
     const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& locations,
-    std::optional<PartitionListVersion> table_partition_list_version, LookupRpc* lookup_rpc,
-    AllowSplitTablet allow_split_tablets) {
+    AllowSplitTablet allow_split_tablets, const LookupContext& lookup_context) {
   if (VLOG_IS_ON(2)) {
-    VLOG_WITH_PREFIX_AND_FUNC(2) << "lookup_rpc: " << AsString(lookup_rpc);
+    VLOG_WITH_PREFIX_AND_FUNC(2) << "lookup context: " << AsString(lookup_context);
     for (const auto& loc : locations) {
       for (const auto& table_id : loc.table_ids()) {
         VLOG_WITH_PREFIX_AND_FUNC(2) << loc.tablet_id() << ", " << table_id;
@@ -1045,21 +1102,23 @@ Status MetaCache::ProcessTabletLocations(
     ProcessedTablesMap processed_tables;
 
     for (const TabletLocationsPB& loc : locations) {
-      auto remote = VERIFY_RESULT(ProcessTabletLocation(
-          loc, &processed_tables, table_partition_list_version, lookup_rpc));
+      auto remote = VERIFY_RESULT(ProcessTabletLocation(loc, lookup_context, &processed_tables));
+      bool not_yet_running = !remote && !deleted_tablets_.contains(loc.tablet_id());
 
       auto it = tablet_lookups_by_id_.find(loc.tablet_id());
       if (it != tablet_lookups_by_id_.end()) {
         while (auto* lookup = it->second.lookups.Pop()) {
-          to_notify.emplace_back(std::move(lookup->callback),
-                                 LookupCallbackVisitor(remote));
+          to_notify.emplace_back(
+              std::move(lookup->callback),
+              not_yet_running ? LookupCallbackVisitor(kPartitionNotYetRunningStatus)
+                              : LookupCallbackVisitor(remote));
           delete lookup;
         }
       }
     }
-    if (lookup_rpc) {
-      lookup_rpc->AddCallbacksToBeNotified(processed_tables, &tables_, &to_notify);
-      lookup_rpc->CleanupRequest();
+    if (lookup_context.rpc) {
+      lookup_context.rpc->AddCallbacksToBeNotified(processed_tables, &tables_, &to_notify);
+      lookup_context.rpc->CleanupRequest();
     }
   }
 
@@ -1071,11 +1130,11 @@ Status MetaCache::ProcessTabletLocations(
 }
 
 Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
-    const TabletLocationsPB& location, ProcessedTablesMap* processed_tables,
-    const std::optional<PartitionListVersion>& table_partition_list_version,
-    LookupRpc* lookup_rpc) {
-  const std::string& tablet_id = location.tablet_id();
+    const TabletLocationsPB& location, const LookupContext& lookup_context,
+    ProcessedTablesMap* processed_tables) {
+  VLOG_WITH_PREFIX_AND_FUNC(2) << "Location: " << location.ShortDebugString();
 
+  const auto& tablet_id = location.tablet_id();
   RemoteTabletPtr remote = FindPtrOrNull(tablets_by_id_, tablet_id);
 
   // First, update the tserver cache, needed for the Refresh calls below.
@@ -1084,7 +1143,7 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
   }
 
   VersionedTablePartitionListPtr colocated_table_partition_list;
-  if (location.table_ids_size() > 1 && lookup_rpc && lookup_rpc->table()) {
+  if (location.table_ids_size() > 1 && lookup_context.table_id) {
     // When table_ids_size() == 1 we only receive info for the single table from the master
     // and we already have TableData initialized for it (this is done before sending an RPC to
     // the master). And when table_ids_size() > 1, it means we got response for lookup RPC for
@@ -1092,9 +1151,15 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
     // requested by MetaCache::LookupTabletByKey caller for other tables co-located with this
     // one (since all co-located tables sharing the same set of tablets have the same table
     // partition list and now we have list of them returned by the master).
-    const auto lookup_table_it = tables_.find(lookup_rpc->table()->id());
+    // However, if the partition list version has changed for a colocated table, the version check
+    // (and thus the partition list update) is applied only to the requested table (if it can be
+    // identified from lookup_context.table_id). This can only happen for vector index tables.
+    const auto lookup_table_it = tables_.find(*lookup_context.table_id);
     if (lookup_table_it != tables_.end()) {
       colocated_table_partition_list = lookup_table_it->second.partition_list;
+      VLOG_WITH_PREFIX_AND_FUNC(1)
+          << "Table " << lookup_table_it->first
+          << " partition list: " << AsString(colocated_table_partition_list);
     } else {
       // We don't want to crash the server in that case for production, since this is not a
       // correctness issue, but gives some performance degradation on first lookups for
@@ -1103,52 +1168,69 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
       LOG_WITH_PREFIX(DFATAL) << Format(
           "Internal error: got response for lookup RPC for co-located table, but MetaCache "
           "table data wasn't initialized with partition list for this table. RPC: $0",
-          AsString(lookup_rpc));
+          AsString(lookup_context.rpc));
     }
   }
 
+  // Next, update the tablet caches.
+  if (location.is_deleted()) {
+    VLOG_WITH_PREFIX(5) << "Marking tablet " << tablet_id << " as deleted";
+    tablets_by_id_.erase(tablet_id);
+    deleted_tablets_.insert(tablet_id);
+    return RemoteTabletPtr();
+  }
+
+  // Let's make sure a lookup table is present in the response for the target table.
+  bool lookup_table_found = !lookup_context.table_id || lookup_context.table_id->empty();
   for (const std::string& table_id : location.table_ids()) {
-    auto& processed_table = (*processed_tables)[table_id];
-    std::map<PartitionKey, RemoteTabletPtr>* tablets_by_key = nullptr;
+    lookup_table_found =
+        lookup_table_found || (lookup_context.table_id && table_id == *lookup_context.table_id);
 
     auto table_it = tables_.find(table_id);
     if (table_it == tables_.end() && location.table_ids_size() > 1 &&
         colocated_table_partition_list) {
       table_it = InitTableDataUnlocked(table_id, colocated_table_partition_list);
     }
+
+    std::map<PartitionKey, RemoteTabletPtr>* tablets_by_key = nullptr;
     if (table_it != tables_.end()) {
       auto& table_data = table_it->second;
 
-      const auto msg_formatter = [&] {
+      const auto msg_formatter = [&table_id, &table_data, &lookup_context] {
         return Format(
-            "Received table $0 partitions version: $1, MetaCache's table partitions version: "
-            "$2",
-            table_id, table_partition_list_version, table_data.partition_list->version);
+            "Received table $0 partitions version: $1, MetaCache's table partitions version: $2",
+            table_id, lookup_context.table_partition_list_version,
+            table_data.partition_list->version);
       };
-      VLOG_WITH_PREFIX_AND_FUNC(4) << msg_formatter();
-      if (table_partition_list_version.has_value()) {
-        if (table_partition_list_version.value() != table_data.partition_list->version) {
-          return STATUS(
-              TryAgain, msg_formatter(), ClientError(ClientErrorCode::kTablePartitionListIsStale));
-        }
+      VLOG_WITH_PREFIX_AND_FUNC(1) << msg_formatter();
+
+      if (lookup_context.table_partition_list_version.has_value()) {
+        // Sanity check, the inconsistency should be caught by LookupContext.
+        DCHECK(lookup_context.table_id && !lookup_context.table_id->empty());
+
         // We need to guarantee that table_data.tablets_by_partition cache corresponds to
         // table_data.partition_list (see comments for TableData::partitions).
         // So, we don't update tablets_by_partition cache if we don't know table partitions
-        // version for both response and TableData.
-        // This only can happen for those LookupTabletById requests that don't specify table,
-        // because they don't care about partitions changing.
-        tablets_by_key = &table_data.tablets_by_partition;
+        // version for both response and TableData -- this only can happen for those
+        // LookupTabletById requests that don't specify table, because they don't care about
+        // partitions changing.
+        // Partition list version mismatch for the colocated case is only possible for
+        // vector index tables lookups, which is not a classic co-located tables and
+        // can be split. Ideally, table_data should contain the information whether the table
+        // is a vector index or not.
+        if (*lookup_context.table_partition_list_version == table_data.partition_list->version) {
+          tablets_by_key = &table_data.tablets_by_partition;
+        } else if (table_id == *lookup_context.table_id) {
+          return STATUS(
+              TryAgain, msg_formatter(), ClientError(ClientErrorCode::kTablePartitionListIsStale));
+        } else {
+          // Expected to happen only for vector index tables.
+          VLOG_WITH_PREFIX_AND_FUNC(1)
+              << "Skipping partition list version check for non-target table " << table_id
+              << ", lookup table id: " << *lookup_context.table_id;
+          continue;
+        }
       }
-    }
-
-    // Next, update the tablet caches.
-    if (location.is_deleted()) {
-      VLOG_WITH_PREFIX(5) << "Marking tablet " << tablet_id << " as deleted";
-
-      tablet_lookups_by_id_.erase(tablet_id);
-      tablets_by_id_.erase(tablet_id);
-      deleted_tablets_.insert(tablet_id);
-      return RemoteTabletPtr();
     }
 
     if (remote) {
@@ -1171,7 +1253,7 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
       // The committed opid is defaulted to -1 so that when we refresh the remote tablet later
       // we will be able to update the committed opid.
       remote = new RemoteTablet(
-          tablet_id, partition, table_partition_list_version, location.split_depth(),
+          tablet_id, partition, lookup_context.table_partition_list_version, location.split_depth(),
           location.split_parent_tablet_id(), RemoteTablet::kUnknownOpIdIndex);
 
       CHECK(tablets_by_id_.emplace(tablet_id, remote).second);
@@ -1194,12 +1276,23 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
     }
     remote->SetExpectedReplicas(location.expected_live_replicas(),
                                 location.expected_read_replicas());
-    if (table_partition_list_version.has_value()) {
-      remote->MakeLastKnownPartitionListVersionAtLeast(*table_partition_list_version);
+    if (lookup_context.table_partition_list_version.has_value()) {
+      remote->MakeLastKnownPartitionListVersionAtLeast(
+          *lookup_context.table_partition_list_version);
     }
-    if (lookup_rpc) {
-      lookup_rpc->UpdateProcessedTable(location, remote, &processed_table);
+
+    auto& processed_table = (*processed_tables)[table_id];
+    if (lookup_context.rpc) {
+      lookup_context.rpc->UpdateProcessedTable(location, remote, &processed_table);
     }
+  }
+
+  // Sanity check, lookup table should be present in the response or this code should not
+  // be reached as master is expected to return NotFound for deleted or being deleted tablets.
+  if (!lookup_table_found) {
+    LOG_WITH_PREFIX(DFATAL) << Format(
+        "Lookup target table $0 is not present in tablet location response for tablet $1: $2",
+        *lookup_context.table_id, tablet_id, location.ShortDebugString());
   }
 
   return remote;
@@ -1207,56 +1300,75 @@ Result<RemoteTabletPtr> MetaCache::ProcessTabletLocation(
 
 Status MetaCache::RefreshTabletInfoWithConsensusInfo(
     const tserver::TabletConsensusInfoPB& tablet_consensus_info) {
+  return DoRefreshTabletInfoWithConsensusInfo(tablet_consensus_info);
+}
+
+Status MetaCache::RefreshTabletInfoWithConsensusInfo(
+    const tserver::LWTabletConsensusInfoPB& tablet_consensus_info) {
+  return DoRefreshTabletInfoWithConsensusInfo(tablet_consensus_info);
+}
+
+template <class PB>
+Status MetaCache::DoRefreshTabletInfoWithConsensusInfo(const PB& tablet_consensus_info) {
   SCHECK(
       tablet_consensus_info.has_consensus_state(), IllegalState,
       Format(
           "Tablet consensus info did not have a consensus state for tablet $0",
           tablet_consensus_info.tablet_id()));
-  auto consensus_state = tablet_consensus_info.consensus_state();
+  auto& consensus_state = tablet_consensus_info.consensus_state();
   SCHECK(
-      consensus_state.config().has_opid_index(), IllegalState,
+      consensus_state.config().has_committed_op_index(), IllegalState,
       "TabletConsensusInfo does not have a valid opid_index");
   SCHECK(
       consensus_state.has_leader_uuid() &&
           consensus::IsRaftConfigMember(consensus_state.leader_uuid(), consensus_state.config()),
       Incomplete, "Requires a valid leader in TabletConsensusInfo for refresh");
+
+  const auto& raft_config = consensus_state.config();
+  RemoteTabletPtr remote;
   {
-    std::lock_guard lock(mutex_);
-    RemoteTabletPtr remote = FindPtrOrNull(tablets_by_id_, tablet_consensus_info.tablet_id());
+    // Try the refresh under a shared lock first, so that redundant responses (e.g. during a
+    // leadership change) don't serialize against each other or block the lookup path.
+    SharedLock lock(mutex_);
+    remote = FindPtrOrNull(tablets_by_id_, tablet_consensus_info.tablet_id());
     SCHECK(
         remote, NotFound,
         "Cannot find a matching remote tablet for the TabletConsensusInfo from a tablet "
         "server.");
-    auto tablet_opid = remote->raft_config_opid_index();
-    // If the opid_index of the incoming ConsensusInfo is the same as the current remote tablet, we
-    // can only proceed if the leader_uuid is different from the current one. This is because if the
-    // tablet we just requested is a hidden tablet, it is possible that it returns a NOT_THE_LEADER
-    // error, but in the consensus info it returned it is still the leader, so we will end up in a
-    // loop.
-    SCHECK(
-        consensus_state.config().opid_index() >= tablet_opid, Incomplete,
-        "TabletConsensusInfo contains a staler opid than the remote tablet");
-
-    SCHECK(
-        !(tablet_opid == consensus_state.config().opid_index() &&
-          remote->current_leader_uuid() == consensus_state.leader_uuid()),
-        Incomplete,
-        "Incoming consensus information contains the same leader and participants as the remote "
-        "tablet so no need for refresh.");
+    RETURN_NOT_OK(remote->CheckRaftConfigIsNewer(consensus_state));
 
     VLOG_WITH_PREFIX(1) << "Using Tablet Consensus Info to refresh metacache for tablet "
             << tablet_consensus_info.tablet_id();
-    consensus::RaftConfigPB raft_config = consensus_state.config();
-    for (auto peer : raft_config.peers()) {
-      RETURN_NOT_OK(UpdateTabletServerWithRaftPeerUnlocked(peer));
+
+    const bool all_peers_cached = std::all_of(
+        raft_config.peers().begin(), raft_config.peers().end(),
+        [this](const auto& peer) REQUIRES_SHARED(mutex_) {
+          return ts_cache_.find(peer.permanent_uuid()) != ts_cache_.end();
+        });
+    if (all_peers_cached) {
+      RETURN_NOT_OK(remote->RefreshFromRaftConfigIfNewer(ts_cache_, raft_config, consensus_state));
+      UpdateCachedTabletServersWithRaftPeersUnlocked(raft_config);
+      return Status::OK();
     }
-    return remote->RefreshFromRaftConfig(ts_cache_, raft_config, consensus_state);
   }
+
+  TEST_SYNC_POINT("MetaCache::DoRefreshTabletInfoWithConsensusInfo:BeforeInsertMissingPeers");
+
+  {
+    std::lock_guard lock(mutex_);
+    RETURN_NOT_OK(InsertMissingTabletServersFromRaftPeersUnlocked(raft_config));
+  }
+
+  SharedLock lock(mutex_);
+  RETURN_NOT_OK(remote->RefreshFromRaftConfigIfNewer(ts_cache_, raft_config, consensus_state));
+
+  UpdateCachedTabletServersWithRaftPeersUnlocked(raft_config);
+  return Status::OK();
 }
 
 int64_t MetaCache::GetRaftConfigOpidIndex(const TabletId& tablet_id) {
   SharedLock lock(mutex_);
-  if (GetAtomicFlag(&FLAGS_TEST_always_return_consensus_info_for_succeeded_rpc)) {
+  if (FLAGS_TEST_always_return_consensus_info_for_succeeded_rpc) {
     return RemoteTablet::kUnknownOpIdIndex;
   }
   auto remote_tablet = FindPtrOrNull(tablets_by_id_, tablet_id);
@@ -1268,7 +1380,7 @@ int64_t MetaCache::GetRaftConfigOpidIndex(const TabletId& tablet_id) {
 
 std::unordered_map<TableId, TableData>::iterator MetaCache::InitTableDataUnlocked(
     const TableId& table_id, const VersionedTablePartitionListPtr& partitions) {
-  VLOG_WITH_PREFIX_AND_FUNC(4) << Format(
+  VLOG_WITH_PREFIX_AND_FUNC(2) << Format(
       "MetaCache initializing TableData ($0 tables) for table $1: $2, "
       "partition_list_version: $3",
       tables_.size(), table_id, tables_.count(table_id), partitions->version);
@@ -1278,8 +1390,11 @@ std::unordered_map<TableId, TableData>::iterator MetaCache::InitTableDataUnlocke
 }
 
 void MetaCache::InvalidateTableCache(const YBTable& table) {
-  const auto& table_id = table.id();
-  const auto table_partition_list = table.GetVersionedPartitions();
+  InvalidateTableCache(table.id(), table.GetVersionedPartitions());
+}
+
+void MetaCache::InvalidateTableCache(
+      const TableId& table_id, VersionedTablePartitionListPtr table_partition_list) {
   VLOG_WITH_PREFIX_AND_FUNC(1) << Format(
       "table: $0, table.partition_list.version: $1", table_id, table_partition_list->version);
 
@@ -1287,7 +1402,7 @@ void MetaCache::InvalidateTableCache(const YBTable& table) {
 
   auto invalidate_needed = [this, &table_id, &table_partition_list](const auto& it) {
     const auto table_data_partition_list_version = it->second.partition_list->version;
-    VLOG_WITH_PREFIX(1) << Format(
+    VLOG_WITH_PREFIX(2) << Format(
         "tables_[$0].partition_list.version: $1", table_id, table_data_partition_list_version);
     // Only need to invalidate table cache, if it is has partition list version older than table's
     // one.
@@ -1313,8 +1428,7 @@ void MetaCache::InvalidateTableCache(const YBTable& table) {
       }
     } else {
       it = InitTableDataUnlocked(table_id, table_partition_list);
-      // Nothing to invalidate, we have just initiliazed it first time.
-      return;
+      return; // Nothing to invalidate, we have just initialized it first time.
     }
 
     auto& table_data = it->second;
@@ -1325,9 +1439,12 @@ void MetaCache::InvalidateTableCache(const YBTable& table) {
       tablet.second->MarkStale();
     }
 
-    for (auto& tablet : table_data.all_tablets) {
-      tablet->MarkStale();
-    }
+    // Drop the cached whole-table view entirely rather than marking entries stale: the
+    // RemoteTablet objects here are shared with tablets_by_id_, so a later by-id lookup can
+    // Refresh() and un-stale them out from under us.
+    // Clearing forces the next LookupAllTablets to refetch from master.
+    table_data.all_tablets.clear();
+
     // TODO(tsplit): Optimize to retry only necessary lookups inside ProcessTabletLocations,
     // detect which need to be retried by GetTableLocationsResponsePB.partition_list_version.
     for (auto& group_lookups : table_data.tablet_lookups_by_group) {
@@ -1341,6 +1458,9 @@ void MetaCache::InvalidateTableCache(const YBTable& table) {
     // Only update partitions here after invalidating TableData cache to avoid inconsistencies.
     // See https://github.com/yugabyte/yugabyte-db/issues/6890.
     table_data.partition_list = table_partition_list;
+    VLOG_WITH_PREFIX_AND_FUNC(2) << Format(
+        "MetaCache updated for table $0, new partition_list_version: $1",
+        table_id, table_partition_list);
   }
   for (const auto& callback : to_notify) {
     const auto s = STATUS_EC_FORMAT(
@@ -1470,7 +1590,7 @@ class LookupByIdRpc : public LookupRpc {
 
   void AddCallbacksToBeNotified(
     const ProcessedTablesMap& processed_tables,
-    std::unordered_map<TableId, TableData>* tables,
+    UnorderedStringMap<TableId, TableData>* tables,
     std::vector<std::pair<LookupCallback, LookupCallbackVisitor>>* to_notify) override {
     // Nothing to do when looking up by id.
     return;
@@ -1512,10 +1632,13 @@ class LookupByIdRpc : public LookupRpc {
   Status ProcessTabletLocations(
       const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& locations,
       std::optional<PartitionListVersion> table_partition_list_version) override {
+    const auto lookup_context = VERIFY_RESULT(
+        LookupContext::Create(this, table_partition_list_version));
+
     // Use cases like x-cluster and cdc access the split parent tablet explicitly by id post split.
     // Hence we expect to see split tablets in the response.
     return meta_cache()->ProcessTabletLocations(
-        locations, table_partition_list_version, this, AllowSplitTablet::kTrue);
+        locations, AllowSplitTablet::kTrue, lookup_context);
   }
 
   // Tablet to lookup.
@@ -1543,6 +1666,8 @@ class LookupFullTableRpc : public LookupRpc {
                      int64_t request_no,
                      CoarseTimePoint deadline)
       : LookupRpc(meta_cache, table, request_no, deadline) {
+    // The requirement is to have table specified.
+    CHECK(this->table().get());
   }
 
   std::string ToString() const override {
@@ -1563,7 +1688,7 @@ class LookupFullTableRpc : public LookupRpc {
 
   void AddCallbacksToBeNotified(
       const ProcessedTablesMap& processed_tables,
-      std::unordered_map<TableId, TableData>* tables,
+      UnorderedStringMap<TableId, TableData>* tables,
       std::vector<std::pair<LookupCallback, LookupCallbackVisitor>>* to_notify) override {
     for (const auto& processed_table : processed_tables) {
       // Handle tablet range
@@ -1618,10 +1743,13 @@ class LookupFullTableRpc : public LookupRpc {
   Status ProcessTabletLocations(
       const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& locations,
       std::optional<PartitionListVersion> table_partition_list_version) override {
+    const auto lookup_context = VERIFY_RESULT(
+        LookupContext::Create(this, table_partition_list_version));
+
     // On LookupFullTableRpc, master reads from the active 'partitions_' map, so it would never
     // return location(s) containing split_tablet_ids.
     return meta_cache()->ProcessTabletLocations(
-        locations, table_partition_list_version, this, AllowSplitTablet::kFalse);
+        locations, AllowSplitTablet::kFalse, lookup_context);
   }
 
   // Request body.
@@ -1640,13 +1768,14 @@ class LookupByKeyRpc : public LookupRpc {
                  CoarseTimePoint deadline)
       : LookupRpc(meta_cache, table, request_no, deadline),
         partition_group_start_(partition_group_start) {
+    // The requirement is to have table specified.
+    CHECK(this->table().get());
   }
 
   std::string ToString() const override {
     return Format(
-        "GetTableLocations { table_name: $0, table_id: $1, partition_start_key: $2, "
-        "partition_list_version: $3, "
-        "request_no: $4, num_attempts: $5 }",
+        "LookupByKeyRpc { table_name: $0, table_id: $1, partition_start_key: '$2', "
+        "partition_list_version: $3, request_no: $4, num_attempts: $5 }",
         table()->name(),
         table()->id(),
         table()->partition_schema().PartitionKeyDebugString(
@@ -1656,7 +1785,7 @@ class LookupByKeyRpc : public LookupRpc {
         num_attempts());
   }
 
-  const string& table_id() const { return table()->id(); }
+  const TableId& table_id() const { return table()->id(); }
 
   void CallRemoteMethod() override {
     // Fill out the request.
@@ -1674,7 +1803,7 @@ class LookupByKeyRpc : public LookupRpc {
 
   void AddCallbacksToBeNotified(
       const ProcessedTablesMap& processed_tables,
-      std::unordered_map<TableId, TableData>* tables,
+      UnorderedStringMap<TableId, TableData>* tables,
       std::vector<std::pair<LookupCallback, LookupCallbackVisitor>>* to_notify) override {
     for (const auto& processed_table : processed_tables) {
       const auto table_it = tables->find(processed_table.first);
@@ -1686,7 +1815,7 @@ class LookupByKeyRpc : public LookupRpc {
       DCHECK(table_data.partition_list->version == partition_group_start_.partition_list_version)
           << "table_data.partition_list->version: " << table_data.partition_list->version
           << " partition_group_start_.partition_list_version: "
-          << partition_group_start_.partition_list_version;
+          << partition_group_start_.partition_list_version << " for table: " << table()->ToString();
       const auto lookup_by_group_iter =
           table_data.tablet_lookups_by_group.find(*partition_group_start_.key);
       if (lookup_by_group_iter != table_data.tablet_lookups_by_group.end()) {
@@ -1696,8 +1825,9 @@ class LookupByKeyRpc : public LookupRpc {
         auto& lookups_group = lookup_by_group_iter->second;
         while (auto* lookup = lookups_group.lookups.Pop()) {
           auto remote_it = processed_table.second.find(*lookup->partition_start);
-          auto lookup_visitor = LookupCallbackVisitor(
-              remote_it != processed_table.second.end() ? remote_it->second : nullptr);
+          auto lookup_visitor = remote_it != processed_table.second.end()
+              ? LookupCallbackVisitor(remote_it->second)
+              : LookupCallbackVisitor(kPartitionNotYetRunningStatus);
           to_notify->emplace_back(std::move(lookup->callback), lookup_visitor);
           delete lookup;
         }
@@ -1786,10 +1916,14 @@ class LookupByKeyRpc : public LookupRpc {
     VLOG_WITH_PREFIX_AND_FUNC(2) << "partition_group_start: " << partition_group_start_.ToString();
     // This condition is guaranteed by VerifyResponse function:
     CHECK(resp_.partition_list_version() == partition_group_start_.partition_list_version);
+
+    const auto lookup_context = VERIFY_RESULT(
+        LookupContext::Create(this, table_partition_list_version));
+
     // On LookupByKeyRpc, master reads from the active 'partitions_' map, so it would never
     // return location(s) containing split_tablet_ids.
     return meta_cache()->ProcessTabletLocations(
-        locations, table_partition_list_version, this, AllowSplitTablet::kFalse);
+        locations, AllowSplitTablet::kFalse, lookup_context);
   }
 
   // Encoded partition group start key to lookup.
@@ -1808,8 +1942,8 @@ void MetaCache::LookupByKeyFailed(
     PartitionListVersion response_partition_list_version,
     int64_t request_no, const Status& status) {
   const auto req_partition_list_version = partition_group_start.partition_list_version;
-  VLOG_WITH_PREFIX(1) << "Lookup for table " << table->id() << " and partition group start "
-                      << Slice(*partition_group_start.key).ToDebugHexString()
+  VLOG_WITH_PREFIX(1) << "Lookup for table " << table->id() << " and partition group start \'"
+                      << Slice(*partition_group_start.key).ToDebugHexString() << "\'"
                       << ", request partition list version: " << req_partition_list_version
                       << ", response partition list version: " << response_partition_list_version
                       << " failed with: " << status;
@@ -1906,7 +2040,8 @@ void MetaCache::LookupByIdFailed(
   CoarseTimePoint max_deadline;
   {
     std::lock_guard lock(mutex_);
-    if (status.IsNotFound() && response_partition_list_version.has_value()) {
+    if ((status.IsNotFound() || status.IsDeleted()) &&
+        response_partition_list_version.has_value()) {
       auto tablet = LookupTabletByIdFastPathUnlocked(tablet_id);
       if (tablet && *tablet) {
         const auto tablet_last_known_table_partition_list_version =
@@ -2245,6 +2380,7 @@ void MetaCache::LookupTabletByKey(const std::shared_ptr<YBTable>& table,
 void MetaCache::LookupAllTablets(const std::shared_ptr<YBTable>& table,
                                  CoarseTimePoint deadline,
                                  LookupTabletRangeCallback callback) {
+  VLOG_WITH_FUNC(2) << Format("Table: $0 [$1]", table->name().table_name(), table->id());
   if (table->ArePartitionsStale()) {
     RefreshTablePartitions(
         table,
@@ -2257,6 +2393,11 @@ void MetaCache::LookupAllTablets(const std::shared_ptr<YBTable>& table,
         });
     return;
   }
+
+  // The fast path below returns the cached tablets without checking the partition list version.
+  // A freshly opened table may already have a newer partition list (e.g. after a split), so drop
+  // the outdated cache entry first. No-op if the cache is not older than the table.
+  InvalidateTableCache(*table);
 
   // We first want to check the cache in read-only mode, and only if we can't find anything
   // do a lookup in write mode.
@@ -2313,7 +2454,7 @@ bool MetaCache::DoLookupTabletById(
         if (use_cache) {
           if (!include_deleted) {
             tablet = std::nullopt;
-            status = STATUS(NotFound, "Tablet deleted");
+            status = STATUS(Deleted, "Tablet deleted");
           }
           return true;
         }
@@ -2384,7 +2525,8 @@ void MetaCache::LookupTabletById(const TabletId& tablet_id,
 }
 
 void MetaCache::RefreshTablePartitions(
-    const std::shared_ptr<YBTable>& table, StdStatusCallback callback) {
+    const YBTablePtr& table, StdStatusCallback callback) {
+  VLOG_WITH_FUNC(2) << Format("Table: $0 [$1]", table->name().table_name(), table->id());
   table->RefreshPartitions(
       client_,
       [this, table, callback = std::move(callback)](
@@ -2408,6 +2550,23 @@ void MetaCache::MarkTSFailed(RemoteTabletServer* ts,
     // We just loop on all tablets; if a tablet does not have a replica on this
     // TS, MarkReplicaFailed() returns false and we ignore the return value.
     tablet.second->MarkReplicaFailed(ts, ts_status);
+  }
+}
+
+void MetaCache::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids) {
+  SharedLock<decltype(mutex_)> lock(mutex_);
+
+  for (const auto& uuid : ts_uuids) {
+    auto it = ts_cache_.find(uuid);
+    if (it == ts_cache_.end()) {
+      continue;
+    }
+    auto* ts = it->second.get();
+    LOG_WITH_PREFIX_AND_FUNC(INFO)
+        << "Marking replicas on leader-blacklisted tserver " << ts->ToString() << " as followers.";
+    for (const auto& tablet : tablets_by_id_) {
+      tablet.second->MarkTServerAsFollower(ts);
+    }
   }
 }
 
@@ -2520,6 +2679,20 @@ std::string RemoteReplica::ToString() const {
                 ts->permanent_uuid(),
                 PeerRole_Name(role),
                 Failed() ? "FAILED" : "OK");
+}
+
+std::string LookupContext::ToString() const {
+  return YB_STRUCT_TO_STRING(rpc, table_id, table_partition_list_version);
+}
+
+Result<LookupContext> LookupContext::Create(
+    LookupRpc* rpc, std::optional<PartitionListVersion> table_partition_list_version) {
+  const bool has_table = rpc && rpc->table();
+  RSTATUS_DCHECK(
+      !table_partition_list_version.has_value() || has_table, IllegalState,
+      "LookupRpc table must be specified when table partition list version is set");
+  return LookupContext {
+      rpc, has_table ? &rpc->table()->id() : nullptr, table_partition_list_version };
 }
 
 } // namespace internal

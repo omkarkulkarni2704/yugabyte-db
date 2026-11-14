@@ -29,9 +29,6 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <inttypes.h>
-#ifdef HAVE_SYS_PRCTL_H
-#include <sys/prctl.h>
-#endif
 #ifdef HAVE_SYS_RESOURCE_H
 #include <sys/resource.h>
 #endif
@@ -40,6 +37,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "access/genam.h"
 #include "access/heaptoast.h"
 #include "access/htup.h"
 #include "access/htup_details.h"
@@ -52,6 +50,7 @@
 #include "catalog/index.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_amop.h"
 #include "catalog/pg_amproc.h"
@@ -71,6 +70,7 @@
 #include "catalog/pg_partitioned_table.h"
 #include "catalog/pg_policy.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_publication.h"
 #include "catalog/pg_range_d.h"
 #include "catalog/pg_rewrite.h"
 #include "catalog/pg_statistic_d.h"
@@ -87,14 +87,21 @@
 #include "catalog/yb_catalog_version.h"
 #include "catalog/yb_logical_client_version.h"
 #include "catalog/yb_type.h"
+#include "commands/async.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
+#include "commands/trigger.h"
 #include "commands/variable.h"
 #include "commands/yb_cmds.h"
+#include "commands/yb_tablegroup.h"
 #include "common/ip.h"
 #include "common/pg_yb_common.h"
+#include "common/pg_yb_conn_mgr_protocol.h"
+#include "executor/execdesc.h"
+#include "executor/spi.h"
 #include "executor/ybExpr.h"
 #include "fmgr.h"
+#include "foreign/foreign.h"
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "libpq/hba.h"
@@ -104,53 +111,130 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/pathnodes.h"
+#include "nodes/plannodes.h"
 #include "nodes/readfuncs.h"
 #include "optimizer/cost.h"
 #include "optimizer/plancat.h"
 #include "parser/parse_utilcmd.h"
+#include "parser/parser.h"
 #include "pg_yb_utils.h"
 #include "pgstat.h"
 #include "postmaster/interrupt.h"
+#include "replication/origin.h"
+#include "replication/slot.h"
 #ifndef HAVE_GETRUSAGE
 #include "rusagestub.h"
 #endif
+#include "storage/ipc.h"
 #include "storage/procarray.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/jsonb.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/relcache.h"
+#include "utils/snapmgr.h"
 #include "utils/snapshot.h"
 #include "utils/spccache.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
+#include "utils/typcache.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/util/ybc_util.h"
+#include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 #include "yb_ash.h"
+#include "yb_dist_trace.h"
+#include "yb_internal_conn.h"
+#include "yb_qpm.h"
 #include "yb_query_diagnostics.h"
 
 static uint64_t yb_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 static uint64_t yb_last_known_catalog_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 static uint64_t yb_new_catalog_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 
+/*
+ * Set when this session commits a transaction that bumped the catalog version. The next DDL that
+ * is going to bump it again clears the flag and calls
+ * YbWaitForMasterCatalogPrefetchDrain() before executing, so that DDL does not start until the
+ * master has worked through the prefetches the earlier bump caused.
+ *
+ * The flag records that this session bumped the version. It does not record whether the master is
+ * still serving the prefetches that bump caused -- by the time the next DDL arrives the master may
+ * have finished them. That is what the wait itself checks: it reads the load level the master
+ * reports and returns immediately if it is below busy.
+ *
+ * A session that bumps and then issues no further DDL never waits, and load caused by other
+ * sessions never delays this one -- that is bounded on the master side, by admission control.
+ *
+ * Nothing resets this between logical connections, so under the connection manager a bump made by
+ * one of them arms the next to share a backend. That is the behaviour we want: the wave is the
+ * node's either way, and whoever runs the next DDL is the one about to add to it.
+ */
+static bool yb_catalog_prefetch_wave_pending = false;
+
 static uint64_t yb_logical_client_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 static bool yb_need_invalidate_all_table_cache = false;
 
+static Oid	yb_system_db_oid_cache = InvalidOid;
+typedef struct YbSkipIntentsTxnState
+{
+	bool		disabled;
+	bool		has_skipped_write;
+	bool		has_seen_non_top_level;
+} YbSkipIntentsTxnState;
+
+static YbSkipIntentsTxnState skip_intents_txn_state = {0};
+
 static bool YbHasDdlMadeChanges();
+static bool YBIsCurrentStmtCreateFunction();
+
+/*
+ * Added to the catalog version in YBGetActiveCatalogCacheVersion to
+ * invalidate cached functions (plpgsql_HashTable and the like) when a DDL
+ * transaction block changes a function definition that the catalog version
+ * does not yet reflect: each CREATE (OR REPLACE) FUNCTION/PROCEDURE in the
+ * block, and each rollback of a subtransaction or transaction that may undo
+ * one.  It is not reset at transaction end; the only decrement offsets this
+ * backend's own catalog version increment at commit.  So the active version
+ * never goes back, and a version a function was compiled at cannot recur
+ * after one of these events.
+ */
+static uint64_t function_cache_generation = 0;
+
+/*
+ * Set while YBCommitTransactionContainingDDL commits a transaction block that
+ * ran DDL. The DDL transaction state is cleared before the commit RPC, so this
+ * is what tells YBCAbortTransaction that a failed commit rolled back DDL.
+ */
+static bool ddl_txn_block_commit_in_progress = false;
+
+static void yb_maybe_test_fail_ddl(void);
+static YbcPgSkipIntentsOptimizationInfo YbGetSkipIntentsOptimizationInfoRead(Relation rel);
 
 uint64_t
 YBGetActiveCatalogCacheVersion()
 {
-	if (yb_catalog_version_type == CATALOG_VERSION_CATALOG_TABLE &&
-		(YBGetDdlNestingLevel() > 0 ||
-		 (YBIsDdlTransactionBlockEnabled() && YBIsCurrentStmtDdl())))
-		return yb_catalog_cache_version + 1;
-
+	if (yb_catalog_version_type == CATALOG_VERSION_CATALOG_TABLE)
+	{
+		/*
+		 * Note that YBIsCurrentStmtCreateFunction is for both CREATE (OR REPLACE)
+		 * FUNCTION and CREATE (OR REPLACE) PROCEDURE.
+		 */
+		if (YBGetDdlNestingLevel() > 0 && YBIsCurrentStmtCreateFunction())
+			return yb_catalog_cache_version + function_cache_generation + 1;
+		return yb_catalog_cache_version + function_cache_generation;
+	}
 	return yb_catalog_cache_version;
 }
 
@@ -192,15 +276,6 @@ YbCanTryInvalidateTableCacheEntry()
 		!yb_need_invalidate_all_table_cache;
 }
 
-uint64_t
-YbGetLastKnownCatalogCacheVersion()
-{
-	const uint64_t shared_catalog_version = YbGetSharedCatalogVersion();
-
-	return shared_catalog_version > yb_last_known_catalog_cache_version ?
-		shared_catalog_version : yb_last_known_catalog_cache_version;
-}
-
 YbcPgLastKnownCatalogVersionInfo
 YbGetCatalogCacheVersionForTablePrefetching()
 {
@@ -216,7 +291,7 @@ YbGetCatalogCacheVersionForTablePrefetching()
 
 	if (*YBCGetGFlags()->ysql_enable_read_request_caching)
 	{
-		YBCPgResetCatalogReadTime();
+		YbInvalidateCatalogSnapshot();
 		version = YbGetMasterCatalogVersion();
 		read_time = YBCGetPgCatalogReadTime();
 	}
@@ -229,19 +304,25 @@ YbGetCatalogCacheVersionForTablePrefetching()
 }
 
 void
-YbUpdateCatalogCacheVersion(uint64_t catalog_cache_version)
+YbUpdateCatalogCacheVersionNoPgStat(uint64_t catalog_cache_version)
 {
 	yb_catalog_cache_version = catalog_cache_version;
-	yb_pgstat_set_catalog_version(yb_catalog_cache_version);
 	YbUpdateLastKnownCatalogCacheVersion(yb_catalog_cache_version);
 	if (*YBCGetGFlags()->log_ysql_catalog_versions)
 		ereport(LOG,
-				(errmsg("set local catalog version: %" PRIu64,
-						yb_catalog_cache_version)));
+				(errmsg("set db %u local catalog version: %" PRIu64,
+						MyDatabaseId, yb_catalog_cache_version)));
 }
 
 void
-SendLogicalClientCacheVersionToFrontend()
+YbUpdateCatalogCacheVersion(uint64_t catalog_cache_version)
+{
+	YbUpdateCatalogCacheVersionNoPgStat(catalog_cache_version);
+	yb_pgstat_set_catalog_version(yb_catalog_cache_version);
+}
+
+static void
+yb_send_logical_client_version_to_frontend(int64_t logical_client_version)
 {
 	StringInfoData buf;
 
@@ -250,19 +331,31 @@ SendLogicalClientCacheVersionToFrontend()
 
 	/* Use 'r' for a YB_PARAMETER_STATUS message */
 	pq_beginmessage(&buf, 'r');
-	pq_sendstring(&buf, "yb_logical_client_version");	/* Key */
-	char		yb_logical_client_cache_version_str[16];
+	pq_sendstring(&buf, YB_LOGICAL_CLIENT_VERSION_STR); /* Key */
+	char yb_logical_client_cache_version_str[16];
 
 	snprintf(yb_logical_client_cache_version_str, 16, "%" PRIu64,
-			 yb_logical_client_cache_version);
-	pq_sendstring(&buf, yb_logical_client_cache_version_str);	/* Value */
+			 logical_client_version);
+	pq_sendstring(&buf, yb_logical_client_cache_version_str); /* Value */
 	/* No flags are needed for this variable */
-	pq_sendbyte(&buf, 0);		/* flags */
+	pq_sendbyte(&buf, 0); /* flags */
 
 	pq_endmessage(&buf);
 
 	/* Ensure the message is sent to the frontend */
 	pq_flush();
+}
+
+void
+YbSendLogicalClientCacheVersionToFrontend()
+{
+	yb_send_logical_client_version_to_frontend(yb_logical_client_cache_version);
+}
+
+void
+YbSendMasterLogicalClientVersionToFrontend()
+{
+	yb_send_logical_client_version_to_frontend(YbGetMasterLogicalClientVersion());
 }
 
 void
@@ -278,8 +371,8 @@ YbSetNewCatalogVersion(uint64_t new_version)
 	yb_new_catalog_version = new_version;
 	if (*YBCGetGFlags()->log_ysql_catalog_versions)
 		ereport(LOG,
-				(errmsg("set new catalog version: %" PRIu64,
-						yb_new_catalog_version)));
+				(errmsg("set db %u new catalog version: %" PRIu64,
+						MyDatabaseId, yb_new_catalog_version)));
 }
 
 void
@@ -287,6 +380,12 @@ YbSetLogicalClientCacheVersion(uint64_t logical_client_cache_version)
 {
 	if (yb_logical_client_cache_version == YB_CATCACHE_VERSION_UNINITIALIZED)
 		yb_logical_client_cache_version = logical_client_cache_version;
+}
+
+void
+YbResetLogicalClientCacheVersion()
+{
+	yb_logical_client_cache_version = YB_CATCACHE_VERSION_UNINITIALIZED;
 }
 
 void
@@ -303,33 +402,77 @@ YbResetCatalogCacheVersion()
 	yb_pgstat_set_catalog_version(yb_catalog_cache_version);
 }
 
+static bool yb_is_historical_catalog_read = false;
+
+/*
+ * A transaction that starts with yb_read_time set runs without object locks:
+ * it reads the catalog and the data as of yb_read_time, so locks taken as of
+ * now protect nothing and only make it wait on, and block, concurrent DDLs.
+ * Since it skips object locking, it uses the legacy catalog read path, and
+ * the tserver keeps the catalog version check for its requests, which is what
+ * rejects reads across a breaking catalog change made after yb_read_time.
+ *
+ * yb_read_time_skip_catalog sessions read the current catalog, so they keep
+ * object locks.
+ */
+void
+YbSetObjectLockingForCurrTxn()
+{
+	yb_is_historical_catalog_read = (yb_read_time != 0 &&
+									 !yb_read_time_skip_catalog);
+	YBCSetObjectLockingForCurrTxn(yb_enable_object_locking_infra &&
+								  !yb_is_historical_catalog_read);
+}
+
+bool
+YbIsHistoricalCatalogRead()
+{
+	return yb_is_historical_catalog_read;
+}
+
+/*
+ * Whether the catalog caches and the local catalog version were loaded as of
+ * yb_read_time and must stay that way: until yb_read_time is reset, catalog
+ * changes are neither refreshed nor applied from invalidation messages. Keeping
+ * the version as of yb_read_time is what lets the tserver catalog version check
+ * reject reads across a breaking catalog change made after yb_read_time.
+ *
+ * Changing yb_read_time resets the local catalog version, so the first refresh
+ * after it loads the catalog as of the new value.
+ */
+bool
+YbIsCatalogPinnedToReadTime()
+{
+	return (yb_read_time != 0 &&
+			!yb_read_time_skip_catalog &&
+			yb_catalog_cache_version != YB_CATCACHE_VERSION_UNINITIALIZED);
+}
+
 /* These values are lazily initialized based on corresponding environment variables. */
 int			ybc_pg_double_write = -1;
 int			ybc_disable_pg_locking = -1;
 
 /* Forward declarations */
 static void YBCInstallTxnDdlHook();
-static bool YBCanEnableDBCatalogVersionMode();
 
 bool		yb_enable_docdb_tracing = false;
+bool		yb_enable_spi_dist_tracing = true;
 bool		yb_read_from_followers = false;
 bool		yb_follower_reads_behavior_before_fixing_20482 = false;
 int32_t		yb_follower_read_staleness_ms = 0;
 bool		yb_default_collation_resolved = false;
+
+uint64_t	yb_backfill_timestamp = 0;
+char	   *yb_osc_backfill_partition_key = NULL;
+char	   *yb_osc_backfill_bfinstr = NULL;
+struct YbPgExecOutParam *yb_osc_backfill_out_param = NULL;
+bool		yb_osc_backfill_outer_started = false;
 
 bool
 IsYugaByteEnabled()
 {
 	/* We do not support Init/Bootstrap processing modes yet. */
 	return YBCPgIsYugaByteEnabled();
-}
-
-void
-CheckIsYBSupportedRelation(Relation relation)
-{
-	const char	relkind = relation->rd_rel->relkind;
-
-	CheckIsYBSupportedRelationByKind(relkind);
 }
 
 void
@@ -514,7 +657,7 @@ GetTablePrimaryKeyBms(Relation rel,
 												   &column_info),
 								ybc_tabledesc);
 
-		if (column_info.is_hash || column_info.is_primary)
+		if (column_info.is_hash || column_info.is_key)
 		{
 			pkey = bms_add_member(pkey, attnum - minattr);
 		}
@@ -550,6 +693,17 @@ YBGetTableFullPrimaryKeyBms(Relation rel)
 	return rel->full_primary_key_bms;
 }
 
+/*
+ * Returns true if the relation has triggers whose firing depends on the
+ * pre-modification (old) tuple of each affected row.
+ *
+ * Despite the name, this also reports true for AFTER-ROW / NEW-table triggers
+ * on UPDATE.  Reason: an UPDATE may not touch every column, and the executor
+ * reconstructs the unmodified columns from the old tuple before passing the
+ * "new" row to the trigger.  For partitioned-table UPDATEs we also consider
+ * DELETE triggers, since cross-partition UPDATEs are executed as
+ * DELETE+INSERT on the underlying leaves.
+ */
 extern bool
 YBRelHasOldRowTriggers(Relation rel, CmdType operation)
 {
@@ -562,7 +716,8 @@ YBRelHasOldRowTriggers(Relation rel, CmdType operation)
 	if (operation == CMD_DELETE)
 	{
 		return trigdesc->trig_delete_after_row ||
-			trigdesc->trig_delete_before_row;
+			trigdesc->trig_delete_before_row ||
+			trigdesc->trig_delete_old_table;
 	}
 	if (operation != CMD_UPDATE)
 	{
@@ -572,7 +727,9 @@ YBRelHasOldRowTriggers(Relation rel, CmdType operation)
 		!rel->rd_rel->relispartition)
 	{
 		return (trigdesc->trig_update_after_row ||
-				trigdesc->trig_update_before_row);
+				trigdesc->trig_update_before_row ||
+				trigdesc->trig_update_old_table ||
+				trigdesc->trig_update_new_table);
 	}
 	/*
 	 * This is an update operation. We look for both update and delete triggers
@@ -581,16 +738,10 @@ YBRelHasOldRowTriggers(Relation rel, CmdType operation)
 	return (trigdesc->trig_update_after_row ||
 			trigdesc->trig_update_before_row ||
 			trigdesc->trig_delete_after_row ||
-			trigdesc->trig_delete_before_row);
-}
-
-bool
-YbRelHasBRUpdateTrigger(Relation rel)
-{
-	Assert(IsYBRelation(rel));
-	TriggerDesc *trigdesc = rel->trigdesc;
-
-	return trigdesc ? trigdesc->trig_update_before_row : false;
+			trigdesc->trig_delete_before_row ||
+			trigdesc->trig_update_old_table ||
+			trigdesc->trig_update_new_table ||
+			trigdesc->trig_delete_old_table);
 }
 
 bool
@@ -627,6 +778,25 @@ YBRelHasSecondaryIndices(Relation relation)
 }
 
 bool
+YBIsUpsertUnsafeOnRel(Relation relation)
+{
+	/*
+	 * Check if upsert (blind write) is unsafe on the given relation.
+	 * Blind writes skip reading the old row, which means secondary index
+	 * entries are updated incorrectly, triggers fire incorrectly, and
+	 * foreign key cascades are skipped.
+	 *
+	 * Upsert mode only applies to YB relations (DocDB-backed tables). For
+	 * non-YB relations it is a no-op, so treat them as trivially safe.
+	 */
+	if (!IsYBRelation(relation))
+		return false;
+	return YBRelHasSecondaryIndices(relation) ||
+		   relation->rd_rel->relhastriggers ||
+		   relation->rd_rel->relhasrules;
+}
+
+bool
 YBTransactionsEnabled()
 {
 	static int	cached_value = -1;
@@ -647,9 +817,9 @@ YBIsReadCommittedSupported()
 	{
 
 #ifdef NDEBUG
-		cached_value = YBCIsEnvVarTrueWithDefault("FLAGS_yb_enable_read_committed_isolation", false);
-#else
 		cached_value = YBCIsEnvVarTrueWithDefault("FLAGS_yb_enable_read_committed_isolation", true);
+#else
+		cached_value = YBCIsEnvVarTrueWithDefault("FLAGS_yb_enable_read_committed_isolation", false);
 #endif
 	}
 	return cached_value;
@@ -676,113 +846,22 @@ YBIsWaitQueueEnabled()
 }
 
 /*
- * Return true if we are in per-database catalog version mode. In order to
- * use per-database catalog version mode, two conditions must be met:
- *   * --FLAGS_ysql_enable_db_catalog_version_mode=true
- *   * the table pg_yb_catalog_version has one row per database.
- * This function takes care of the YSQL upgrade from global catalog version
- * mode to per-database catalog version mode when the default value of
- * --FLAGS_ysql_enable_db_catalog_version_mode is changed to true. In this
- * upgrade procedure --FLAGS_ysql_enable_db_catalog_version_mode is set to
- * true before the table pg_yb_catalog_version is updated to have one row per
- * database.
- * This function does not consider going from per-database catalog version
- * mode back to global catalog version mode.
+ * Return true if we are in per-database catalog version mode.
+ *
+ * Per-database catalog version mode is now mandatory; this function only
+ * returns false during initdb bootstrap (when the pg_yb_catalog_version
+ * table does not yet exist) and when YugabyteDB is not enabled.
  */
 bool
 YBIsDBCatalogVersionMode()
 {
-	static bool cached_is_db_catalog_version_mode = false;
-
-	if (cached_is_db_catalog_version_mode)
-		return true;
-
 	/*
 	 * During bootstrap phase in initdb, CATALOG_VERSION_PROTOBUF_ENTRY is used
-	 * for catalog version type.
+	 * for catalog version type and the pg_yb_catalog_version table is not yet
+	 * available.
 	 */
-	if (!IsYugaByteEnabled() ||
-		YbGetCatalogVersionType() != CATALOG_VERSION_CATALOG_TABLE ||
-		!*YBCGetGFlags()->ysql_enable_db_catalog_version_mode)
-		return false;
-
-	/*
-	 * During second phase of initdb, per-db catalog version mode is supported.
-	 */
-	if (YBCIsInitDbModeEnvVarSet())
-	{
-		cached_is_db_catalog_version_mode = true;
-		return true;
-	}
-
-	/*
-	 * At this point, we know that FLAGS_ysql_enable_db_catalog_version_mode is
-	 * turned on. However in case of YSQL upgrade we may not be ready to enable
-	 * per-db catalog version mode yet. Note that we only provide support where
-	 * we go from global catalog version mode to per-db catalog version mode,
-	 * not for the opposite direction.
-	 */
-	if (YBCanEnableDBCatalogVersionMode())
-	{
-		YbcFlushDebugContext debug_context = {
-			.reason = YB_SWITCH_TO_DB_CATALOG_VERSION_MODE,
-			.oidarg = MyDatabaseId,
-		};
-
-		cached_is_db_catalog_version_mode = true;
-		/*
-		 * If MyDatabaseId is not resolved, the caller is going to set up the
-		 * catalog version in per-database catalog version mode. There is
-		 * no need to set it up here.
-		 */
-		if (OidIsValid(MyDatabaseId))
-		{
-			/*
-			 * MyDatabaseId is already resolved so the caller may have already
-			 * set up the catalog version in global catalog version mode. The
-			 * upgrade of table pg_yb_catalog_version to per-database catalog
-			 * version mode does not change the catalog version of database
-			 * template1 but will set the initial per-database catalog version
-			 * value to 1 for all other databases. Set catalog version to 1
-			 * except for database template1 to avoid unnecessary catalog cache
-			 * refresh.
-			 * Note that we assume there are no DDL statements running during
-			 * YSQL upgrade and in particular we do not support concurrent DDL
-			 * statements when switching from global catalog version mode to
-			 * per-database catalog version mode. As of 2023-08-07, this is not
-			 * enforced and therefore if a concurrent DDL statement is executed:
-			 * (1) if this DDL statement also increments a table schema, we still
-			 * have the table schema version mismatch check as a safety net to
-			 * reject stale read/write RPCs;
-			 * (2) if this DDL statement only increments the catalog version,
-			 * then stale read/write RPCs are possible which can lead to wrong
-			 * results;
-			 */
-			elog(LOG, "change to per-db mode");
-			if (MyDatabaseId != Template1DbOid)
-			{
-				yb_last_known_catalog_cache_version = 1;
-				YbUpdateCatalogCacheVersion(1);
-			}
-		}
-
-		/*
-		 * YB does write operation buffering to reduce the number of RPCs.
-		 * That is, PG backend can buffer several write operations and send
-		 * them out in a single RPC. Here we dynamically switch from global
-		 * catalog version mode to per-database catalog version mode, so
-		 * flush the buffered write operations. Otherwise, we can end up
-		 * having the first write operations in global catalog version mode,
-		 * and the rest write operations in per-database catalog version.
-		 * Mixing global and per-database catalog versions in a single RPC
-		 * triggers a tserver SCHECK failure.
-		 */
-		YBFlushBufferedOperations(&debug_context);
-		return true;
-	}
-
-	/* We cannot enable per-db catalog version mode yet. */
-	return false;
+	return IsYugaByteEnabled() &&
+		YbGetCatalogVersionType() == CATALOG_VERSION_CATALOG_TABLE;
 }
 
 bool
@@ -810,48 +889,18 @@ YBIsDBLogicalClientVersionMode()
 	return true;
 }
 
-static bool
-YBCanEnableDBCatalogVersionMode()
+YbObjectLockMode
+YBGetObjectLockMode()
 {
-	/*
-	 * Even when FLAGS_ysql_enable_db_catalog_version_mode is turned on we
-	 * cannot simply enable per-database catalog mode if the table
-	 * pg_yb_catalog_version does not have one row for each database.
-	 * Consider YSQL upgrade, it happens after cluster software upgrade and
-	 * can take time. During YSQL upgrade we need to wait until the
-	 * pg_yb_catalog_version table is updated to have one row per database.
-	 * In addition, we do not want to switch to per-database catalog version
-	 * mode at any moment to prevent the following case:
-	 *
-	 * (1) At time t1, pg_yb_catalog_version is prefetched and there is only
-	 * one row in the table because the table has not been upgraded yet.
-	 * (2) At time t2 > t1, pg_yb_catalog_version is transactionally upgraded
-	 * to have one row per database.
-	 * (3) At time t3 > t2, assume that we already switched to per-database
-	 * catalog version mode, then we will try to find the row of MyDatabaseId
-	 * from the pg_yb_catalog_version data prefetched in step (1). That row
-	 * would not exist because at time t1 pg_yb_catalog_version only had one
-	 * row for template1. This is going to cause a user visible exception.
-	 *
-	 * Therefore after the pg_yb_catalog_version is upgraded, we may continue
-	 * to remain on global catalog version mode until we are not doing
-	 * prefetching.
-	 */
-	if (YBCIsSysTablePrefetchingStarted())
-		return false;
+	if (!YBTransactionsEnabled())
+		return PG_OBJECT_LOCK_MODE;
 
-	if (yb_test_stay_in_global_catalog_version_mode)
-		return false;
-
-	/*
-	 * We assume that the table pg_yb_catalog_version has either exactly
-	 * one row in global catalog version mode, or one row per database in
-	 * per-database catalog version mode. It is unexpected if it has more
-	 * than one rows but not exactly one row per database. During YSQL
-	 * upgrade, the pg_yb_catalog_version is transactionally updated
-	 * to have one row per database.
-	 */
-	return YbCatalogVersionTableInPerdbMode();
+	static int	cached_value = -1;
+	if (cached_value == -1)
+	{
+		cached_value = *YBCGetGFlags()->enable_object_locking_for_table_locks;
+	}
+	return cached_value ? YB_OBJECT_LOCK_ENABLED : YB_OBJECT_LOCK_DISABLED;
 }
 
 /*
@@ -861,15 +910,8 @@ bool
 YbNeedAdditionalCatalogTables()
 {
 	return (*YBCGetGFlags()->ysql_catalog_preload_additional_tables ||
-			IS_NON_EMPTY_STR_FLAG(YBCGetGFlags()->ysql_catalog_preload_additional_table_list));
-}
-
-void
-YBReportFeatureUnsupported(const char *msg)
-{
-	ereport(ERROR,
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("%s", msg)));
+			IS_NON_EMPTY_STR_FLAG(YBCGetGFlags()->ysql_catalog_preload_additional_table_list) ||
+			YbCatalogPreloadCacheListIsSet());
 }
 
 static const char *
@@ -877,10 +919,12 @@ FetchUniqueConstraintName(Oid relation_id)
 {
 	const char *name = NULL;
 	Relation	rel = RelationIdGetRelation(relation_id);
+	Oid			pkindex = OidIsValid(rel->rd_pkindex) ? rel->rd_pkindex :
+		RelationGetPrimaryKeyIndex(rel);
 
-	if (!rel->rd_index && rel->rd_pkindex != InvalidOid)
+	if (!rel->rd_index && OidIsValid(pkindex))
 	{
-		Relation	pkey = RelationIdGetRelation(rel->rd_pkindex);
+		Relation	pkey = RelationIdGetRelation(pkindex);
 
 		name = pstrdup(RelationGetRelationName(pkey));
 
@@ -891,107 +935,6 @@ FetchUniqueConstraintName(Oid relation_id)
 
 	RelationClose(rel);
 	return name;
-}
-
-/*
- * GetStatusMsgAndArgumentsByCode - get error message arguments out of the
- * status codes
- *
- * We already have cases when DocDB returns status with SQL code and
- * relation Oid, but without error message, assuming the message is generated
- * on Postgres side, with relation name retrieved by Oid. We have to keep
- * the functionality for backward compatibility.
- *
- * Same approach can be used for similar cases, when status is originated from
- * DocDB: by known SQL code the function may set or amend the error message and
- * message arguments.
- */
-void
-GetStatusMsgAndArgumentsByCode(const uint32_t pg_err_code, YbcStatus s,
-							   const char **msg_buf, size_t *msg_nargs,
-							   const char ***msg_args, const char **detail_buf,
-							   size_t *detail_nargs, const char ***detail_args,
-							   const char **detail_log_buf,
-							   size_t *detail_log_nargs,
-							   const char ***detail_log_args)
-{
-	const char *status_msg = YBCMessageAsCString(s);
-	size_t		status_nargs;
-	const char **status_args = YBCStatusArguments(s, &status_nargs);
-
-
-	/* Initialize message and detail buffers with default values */
-	*msg_buf = status_msg;
-	*msg_nargs = status_nargs;
-	*msg_args = status_args;
-	*detail_buf = NULL;
-	*detail_nargs = 0;
-	*detail_args = NULL;
-	*detail_log_buf = NULL;
-	*detail_log_nargs = 0;
-	*detail_log_args = NULL;
-	elog(DEBUG2, "status_msg=%s pg_err_code=%d", status_msg, pg_err_code);
-
-	switch (pg_err_code)
-	{
-		case ERRCODE_UNIQUE_VIOLATION:
-			*msg_buf = "duplicate key value violates unique constraint \"%s\"";
-			*msg_nargs = 1;
-			*msg_args = (const char **) palloc(sizeof(const char *));
-			(*msg_args)[0] = FetchUniqueConstraintName(YBCStatusRelationOid(s));
-			break;
-		case ERRCODE_YB_TXN_ABORTED:
-		case ERRCODE_YB_TXN_CONFLICT:
-			*msg_buf = "could not serialize access due to concurrent update";
-			*msg_nargs = 0;
-			*msg_args = NULL;
-
-			*detail_buf = status_msg;
-			*detail_nargs = status_nargs;
-			*detail_args = status_args;
-			break;
-		case ERRCODE_YB_RESTART_READ:
-			*msg_buf = "Restart read required";
-			*msg_nargs = 0;
-			*msg_args = NULL;
-
-			/*
-			 * Read restart errors occur when writes fall within the uncertianty
-			 * interval [read_time, global_limit).
-			 *
-			 * Moreover, read_time can be less than the current time since it
-			 * is picked as the docdb tablet's safe time as an optimization in
-			 * some cases.
-			 *
-			 * As a consequence, read_time may be lower than the commit time of the
-			 * previous transaction from the same session.
-			 *
-			 * In this case, a read restart error may be issued to move the read
-			 * time past the commit time.
-			 *
-			 * To capture such cases, print the start time of the statement. This
-			 * allows comparison between the start time and the original read time.
-			 */
-			*detail_log_buf = psprintf("%s, stmt_start_time: %s, txn_start_time: %s, iso:%d",
-									   status_msg,
-									   timestamptz_to_str(GetCurrentStatementStartTimestamp()),
-									   timestamptz_to_str(GetCurrentTransactionStartTimestamp()),
-									   XactIsoLevel);
-			*detail_log_nargs = status_nargs;
-			*detail_log_args = status_args;
-			break;
-		case ERRCODE_YB_DEADLOCK:
-			*msg_buf = "deadlock detected";
-			*msg_nargs = 0;
-			*msg_args = NULL;
-
-			*detail_buf = status_msg;
-			*detail_nargs = status_nargs;
-			*detail_args = status_args;
-			break;
-		default:
-			break;
-	}
 }
 
 void
@@ -1151,10 +1094,78 @@ IpAddressToBytes(YbcPgAshConfig *ash_config)
 	}
 }
 
+static uint16_t
+YbGetSessionReplicationOriginId(void)
+{
+	return replorigin_session_origin;
+}
+
+/*
+ * Whether pg_partman uses transactional DDL and table level locks.  This
+ * requires all of:
+ * - ysql_yb_pg_partman_use_native_txn_ddl_and_locks.
+ * - YBIsDdlTransactionBlockEnabled(), which is true only when transactional
+ *   DDL is on and table level locks are enabled.
+ * - DDL savepoint support (ysql_yb_enable_ddl_savepoint_support and its infra
+ *   auto flag), because several pg_partman functions run DDL inside plpgsql
+ *   EXCEPTION blocks, which are savepoints.
+ * Advisory locks are not checked: ysql_yb_enable_advisory_locks is a tserver
+ * runtime flag whose current value postgres can't see, and with it off, the
+ * pg_partman functions that take advisory locks fail instead of falling back.
+ * A missing prerequisite returns false rather than raising, so pg_partman
+ * keeps working, without these features, where one of them is off.
+ */
+Datum
+yb_pg_partman_check_native_txn_ddl_and_locks(PG_FUNCTION_ARGS)
+{
+	const YbcPgGFlagsAccessor *gflags = YBCGetGFlags();
+
+	PG_RETURN_BOOL(*gflags->ysql_yb_pg_partman_use_native_txn_ddl_and_locks &&
+				   YBIsDdlTransactionBlockEnabled() &&
+				   *gflags->ysql_yb_enable_ddl_savepoint_support &&
+				   yb_enable_ddl_savepoint_infra);
+}
+
+/*
+ * Returns the commit timestamp on the source of the transaction currently being
+ * applied, set by the apply worker or directly by an application through
+ * pg_replication_origin_xact_setup().
+ *
+ * Returned in microseconds since the Unix epoch, the domain HybridTime uses,
+ * rather than as a TimestampTz. Zero means there is nothing usable to send,
+ * which the caller treats the same as a local write. Whether the value fits in
+ * a HybridTime is checked by pggate.
+ */
+static int64_t
+YbGetSessionReplicationOriginTimestamp(void)
+{
+	TimestampTz ts = replorigin_session_origin_timestamp;
+
+	const int64_t unix_epoch_offset = ((POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
+									   USECS_PER_DAY);
+
+	Assert(ts == 0 || IsTransactionOrTransactionBlock());
+
+	if (ts == 0 || TIMESTAMP_NOT_FINITE(ts) || ts > PG_INT64_MAX - unix_epoch_offset)
+		return 0;
+
+	return (int64_t) yb_timestamptz_to_micros_time_t(ts);
+}
+
+bool
+YbHasReplicationOriginSetup(void)
+{
+	return replorigin_session_origin != InvalidRepOriginId;
+}
+
 void
 YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *init_info)
 {
-	HandleYBStatus(YBCInit(program_name, palloc, cstring_to_text_with_len));
+	HandleYBStatus(YBCInit(program_name, palloc, cstring_to_text_with_len,
+						   YbSwitchPgGateMemoryContext, YbCreatePgGateMemoryContext,
+						   YbDeletePgGateMemoryContext));
+
+	YbRefreshOriginationTime();
 
 	/*
 	 * Enable "YB mode" for PostgreSQL so that we will initiate a connection
@@ -1172,7 +1183,12 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.UnixEpochToPostgresEpoch = &YbUnixEpochToPostgresEpoch,
 			.ConstructArrayDatum = &YbConstructArrayDatum,
 			.CheckUserMap = &check_usermap,
-			.PgstatReportWaitStart = &yb_pgstat_report_wait_start
+			.PgstatReportWaitStart = &yb_pgstat_report_wait_start,
+			.GetCatalogSnapshotReadPoint = &YbGetCatalogSnapshotReadPoint,
+			.GetSessionReplicationOriginId = &YbGetSessionReplicationOriginId,
+			.GetSessionReplicationOriginTimestamp = &YbGetSessionReplicationOriginTimestamp,
+			.HasProcessableAbortInterrupt = &YBHasProcessableAbortInterrupt,
+			.IsInParallelMode = &IsInParallelMode,
 		};
 
 		ash_config.metadata = &MyProc->yb_ash_metadata;
@@ -1183,8 +1199,12 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 			.shared_data = &MyProc->yb_shared_data
 		};
 
-		YBCInitPgGate(YbGetTypeTable(), &callbacks,
-					  init_info ? init_info : &default_init_info, &ash_config);
+		HandleYBStatusAtErrorLevel(YBCInitPgGate(YbGetTypeTable(),
+												 &callbacks,
+												 init_info ? init_info : &default_init_info,
+												 &ash_config,
+												 &yb_session_stats.current_state,
+												 IsBinaryUpgrade), FATAL);
 		YBCInstallTxnDdlHook();
 
 		/*
@@ -1198,15 +1218,9 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 
 			if (yb_enable_query_diagnostics)
 				YbQueryDiagnosticsInstallHook();
-		}
 
-		/*
-		 * For each process, we create one YBC session for PostgreSQL to use
-		 * when accessing YugaByte storage.
-		 */
-		HandleYBStatus(YBCPgInitSession(&yb_session_stats.current_state,
-										IsBinaryUpgrade));
-		YBCSetTimeout(StatementTimeout, NULL);
+			YbQpmInit();
+		}
 
 		/*
 		 * Upon completion of the first heartbeat to the local tserver, retrieve
@@ -1215,26 +1229,44 @@ YBInitPostgresBackend(const char *program_name, const YbcPgInitPostgresInfo *ini
 		 * mapped to PG backends.
 		 */
 		yb_pgstat_add_session_info(YBCPgGetSessionID());
+
+		/*
+		 * Initialize OpenTelemetry batch span processor for distributed
+		 * tracing.
+		 * TODO(Ishan): Since this creates a thread, this can be
+		 * initialized and cleanedup based on a GUC.
+		 */
+		if (YBCIsDistTraceEnabled())
+		{
+			char		hex_uuid[2 * UUID_LEN + 1];
+
+			hex_encode((const char *) YbGetLocalTServerUuid(), UUID_LEN, hex_uuid);
+			hex_uuid[2 * UUID_LEN] = '\0';
+
+			YBCInitDistTrace(hex_uuid);
+
+			/* Hooks that close node spans left open by a query abort. */
+			YbDistTraceInstallExecutorHooks();
+		}
 	}
 }
 
 void
 YBOnPostgresBackendShutdown()
 {
+	if (YBCIsDistTraceEnabled())
+		YBCShutdownDistTrace();
+
 	YBCDestroyPgGate();
 }
 
 void
 YbWaitForSharedCatalogVersionToCatchup(uint64_t version)
 {
-	if (!YbIsInvalidationMessageEnabled())
-		return;
-
 	/*
-	 * When incremental catalog cache is enabled, we want to wait
-	 * for the yb_new_catalog_version to propagate to shared
-	 * memory of this node to allow proper ordering of the following
-	 * scenario:
+	 * We want to wait for 'version' to propagate to shared memory of this
+	 * node. One reason is to allow proper ordering of the following
+	 * scenario when incremental catalog cache refresh is enabled:
 	 * SELECT * FROM foo;
 	 * \! ysqlsh -f ddl_script.sql
 	 * SELECT * FROM foo;
@@ -1256,13 +1288,33 @@ YbWaitForSharedCatalogVersionToCatchup(uint64_t version)
 	 * we avoid the above ERROR because now we ask for inval messages
 	 * of version 2, 3, 4, 5 and the read RPC of the second SELECT will
 	 * not see the ERROR as described above.
+	 *
+	 * Another reason is YSQL connection manager: a logical connection can
+	 * run its next statement on a different physical backend of this node,
+	 * and that backend learns about catalog changes from shared memory. See
+	 * the caller in YBCommitTransactionContainingDDL.
 	 */
 	uint64_t	shared_catalog_version = YbGetSharedCatalogVersion();
 
-	/* Wait up to 60 seconds, with a 0.1-second interval. */
+	/*
+	 * Wait with a 0.1-second polling interval. The maximum total wait time is
+	 * the larger of:
+	 *   - kBaseWaitMs (60 seconds), the historical timeout that has proved
+	 *     sufficient under the default heartbeat interval; and
+	 *   - kHeartbeatMultiplier heartbeat intervals, so that we always allow
+	 *     enough time for several TServer->Master heartbeats to deliver the
+	 *     new shared catalog version even when --heartbeat_interval_ms has
+	 *     been increased (for example for multi-region deployments).
+	 */
+	const int	kBaseWaitMs = 60 * 1000;
+	const int	kHeartbeatMultiplier = 10;
+	const int	kPollIntervalUs = 100000;
+	int			max_wait_ms =
+		Max(kBaseWaitMs, kHeartbeatMultiplier * YBGetHeartbeatIntervalMs());
+	int			max_count = max_wait_ms / (kPollIntervalUs / 1000);
 	int			count = 0;
 
-	while (shared_catalog_version < version && count++ < 600)
+	while (shared_catalog_version < version && count++ < max_count)
 	{
 		/*
 		 * This can happen if database MyDatabaseId is dropped by another session.
@@ -1276,16 +1328,18 @@ YbWaitForSharedCatalogVersionToCatchup(uint64_t version)
 							version),
 					 errhidestmt(true),
 					 errhidecontext(true)));
-		/* wait 0.1 sec */
-		pg_usleep(100000L);
+		pg_usleep(kPollIntervalUs);
 		shared_catalog_version = YbGetSharedCatalogVersion();
 	}
 	if (shared_catalog_version >= version)
-		ereport(LOG,
-				(errmsg("shared catalog version has reached %" PRIu64,
-						shared_catalog_version),
-				 errhidestmt(true),
-				 errhidecontext(true)));
+	{
+		if (count > 0)
+			ereport(LOG,
+					(errmsg("shared catalog version has reached %" PRIu64,
+							shared_catalog_version),
+					 errhidestmt(true),
+					 errhidecontext(true)));
+	}
 	else
 		ereport(WARNING,
 				(errmsg("shared catalog version %" PRIu64 " has not reached %" PRIu64,
@@ -1313,13 +1367,15 @@ typedef struct YbCatalogMessageList
 } YbCatalogMessageList;
 
 /*
- * Some SQL statements require to switch to other userid (e.g. table owner's
- * userid) and lock down security-restricted operations during execution.
- * PG saves and restores userid and SecurityRestrictionContext properly during
- * normal execution. They aren't restored when an exception happens so that the
- * normal execution is aborted. This struct is used to record userid and
- * SecurityRestrictionContextwe so that we can properly restore the saved values
- * during query retries when the normal execution is aborted.
+ * ANALYZE analyzes each table as its owner under
+ * SECURITY_RESTRICTED_OPERATION, and an error leaves that context in place
+ * until AbortTransaction restores the caller's. The query layer never retries
+ * an ANALYZE, but it does retry an enclosing statement, e.g. SELECT f() where
+ * f runs ANALYZE, and yb_restart_transaction does not abort the PG
+ * transaction. In legacy DDL mode (!YBIsDdlTransactionBlockEnabled()), the
+ * PG_CATCH in YBTxnDdlProcessUtility calls YBResetDdlState before the error
+ * reaches that retry, and restores the context recorded here.
+ * TODO(#32073): Handle such retries with transactional DDL.
  */
 typedef struct YbUserIdAndSecContext
 {
@@ -1343,10 +1399,51 @@ typedef struct
 	/* set to true if the current statement being executed is a DDL */
 	bool		is_top_level_ddl_active;
 	NodeTag		current_stmt_node_tag;
+	/*
+	 * Whether the statement named by current_stmt_node_tag provably cannot
+	 * increment the catalog version. See YbDdlCannotIncrementCatalogVersion.
+	 */
+	bool		stmt_cannot_increment_version;
+	/*
+	 * Whether the statement named by current_stmt_node_tag is an ANALYZE.
+	 * Kept apart from current_stmt_ddl_command_tag because YbGetDdlMode
+	 * clears that tag for a DDL that does not increment the catalog version,
+	 * such as an ANALYZE of only temporary tables.
+	 */
+	bool		current_stmt_is_analyze;
 	CommandTag	current_stmt_ddl_command_tag;
+	CommandTag	last_stmt_ddl_command_tag;
+	/*
+	 * Command tag of the last top-level DDL statement of this DDL transaction.
+	 * Unlike current_stmt_ddl_command_tag, this is only set for DDL statements
+	 * arriving with context PROCESS_UTILITY_TOPLEVEL, so subcommands that the
+	 * statement executes through SPI (for example the DDLs issued by an event
+	 * trigger function) do not overwrite it. Used for reporting only.
+	 */
+	CommandTag	top_level_stmt_ddl_command_tag;
+	/*
+	 * Command tags of the statements that first made this DDL transaction a
+	 * global-impact DDL and a breaking change. A top-level statement can
+	 * acquire either aspect from a subcommand it executes, so these record
+	 * which statement is responsible. Used for reporting only.
+	 */
+	CommandTag	global_ddl_command_tag;
+	CommandTag	breaking_ddl_command_tag;
 	Oid			database_oid;
 	int			num_committed_pg_txns;
+	/* Whether this transaction incremented function_cache_generation. */
+	bool		function_cache_generation_bumped;
 
+	/*
+	 * This indicates whether we need to increment logical client version at
+	 * commit. This is needed by Connection Manager to handle `ALTER ... SET`
+	 * commands and is irrelevant when it is disabled.
+	 * Note that we don't handle savepoint rollbacks here i.e. we don't unset
+	 * it when we rollback to a savepoint. This is fine since an additional
+	 * logical client version bump will only cause a recycling of backends used
+	 * by Connection Manager, and that is harmless.
+	 */
+	bool increment_logical_client_version;
 	/*
 	 * This indicates whether the current DDL transaction is running as part of
 	 * the regular transaction block.
@@ -1435,6 +1532,12 @@ YBCAbortTransaction()
 	if (!IsYugaByteEnabled() || !YBTransactionsEnabled())
 		return;
 
+	/* The abort may undo a function definition change. */
+	if (ddl_transaction_state.use_regular_txn_block ||
+		ddl_txn_block_commit_in_progress)
+		++function_cache_generation;
+	ddl_txn_block_commit_in_progress = false;
+
 	if (ddl_transaction_state.use_regular_txn_block)
 		YBResetDdlState();
 
@@ -1448,22 +1551,50 @@ YBCAbortTransaction()
 	YbcStatus	status = YBCPgClearSeparateDdlTxnMode();
 
 	/*
-	 * Aborting a transaction is likely to fail only when there are issues
-	 * communicating with the tserver. Close the backend connection in such
-	 * scenarios to avoid a recursive loop of aborting again and again as part
-	 * of error handling in PostgresMain() because of the error faced during
-	 * abort.
+	 * RPC failures here are most likely caused by a loss of communication with
+	 * the tserver.  The appropriate response depends on whether proc_exit is
+	 * already in progress:
 	 *
-	 * Note - If you are changing the behavior to not terminate the backend,
-	 * please consider its impact on sub-transaction abort failures
-	 * (YBCRollbackToSubTransaction) as well.
+	 * - When proc_exit is in progress (e.g. backend killed via
+	 *   pg_terminate_backend), PostgresMain() is no longer running and the
+	 *   tserver connection may already be tearing down.  Escalating to FATAL
+	 *   would trigger a second proc_exit before AbortTransaction finishes
+	 *   resetting PG transaction state, causing downstream assertions.  Log a
+	 *   message instead so that AbortTransaction can complete normally.
+	 *   Important: use LOG not WARNING.
+	 *   WARNING-level messages (elog.c) travel through shm_mq and confuse
+	 *   the pg_cron's ProcessBgwTaskFeedback into overwriting a prior
+	 *   'failed' job status. Some of the pg-cron tests rely on the 'failed'
+	 *   status to verify that a job failure is correctly reported.
+	 *
+	 * - Otherwise, FATAL to close the backend immediately.  This avoids a
+	 *   recursive loop where PostgresMain()'s error handler calls
+	 *   AbortCurrentTransaction(), which calls back here and fails again.
 	 */
 	if (unlikely(status))
-		elog(FATAL, "Failed to abort DDL transaction: %s", YBCMessageAsCString(status));
+	{
+		if (!proc_exit_inprogress)
+			elog(FATAL, "Failed to abort DDL transaction: %s",
+				 YBCMessageAsCString(status));
+		/* Only reached when proc_exit_inprogress: elog(FATAL) does not return. */
+		ereport(LOG,
+				(errmsg("failed to abort DDL transaction during shutdown: %s",
+						YBCMessageAsCString(status))));
+		YBCFreeStatus(status);
+	}
 
 	status = YBCPgAbortPlainTransaction();
 	if (unlikely(status))
-		elog(FATAL, "Failed to abort DML transaction: %s", YBCMessageAsCString(status));
+	{
+		if (!proc_exit_inprogress)
+			elog(FATAL, "Failed to abort DML transaction: %s",
+				 YBCMessageAsCString(status));
+		/* Only reached when proc_exit_inprogress: elog(FATAL) does not return. */
+		ereport(LOG,
+				(errmsg("failed to abort DML transaction during shutdown: %s",
+						YBCMessageAsCString(status))));
+		YBCFreeStatus(status);
+	}
 }
 
 void
@@ -1497,12 +1628,15 @@ YBCRollbackToSubTransaction(SubTransactionId id)
 	if (unlikely(status))
 		elog(FATAL, "Failed to rollback to subtransaction %" PRId32 ": %s",
 			 id, YBCMessageAsCString(status));
-}
 
-bool
-YBIsPgLockingEnabled()
-{
-	return !YBTransactionsEnabled();
+	YbInvalidateTableCacheForAlteredTables();
+
+	/* The rollback may undo a function definition change. */
+	if (ddl_transaction_state.use_regular_txn_block)
+	{
+		++function_cache_generation;
+		ddl_transaction_state.function_cache_generation_bumped = true;
+	}
 }
 
 static bool yb_connected_to_template_db = false;
@@ -1929,6 +2063,8 @@ YBPgTypeOidToStr(Oid type_id)
 			return "CSTRINGARRAY";
 		case BSONOID:
 			return "BSON";
+		case GRAPHIDOID:
+			return "GRAPHID";
 		default:
 			return "user_defined_type";
 	}
@@ -2045,40 +2181,6 @@ YBShouldRestartAllChildrenIfOneCrashes()
 }
 
 const char *
-YBPgErrorLevelToString(int elevel)
-{
-	switch (elevel)
-	{
-		case DEBUG5:
-			return "DEBUG5";
-		case DEBUG4:
-			return "DEBUG4";
-		case DEBUG3:
-			return "DEBUG3";
-		case DEBUG2:
-			return "DEBUG2";
-		case DEBUG1:
-			return "DEBUG1";
-		case LOG:
-			return "LOG";
-		case LOG_SERVER_ONLY:
-			return "LOG_SERVER_ONLY";
-		case INFO:
-			return "INFO";
-		case WARNING:
-			return "WARNING";
-		case ERROR:
-			return "ERROR";
-		case FATAL:
-			return "FATAL";
-		case PANIC:
-			return "PANIC";
-		default:
-			return "UNKNOWN";
-	}
-}
-
-const char *
 YBCGetDatabaseName(Oid relid)
 {
 	/*
@@ -2116,7 +2218,8 @@ YBCGetSchemaName(Oid schemaoid)
 Oid
 YBCGetDatabaseOid(Relation rel)
 {
-	return YBCGetDatabaseOidFromShared(rel->rd_rel->relisshared);
+	return YBCGetDatabaseOidFromShared(rel->rd_rel->relisshared,
+									   rel->belongs_to_yb_system_db);
 }
 
 Oid
@@ -2124,21 +2227,27 @@ YBCGetDatabaseOidByRelid(Oid relid)
 {
 	Relation	relation = RelationIdGetRelation(relid);
 	bool		relisshared = relation->rd_rel->relisshared;
+	bool		belongs_to_yb_system_db = relation->belongs_to_yb_system_db;
 
 	RelationClose(relation);
-	return YBCGetDatabaseOidFromShared(relisshared);
+	return YBCGetDatabaseOidFromShared(relisshared,
+									   belongs_to_yb_system_db);
 }
 
 Oid
-YBCGetDatabaseOidFromShared(bool relisshared)
+YbSystemDbOid()
 {
-	return relisshared ? Template1DbOid : MyDatabaseId;
+	if (yb_system_db_oid_cache == InvalidOid)
+		yb_system_db_oid_cache = get_database_oid(YbSystemDbName, true);
+	return yb_system_db_oid_cache;
 }
 
-void
-YBRaiseNotSupported(const char *msg, int issue_no)
+Oid
+YBCGetDatabaseOidFromShared(bool relisshared, bool belongs_to_yb_system_db)
 {
-	YBRaiseNotSupportedSignal(msg, issue_no, YBUnsupportedFeatureSignalLevel());
+	Assert(!relisshared || !belongs_to_yb_system_db);
+	return relisshared ? Template1DbOid :
+		(belongs_to_yb_system_db ? YbSystemDbOid() : MyDatabaseId);
 }
 
 void
@@ -2184,7 +2293,8 @@ PowerWithUpperLimit(double base, int exp, double upper_limit)
 }
 
 bool
-YbWholeRowAttrRequired(Relation relation, CmdType operation)
+YbWholeRowAttrRequired(Relation relation, Relation root_relation,
+					   CmdType operation)
 {
 	Assert(IsYBRelation(relation));
 
@@ -2195,14 +2305,43 @@ YbWholeRowAttrRequired(Relation relation, CmdType operation)
 	if (operation == CMD_UPDATE)
 		return true;
 
+	if (operation != CMD_DELETE)
+		return false;
+
 	/*
 	 * For DELETE, wholerow is required for tables with:
-	 * 1. secondary indexes to removing index entries
+	 * 1. secondary indexes to remove index entries.
 	 * 2. row triggers to pass the old row for trigger execution.
 	 */
-	return (operation == CMD_DELETE &&
-			(YBRelHasSecondaryIndices(relation) ||
-			 YBRelHasOldRowTriggers(relation, operation)));
+	if (YBRelHasSecondaryIndices(relation) ||
+		YBRelHasOldRowTriggers(relation, operation))
+		return true;
+
+	/*
+	 * For a leaf in an inheritance/partition hierarchy, the wholerow attribute
+	 * is also needed when the relation explicitly named in the query (PG's
+	 * "root" result relation, mtstate->rootResultRelInfo) has an AFTER DELETE
+	 * transition table.  "Root" here is the query's named target, not the
+	 * topmost ancestor in the hierarchy -- statement-level triggers fire only
+	 * on the relation named in the SQL, so no intermediate parent matters.
+	 * Unlike heap tables (where GetTupleForTrigger can re-fetch the old tuple
+	 * via ctid), YB needs the wholerow junk attribute to supply old tuples
+	 * for that transition-table capture.
+	 *
+	 * The caller passes root_relation only when it is already open; this
+	 * function does not open any relation itself, so callers without it in
+	 * hand should pass NULL (and open the query's target themselves only if
+	 * this function returns false on the basic check).
+	 */
+	if (root_relation != NULL && root_relation != relation)
+	{
+		TriggerDesc *root_trigdesc = root_relation->trigdesc;
+
+		if (root_trigdesc && root_trigdesc->trig_delete_old_table)
+			return true;
+	}
+
+	return false;
 }
 
 /*------------------------------------------------------------------------------
@@ -2213,33 +2352,58 @@ YbWholeRowAttrRequired(Relation relation, CmdType operation)
 bool		yb_enable_create_with_table_oid = false;
 int			yb_index_state_flags_update_delay = 1000;
 bool		yb_enable_expression_pushdown = true;
+bool		yb_enable_ioc_do_nothing_pushdown = false;
 bool		yb_enable_distinct_pushdown = true;
 bool		yb_enable_index_aggregate_pushdown = true;
+bool		yb_enable_primary_key_decode_from_index = false;
 bool		yb_enable_optimizer_statistics = false;
-bool		yb_bypass_cond_recheck = true;
 bool		yb_make_next_ddl_statement_nonbreaking = false;
 bool		yb_make_next_ddl_statement_nonincrementing = false;
 bool		yb_plpgsql_disable_prefetch_in_for_query = false;
 bool		yb_enable_sequence_pushdown = true;
 bool		yb_disable_wait_for_backends_catalog_version = false;
 bool		yb_enable_base_scans_cost_model = false;
-int			yb_wait_for_backends_catalog_version_timeout = 5 * 60 * 1000;	/* 5 min */
+bool		yb_prefetch_column_statistics = true;
+bool		yb_enable_update_reltuples_after_create_index = false;
+bool		yb_enable_index_backfill_scan_optimization = false;
+int			yb_wait_for_backends_catalog_version_timeout = 15 * 60 * 1000;	/* 15 min */
 bool		yb_prefer_bnl = false;
 bool		yb_explain_hide_non_deterministic_fields = false;
 bool		yb_enable_saop_pushdown = true;
 int			yb_toast_catcache_threshold = 2048; /* 2 KB */
+bool		yb_allow_prehashed_passwords = true;
+int			yb_password_reuse_history = 0;
+int			yb_password_reuse_interval = 0;
+int			yb_catcache_list_from_preloaded_limit = 100000;
 int			yb_parallel_range_size = 1024 * 1024;
+bool		yb_disable_parallel_query_in_ddl = true;
 int			yb_insert_on_conflict_read_batch_size = 1024;
 bool		yb_enable_fkey_catcache = true;
+bool		yb_enable_fkey_batched_docdb_lookup_when_types_mismatch = true;
 bool		yb_enable_nop_alter_role_optimization = true;
+bool		yb_alter_type_reuse_expr_and_partial_indexes = true;
 bool		yb_enable_inplace_index_update = true;
 bool		yb_ignore_freeze_with_copy = true;
 bool		yb_enable_docdb_vector_type = false;
+bool		yb_enable_xcluster_analyze_replication = false;
+bool		yb_enable_colocated_tables_with_tablespaces = true;
+
+/* Deprecated; see pg_yb_utils.h. Value is not read for lock behavior. */
+bool		yb_silence_advisory_locks_not_supported_error = false;
 bool		yb_enable_invalidation_messages = true;
 bool		yb_enable_invalidate_table_cache_entry = true;
 int			yb_invalidation_message_expiration_secs = 10;
-int			yb_max_num_invalidation_messages = 4096;
-bool        yb_make_all_ddl_statements_incrementing = false;
+int			yb_max_num_invalidation_messages = 8192;
+int			yb_ddl_wait_for_master_prefetch_drain_ms = 30000;
+bool		yb_enable_parallel_scan_colocated = true;
+bool		yb_enable_parallel_scan_hash_sharded = false;
+bool		yb_enable_parallel_scan_range_sharded = false;
+bool		yb_enable_parallel_scan_system = false;
+bool        yb_test_make_all_ddl_statements_incrementing = false;
+bool		yb_always_increment_catalog_version_on_ddl = true;
+bool		yb_enable_negative_catcache_entries = true;
+bool		yb_enable_new_relation_fastpath_write = true;
+bool		yb_enable_new_relation_fastpath_write_in_txn_blocks = kEnableDdlTransactionBlocks;
 
 /* DEPRECATED */
 bool		yb_enable_advisory_locks = true;
@@ -2250,6 +2414,17 @@ YBUpdateOptimizationOptions yb_update_optimization_options = {
 	.is_enabled = true,
 	.num_cols_to_compare = 50,
 	.max_cols_size_to_compare = 10 * 1024
+};
+
+YbQpmConfiguration yb_qpm_configuration = {
+	.track = YB_QPM_TRACK_ALL,
+	.cache_replacement_algorithm = YB_QPM_SIMPLE_CLOCK_LRU,
+	.max_cache_size = 5000,
+	.track_catalog_queries = true,
+	.plan_format = EXPLAIN_FORMAT_JSON,
+	.verbose_plans = false,
+	.compress_text = true,
+	.show_max_exec_params = true
 };
 
 bool		yb_speculatively_execute_pl_statements = false;
@@ -2266,13 +2441,33 @@ bool		yb_debug_original_backtrace_format = false;
 
 bool		yb_debug_log_internal_restarts = false;
 
+bool		yb_is_non_atomic_commit_done = false;
+
+bool		yb_enable_retry_after_non_atomic_commit = false;
+
+char	   *yb_extra_commands_to_retry_string = NULL;
+bool	   *yb_extra_commands_to_retry = NULL;
+
+char	   *yb_extra_commands_to_retry_in_proc_string = NULL;
+bool	   *yb_extra_commands_to_retry_in_proc = NULL;
+
 bool		yb_test_system_catalogs_creation = false;
 
-bool		yb_test_fail_next_ddl = false;
+int			yb_test_sleep_before_executor_start_ms = 0;
+
+int			yb_test_fail_next_ddl = 0;
+bool		yb_test_fail_stale_catalog_message_check = false;
+bool		yb_enable_stale_catalog_prefetch = true;
+
+bool		yb_test_fail_drop_after_heap_drop = false;
 
 bool		yb_force_catalog_update_on_next_ddl = false;
 
 bool		yb_test_fail_all_drops = false;
+
+bool		yb_test_analyze_dont_reset_mutations = false;
+
+bool		yb_test_invalidate_relcache_in_planner = false;
 
 bool		yb_test_fail_next_inc_catalog_version = false;
 
@@ -2284,18 +2479,24 @@ char	   *yb_test_fail_index_state_change = "";
 
 char	   *yb_default_replica_identity = "CHANGE";
 
+char	   *yb_dist_tracecontext = NULL;
+double		yb_dist_trace_sample_rate = 0.0;
+
+YbcOtelSpanContext yb_guc_remote_span_ctx = NULL;
+
 bool		yb_test_fail_table_rewrite_after_creation = false;
 bool		yb_test_preload_catalog_tables = false;
-
-bool		yb_test_stay_in_global_catalog_version_mode = false;
 
 bool		yb_test_table_rewrite_keep_old_table = false;
 bool		yb_test_collation = false;
 bool		yb_test_inval_message_portability = false;
 int			yb_test_delay_after_applying_inval_message_ms = 0;
 int			yb_test_delay_set_local_tserver_inval_message_ms = 0;
+int			yb_test_delay_relation_grant_update_ms = 0;
 double		yb_test_delay_next_ddl = 0;
 int			yb_test_reset_retry_counts = -1;
+int			yb_test_force_parallel = YB_FORCE_PARALLEL_OFF;
+bool		yb_test_walsender_keepalive_after_each_record = false;
 
 /*
  * These two GUC variables are used together to control whether DDL atomicity
@@ -2305,17 +2506,45 @@ int			yb_test_reset_retry_counts = -1;
 bool		yb_enable_ddl_atomicity_infra = true;
 bool		yb_ddl_rollback_enabled = false;
 
-bool		yb_silence_advisory_locks_not_supported_error = false;
+bool		yb_enable_replication_origin_shared = true;
 
 bool		yb_use_hash_splitting_by_default = true;
 
 bool		yb_xcluster_automatic_mode_target_ddl = false;
 
+bool		yb_xcluster_invalid_index_ddl_check = true;
+
 bool		yb_enable_extended_sql_codes = false;
 
 bool		yb_user_ddls_preempt_auto_analyze = true;
 
-bool		yb_enable_pg_stat_statements_rpc_stats = false;
+bool		yb_enable_pg_stat_statements_rpc_stats = true;
+
+bool		yb_enable_pg_stat_statements_docdb_metrics = true;
+
+bool		yb_enable_global_views = false;
+
+bool
+yb_is_federated_yb_foreign_table(Oid relid)
+{
+	ForeignTable *table;
+	ForeignServer *server;
+	ListCell   *lc;
+
+	table = GetForeignTable(relid);
+	server = GetForeignServer(table->serverid);
+
+	foreach(lc, server->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (strcmp(def->defname, "server_type") == 0)
+			return pg_strcasecmp(defGetString(def),
+								 "federatedYugabyteDB") == 0;
+	}
+
+	return false;
+}
 
 const char *
 YBDatumToString(Datum datum, Oid typid)
@@ -2325,12 +2554,6 @@ YBDatumToString(Datum datum, Oid typid)
 
 	getTypeOutputInfo(typid, &typoutput, &typisvarlena);
 	return OidOutputFunctionCall(typoutput, datum);
-}
-
-const char *
-YbHeapTupleToString(HeapTuple tuple, TupleDesc tupleDesc)
-{
-	return YbHeapTupleToStringWithIsOmitted(tuple, tupleDesc, NULL);
 }
 
 const char *
@@ -2402,15 +2625,6 @@ YbSlotToStringWithIsOmitted(TupleTableSlot *slot, bool *is_omitted)
 	}
 	appendStringInfoChar(&buf, ')');
 	return buf.data;
-}
-
-const char *
-YbBitmapsetToString(Bitmapset *bms)
-{
-	StringInfo	str = makeStringInfo();
-
-	outBitmapset(str, bms);
-	return str->data;
 }
 
 bool
@@ -2544,16 +2758,7 @@ YBResetDdlState()
 bool
 YBIsDdlTransactionBlockEnabled()
 {
-	bool		enabled = yb_ddl_transaction_block_enabled;
-
-	if (!IsYBReadCommitted())
-		return enabled;
-
-	/*
-	 * For READ COMMITTED isolation, also check if DDL transaction support has
-	 * been explicitly disabled.
-	 */
-	return enabled && !yb_disable_ddl_transaction_block_for_read_committed;
+	return YBCIsDdlTransactionBlockEnabled();
 }
 
 int
@@ -2574,10 +2779,40 @@ YBGetCurrentStmtDdlCommandTag()
 	return ddl_transaction_state.current_stmt_ddl_command_tag;
 }
 
+CommandTag
+YBGetTopLevelStmtDdlCommandTag()
+{
+	return ddl_transaction_state.top_level_stmt_ddl_command_tag;
+}
+
+CommandTag
+YBGetGlobalDdlCommandTag()
+{
+	return ddl_transaction_state.global_ddl_command_tag;
+}
+
+CommandTag
+YBGetBreakingDdlCommandTag()
+{
+	return ddl_transaction_state.breaking_ddl_command_tag;
+}
+
 bool
 YBIsCurrentStmtDdl()
 {
 	return ddl_transaction_state.is_top_level_ddl_active;
+}
+
+bool
+YBCurrentStmtCannotIncrementCatalogVersion()
+{
+	return ddl_transaction_state.stmt_cannot_increment_version;
+}
+
+static bool
+YBIsCurrentStmtCreateFunction()
+{
+	return ddl_transaction_state.current_stmt_node_tag == T_CreateFunctionStmt;
 }
 
 bool
@@ -2587,30 +2822,41 @@ YBGetDdlUseRegularTransactionBlock()
 }
 
 void
-YBSetDdlOriginalNodeAndCommandTag(NodeTag nodeTag,
-								  CommandTag commandTag)
+YBGetDdlOriginalStmtState(YbDdlOriginalStmtState *state)
 {
-	ddl_transaction_state.current_stmt_node_tag = nodeTag;
-	ddl_transaction_state.current_stmt_ddl_command_tag = commandTag;
+	state->node_tag = ddl_transaction_state.current_stmt_node_tag;
+	state->command_tag = ddl_transaction_state.current_stmt_ddl_command_tag;
+	state->is_analyze = ddl_transaction_state.current_stmt_is_analyze;
+	state->is_top_level_ddl_active = ddl_transaction_state.is_top_level_ddl_active;
+}
+
+void
+YBSetDdlOriginalStmtState(const YbDdlOriginalStmtState *state)
+{
+	ddl_transaction_state.current_stmt_node_tag = state->node_tag;
+	ddl_transaction_state.current_stmt_ddl_command_tag = state->command_tag;
+	ddl_transaction_state.current_stmt_is_analyze = state->is_analyze;
+	ddl_transaction_state.is_top_level_ddl_active = state->is_top_level_ddl_active;
 }
 
 void
 YbSetIsGlobalDDL()
 {
 	ddl_transaction_state.is_global_ddl = true;
+	/*
+	 * Remember which statement made this DDL global-impact. Only the first one
+	 * is recorded: that is the statement that introduced the global impact,
+	 * the ones after it merely inherit it.
+	 */
+	if (ddl_transaction_state.global_ddl_command_tag == CMDTAG_UNKNOWN)
+		ddl_transaction_state.global_ddl_command_tag =
+			ddl_transaction_state.current_stmt_ddl_command_tag;
 }
 
 static bool
 CheckIsAnalyzeDDL()
 {
-	if (ddl_transaction_state.current_stmt_node_tag == T_VacuumStmt)
-	{
-		CommandTag	cmdtag = ddl_transaction_state.current_stmt_ddl_command_tag;
-
-		Assert(cmdtag);
-		return cmdtag == CMDTAG_ANALYZE;
-	}
-	return false;
+	return ddl_transaction_state.current_stmt_is_analyze;
 }
 
 void
@@ -2635,6 +2881,12 @@ YbTrackAlteredTableId(Oid relid)
 void
 YBIncrementDdlNestingLevel(YbDdlMode mode)
 {
+	if (YBIsDdlTransactionBlockEnabled() && IsTransactionBlock())
+	{
+		elog(ERROR,
+				"YBIncrementDdlNestingLevel: autonomous DDL not exepcted inside a transaction block");
+	}
+
 	if (ddl_transaction_state.nesting_level == 0)
 	{
 		/*
@@ -2669,7 +2921,7 @@ YBIncrementDdlNestingLevel(YbDdlMode mode)
 void
 YBAddDdlTxnState(YbDdlMode mode)
 {
-	Assert(yb_ddl_transaction_block_enabled);
+	Assert(YBIsDdlTransactionBlockEnabled());
 
 	/*
 	 * If we have already executed a DDL in the current transaction block, then
@@ -2677,6 +2929,8 @@ YBAddDdlTxnState(YbDdlMode mode)
 	 */
 	if (ddl_transaction_state.use_regular_txn_block)
 	{
+		elog(DEBUG3, "YBAddDdlTxnState: adding mode = %d", mode);
+
 		/*
 		 * We can arrive here in two cases:
 		 * 1. When there has been a DDL statement before in the transaction
@@ -2691,6 +2945,13 @@ YBAddDdlTxnState(YbDdlMode mode)
 		 *    ddl_transaction_state.use_regular_txn_block as true.
 		 */
 		ddl_transaction_state.catalog_modification_aspects.pending |= mode;
+
+		/*
+		 * On a transaction restart, we need call YBCPgSetDdlStateInPlainTransaction()
+		 * again because it has been reset.
+		 */
+		if (!YBCPgIsDdlMode())
+			HandleYBStatus(YBCPgSetDdlStateInPlainTransaction());
 		return;
 	}
 
@@ -2702,19 +2963,22 @@ YBAddDdlTxnState(YbDdlMode mode)
 	 * this YB DDL transaction.
 	 */
 	ddl_transaction_state.num_committed_pg_txns = 0;
+	Assert(TopTransactionContext != NULL);
 	ddl_transaction_state.mem_context =
-		AllocSetContextCreate(CurrentMemoryContext,
+		AllocSetContextCreate(TopTransactionContext,
 							  "aux ddl memory context",
 							  ALLOCSET_DEFAULT_SIZES);
 	HandleYBStatus(YBCPgSetDdlStateInPlainTransaction());
 	ddl_transaction_state.use_regular_txn_block = true;
 	ddl_transaction_state.catalog_modification_aspects.pending |= mode;
+	YbMaybeLockMasterCatalogVersion();
+	elog(DEBUG3, "YBAddDdlTxnState: new DDL in txn block, mode = %d", mode);
 }
 
 void
 YBMergeDdlTxnState()
 {
-	Assert(yb_ddl_transaction_block_enabled);
+	Assert(YBIsDdlTransactionBlockEnabled());
 
 	const bool	has_change = YbHasDdlMadeChanges();
 	MergeCatalogModificationAspects(&ddl_transaction_state.catalog_modification_aspects,
@@ -2755,6 +3019,35 @@ YBGetCurrentDdlMode()
 		ddl_transaction_state.catalog_modification_aspects.pending;
 
 	return YbCatalogModificationAspectsToDdlMode(combined_aspects);
+}
+
+bool
+YbIsPerformingConnMgrAuth()
+{
+	/*
+	 * The two backends that authenticate on connection manager's behalf: one spawned for the
+	 * purpose, and a control backend handling an auth passthrough request.
+	 */
+	return YbIsAuthBackend() || YbIsAuthPassthroughInProgress(MyProcPort);
+}
+
+YbcPgSysTablePrefetchKind
+YbAuthPrefetchKind()
+{
+	/*
+	 * Nothing in a connection proceeds until the pre-auth read lands, so the master admits it
+	 * ahead of prefetches that are merely waiting to begin. The grant pays for itself only when
+	 * the large prefetch behind it is served from this node rather than queueing at the leader
+	 * in turn, and this cannot tell: the kind is chosen before MyDatabaseId is known, so neither
+	 * the per-database cached version nor preload_rel_cache can be consulted. The GUC is the
+	 * whole of the test, which means a cluster that never opens the stale path -- the default
+	 * one, where preload_rel_cache is false -- still asks for the priority and gets no benefit
+	 * from it. The cost is bounded: the read carries a handful of small tables, and it is one
+	 * slot per connection start.
+	 */
+	return (yb_enable_stale_catalog_prefetch ?
+			YB_YQL_PREFETCH_KIND_HIGH_PRIORITY :
+			YB_YQL_PREFETCH_KIND_CONNECTION_START);
 }
 
 bool
@@ -2921,7 +3214,118 @@ YbCheckNewLocalCatalogVersionOptimization()
 		 * latest version is >= x + 2, let's wait for shared memory to catch up
 		 * to x + 2.
 		 */
-		YbWaitForSharedCatalogVersionToCatchup(new_version);
+		if (YbIsInvalidationMessageEnabled())
+			YbWaitForSharedCatalogVersionToCatchup(new_version);
+	}
+}
+
+#define YB_PREFETCH_DRAIN_POLL_MS 100
+
+static const char *
+YbCatalogPrefetchLoadName(YbCatalogPrefetchLoad load)
+{
+	switch (load)
+	{
+		case YB_CATALOG_PREFETCH_LOAD_UNKNOWN:
+			return "unknown";
+		case YB_CATALOG_PREFETCH_LOAD_LOW:
+			return "low";
+		case YB_CATALOG_PREFETCH_LOAD_BUSY:
+			return "busy";
+		case YB_CATALOG_PREFETCH_LOAD_SUPER_BUSY:
+			return "super busy";
+	}
+	return "invalid";
+}
+
+/*
+ * Wait for the master leader to work through the catalog prefetches the previous catalog version
+ * bump caused, before letting this session cause another one.
+ *
+ * Every bump invalidates the cached prefetch on every tserver, so the next connection on each of
+ * them goes to the leader for a fresh copy of the catalog. The version is part of that cache's
+ * key, so a second bump before the first wave drains does not replace that work, it adds to it:
+ * each node ends up fetching a separate snapshot per version, of which only the newest is of any
+ * use. A run of DDLs issued back to back multiplies the load on the leader accordingly.
+ *
+ * Called at the start of a DDL that is going to bump the version, rather than after the previous
+ * one committed. Waiting at the end would run inside the HOLD_INTERRUPTS window around commit,
+ * where neither a cancel nor statement_timeout can be serviced, and would hold the committing
+ * transaction's heavyweight locks and its pending invalidations for the length of the wait. Here
+ * the wait is interruptible and statement_timeout bounds it, and the DDL that ends a script does
+ * not make any later statement wait.
+ *
+ * The caller only calls this when this session is the one that bumped, so a session is never
+ * delayed for load another session caused -- that is bounded on the master side instead, by
+ * admission control. What this paces is a migration running DDLs in a row, whether as separate
+ * statements or as a run of transaction blocks.
+ *
+ * The wait is capped, and is never fatal: if the leader is still busy when the cap is reached the
+ * session simply carries on.
+ *
+ * The level this reads is only as fresh as the last heartbeat. Reading it from the master directly
+ * instead would cost an RPC on every DDL.
+ */
+void
+YbWaitForMasterCatalogPrefetchDrain(void)
+{
+	int			max_count;
+	int			count = 0;
+	YbCatalogPrefetchLoad load;
+
+	if (yb_ddl_wait_for_master_prefetch_drain_ms <= 0)
+		return;
+
+	/* Round up, so that a setting below one poll interval still waits once. */
+	max_count = (yb_ddl_wait_for_master_prefetch_drain_ms / YB_PREFETCH_DRAIN_POLL_MS +
+				 (yb_ddl_wait_for_master_prefetch_drain_ms % YB_PREFETCH_DRAIN_POLL_MS != 0));
+	load = (YbCatalogPrefetchLoad) YBCGetSharedYsqlCatalogPrefetchLoad();
+
+	while (load >= YB_CATALOG_PREFETCH_LOAD_BUSY)
+	{
+		/*
+		 * Super busy means the leader is refusing even the reads that continue a prefetch it has
+		 * already begun, so it is discarding work it has done rather than merely refusing new
+		 * work. Adding a wave to that is worse than adding one to a leader that is only past the
+		 * new-prefetch watermark, so allow twice as long to get out of its way. The budget
+		 * follows the level as it changes, rather than the level this wait happened to start at.
+		 */
+		int			budget = (load >= YB_CATALOG_PREFETCH_LOAD_SUPER_BUSY ?
+							  2 * max_count : max_count);
+
+		if (count >= budget)
+			break;
+		count++;
+
+		/* Avoid flooding the log file, but always print for the first time. */
+		if (count % 20 == 1)
+			ereport(LOG,
+					(errmsg("waiting for master catalog prefetch load to drain "
+							"before incrementing catalog version (load is %s)",
+							YbCatalogPrefetchLoadName(load)),
+					 errhidestmt(true),
+					 errhidecontext(true)));
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(YB_PREFETCH_DRAIN_POLL_MS * 1000);
+		load = (YbCatalogPrefetchLoad) YBCGetSharedYsqlCatalogPrefetchLoad();
+	}
+
+	if (count > 0)
+	{
+		if (load >= YB_CATALOG_PREFETCH_LOAD_BUSY)
+			ereport(WARNING,
+					(errmsg("proceeding with catalog version increment while master catalog "
+							"prefetch load is still %s after waiting %d ms",
+							YbCatalogPrefetchLoadName(load),
+							count * YB_PREFETCH_DRAIN_POLL_MS),
+					 errhidestmt(true),
+					 errhidecontext(true)));
+		else
+			ereport(LOG,
+					(errmsg("master catalog prefetch load has drained after waiting %d ms",
+							count * YB_PREFETCH_DRAIN_POLL_MS),
+					 errhidestmt(true),
+					 errhidecontext(true)));
 	}
 }
 
@@ -3047,13 +3451,7 @@ YBCommitTransactionContainingDDL()
 									has_change);
 
 	Assert(ddl_transaction_state.nesting_level == 0);
-	if (yb_test_fail_next_ddl)
-	{
-		yb_test_fail_next_ddl = false;
-		if (YbIsClientYsqlConnMgr())
-			YbSendParameterStatusForConnectionManager("yb_test_fail_next_ddl", "false");
-		elog(ERROR, "Failed DDL operation as requested");
-	}
+	yb_maybe_test_fail_ddl();
 
 	if (yb_test_delay_next_ddl > 0)
 	{
@@ -3200,15 +3598,19 @@ YBCommitTransactionContainingDDL()
 			YbLogInvalidationMessages(currentInvalMessages, nmsgs);
 
 		/*
-		 * Only log the command_tag_name if transactional DDL is disabled. When
-		 * transactional DDL is enabled, multiple DDLs could contribute to the
-		 * catalog version increment. Hence, it is misleading to only log the
-		 * last DDL as the contributing command.
+		 * Report the tag of the statement that caused this increment, which may
+		 * be a subcommand executed through SPI, for example by an event trigger
+		 * function. When that tag is not available -- YbGetDdlMode clears it for
+		 * statements that do not increment the catalog version -- prefer the
+		 * top-level statement the user ran over last_stmt_ddl_command_tag, which
+		 * may hold the tag of an unrelated sibling subcommand.
 		 */
-		const char *command_tag_name =
-			(YBIsDdlTransactionBlockEnabled()) ?
-			NULL :
-			GetCommandTagName(ddl_transaction_state.current_stmt_ddl_command_tag);
+		CommandTag ddl_cmdtag = ddl_transaction_state.current_stmt_ddl_command_tag;
+		if (ddl_cmdtag == CMDTAG_UNKNOWN)
+			ddl_cmdtag = ddl_transaction_state.top_level_stmt_ddl_command_tag;
+		if (ddl_cmdtag == CMDTAG_UNKNOWN)
+			ddl_cmdtag = ddl_transaction_state.last_stmt_ddl_command_tag;
+		const char *command_tag_name = GetCommandTagName(ddl_cmdtag);
 
 		is_breaking_change = mode & YB_SYS_CAT_MOD_ASPECT_BREAKING_CHANGE;
 		bool		increment_for_conn_mgr_needed = false;
@@ -3244,14 +3646,39 @@ YBCommitTransactionContainingDDL()
 
 	Oid			database_oid = YbGetDatabaseOidToIncrementCatalogVersion();
 	bool		use_regular_txn_block = ddl_transaction_state.use_regular_txn_block;
+	bool		is_global_ddl = ddl_transaction_state.is_global_ddl;
+	bool increment_logical_client_version =
+		ddl_transaction_state.increment_logical_client_version;
+	bool		function_cache_generation_bumped =
+		ddl_transaction_state.function_cache_generation_bumped;
+	const uint64_t prev_local_catalog_version = YbGetCatalogCacheVersion();
 
+	if (increment_logical_client_version)
+		YbIncrementMasterLogicalClientVersionTableEntry();
+
+	ddl_txn_block_commit_in_progress = use_regular_txn_block;
 	YBClearDdlTransactionState();
 
 	if (use_regular_txn_block)
+	{
 		HandleYBStatus(YBCPgCommitPlainTransactionContainingDDL(MyDatabaseId, is_silent_altering));
+		ddl_txn_block_commit_in_progress = false;
+		/*
+		 * Next reads from catalog tables have to see changes made by the plain
+		 * transaction that contains DDL.
+		 */
+		if (YBCIsLegacyModeForCatalogOps())
+			YBCPgResetCatalogReadTime();
+	}
 	else
+	{
 		HandleYBStatus(YBCPgExitSeparateDdlTxnMode(MyDatabaseId,
 												   is_silent_altering));
+		/*
+		 * Next reads from catalog tables have to see changes made by the DDL transaction.
+		 */
+		YBCPgResetCatalogReadTime();
+	}
 
 	/*
 	 * Optimization to avoid redundant cache refresh on the current session
@@ -3269,11 +3696,19 @@ YBCommitTransactionContainingDDL()
 			 * That is even if the DDL has global impact, we only set the new
 			 * catalog version of MyDatabaseId in shared memory because we do
 			 * not know the new catalog version of any other databases for a
-			 * global impact DDL.
+			 * global impact DDL. For a breaking global impact DDL that is not
+			 * enough: a session on another database of this node would still
+			 * see its own database's stale shared catalog version, would not
+			 * refresh, and its next statement would fail with an invalidated
+			 * catalog snapshot. Wait for the heartbeat instead, it brings the
+			 * new catalog versions of all the databases.
 			 */
-			YbCheckNewSharedCatalogVersionOptimization(is_breaking_change,
-													   currentInvalMessages,
-													   nmsgs);
+			if (is_global_ddl && is_breaking_change)
+				YbWaitForSharedCatalogVersionToCatchup(YbGetNewCatalogVersion());
+			else
+				YbCheckNewSharedCatalogVersionOptimization(is_breaking_change,
+														   currentInvalMessages,
+														   nmsgs);
 			YbCheckNewLocalCatalogVersionOptimization();
 		}
 		else if (database_oid == MyDatabaseId || !YBIsDBCatalogVersionMode())
@@ -3285,17 +3720,75 @@ YBCommitTransactionContainingDDL()
 				 "local catalog version of db %u "
 				 "kept at %" PRIu64, database_oid, MyDatabaseId, YbGetCatalogCacheVersion());
 
-		if (YbIsClientYsqlConnMgr())
-		{
-			/* Wait for tserver hearbeat */
-			int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+		/*
+		 * Functions compiled since this transaction last incremented
+		 * function_cache_generation saw the definitions it has just committed.
+		 * When the local version advanced by just this DDL's increment, keep
+		 * YBGetActiveCatalogCacheVersion unchanged so that they stay valid to
+		 * avoid unnecessary recompile.
+		 */
+		if (function_cache_generation_bumped &&
+			YbGetCatalogCacheVersion() == prev_local_catalog_version + 1)
+			--function_cache_generation;
 
-			elog(LOG_SERVER_ONLY,
-				 "connection manager: adding sleep of %d microseconds "
-				 "after DDL commit",
-				 sleep);
-			pg_usleep(sleep);
+		if (YbIsClientYsqlConnMgr() ||
+			(YbIsYsqlConnMgrEnabled() &&
+			 YbCheckTserverResponseCacheForAuthGflags()))
+		{
+			/*
+			 * A conn mgr logical connection may run its next statement on a
+			 * different physical backend, so we want to make sure that the new
+			 * catalog version is available in local shared mem, so that the next
+			 * physical backend is aware of this DDL.
+			 *
+			 * If a ROLE DDL was run against a direct PG conn, we also want to try
+			 * and ensure that the conn mgr auth backends see it across all nodes.
+			 * That is why we also check for conn mgr being enabled, not just a conn
+			 * mgr client active.
+			 */
+			uint64_t	target_version = YbGetNewCatalogVersion();
+
+			bool		auth_may_be_stale =
+				!*YBCGetGFlags()->ysql_conn_mgr_use_auth_backend ||
+				YbCheckTserverResponseCacheForAuthGflags();
+
+			if (!(is_global_ddl && auth_may_be_stale) &&
+				target_version != YB_CATCACHE_VERSION_UNINITIALIZED)
+			{
+				YbWaitForSharedCatalogVersionToCatchup(target_version);
+			}
+			else
+			{
+				/*
+				 * For a ROLE DDL like DROP ROLE, regular YSQL
+				 * usually guarantees that a new physical backend will fail to connect
+				 * to this role. In conn mgr case, this may not be guaranteed in two
+				 * cases
+				 * 1. Auth passthrough, where auth is performed against a pool of
+				 * control backends
+				 * 2. Auth backend, but using the tserver response cache for auth
+				 * In these, cases, given we are using cached auth, maintaining this
+				 * guarantee requires that we ensure this catalog version is propagated
+				 * to all other nodes.
+				 *
+				 * TODO(#33073): Note: The sleep below is a hack that ideally needs to
+				 * be replaced with an equivalent of WaitForYsqlBackendsCatalogVersions check.
+				 */
+				int32_t		sleep = 1000 * 2 * YBGetHeartbeatIntervalMs();
+
+				elog(LOG_SERVER_ONLY,
+					 "connection manager: adding sleep of %d microseconds "
+					 "after global impact DDL commit",
+					 sleep);
+				pg_usleep(sleep);
+			}
 		}
+	}
+
+	if (increment_logical_client_version)
+	{
+		elog(LOG, "Logical client version incremented");
+		YbSendMasterLogicalClientVersionToFrontend();
 	}
 
 	List	   *handles = YBGetDdlHandles();
@@ -3324,8 +3817,11 @@ YBCommitTransactionContainingDDL()
 	}
 	YBClearDdlHandles();
 	if (increment_done)
+	{
 		YBC_LOG_INFO("%s: got %d invalidation messages, local catalog version %" PRIu64,
 			 __func__, nmsgs, yb_catalog_cache_version);
+		yb_catalog_prefetch_wave_pending = true;
+	}
 }
 
 void
@@ -3424,8 +3920,70 @@ static bool
 YbIsTopLevelOrAtomicStatement(ProcessUtilityContext context)
 {
 	return context == PROCESS_UTILITY_TOPLEVEL ||
-		(context == PROCESS_UTILITY_QUERY &&
-		 ddl_transaction_state.current_stmt_node_tag != T_RefreshMatViewStmt);
+		context == PROCESS_UTILITY_QUERY;
+}
+
+/*
+ * Undo YbGetDdlMode's write of is_top_level_ddl_active once the statement is
+ * done. A top-level statement clears it: not all statements (for eg. DMLs)
+ * call YBTxnDdlProcessUtility and hence YbGetDdlMode, so it cannot wait to be
+ * unset upon receiving the next statement. An atomic statement runs inside
+ * an enclosing one and restores the value that statement had.
+ */
+static void
+YbRestoreIsTopLevelDdlActive(ProcessUtilityContext context, bool prev_value)
+{
+	if (context == PROCESS_UTILITY_TOPLEVEL)
+		ddl_transaction_state.is_top_level_ddl_active = false;
+	else if (YbIsTopLevelOrAtomicStatement(context))
+		ddl_transaction_state.is_top_level_ddl_active = prev_value;
+}
+
+/*
+ * This function tells if a statement can never increment the catalog version.
+ *
+ * This function examines the statement. It does not examine the DDL mode,
+ * because the DDL mode is not enough. A statement can start without the
+ * YB_SYS_CAT_MOD_ASPECT_VERSION_INCREMENT aspect and increment the catalog
+ * version later. There are three ways for this to occur:
+ *
+ * - A subcommand increments the catalog version. For example, CREATE TABLE ...
+ *	 REFERENCES executes an ALTER TABLE subcommand for the foreign key. The
+ *	 subcommand has the aspect, but the CREATE TABLE statement does not have it.
+ * - An event trigger executes a DDL. YbGetDdlMode calculates the mode of that
+ *	 DDL separately from the mode of the statement that fires the trigger.
+ * - A later statement in the same transaction block increments the catalog
+ *	 version.
+ *
+ * The statements for which this function returns true prevent all three of
+ * these conditions.
+ *
+ * DISCARD ALL is the only such statement. It changes the state of the
+ * session only. It drops the temporary objects of the session, but no other
+ * session can see those objects, and the catalog version does not change.
+ * PostgreSQL also makes DISCARD ALL a standalone statement.
+ * PreventInTransactionBlock() rejects it in a transaction block, in a
+ * subtransaction, in a pipeline, and in a function body. But this function is
+ * called before that check, and the lock decision persists if a savepoint
+ * rollback catches the error. Thus this function does the same check with
+ * IsInTransactionBlock(). A DISCARD ALL that passes it is the only DDL of its
+ * transaction.
+ *
+ * DROP TABLE of a temporary table is not such a statement. It also does not
+ * increment the catalog version, but it does not prevent the three conditions
+ * above. DISCARD ALL deletes its temporary objects with performDeletion(), and
+ * the DISCARD statement does not fire an event trigger. DROP TABLE does fire
+ * event triggers, and an event trigger can execute a DDL that increments the
+ * catalog version. A transaction block can also contain DROP TABLE and a later
+ * statement that increments the catalog version.
+ */
+static bool
+YbDdlCannotIncrementCatalogVersion(Node *parsetree,
+								   ProcessUtilityContext context)
+{
+	return IsA(parsetree, DiscardStmt) &&
+		castNode(DiscardStmt, parsetree)->target == DISCARD_ALL &&
+		!IsInTransactionBlock(context == PROCESS_UTILITY_TOPLEVEL);
 }
 
 YbDdlModeOptional
@@ -3433,11 +3991,17 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 bool *requires_autonomous_transaction)
 {
 	bool		is_ddl = true;
-	bool		is_version_increment = true;
+	bool		should_increment_version_by_default =
+		yb_test_make_all_ddl_statements_incrementing ||
+		yb_always_increment_catalog_version_on_ddl;
+	bool		is_version_increment = should_increment_version_by_default;
 	bool		is_breaking_change = true;
 	bool		is_altering_existing_data = false;
 	bool		should_run_in_autonomous_transaction = false;
 	bool		is_top_level = (context == PROCESS_UTILITY_TOPLEVEL);
+
+	if (!is_top_level)
+		skip_intents_txn_state.has_seen_non_top_level = true;
 
 	Assert(requires_autonomous_transaction);
 	*requires_autonomous_transaction = false;
@@ -3462,12 +4026,6 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		};
 	}
 
-	/*
-	 * Note: REFRESH MATVIEW (CONCURRENTLY) executes subcommands using SPI.
-	 * So, if the context is PROCESS_UTILITY_QUERY (command triggered using
-	 * SPI), and the current original node tag is T_RefreshMatViewStmt, do
-	 * not update the original node tag.
-	 */
 	if (YbIsTopLevelOrAtomicStatement(context))
 	{
 		/*
@@ -3477,9 +4035,26 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		 * be incremented.
 		 */
 		ddl_transaction_state.current_stmt_node_tag = node_tag;
+		ddl_transaction_state.stmt_cannot_increment_version =
+			YbDdlCannotIncrementCatalogVersion(parsetree, context);
+		if (ddl_transaction_state.current_stmt_ddl_command_tag != CMDTAG_UNKNOWN)
+			ddl_transaction_state.last_stmt_ddl_command_tag =
+				ddl_transaction_state.current_stmt_ddl_command_tag;
 		ddl_transaction_state.current_stmt_ddl_command_tag =
 			CreateCommandTag(parsetree);
-		if (CheckIsAnalyzeDDL() && !ddl_transaction_state.userid_and_sec_context.is_set)
+		ddl_transaction_state.current_stmt_is_analyze =
+			(node_tag == T_VacuumStmt &&
+			 ddl_transaction_state.current_stmt_ddl_command_tag == CMDTAG_ANALYZE);
+		/*
+		 * See YbUserIdAndSecContext. With transactional DDL, YBResetDdlState
+		 * runs from YBCAbortTransaction, after AbortTransaction has restored
+		 * the session's own context, so a saved context would replace it:
+		 * a rolled-back SET ROLE, or the matview owner and
+		 * SECURITY_RESTRICTED_OPERATION of the ANALYZE that REFRESH
+		 * MATERIALIZED VIEW CONCURRENTLY runs through SPI.
+		 */
+		if (!YBIsDdlTransactionBlockEnabled() && CheckIsAnalyzeDDL() &&
+			!ddl_transaction_state.userid_and_sec_context.is_set)
 		{
 			Oid			save_userid;
 			int			save_sec_context;
@@ -3493,10 +4068,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 	else
 	{
 		Assert(context == PROCESS_UTILITY_SUBCOMMAND ||
-			   context == PROCESS_UTILITY_QUERY_NONATOMIC ||
-			   (context == PROCESS_UTILITY_QUERY &&
-				ddl_transaction_state.current_stmt_node_tag ==
-				T_RefreshMatViewStmt));
+			   context == PROCESS_UTILITY_QUERY_NONATOMIC);
 
 		is_version_increment = false;
 		is_breaking_change = false;
@@ -3521,7 +4093,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * Simple add objects are not breaking changes, and they do not even require
 			 * a version increment because we do not do any negative caching for them.
 			 */
-			is_version_increment = false;
+			is_version_increment = should_increment_version_by_default;
 			is_breaking_change = false;
 			break;
 
@@ -3545,7 +4117,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * increment.
 			 */
 			if (!yb_enable_alter_table_rewrite)
-				is_version_increment = false;
+				is_version_increment = should_increment_version_by_default;
 			is_breaking_change = false;
 			break;
 
@@ -3564,7 +4136,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 
 			/* Create or replace view needs to increment catalog version. */
 			if (!castNode(ViewStmt, parsetree)->replace)
-				is_version_increment = false;
+				is_version_increment = should_increment_version_by_default;
 			break;
 
 		case T_CompositeTypeStmt:	/* Create (composite) type */
@@ -3616,7 +4188,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				int			nopts = list_length(stmt->options);
 
 				if (nopts == 0)
-					is_version_increment = false;
+					is_version_increment = should_increment_version_by_default;
 				else
 				{
 					bool		reference_other_role = false;
@@ -3635,7 +4207,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 						}
 					}
 					if (!reference_other_role)
-						is_version_increment = false;
+						is_version_increment = should_increment_version_by_default;
 				}
 				break;
 			}
@@ -3692,9 +4264,15 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 				}
 
 				if (stmt->relation->relpersistence == RELPERSISTENCE_TEMP)
+				{
+					is_version_increment = false;
+					is_altering_existing_data = true;
 					YBMarkTxnUsesTempRelAndSetTxnId();
-
-				is_version_increment = false;
+				}
+				else
+				{
+					is_version_increment = should_increment_version_by_default;
+				}
 				break;
 			}
 
@@ -3703,13 +4281,31 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * (eg: partitions) cannot be created using this statement.
 			 */
 		case T_CreateTableAsStmt:
-			/*
-			 * Simple add objects are not breaking changes, and they do not even require
-			 * a version increment because we do not do any negative caching for them.
-			 */
-			is_version_increment = false;
-			is_breaking_change = false;
-			break;
+			{
+				CreateTableAsStmt *stmt = castNode(CreateTableAsStmt, parsetree);
+
+				/*
+				 * Simple add objects are not breaking changes, and they do not even require
+				 * a version increment because we do not do any negative caching for them.
+				 *
+				 * Temp tables are session-local, so they do not need catalog version
+				 * increments. They also alter existing data since they create relations
+				 * visible only to this transaction/session.
+				 */
+				if (stmt->into && stmt->into->rel &&
+					stmt->into->rel->relpersistence == RELPERSISTENCE_TEMP)
+				{
+					is_version_increment = false;
+					is_altering_existing_data = true;
+					YBMarkTxnUsesTempRelAndSetTxnId();
+				}
+				else
+				{
+					is_version_increment = should_increment_version_by_default;
+				}
+				is_breaking_change = false;
+				break;
+			}
 
 		case T_CreateSeqStmt:
 			is_breaking_change = false;
@@ -3719,7 +4315,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * cache is updated.
 			 */
 			if (!OidIsValid(castNode(CreateSeqStmt, parsetree)->ownerId))
-				is_version_increment = false;
+				is_version_increment = should_increment_version_by_default;
 			break;
 
 		case T_CreateFunctionStmt:
@@ -3748,47 +4344,37 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		case T_DropStmt:
 			{
 				/*
-				 * If this is a DROP statement that is being executed as part of
-				 * REFRESH MATVIEW (CONCURRENTLY), we are only dropping temporary
-				 * tables, and do not need to increment catalog version.
+				 * If all dropped objects are temporary, we do not need to
+				 * bump the catalog version.
 				 */
-				if (ddl_transaction_state.current_stmt_node_tag == T_RefreshMatViewStmt)
-					is_version_increment = false;
-				else
+				DropStmt   *stmt = castNode(DropStmt, parsetree);
+
+				if (stmt->removeType == OBJECT_INDEX ||
+					stmt->removeType == OBJECT_TABLE ||
+					stmt->removeType == OBJECT_VIEW)
 				{
-					/*
-					 * If all dropped objects are temporary, we do not need to
-					 * bump the catalog version.
-					 */
-					DropStmt   *stmt = castNode(DropStmt, parsetree);
+					ListCell   *cell;
 
-					if (stmt->removeType == OBJECT_INDEX ||
-						stmt->removeType == OBJECT_TABLE ||
-						stmt->removeType == OBJECT_VIEW)
+					is_version_increment = false;
+					bool		marked_temp = false;
+
+					foreach(cell, stmt->objects)
 					{
-						ListCell   *cell;
+						RangeVar   *rel = makeRangeVarFromNameList((List *) lfirst(cell));
 
-						is_version_increment = false;
-						bool		marked_temp = false;
-
-						foreach(cell, stmt->objects)
+						if (!YbIsRangeVarTempRelation(rel))
+							is_version_increment = true;
+						else if (!marked_temp)
 						{
-							RangeVar   *rel = makeRangeVarFromNameList((List *) lfirst(cell));
-
-							if (!YbIsRangeVarTempRelation(rel))
-								is_version_increment = true;
-							else if (!marked_temp)
-							{
-								marked_temp = true;
-								YBMarkTxnUsesTempRelAndSetTxnId();
-							}
-							if (is_version_increment && marked_temp)
-								break;
+							marked_temp = true;
+							YBMarkTxnUsesTempRelAndSetTxnId();
 						}
-
-						if (!is_version_increment)
-							is_altering_existing_data = true;
+						if (is_version_increment && marked_temp)
+							break;
 					}
+
+					if (!is_version_increment)
+						is_altering_existing_data = true;
 				}
 				is_breaking_change = false;
 				break;
@@ -3813,7 +4399,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * catalog version mode.
 			 */
 			if (YBIsDBCatalogVersionMode())
-				is_version_increment = false;
+				is_version_increment = should_increment_version_by_default;
 			break;
 
 			/* All T_Alter... tags from nodes.h: */
@@ -3871,7 +4457,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					if (strcmp(def->defname, "password") == 0)
 					{
 						is_breaking_change = false;
-						is_version_increment = false;
+						is_version_increment = should_increment_version_by_default;
 					}
 				}
 				break;
@@ -3970,39 +4556,78 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 					YBMarkTxnUsesTempRelAndSetTxnId();
 				}
 				is_breaking_change = false;
-				should_run_in_autonomous_transaction = !IsInTransactionBlock(is_top_level);
+				should_run_in_autonomous_transaction = !IsInTransactionBlock(is_top_level) &&
+						YBCIsLegacyModeForCatalogOps();
 				break;
 			}
 
 		case T_VacuumStmt:
-			/* Vacuum with analyze updates relation and attribute statistics */
-			is_version_increment = false;
-			is_breaking_change = false;
-			VacuumStmt *vacuum_stmt = castNode(VacuumStmt, parsetree);
-
-			/* ANALYZE */
-			is_ddl = !vacuum_stmt->is_vacuumcmd;
-			ListCell   *lc;
-
-			if (!is_ddl)
 			{
-				foreach(lc, vacuum_stmt->options)
-				{
-					DefElem    *def_elem = lfirst_node(DefElem, lc);
+				/*
+				 * Four cases:
+				 * 1. VACUUM: No-op in YugabyteDB, no catalog version increment.
+				 * 2. ANALYZE: Increment catalog version.
+				 * 3. VACUUM ANALYZE: Same as ANALYZE, increment catalog version.
+				 * 4. ANALYZE of only temporary tables (e.g. the ones REFRESH
+				 *    MATERIALIZED VIEW CONCURRENTLY creates): No catalog version
+				 *    increment.
+				 */
+				VacuumStmt *vacuum_stmt = castNode(VacuumStmt, parsetree);
+				bool		is_analyze = false;
+				bool		all_temp = vacuum_stmt->rels != NIL;
+				ListCell   *rel_cell;
 
-					/* VACUUM ANALYZE */
-					is_ddl |= (strcmp(def_elem->defname, "analyze") == 0);
-					if (is_ddl)
+				foreach(rel_cell, vacuum_stmt->rels)
+				{
+					VacuumRelation *vrel = lfirst_node(VacuumRelation, rel_cell);
+
+					if (!vrel->relation ||
+						!YbIsRangeVarTempRelation(vrel->relation))
+					{
+						all_temp = false;
 						break;
+					}
 				}
+
+				is_breaking_change = false;
+				is_version_increment = false;
+
+				/* Case 2: ANALYZE */
+				if (!vacuum_stmt->is_vacuumcmd)
+					is_analyze = true;
+				else
+				{
+					ListCell   *lc;
+					foreach(lc, vacuum_stmt->options)
+					{
+						DefElem    *def_elem = lfirst_node(DefElem, lc);
+						if (strcmp(def_elem->defname, "analyze") == 0)
+						{
+							/* Case 3: VACUUM ANALYZE */
+							is_analyze = true;
+							break;
+						}
+					}
+				}
+
+				is_ddl = is_analyze;
+
+				/*
+				 * Cases 2 & 3: Increment catalog version for ANALYZE to force
+				 * catalog cache refresh for updated table statistics.
+				 * Case 4: Temporary tables are session-local, so only the local
+				 * tserver response cache needs to be cleared.
+				 */
+				if (is_analyze)
+				{
+					if (all_temp)
+						is_altering_existing_data = true;
+					else
+						is_version_increment = true;
+				}
+
+				break;
 			}
-			/*
-			 * Increment catalog version for ANALYZE statement to force catalog cache refresh
-			 * to pick up latest table statistics.
-			 */
-			if (is_ddl && ddl_transaction_state.current_stmt_node_tag == T_VacuumStmt)
-				is_version_increment = true;
-			break;
 
 		case T_RefreshMatViewStmt:
 			{
@@ -4050,7 +4675,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 			 * corruption, manual intervention is already needed, so might as
 			 * well let the user deal with refreshing clients.
 			 */
-			is_version_increment = false;
+			is_version_increment = should_increment_version_by_default;
 			is_breaking_change = false;
 			break;
 
@@ -4107,6 +4732,20 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 	if (YbIsTopLevelOrAtomicStatement(context))
 		ddl_transaction_state.is_top_level_ddl_active = is_ddl;
 
+	/*
+	 * Remember the command tag of the top-level DDL statement. Subcommands
+	 * executed through SPI (for example the DDLs issued by an event trigger
+	 * function) arrive with context PROCESS_UTILITY_QUERY, which
+	 * YbIsTopLevelOrAtomicStatement treats as top-level, so they overwrite
+	 * current_stmt_ddl_command_tag above. Keeping the top-level tag separately
+	 * lets catalog version increments report the statement the user ran. This
+	 * is only used for reporting, and is cleared with the rest of the DDL
+	 * transaction state.
+	 */
+	if (is_top_level && is_ddl)
+		ddl_transaction_state.top_level_stmt_ddl_command_tag =
+			ddl_transaction_state.current_stmt_ddl_command_tag;
+
 	if (!is_ddl)
 	{
 		/*
@@ -4116,6 +4755,8 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		if (ddl_transaction_state.nesting_level == 0 &&
 			!ddl_transaction_state.use_regular_txn_block)
 			YBClearDdlTransactionState();
+		else
+			ddl_transaction_state.current_stmt_ddl_command_tag = CMDTAG_UNKNOWN;
 		return (YbDdlModeOptional)
 		{
 		};
@@ -4127,12 +4768,7 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 	 */
 	if (yb_make_next_ddl_statement_nonbreaking)
 		is_breaking_change = false;
-	/*
-	 * If yb_make_all_ddl_statements_incrementing is true, we should be incrementing
-	 * the catalog version for all DDL statements.
-	 */
-	if (yb_make_all_ddl_statements_incrementing)
-		is_version_increment = true;
+
 	/*
 	 * If yb_make_next_ddl_statement_nonincrementing is true, then no DDL statement
 	 * will cause a catalog version to increment. Note that we also disable breaking
@@ -4173,10 +4809,27 @@ YbGetDdlMode(PlannedStmt *pstmt, ProcessUtilityContext context,
 		aspects |= YB_SYS_CAT_MOD_ASPECT_VERSION_INCREMENT;
 
 	if (is_breaking_change)
+	{
 		aspects |= YB_SYS_CAT_MOD_ASPECT_BREAKING_CHANGE;
+		/*
+		 * Remember which statement made this DDL a breaking change, for the
+		 * same reason as global_ddl_command_tag above. This is past the
+		 * yb_make_next_ddl_statement_nonbreaking handling, so it reflects the
+		 * final decision.
+		 */
+		if (ddl_transaction_state.breaking_ddl_command_tag == CMDTAG_UNKNOWN)
+			ddl_transaction_state.breaking_ddl_command_tag =
+				ddl_transaction_state.current_stmt_ddl_command_tag;
+	}
 
 	*requires_autonomous_transaction = YBIsDdlTransactionBlockEnabled() &&
 		should_run_in_autonomous_transaction;
+
+	Assert(!(ddl_transaction_state.stmt_cannot_increment_version &&
+			 is_version_increment));
+
+	if (!is_version_increment)
+		ddl_transaction_state.current_stmt_ddl_command_tag = CMDTAG_UNKNOWN;
 
 	return (YbDdlModeOptional)
 	{
@@ -4245,6 +4898,8 @@ CheckAlterDatabaseDdl(PlannedStmt *pstmt)
 		 */
 		ddl_transaction_state.database_oid = get_database_oid(dbname, false);
 		ddl_transaction_state.is_global_ddl = false;
+		/* The global impact is cleared, so is its attribution. */
+		ddl_transaction_state.global_ddl_command_tag = CMDTAG_UNKNOWN;
 	}
 	else
 		ddl_transaction_state.database_oid = InvalidOid;
@@ -4262,6 +4917,27 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 {
 
 	bool		should_run_in_autonomous_transaction = false;
+
+	/*
+	 * Taken before YbGetDdlMode, which may set any of them. Unlike the rest of the state it
+	 * records, these are assigned only while still unset, so a statement that throws before it
+	 * finishes would leave them to be reported against someone else's catalog version bump.
+	 */
+	const bool	prev_is_global_ddl = ddl_transaction_state.is_global_ddl;
+	const CommandTag prev_global_ddl_command_tag =
+		ddl_transaction_state.global_ddl_command_tag;
+	const CommandTag prev_breaking_ddl_command_tag =
+		ddl_transaction_state.breaking_ddl_command_tag;
+	/*
+	 * A statement run through SPI, e.g. by REFRESH MATERIALIZED VIEW
+	 * CONCURRENTLY or an event trigger, must hand back the enclosing
+	 * statement's value when it finishes. Clearing it would let the query
+	 * layer retry the enclosing DDL in READ COMMITTED, see postgres.c. It is
+	 * not restored on error: postgres.c reads it to decide whether the failed
+	 * statement can be retried.
+	 */
+	const bool	prev_is_top_level_ddl_active =
+		ddl_transaction_state.is_top_level_ddl_active;
 	const YbDdlModeOptional ddl_mode =
 		YbGetDdlMode(pstmt, context, &should_run_in_autonomous_transaction);
 
@@ -4276,6 +4952,42 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 	const bool	use_separate_ddl_transaction =
 		is_ddl && (should_run_in_autonomous_transaction ||
 				   !YBIsDdlTransactionBlockEnabled());
+
+	/*
+	 * A bump this session made may still have the master leader fetching catalog snapshots for the
+	 * whole cluster. Wait for that to drain before this transaction adds another wave.
+	 *
+	 * A transaction bumps the version once however many DDLs it contains, so this fires on the
+	 * first version-bumping DDL of each one: the session waits once per transaction, not once per
+	 * DDL. In an explicit block that DDL need not be the first statement, so the wait can extend a
+	 * lock hold that was going to last until commit anyway. Running at statement start rather than
+	 * in the commit path keeps it interruptible and bounded by statement_timeout.
+	 *
+	 * The condition is the version-increment aspect YbGetDdlMode has already computed, so a
+	 * statement waits exactly when it is the one that will bump: a DDL the client sent, on its own
+	 * or inside a transaction block, one run from a function body, and one run from a procedure
+	 * that commits between its DDLs.
+	 */
+	if (yb_catalog_prefetch_wave_pending &&
+		is_ddl &&
+		(ddl_mode.value & YB_SYS_CAT_MOD_ASPECT_VERSION_INCREMENT))
+	{
+		PG_TRY();
+		{
+			YbWaitForMasterCatalogPrefetchDrain();
+		}
+		PG_CATCH();
+		{
+			YbRestoreIsTopLevelDdlActive(context, prev_is_top_level_ddl_active);
+			ddl_transaction_state.is_global_ddl = prev_is_global_ddl;
+			ddl_transaction_state.global_ddl_command_tag = prev_global_ddl_command_tag;
+			ddl_transaction_state.breaking_ddl_command_tag = prev_breaking_ddl_command_tag;
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		/* Cleared after the wait, so that a cancelled one leaves the next DDL to pay for it. */
+		yb_catalog_prefetch_wave_pending = false;
+	}
 
 	elog(DEBUG3, "is_ddl %d", is_ddl);
 	PG_TRY();
@@ -4309,27 +5021,32 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 				 * Disallow DDL if savepoint for DDL support is disabled and
 				 * there is an active savepoint except the implicit ones created
 				 * for READ COMMITTED isolation.
-				 *
-				 * TODO(#26734): Change the error message to suggest enabling
-				 * the savepoint feature once it is no longer a test flag.
 				 */
-				if (!*YBCGetGFlags()->TEST_ysql_yb_enable_ddl_savepoint_support &&
-					YBTransactionContainsNonReadCommittedSavepoint())
+				if (!(yb_enable_ddl_savepoint_infra &&
+					  *YBCGetGFlags()->ysql_yb_enable_ddl_savepoint_support) &&
+					YBTransactionContainsNonReadCommittedSavepoint(false /* skip_backward_compat_escape_hatch */ ))
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("interleaving SAVEPOINT & DDL in transaction"
-									" block not supported by YugaByte yet"),
-							 errhint("See https://github.com/yugabyte/yugabyte-db/issues/26734."
-									 " React with thumbs up to raise its priority.")));
+									" disallowed without DDL savepoint support"),
+							 errhint("Consider enabling ysql_yb_enable_ddl_savepoint_support.")));
 
 				YBAddDdlTxnState(ddl_mode.value);
-				YbMaybeLockMasterCatalogVersion();
-			}
 
-			if (YbShouldIncrementLogicalClientVersion(pstmt) &&
-				YbIsClientYsqlConnMgr() &&
-				YbIncrementMasterLogicalClientVersionTableEntry())
-				elog(LOG, "Logical client version incremented");
+				/*
+				 * Bump before the statement runs so that its validator
+				 * recompiles the function instead of reusing the cached old
+				 * definition. This is done here rather than in YbGetDdlMode,
+				 * which yb_pg_metrics also calls, and after YBAddDdlTxnState so
+				 * that an abort from here on clears
+				 * function_cache_generation_bumped.
+				 */
+				if (IsA(GetActualStmtNode(pstmt), CreateFunctionStmt))
+				{
+					++function_cache_generation;
+					ddl_transaction_state.function_cache_generation_bumped = true;
+				}
+			}
 		}
 
 		if (prev_ProcessUtility)
@@ -4341,33 +5058,21 @@ YBTxnDdlProcessUtility(PlannedStmt *pstmt,
 									context, params, queryEnv,
 									dest, qc);
 
-		/*
-		 * YB: Account for stats collected during the execution of utility command
-		 * Only refresh stats at the last level of nesting
-		 */
-		if (YBGetDdlNestingLevel() == 1)
-			YbRefreshSessionStatsDuringExecution();
-
 		if (is_ddl)
 		{
 			CheckAlterDatabaseDdl(pstmt);
+
+			if (YbShouldIncrementLogicalClientVersion(pstmt) &&
+				YbIsClientYsqlConnMgr())
+				ddl_transaction_state.increment_logical_client_version = true;
 
 			if (use_separate_ddl_transaction)
 				YBDecrementDdlNestingLevel();
 			else
 				YBMergeDdlTxnState();
-
-			/*
-			 * Reset the is_top_level_ddl_active for this statement as it is
-			 * done executing. This field is set in YbGetDdlMode when we detect
-			 * a DDL statement. We need to the unset it after the DDL statement
-			 * is done and cannot wait for it to be unset upon receiving the
-			 * next statement. This is because not all statements (for eg. DMLs)
-			 * call YBTxnDdlProcessUtility and hence YbGetDdlMode.
-			 */
-			if (YbIsTopLevelOrAtomicStatement(context))
-				ddl_transaction_state.is_top_level_ddl_active = false;
 		}
+
+		YbRestoreIsTopLevelDdlActive(context, prev_is_top_level_ddl_active);
 	}
 	PG_CATCH();
 	{
@@ -4402,6 +5107,8 @@ YBCInstallTxnDdlHook()
  *    1. Phase 3 scan/rewrite tables.
  *    2. Any failures during the ALTER TABLE operation, if DDL + DML transaction
  *       support is disabled.
+ * c) ROLLBACK TO SAVEPOINT operation if DDL savepoint support is enabled and
+ *    transaction block included an ALTER TABLE operation.
  */
 void
 YbInvalidateTableCacheForAlteredTables()
@@ -4421,6 +5128,9 @@ YbInvalidateTableCacheForAlteredTables()
 		{
 			YbDatabaseAndRelfileNodeOid *object_id =
 				(YbDatabaseAndRelfileNodeOid *) lfirst(lc);
+
+			YBC_LOG_INFO("Invalidating table cache entry for table %u:%u",
+						 object_id->database_oid, object_id->relfilenode_id);
 
 			/*
 			 * This is safe to do even for tables which don't exist or have
@@ -4466,9 +5176,87 @@ YBResetOperationsBuffering()
 }
 
 void
-YBFlushBufferedOperations(YbcFlushDebugContext *debug_context)
+YBFlushBufferedOperations(YbcFlushDebugContext debug_context)
 {
-	HandleYBStatus(YBCPgFlushBufferedOperations(debug_context));
+	HandleYBStatus(YBCPgFlushBufferedOperations(&debug_context));
+}
+
+typedef struct YbQueryState
+{
+	unsigned int executor_operation_nesting_level;
+	unsigned int utility_operation_nesting_level;
+} YbQueryState;
+
+static YbQueryState query_state = {0};
+static YbInstrumentation last_utility_yb_instr = {0};
+
+static void
+YBClearLastUtilityStats(void)
+{
+	memset(&last_utility_yb_instr, 0, sizeof(last_utility_yb_instr));
+}
+
+void
+YBOnExecutorOperationBegin()
+{
+	if (query_state.executor_operation_nesting_level == 0 &&
+		query_state.utility_operation_nesting_level == 0)
+		YBClearLastUtilityStats();
+	query_state.executor_operation_nesting_level++;
+}
+
+void
+YBOnExecutorOperationEnd(struct QueryDesc *queryDesc)
+{
+	Assert(query_state.executor_operation_nesting_level > 0);
+	if (IsYugaByteEnabled() &&
+		YBIsTopLevelExecutorOperation() &&
+		!queryDesc->yb_skip_finish_capture)
+		YbUpdateSessionStats(&queryDesc->yb_query_stats->yb_instr);
+
+	query_state.executor_operation_nesting_level--;
+}
+
+bool
+YBIsTopLevelExecutorOperation()
+{
+	return query_state.executor_operation_nesting_level == 1 &&
+		query_state.utility_operation_nesting_level == 0;
+}
+
+void
+YBOnUtilityOperationBegin()
+{
+	if (query_state.utility_operation_nesting_level == 0)
+		YBClearLastUtilityStats();
+	query_state.utility_operation_nesting_level++;
+}
+
+void
+YBOnUtilityOperationEnd()
+{
+	Assert(query_state.utility_operation_nesting_level > 0);
+
+	if (query_state.utility_operation_nesting_level == 1 &&
+		query_state.executor_operation_nesting_level == 0)
+		YbUpdateSessionStats(&last_utility_yb_instr);
+
+	query_state.utility_operation_nesting_level--;
+}
+
+void
+YBResetOperationTracking()
+{
+	memset(&query_state, 0, sizeof(query_state));
+	YBClearLastUtilityStats();
+}
+
+YbInstrumentation *
+YBGetUtilityOperationStats()
+{
+	if (!IsYugaByteEnabled())
+		return NULL;
+	return &last_utility_yb_instr;
 }
 
 bool
@@ -4610,6 +5398,29 @@ YbGetNumberOfFunctionOutputColumns(Oid func_oid)
 	ReleaseSysCache(proctup);
 
 	return ncols;
+}
+
+int
+YbGetNumberOfFunctionInputParameters(Oid func_oid)
+{
+	int			nargs = 0;		/* Equals to the number of IN parameters. */
+
+	HeapTuple	proctup = SearchSysCache1(PROCOID, ObjectIdGetDatum(func_oid));
+
+	if (!HeapTupleIsValid(proctup))
+		elog(ERROR, "cache lookup failed for function %u", func_oid);
+
+	bool		is_null = false;
+	Datum		pronargs = SysCacheGetAttr(PROCOID, proctup,
+											  Anum_pg_proc_pronargs,
+											  &is_null);
+
+	Assert(!is_null);
+	nargs = DatumGetInt16(pronargs);
+
+	ReleaseSysCache(proctup);
+
+	return nargs;
 }
 
 /*
@@ -4812,11 +5623,9 @@ YbTryGetTableProperties(Relation rel)
 }
 
 YbTableDistribution
-YbGetTableDistribution(Oid relid)
+YbGetTableDistribution(Relation relation)
 {
 	YbTableDistribution result;
-	Relation	relation = RelationIdGetRelation(relid);
-
 	if (IsSystemRelation(relation))
 		result = YB_SYSTEM;
 	else
@@ -4829,6 +5638,14 @@ YbGetTableDistribution(Oid relid)
 		else
 			result = YB_RANGE_SHARDED;
 	}
+	return result;
+}
+
+YbTableDistribution
+YbGetTableDistributionById(Oid relid)
+{
+	Relation	relation = RelationIdGetRelation(relid);
+	YbTableDistribution result = YbGetTableDistribution(relation);
 	RelationClose(relation);
 	return result;
 }
@@ -4872,7 +5689,7 @@ yb_hash_code(PG_FUNCTION_ARGS)
 		size += typesize;
 	}
 
-	arg_buf = alloca(size);
+	arg_buf = palloc(size);
 
 	/* TODO(Tanuj): Look into caching the above buffer */
 
@@ -4908,6 +5725,8 @@ yb_hash_code(PG_FUNCTION_ARGS)
 
 	/* hash the contents of the buffer and return */
 	uint16_t	hashed_val = YBCCompoundHash(arg_buf, total_bytes);
+
+	pfree(arg_buf);
 
 	PG_RETURN_UINT16(hashed_val);
 }
@@ -5089,6 +5908,26 @@ yb_database_clones(PG_FUNCTION_ARGS)
 	MemoryContextSwitchTo(oldcontext);
 
 	return (Datum) 0;
+}
+
+/* This function caches the local tserver's uuid locally */
+const unsigned char *
+YbGetLocalTServerUuid()
+{
+	static const unsigned char *local_tserver_uuid = NULL;
+
+	if (!local_tserver_uuid && IsYugaByteEnabled())
+		local_tserver_uuid = YBCGetLocalTserverUuid();
+
+	return local_tserver_uuid;
+}
+
+Datum
+yb_get_local_tserver_uuid(PG_FUNCTION_ARGS)
+{
+	pg_uuid_t *uuid = (pg_uuid_t *) palloc(UUID_LEN);
+	memcpy(uuid->data, YbGetLocalTServerUuid(), UUID_LEN);
+	return UUIDPGetDatum(uuid);
 }
 
 /*
@@ -5700,6 +6539,42 @@ yb_is_database_colocated(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Return leader SST+WAL disk size in bytes for a tablegroup's colocation
+ * parent tablet. Matches GetTableDiskSize / pg_table_size semantics (RF=1
+ * leader footprint). Errors if the oid is not a pg_yb_tablegroup entry.
+ */
+Datum
+yb_tablegroup_size(PG_FUNCTION_ARGS)
+{
+	Oid			tablegroup_oid = PG_GETARG_OID(0);
+	int64_t		size = 0;
+	int32_t		num_missing_tablets = 0;
+	char	   *grpname;
+
+	grpname = get_tablegroup_name(tablegroup_oid);
+	if (grpname == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("tablegroup with OID %u does not exist", tablegroup_oid)));
+
+	HandleYBStatus(YBCPgGetTablegroupDiskSize(tablegroup_oid,
+											  MyDatabaseId,
+											  MyDatabaseColocated,
+											  &size,
+											  &num_missing_tablets));
+	if (num_missing_tablets > 0)
+	{
+		elog(NOTICE,
+			 "%d tablets of tablegroup %s did not provide disk size "
+			 "estimates, and were not added to the displayed totals.",
+			 num_missing_tablets,
+			 grpname);
+	}
+
+	PG_RETURN_INT64(size);
+}
+
+/*
  * This function serves mostly as a helper for YSQL migration to introduce
  * pg_yb_catalog_version table without breaking version continuity.
  */
@@ -5727,9 +6602,27 @@ yb_is_local_table(PG_FUNCTION_ARGS)
 	{
 		PG_RETURN_BOOL(true);
 	}
-	YbGeolocationDistance distance = get_tablespace_distance(tablespaceId);
+	YbGeolocationDistance distance = get_geolocation_distance(tablespaceId);
 
 	PG_RETURN_BOOL(distance == REGION_LOCAL || distance == ZONE_LOCAL);
+}
+
+const char *
+YBGetCurrentCloud()
+{
+	return YBCGetGFlags()->placement_cloud;
+}
+
+const char *
+YBGetCurrentRegion()
+{
+	return YBCGetGFlags()->placement_region;
+}
+
+const char *
+YBGetCurrentZone()
+{
+	return YBCGetGFlags()->placement_zone;
 }
 
 Datum
@@ -6196,7 +7089,7 @@ YBComputeNonCSortKey(Oid collation_id, const char *value, int64_t bytes)
 	}
 	else
 	{
-		Assert(bsize >= 0);
+		Assert((ptrdiff_t) bsize >= 0);
 		/*
 		 * Both strxfrm and strxfrm_l return the length of the transformed
 		 * string not including the terminating \0 byte.
@@ -6293,7 +7186,7 @@ static bool
 YBNeedCollationEncoding(const YbcPgColumnInfo *column_info)
 {
 	/* We only need collation encoding for range keys. */
-	return (column_info->is_primary && !column_info->is_hash);
+	return (column_info->is_key && !column_info->is_hash);
 }
 
 void
@@ -6383,45 +7276,6 @@ IsYbFdwUser(Oid member)
 	return IsYugaByteEnabled() && has_privs_of_role(member, DEFAULT_ROLE_YB_FDW);
 }
 
-void
-YBSetParentDeathSignal()
-{
-#ifdef HAVE_SYS_PRCTL_H
-	char	   *pdeathsig_str = getenv("YB_PG_PDEATHSIG");
-
-	if (pdeathsig_str)
-	{
-		char	   *end_ptr = NULL;
-		long int	pdeathsig = strtol(pdeathsig_str, &end_ptr, 10);
-
-		if (end_ptr == pdeathsig_str + strlen(pdeathsig_str))
-		{
-			if (pdeathsig >= 1 && pdeathsig <= 31)
-			{
-				/*
-				 * TODO: prctl(PR_SET_PDEATHSIG) is Linux-specific, look into
-				 * portable ways to prevent orphans when parent is killed.
-				 */
-				prctl(PR_SET_PDEATHSIG, pdeathsig);
-			}
-			else
-			{
-				fprintf(stderr,
-						"Error: YB_PG_PDEATHSIG is an invalid signal value: %ld",
-						pdeathsig);
-			}
-
-		}
-		else
-		{
-			fprintf(stderr,
-					"Error: failed to parse the value of YB_PG_PDEATHSIG: %s",
-					pdeathsig_str);
-		}
-	}
-#endif
-}
-
 Oid
 YbGetRelfileNodeId(Relation relation)
 {
@@ -6485,7 +7339,8 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 	 */
 	int			sys_only_filter_attr = InvalidAttrNumber;
 	int			db_id = MyDatabaseId;
-	int			sys_table_index_id = InvalidOid;
+	int			mandatory_index_id = InvalidOid;
+	int			index_id = InvalidOid;
 	bool		fetch_ybctid = true;
 
 	switch (sys_table_id)
@@ -6493,21 +7348,28 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 			/* TemplateDb tables */
 		case AuthMemRelationId: /* pg_auth_members */
 			db_id = Template1DbOid;
-			sys_table_index_id = AuthMemMemRoleIndexId;
+			mandatory_index_id = AuthMemMemRoleIndexId;
 			sys_only_filter_attr = InvalidAttrNumber;
 			break;
 		case AuthIdRelationId:	/* pg_authid */
 			db_id = Template1DbOid;
-			sys_table_index_id = AuthIdRolnameIndexId;
+			/*
+			 * Mandatory: a conn mgr auth passthrough control backend looks up
+			 * roles by name while prefetching is active, and with its relcache
+			 * built, an AUTHNAME catcache miss (e.g. a dropped role) is an
+			 * index-ordered scan of pg_authid_rolname_index.
+			 */
+			mandatory_index_id = AuthIdRolnameIndexId;
 			sys_only_filter_attr = InvalidAttrNumber;
 			break;
 		case DatabaseRelationId:	/* pg_database */
 			db_id = Template1DbOid;
-			sys_table_index_id = DatabaseNameIndexId;
+			mandatory_index_id = DatabaseNameIndexId;
 			sys_only_filter_attr = InvalidAttrNumber;
 			break;
 
 		case YBCatalogVersionRelationId:	/* pg_yb_catalog_version */
+		case YBLogicalClientVersionRelationId:	/* pg_yb_logical_client_version */
 			fetch_ybctid = false;
 			yb_switch_fallthrough();
 
@@ -6523,96 +7385,99 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 			break;
 
 			/* MyDb tables */
+		case AggregateRelationId:	/* pg_aggregate */
+			sys_only_filter_attr = Anum_pg_aggregate_aggfnoid;
+			break;
 		case AccessMethodProcedureRelationId:	/* pg_amproc */
-			sys_table_index_id = AccessMethodProcedureIndexId;
+			mandatory_index_id = AccessMethodProcedureIndexId;
 			sys_only_filter_attr = Anum_pg_amproc_oid;
 			break;
 		case AccessMethodRelationId:	/* pg_am */
-			sys_table_index_id = AmNameIndexId;
+			index_id = AmNameIndexId;
 			sys_only_filter_attr = Anum_pg_am_oid;
 			break;
 		case AttrDefaultRelationId: /* pg_attrdef */
-			sys_table_index_id = AttrDefaultIndexId;
+			index_id = AttrDefaultIndexId;
 			sys_only_filter_attr = Anum_pg_attrdef_oid;
 			break;
 		case AttributeRelationId:	/* pg_attribute */
-			sys_table_index_id = AttributeRelidNameIndexId;
+			index_id = AttributeRelidNameIndexId;
 			sys_only_filter_attr = Anum_pg_attribute_attrelid;
 			break;
 		case CastRelationId:	/* pg_cast */
-			sys_table_index_id = CastSourceTargetIndexId;
+			mandatory_index_id = CastSourceTargetIndexId;
 			sys_only_filter_attr = Anum_pg_cast_oid;
 			break;
 		case ConstraintRelationId:	/* pg_constraint */
-			sys_table_index_id = ConstraintRelidTypidNameIndexId;
+			mandatory_index_id = ConstraintRelidTypidNameIndexId;
 			sys_only_filter_attr = Anum_pg_constraint_oid;
 			break;
 		case EnumRelationId:	/* pg_enum */
-			sys_table_index_id = EnumTypIdLabelIndexId;
+			mandatory_index_id = EnumTypIdLabelIndexId;
 			sys_only_filter_attr = Anum_pg_enum_oid;
 			break;
 		case IndexRelationId:	/* pg_index */
-			sys_table_index_id = IndexIndrelidIndexId;
+			index_id = IndexIndrelidIndexId;
 			sys_only_filter_attr = Anum_pg_index_indexrelid;
 			break;
 		case InheritsRelationId:	/* pg_inherits */
-			sys_table_index_id = InheritsParentIndexId;
+			mandatory_index_id = InheritsParentIndexId;
 			sys_only_filter_attr = Anum_pg_inherits_inhrelid;
 			break;
 		case NamespaceRelationId:	/* pg_namespace */
-			sys_table_index_id = NamespaceNameIndexId;
+			mandatory_index_id = NamespaceNameIndexId;
 			sys_only_filter_attr = Anum_pg_namespace_oid;
 			break;
 		case OperatorClassRelationId:	/* pg_opclass */
-			sys_table_index_id = OpclassAmNameNspIndexId;
+			index_id = OpclassAmNameNspIndexId;
 			sys_only_filter_attr = Anum_pg_opclass_oid;
 			break;
 		case OperatorRelationId:	/* pg_operator */
-			sys_table_index_id = OperatorNameNspIndexId;
+			mandatory_index_id = OperatorNameNspIndexId;
 			sys_only_filter_attr = Anum_pg_operator_oid;
 			break;
 		case PolicyRelationId:	/* pg_policy */
-			sys_table_index_id = PolicyPolrelidPolnameIndexId;
+			mandatory_index_id = PolicyPolrelidPolnameIndexId;
 			sys_only_filter_attr = Anum_pg_policy_oid;
 			break;
 		case ProcedureRelationId:	/* pg_proc */
-			sys_table_index_id = ProcedureNameArgsNspIndexId;
+			mandatory_index_id = ProcedureNameArgsNspIndexId;
 			sys_only_filter_attr = Anum_pg_proc_oid;
 			break;
 		case RelationRelationId:	/* pg_class */
-			sys_table_index_id = ClassNameNspIndexId;
+			index_id = ClassNameNspIndexId;
 			sys_only_filter_attr = Anum_pg_class_oid;
 			break;
 		case CollationRelationId:	/* pg_collation */
-			sys_table_index_id = CollationNameEncNspIndexId;
+			index_id = CollationNameEncNspIndexId;
 			break;
 		case RangeRelationId:	/* pg_range */
 			sys_only_filter_attr = Anum_pg_range_rngtypid;
 			break;
 		case RewriteRelationId: /* pg_rewrite */
-			sys_table_index_id = RewriteRelRulenameIndexId;
+			mandatory_index_id = RewriteRelRulenameIndexId;
 			sys_only_filter_attr = Anum_pg_rewrite_oid;
 			break;
 		case StatisticRelationId:	/* pg_statistic */
 			sys_only_filter_attr = Anum_pg_statistic_starelid;
 			break;
 		case StatisticExtRelationId:	/* pg_statistic_ext */
-			sys_table_index_id = StatisticExtNameIndexId;
+			mandatory_index_id = StatisticExtNameIndexId;
 			sys_only_filter_attr = Anum_pg_statistic_ext_oid;
 			break;
 		case StatisticExtDataRelationId:	/* pg_statistic_ext_data */
 			sys_only_filter_attr = Anum_pg_statistic_ext_data_stxoid;
 			break;
 		case TriggerRelationId: /* pg_trigger */
-			sys_table_index_id = TriggerRelidNameIndexId;
+			index_id = TriggerRelidNameIndexId;
 			sys_only_filter_attr = Anum_pg_trigger_oid;
 			break;
 		case TypeRelationId:	/* pg_type */
-			sys_table_index_id = TypeNameNspIndexId;
+			index_id = TypeNameNspIndexId;
 			sys_only_filter_attr = Anum_pg_type_oid;
 			break;
 		case AccessMethodOperatorRelationId:	/* pg_amop */
-			sys_table_index_id = AccessMethodOperatorIndexId;
+			mandatory_index_id = AccessMethodOperatorIndexId;
 			sys_only_filter_attr = Anum_pg_amop_oid;
 			break;
 		case PartitionedRelationId: /* pg_partitioned_table */
@@ -6629,10 +7494,14 @@ YbRegisterSysTableForPrefetching(int sys_table_id)
 			}
 	}
 
-	if (!*YBCGetGFlags()->ysql_minimal_catalog_caches_preload)
+	if (!YbUseMinimalCatalogCachesPreload())
 		sys_only_filter_attr = InvalidAttrNumber;
 
-	YBCRegisterSysTableForPrefetching(db_id, sys_table_id, sys_table_index_id,
+	Assert(mandatory_index_id == InvalidOid || index_id == InvalidOid);
+	if (*YBCGetGFlags()->ysql_catalog_prefetch_minimize_index_scans)
+		index_id = InvalidOid;
+	const int actual_index_id = mandatory_index_id == InvalidOid ? index_id : mandatory_index_id;
+	YBCRegisterSysTableForPrefetching(db_id, sys_table_id, actual_index_id,
 									  sys_only_filter_attr, fetch_ybctid);
 }
 
@@ -6643,7 +7512,15 @@ YbTryRegisterCatalogVersionTableForPrefetching()
 		YbRegisterSysTableForPrefetching(YBCatalogVersionRelationId);
 }
 
-bool
+void
+YbTryRegisterLogicalClientVersionTableForPrefetching()
+{
+	/* Only check existence as checking LCV type may require an RPC to the master. */
+	if (YbLogicalClientVersionTableExists())
+		YbRegisterSysTableForPrefetching(YBLogicalClientVersionRelationId);
+}
+
+static bool
 YBCIsRegionLocal(Relation rel)
 {
 	double		cost = 0.0;
@@ -6734,9 +7611,102 @@ parse_yb_read_time(const char *value, unsigned long long *result, bool *is_ht_un
 	return true;
 }
 
+/*
+ * Whether the local catalog version can be reset right now.  Inside a
+ * transaction block it does not get refreshed (see check_yb_read_time).
+ */
+static bool
+YbCanResetCatalogVersion(void)
+{
+	return (yb_disable_catalog_version_check ||
+			am_walsender ||
+			!IsTransactionBlock());
+}
+
+#define YB_READ_TIME_FIXED_IN_TXN_ERRMSG \
+	"yb_read_time cannot be changed inside a transaction block that started " \
+	"with it set"
+
+/*
+ * A transaction that started with yb_read_time set took no object locks
+ * (YbSetObjectLockingForCurrTxn); the rest of it must not run as of now
+ * without them.
+ */
+static bool
+YbCanChangeYbReadTimeInTxn(unsigned long long value_ull, bool is_ht_unit)
+{
+	return !(YbIsHistoricalCatalogRead() && IsTransactionBlock() &&
+			 (value_ull != yb_read_time || is_ht_unit != yb_is_read_time_ht));
+}
+
+/*
+ * guc.c restores a GUC's reset value without calling its check hook (RESET,
+ * SET ... TO DEFAULT, set_config() with a NULL value, RESET ALL), so those
+ * paths call this for yb_read_time instead.
+ */
+bool
+YbCanResetYbReadTime(const char *reset_val, int elevel)
+{
+	unsigned long long value_ull;
+	bool		is_ht_unit;
+
+	if (reset_val == NULL ||
+		!parse_yb_read_time(reset_val, &value_ull, &is_ht_unit) ||
+		YbCanChangeYbReadTimeInTxn(value_ull, is_ht_unit))
+		return true;
+
+	ereport(elevel,
+			(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+			 errmsg(YB_READ_TIME_FIXED_IN_TXN_ERRMSG)));
+	return false;
+}
+
 bool
 check_yb_read_time(char **newval, void **extra, GucSource source)
 {
+	/*
+	 * Disallow setting yb_read_time as a persistent default via
+	 * ALTER DATABASE SET, ALTER ROLE SET, or CREATE FUNCTION SET.
+	 * This GUC is inherently a per-session setting; persisting it at the
+	 * database or role level causes MISMATCHED_SCHEMA errors for all
+	 * subsequent connections.
+	 */
+	if (source == PGC_S_TEST)
+	{
+		GUC_check_errmsg("yb_read_time can only be set at the session "
+						 "level using SET, not as a persistent default "
+						 "via ALTER DATABASE, ALTER ROLE, or "
+						 "CREATE FUNCTION");
+		return false;
+	}
+
+	/*
+	 * Disallow setting yb_read_time inside an explicit transaction block.
+	 * Setting it resets the backend's local catalog version, which is not
+	 * refreshed while a transaction is already open, and can surface as a
+	 * confusing "Catalog Version Mismatch" error on a subsequent statement.
+	 * yb_read_time is meant to be set at the session level, before any
+	 * transaction is started.
+	 *
+	 * Carve-outs:
+	 *  - yb_disable_catalog_version_check: the caller has explicitly opted out
+	 *    of the catalog version check (e.g. xCluster, non-superuser CDC
+	 *    connector), so resetting the local catalog version is
+	 *    harmless.
+	 *  - walsender: logical replication snapshot consumers legitimately use
+	 *    SET LOCAL yb_read_time inside the snapshot transaction, and their
+	 *    reads do not send a catalog version anyway.
+	 */
+	if (!YbCanResetCatalogVersion())
+	{
+		GUC_check_errcode(ERRCODE_ACTIVE_SQL_TRANSACTION);
+		GUC_check_errmsg("yb_read_time cannot be set inside a transaction block");
+		GUC_check_errdetail("Set yb_read_time at the session level, outside an "
+							"explicit transaction block (BEGIN/COMMIT), or set "
+							"yb_disable_catalog_version_check first.");
+		return false;
+	}
+
 	/* Read time should be convertable to unsigned long long */
 	unsigned long long read_time_ull;
 	unsigned long long value_ull;
@@ -6744,6 +7714,13 @@ check_yb_read_time(char **newval, void **extra, GucSource source)
 
 	if (!parse_yb_read_time(*newval, &value_ull, &is_ht_unit))
 	{
+		return false;
+	}
+
+	if (!YbCanChangeYbReadTimeInTxn(value_ull, is_ht_unit))
+	{
+		GUC_check_errcode(ERRCODE_ACTIVE_SQL_TRANSACTION);
+		GUC_check_errmsg(YB_READ_TIME_FIXED_IN_TXN_ERRMSG);
 		return false;
 	}
 
@@ -6780,8 +7757,107 @@ check_yb_read_time(char **newval, void **extra, GucSource source)
 		GUC_check_errdetail("Provided timestamp is in the future.");
 		return false;
 	}
+
+	if (value_ull != 0 && YbHasActiveOrPendingListen())
+	{
+		GUC_check_errmsg("yb_read_time cannot be set while LISTEN is active");
+		return false;
+	}
 	return true;
 }
+
+/*
+ * Origination time, in Unix microseconds, stamped on the DocDB writes and
+ * commits this backend issues, so that StopPersisting/StartPersisting can
+ * block work by when it originated.  It must precede every write of the
+ * transaction (so writes cannot predate the stamp) and precede the shared
+ * catalog version check that the transaction's catalog cache rests on.
+ * Hence it is refreshed only at backend start, in the PostgresMain preamble
+ * for messages received outside a transaction (before
+ * YBCheckSharedCatalogCacheVersion), and before exit cleanup; parallel
+ * workers take their leader's value.  It is handed to pggate once per
+ * transaction, at transaction start.
+ */
+uint64_t	yb_origination_time = 0;
+
+/* Value of yb_origination_time_override; 0 means unset. */
+static uint64_t yb_origination_time_override = 0;
+
+void
+YbRefreshOriginationTime(void)
+{
+	if (yb_origination_time_override != 0)
+		yb_origination_time = yb_origination_time_override;
+	else
+		yb_origination_time = GetCurrentTimestamp() +
+			((POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
+			 SECS_PER_DAY * USECS_PER_SEC);
+}
+
+bool
+yb_check_origination_time_override(char **newval, void **extra,
+								   GucSource source)
+{
+	unsigned long long value;
+	char	   *endptr;
+	uint64_t   *myextra;
+
+	errno = 0;
+	value = strtoull(*newval, &endptr, 10);
+	if (endptr == *newval || *endptr != '\0' || errno == ERANGE ||
+		**newval == '-')
+	{
+		GUC_check_errdetail("Accepted value is a Unix timestamp in "
+							"microseconds, e.g., 1694673026673528, or 0 "
+							"for none.");
+		return false;
+	}
+
+	myextra = (uint64_t *) malloc(sizeof(uint64_t));
+	if (!myextra)
+		return false;
+	*myextra = value;
+	*extra = myextra;
+	return true;
+}
+
+void
+yb_assign_origination_time_override(const char *newval, void *extra)
+{
+	yb_origination_time_override = *((uint64_t *) extra);
+}
+
+/*
+ * Non-NULL while the system catalog cannot be read as of yb_read_time because
+ * that time is older than the sys catalog's history cutoff; holds the
+ * "Snapshot too old" message of the failed read (in TopMemoryContext, as it
+ * must survive the error recovery of every rejected statement).
+ *
+ * Setting yb_read_time resets the local catalog version, so the check before
+ * the next message (YBCheckSharedCatalogCacheVersion) runs a full catalog
+ * cache refresh as of that time, and the refresh sets the local version only
+ * once it has succeeded.  When it fails with "Snapshot too old" because the
+ * time is older than the sys catalog's history cutoff, the version stays
+ * reset, and the check before every later message runs the same refresh and
+ * fails the same way before the statement is even parsed, RESET yb_read_time
+ * included: the session is stuck.  History only moves forward, so running
+ * the refresh again cannot help.  Instead, while in this state:
+ *  - the yb_read_time global is forced to 0 while the GUC keeps the requested
+ *    value, so the refresh and the statements which get the user out of it
+ *    (SET/RESET yb_read_time, whose PGC_SUSET check calls superuser()) read
+ *    the catalog at the current time; SHOW still reports the requested time
+ *    and assign_yb_read_time still sees a change when the user sets the same
+ *    time again.  The global is also what pggate, the nextval/setval and
+ *    LISTEN checks and the relcache response-cache check consult, but none
+ *    of them can run here: every statement that could reach them is rejected.
+ *  - every other message that would look at the catalog (a simple query,
+ *    Parse, Bind, Describe of a statement, a fastpath call) is rejected by
+ *    YbCheckReadTimeTooOld() first, since it would otherwise see current
+ *    data while yb_read_time says otherwise.  This mirrors the
+ *    aborted-transaction check done at the same points.
+ * assign_yb_read_time() leaves the state.
+ */
+static char *yb_read_time_too_old_detail = NULL;
 
 void
 assign_yb_read_time(const char *newval, void *extra)
@@ -6789,7 +7865,9 @@ assign_yb_read_time(const char *newval, void *extra)
 	unsigned long long value_ull;
 	bool		is_ht_unit;
 
+	elog(DEBUG1, "Setting yb_read_time to %s", newval);
 	parse_yb_read_time(newval, &value_ull, &is_ht_unit);
+
 	/*
 	 * Don't refresh the sys caches in case the read time value didn't change.
 	 */
@@ -6797,6 +7875,12 @@ assign_yb_read_time(const char *newval, void *extra)
 
 	yb_read_time = value_ull;
 	yb_is_read_time_ht = is_ht_unit;
+
+	if (yb_read_time_too_old_detail)
+	{
+		pfree(yb_read_time_too_old_detail);
+		yb_read_time_too_old_detail = NULL;
+	}
 
 	/* Clear and reload system catalog caches, including all callbacks. */
 	if (needs_syscaches_refresh)
@@ -6812,12 +7896,141 @@ assign_yb_read_time(const char *newval, void *extra)
 	}
 }
 
+bool
+check_yb_read_time_skip_catalog(bool *newval, void **extra, GucSource source)
+{
+	/*
+	 * Changing this while yb_read_time is set resets the local catalog
+	 * version, which check_yb_read_time does not allow inside a transaction
+	 * block either.
+	 */
+	if (yb_read_time != 0 &&
+		*newval != yb_read_time_skip_catalog &&
+		!YbCanResetCatalogVersion())
+	{
+		GUC_check_errcode(ERRCODE_ACTIVE_SQL_TRANSACTION);
+		GUC_check_errmsg("yb_read_time_skip_catalog cannot be changed inside a "
+						 "transaction block while yb_read_time is set");
+		return false;
+	}
+	return true;
+}
+
+void
+assign_yb_read_time_skip_catalog(bool newval, void *extra)
+{
+	/* Whatever catalog we have cached was read as of some other time. */
+	if (yb_read_time != 0 && newval != yb_read_time_skip_catalog)
+		YbResetCatalogCacheVersion();
+}
+
+static void
+YbRaiseReadTimeTooOldError(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_SNAPSHOT_TOO_OLD),
+			 errmsg("cannot read the system catalog as of yb_read_time %s",
+					GetConfigOption("yb_read_time", false, false)),
+			 errdetail("%s", yb_read_time_too_old_detail),
+			 errhint("Set yb_read_time to 0 or to a more recent time. Until "
+					 "then, only SET/RESET yb_read_time and SHOW are accepted.")));
+}
+
+/*
+ * To be called from the PG_CATCH block around a catalog cache refresh between
+ * statements, once the caller has switched out of ErrorContext.  Does not return
+ * if the caught error is a "Snapshot too old" read as of a non-zero
+ * yb_read_time (see yb_read_time_too_old_detail); otherwise leaves the error
+ * state untouched for the caller to re-throw.
+ */
+void
+YbHandleReadTimeSnapshotTooOld(void)
+{
+	ErrorData  *edata;
+
+	/*
+	 * The walsender pins its catalog reads through assign_yb_read_time()
+	 * directly (YbSetVirtualWalCatalogSnapshot), so the GUC does not hold its
+	 * time and nothing it runs later would clear the state; it re-pins on
+	 * error instead.
+	 */
+	if (yb_read_time == 0 || am_walsender)
+		return;
+
+	edata = CopyErrorData();
+	if (edata->sqlerrcode != ERRCODE_SNAPSHOT_TOO_OLD)
+	{
+		FreeErrorData(edata);
+		return;
+	}
+	FlushErrorState();
+
+	if (yb_read_time_too_old_detail)
+		pfree(yb_read_time_too_old_detail);
+	yb_read_time_too_old_detail = MemoryContextStrdup(TopMemoryContext,
+													  edata->message);
+	FreeErrorData(edata);
+	yb_read_time = 0;
+	yb_is_read_time_ht = false;
+
+	YbRaiseReadTimeTooOldError();
+}
+
+/*
+ * The statements still accepted while yb_read_time_too_old_detail is set:
+ * those that may change yb_read_time (RESET and RESET ALL do not when the
+ * value came from the client's startup options, hence the hint's SET TO 0),
+ * and SHOW, which does not touch the catalog.
+ * NULL stands for a request that carries no statement at all (a fastpath
+ * function call), which therefore cannot be one of them.
+ */
+static bool
+YbIsReadTimeControlStmt(Node *parsetree)
+{
+	if (parsetree == NULL)
+		return false;
+
+	if (IsA(parsetree, VariableShowStmt))
+		return true;
+
+	if (IsA(parsetree, VariableSetStmt))
+	{
+		VariableSetStmt *stmt = (VariableSetStmt *) parsetree;
+
+		switch (stmt->kind)
+		{
+			case VAR_SET_VALUE:
+			case VAR_SET_DEFAULT:
+			case VAR_RESET:
+				return pg_strcasecmp(stmt->name, "yb_read_time") == 0;
+			case VAR_RESET_ALL:
+				return true;
+			default:
+				break;
+		}
+	}
+	return false;
+}
+
+/*
+ * Reject a raw parse tree that cannot run while the catalog is unreadable as
+ * of yb_read_time.  Must run after raw parsing, which needs no catalog, and
+ * before parse analysis, which does.
+ */
+void
+YbCheckReadTimeTooOld(Node *parsetree)
+{
+	if (yb_read_time_too_old_detail && !YbIsReadTimeControlStmt(parsetree))
+		YbRaiseReadTimeTooOldError();
+}
+
 void
 yb_assign_max_replication_slots(int newval, void *extra)
 {
 	ereport(NOTICE,
 			(errmsg("max_replication_slots should be controlled using the Gflag"
-					" \"max_replication_slots\" on the YB-Master process"),
+					" \"max_replication_slots\" on the YB-Master and YB-TServer"
+					" processes"),
 			 errdetail("In Yugabyte clusters, the replication slots are managed by"
 					   " the YB-Master globally. Hence limits on the number of"
 					   " replication slots should be controlled using Gflags and"
@@ -6836,30 +8049,23 @@ YBCheckServerAccessIsAllowed()
 }
 
 static void
-aggregateRpcMetrics(YbcPgExecStorageMetrics **instr_metrics,
+aggregateRpcMetrics(YbcPgExecStorageMetrics *instr_metrics,
 					const YbcPgExecStorageMetrics *exec_stats_metrics)
 {
-	uint64_t	instr_version = (*instr_metrics) ? (*instr_metrics)->version
-		: 0;
-
-	if (exec_stats_metrics->version == instr_version)
+	if (exec_stats_metrics->version == 0)
 		return;
 
-	if (!(*instr_metrics))
-		*instr_metrics = (YbcPgExecStorageMetrics *) palloc0(sizeof(YbcPgExecStorageMetrics));
-
-	(*instr_metrics)->version = exec_stats_metrics->version;
+	instr_metrics->version += exec_stats_metrics->version;
 
 	for (int i = 0; i < YB_STORAGE_GAUGE_COUNT; ++i)
-		(*instr_metrics)->gauges[i] += exec_stats_metrics->gauges[i];
+		instr_metrics->gauges[i] += exec_stats_metrics->gauges[i];
 
 	for (int i = 0; i < YB_STORAGE_COUNTER_COUNT; ++i)
-		(*instr_metrics)->counters[i] += exec_stats_metrics->counters[i];
-
+		instr_metrics->counters[i] += exec_stats_metrics->counters[i];
 	for (int i = 0; i < YB_STORAGE_EVENT_COUNT; ++i)
 	{
 		const YbcPgExecEventMetric *val = &exec_stats_metrics->events[i];
-		YbcPgExecEventMetric *agg = &(*instr_metrics)->events[i];
+		YbcPgExecEventMetric *agg = &instr_metrics->events[i];
 
 		agg->sum += val->sum;
 		agg->count += val->count;
@@ -6871,24 +8077,27 @@ aggregateStats(YbInstrumentation *instr, const YbcPgExecStats *exec_stats)
 {
 	/* User Table stats */
 	instr->tbl_reads.count += exec_stats->tables.reads;
-	instr->tbl_reads.wait_time += exec_stats->tables.read_wait;
-	instr->tbl_read_ops += exec_stats->tables.read_ops;
-	instr->tbl_writes += exec_stats->tables.writes;
+	instr->tbl_reads.ops_count += exec_stats->tables.read_ops;
 	instr->tbl_reads.rows_scanned += exec_stats->tables.rows_scanned;
+	instr->tbl_reads.rows_received += exec_stats->tables.rows_received;
+	instr->tbl_reads.wait_time += exec_stats->tables.read_wait;
+	instr->tbl_writes += exec_stats->tables.writes;
 
 	/* Secondary Index stats */
 	instr->index_reads.count += exec_stats->indices.reads;
-	instr->index_reads.wait_time += exec_stats->indices.read_wait;
-	instr->index_read_ops += exec_stats->indices.read_ops;
-	instr->index_writes += exec_stats->indices.writes;
+	instr->index_reads.ops_count += exec_stats->indices.read_ops;
 	instr->index_reads.rows_scanned += exec_stats->indices.rows_scanned;
+	instr->index_reads.rows_received += exec_stats->indices.rows_received;
+	instr->index_reads.wait_time += exec_stats->indices.read_wait;
+	instr->index_writes += exec_stats->indices.writes;
 
 	/* System Catalog stats */
 	instr->catalog_reads.count += exec_stats->catalog.reads;
-	instr->catalog_reads.wait_time += exec_stats->catalog.read_wait;
-	instr->catalog_read_ops += exec_stats->catalog.read_ops;
-	instr->catalog_writes += exec_stats->catalog.writes;
+	instr->catalog_reads.ops_count += exec_stats->catalog.read_ops;
 	instr->catalog_reads.rows_scanned += exec_stats->catalog.rows_scanned;
+	instr->catalog_reads.rows_received += exec_stats->catalog.rows_received;
+	instr->catalog_reads.wait_time += exec_stats->catalog.read_wait;
+	instr->catalog_writes += exec_stats->catalog.writes;
 
 	/* Flush stats */
 	instr->write_flushes.count += exec_stats->num_flushes;
@@ -6912,6 +8121,7 @@ getDiffReadWriteStats(const YbcPgExecReadWriteStats *current,
 			current->writes - old->writes,
 			current->read_wait - old->read_wait,
 			current->rows_scanned - old->rows_scanned,
+			current->rows_received - old->rows_received
 	};
 }
 
@@ -7071,10 +8281,23 @@ YbRecordCommitLatency(uint64_t latency_us)
 	yb_session_stats.current_state.stats.commit_wait += latency_us;
 }
 
+uint64_t
+YbGetTableRowsScanned()
+{
+	return yb_session_stats.current_state.stats.tables.rows_scanned;
+}
+
 void
 YbSetMetricsCaptureType(YbcPgMetricsCaptureType metrics_capture)
 {
 	yb_session_stats.current_state.metrics_capture = metrics_capture;
+}
+
+void
+YbSetMetricsCaptureTypeIfUnset(YbcPgMetricsCaptureType metrics_capture)
+{
+	if (yb_session_stats.current_state.metrics_capture == YB_YQL_METRICS_CAPTURE_NONE)
+		yb_session_stats.current_state.metrics_capture = metrics_capture;
 }
 
 void
@@ -7105,18 +8328,20 @@ YbGetNonSystemTablespaceOid(Relation rel)
 	return rel->rd_rel->reltablespace;
 }
 
-void
-YbMaybeSetNonSystemTablespaceOid(YbcPgStatement handle, Relation rel)
+YbcPgTableLocalityInfo
+YbBuildTableLocalityInfo(Relation rel)
 {
-	Oid			tablespace_oid = YbGetNonSystemTablespaceOid(rel);
-
-	if (OidIsValid(tablespace_oid))
+	return (YbcPgTableLocalityInfo)
 	{
-		YBCPgSetTablespaceOid(handle, tablespace_oid);
-#ifndef NDEBUG
-		YBCPgCheckTablespaceOid(MyDatabaseId, rel->rd_id, tablespace_oid);
-#endif
-	}
+		.is_region_local = YBCIsRegionLocal(rel), .tablespace_oid = YbGetNonSystemTablespaceOid(rel)
+	};
+}
+
+YbcPgTableLocalityInfo
+YbBuildSystemTableLocalityInfo(Oid sys_rel_oid)
+{
+	Assert(IsCatalogRelationOid(sys_rel_oid));
+	return (YbcPgTableLocalityInfo){};
 }
 
 uint64_t
@@ -7135,14 +8360,15 @@ YBGetDocDBWaitPolicy(LockWaitPolicy pg_wait_policy)
 {
 	LockWaitPolicy result = pg_wait_policy;
 
-	if (!YBCPgIsDdlMode() && IsolationIsSerializable())
+	if (!YBIsCurrentStmtDdl() && IsolationIsSerializable())
 	{
 		/*
 		 * TODO(concurrency-control): We don't honour SKIP LOCKED/ NO WAIT yet in serializable
 		 * isolation level.
 		 *
-		 * The !YBCPgIsDdlMode() check is to avoid the warning for DDLs because they try to acquire a
-		 * row lock on the catalog version with LockWaitError for Fail-on-Conflict semantics.
+		 * The !YBIsCurrentStmtDdl() check is to avoid the warning for DDLs because they try to
+		 * acquire a row lock on the catalog version with LockWaitError for Fail-on-Conflict
+		 * semantics.
 		 */
 		if (pg_wait_policy == LockWaitSkip || pg_wait_policy == LockWaitError)
 			elog(WARNING,
@@ -7181,15 +8407,6 @@ YbGetNumberOfDatabases()
 	 * databases back.
 	 */
 	return num_databases;
-}
-
-bool
-YbCatalogVersionTableInPerdbMode()
-{
-	bool		perdb_mode = false;
-
-	HandleYBStatus(YBCCatalogVersionTableInPerdbMode(&perdb_mode));
-	return perdb_mode;
 }
 
 static bool yb_is_batched_execution = false;
@@ -7266,23 +8483,496 @@ YbIsColumnPartOfKey(Relation rel, const char *column_name)
 	return false;
 }
 
-bool
-YbReturningListSubsetOfUpdatedCols(Relation rel, Bitmapset *updatedCols,
-								   List *returningList)
+/*
+ * Helper function to convert an A_Const node to its string representation.
+ * Returns true on success, false if the value type is not one we know how to
+ * serialize.
+ */
+static bool
+YbAppendAConstToString(StringInfo str, A_Const *aconst)
 {
-
-	ListCell   *lc;
-
-	foreach(lc, returningList)
+	if (aconst->isnull)
 	{
-		TargetEntry *element = (TargetEntry *) lfirst(lc);
+		appendStringInfoString(str, "NULL");
+		return true;
+	}
 
-		if (!bms_is_member(element->resorigcol -
-						   YBGetFirstLowInvalidAttributeNumber(rel),
-						   updatedCols))
+	switch (nodeTag(&aconst->val))
+	{
+		case T_Integer:
+			appendStringInfo(str, "%ld", (long) aconst->val.ival.ival);
+			return true;
+		case T_Float:
+			appendStringInfoString(str, aconst->val.fval.fval);
+			return true;
+		case T_Boolean:
+			appendStringInfoString(str, aconst->val.boolval.boolval ? "true" : "false");
+			return true;
+		case T_String:
+			{
+				/*
+				 * String values need to be properly quoted and escaped.
+				 * Use single quotes and escape any internal single quotes.
+				 * If the string contains backslashes, use E-string syntax
+				 * to ensure correct parsing regardless of
+				 * standard_conforming_strings setting.
+				 */
+				const char *s = aconst->val.sval.sval;
+				bool		has_backslash = (strchr(s, '\\') != NULL);
+
+				if (has_backslash)
+					appendStringInfoChar(str, 'E');
+				appendStringInfoChar(str, '\'');
+				for (; *s; s++)
+				{
+					if (*s == '\'')
+						appendStringInfoString(str, "''");
+					else if (*s == '\\')
+						appendStringInfoString(str, "\\\\");
+					else
+						appendStringInfoChar(str, *s);
+				}
+				appendStringInfoChar(str, '\'');
+				return true;
+			}
+		case T_BitString:
+			{
+				/*
+				 * The scanner stores bit-string literals with a leading 'b'
+				 * (binary) or 'x' (hex) marker so that bit_in() can dispatch
+				 * on it (see scan.l).  Strip the marker and emit the matching
+				 * SQL literal form so the value round-trips correctly.
+				 */
+				const char *bsval = aconst->val.bsval.bsval;
+
+				if (bsval[0] == 'x' || bsval[0] == 'X')
+					appendStringInfo(str, "X'%s'", bsval + 1);
+				else
+					appendStringInfo(str, "B'%s'", bsval + 1);
+				return true;
+			}
+		default:
 			return false;
 	}
-	return true;
+}
+
+/*
+ * Helper function to convert a single expression node to string.
+ * Handles A_Const, ColumnRef (for MINVALUE/MAXVALUE), TypeCast, and A_Expr
+ * (unary minus only).  Returns true on success, or false if the expression
+ * is of a kind we don't know how to serialize (e.g. a function call).  The
+ * grammar for SPLIT AT VALUES accepts an arbitrary expr_list, so any
+ * expression type is reachable here even though only constant-valued
+ * expressions actually make sense as split points.
+ */
+static bool
+YbAppendExprToString(StringInfo str, Node *expr)
+{
+	if (expr == NULL)
+	{
+		appendStringInfoString(str, "NULL");
+		return true;
+	}
+
+	switch (nodeTag(expr))
+	{
+		case T_A_Const:
+			return YbAppendAConstToString(str, (A_Const *) expr);
+
+		case T_ColumnRef:
+			{
+				/*
+				 * ColumnRef is used for MINVALUE and MAXVALUE keywords.
+				 */
+				ColumnRef  *cref = (ColumnRef *) expr;
+
+				if (list_length(cref->fields) == 1)
+				{
+					Node	   *field = linitial(cref->fields);
+
+					if (IsA(field, String))
+					{
+						const char *name = strVal(field);
+
+						if (pg_strcasecmp(name, "MINVALUE") == 0 ||
+							pg_strcasecmp(name, "MAXVALUE") == 0)
+						{
+							appendStringInfoString(str, name);
+							return true;
+						}
+					}
+				}
+				return false;
+			}
+
+		case T_TypeCast:
+			{
+				/*
+				 * TypeCast wraps a value with a type cast.  We just emit the
+				 * inner value; the surrounding CREATE TABLE statement (and
+				 * the column type) determine the resulting type.
+				 */
+				TypeCast   *tc = (TypeCast *) expr;
+
+				return YbAppendExprToString(str, tc->arg);
+			}
+
+		case T_A_Expr:
+			{
+				/*
+				 * Handle unary minus for negative numbers.  Anything else
+				 * (arbitrary arithmetic, etc.) is not serializable here.
+				 */
+				A_Expr	   *aexpr = (A_Expr *) expr;
+
+				if (aexpr->kind == AEXPR_OP &&
+					aexpr->lexpr == NULL &&
+					list_length(aexpr->name) == 1 &&
+					strcmp(strVal(linitial(aexpr->name)), "-") == 0)
+				{
+					appendStringInfoChar(str, '-');
+					return YbAppendExprToString(str, aexpr->rexpr);
+				}
+				return false;
+			}
+
+		default:
+			return false;
+	}
+}
+
+char *
+YbSplitPointsToString(List *split_points)
+{
+	StringInfoData str;
+	ListCell   *lc_point;
+	bool		first_point = true;
+
+	if (split_points == NIL)
+		return NULL;
+
+	initStringInfo(&str);
+	appendStringInfoChar(&str, '(');
+
+	foreach(lc_point, split_points)
+	{
+		List	   *point = (List *) lfirst(lc_point);
+		ListCell   *lc_val;
+		bool		first_val = true;
+
+		if (!first_point)
+			appendStringInfoString(&str, ", ");
+		first_point = false;
+
+		appendStringInfoChar(&str, '(');
+
+		foreach(lc_val, point)
+		{
+			Node	   *val = (Node *) lfirst(lc_val);
+
+			if (!first_val)
+				appendStringInfoString(&str, ", ");
+			first_val = false;
+
+			if (!YbAppendExprToString(&str, val))
+			{
+				pfree(str.data);
+				return NULL;
+			}
+		}
+
+		appendStringInfoChar(&str, ')');
+	}
+
+	appendStringInfoChar(&str, ')');
+
+	return str.data;
+}
+
+/*
+ * Reloption validate_cb for yb_presplit.  Invoked by the relopt machinery
+ * when an explicit value is supplied (e.g. WITH (yb_presplit=...) or
+ * SET (yb_presplit=...)).  Runs the value through the parser; syntactic
+ * problems are reported via ereport from raw_parser/grammar actions.
+ * Also rejects out-of-range tablet counts (the grammar accepts any Iconst,
+ * but a tablet count must be at least 1).  Relation-aware checks (hash vs
+ * range compatibility) live in YbValidatePresplitForRelation and run at
+ * CREATE/ALTER time.
+ */
+void
+YbValidatePresplitReloption(const char *value)
+{
+	YbOptSplit *split;
+
+	if (value == NULL || value[0] == '\0')
+		return;
+
+	split = YbParsePresplitString(value);
+	if (split && split->split_type == NUM_TABLETS && split->num_tablets <= 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("yb_presplit tablet count must be positive")));
+}
+
+/*
+ * Returns true if the relation is hash-partitioned at the storage level.
+ *
+ * For tables/matviews/partitioned tables the partitioning kind is determined
+ * by the primary key index's first column (ASC/DESC vs HASH); a heap with no
+ * primary key uses an implicit ybrowid hash column, so it is hash.
+ *
+ * For (partitioned) indexes the first column's INDOPTION_HASH bit on the
+ * relation itself answers directly.
+ */
+static bool
+YbRelationIsHashPartitioned(Relation rel)
+{
+	switch (rel->rd_rel->relkind)
+	{
+		case RELKIND_RELATION:
+		case RELKIND_MATVIEW:
+		case RELKIND_PARTITIONED_TABLE:
+		{
+			Oid			pkidx = RelationGetPrimaryKeyIndex(rel);
+			bool		hash;
+
+			if (!OidIsValid(pkidx))
+				return true;	/* no PK ⇒ implicit ybrowid hash */
+
+			Relation	pkrel = index_open(pkidx, AccessShareLock);
+
+			hash = (pkrel->rd_indoption != NULL &&
+					(pkrel->rd_indoption[0] & INDOPTION_HASH) != 0);
+			index_close(pkrel, AccessShareLock);
+			return hash;
+		}
+		case RELKIND_INDEX:
+		case RELKIND_PARTITIONED_INDEX:
+			return (rel->rd_indoption != NULL &&
+					(rel->rd_indoption[0] & INDOPTION_HASH) != 0);
+		default:
+			return false;
+	}
+}
+
+/*
+ * Validate that a yb_presplit string is compatible with `rel`'s partitioning
+ * kind.  Syntax is expected to have been validated already (e.g. via the
+ * reloption validate_cb); we ereport here only on hash/range mismatches.
+ *
+ * - SPLIT INTO N TABLETS  requires a hash-partitioned relation
+ * - SPLIT AT VALUES (...) requires a range-partitioned relation
+ */
+void
+YbValidatePresplitForRelation(Relation rel, const char *presplit_str)
+{
+	YbOptSplit *split = YbParsePresplitString(presplit_str);
+
+	if (split == NULL)
+		return;
+
+	bool		is_hash = YbRelationIsHashPartitioned(rel);
+
+	if (split->split_type == NUM_TABLETS && !is_hash)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("HASH columns must be present to use yb_presplit with tablet count")));
+
+	if (split->split_type == SPLIT_POINTS && is_hash)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("yb_presplit with split points is not yet supported for hash partitioned tables")));
+}
+
+/*
+ * Parse a yb_presplit reloption value into a YbOptSplit node.
+ *
+ * The persisted value comes in three flavors, all of which are accepted:
+ *   - A bare positive integer: "5"               (SPLIT INTO N TABLETS)
+ *   - A bare split-point list: "((100),(200))"   (SPLIT AT VALUES (...))
+ *   - A full clause:           "SPLIT INTO 5 TABLETS" or
+ *                              "SPLIT AT VALUES ((100),(200))"
+ *
+ * Bare forms are normalized by prepending "INTO ... TABLETS" or
+ * "AT VALUES ..." so that a single grammar production
+ * (yb_presplit_value, see gram.y) handles all flavors via
+ * RAW_PARSE_YB_SPLIT_CLAUSE.  This keeps gram.y as the single source of
+ * truth for SPLIT syntax and avoids a round-trip through a synthesized
+ * CREATE TABLE statement.
+ *
+ * Returns NULL for an empty input.  Syntax errors are reported via
+ * ereport by the parser, which is the desired behavior for the
+ * CREATE/ALTER call sites (validate_cb and YbSyncSplitOptionsAndPresplit).
+ */
+YbOptSplit *
+YbParsePresplitString(const char *presplit_str)
+{
+	const char *query;
+	char	   *prefixed = NULL;
+	List	   *parsetree;
+
+	if (presplit_str == NULL || presplit_str[0] == '\0')
+		return NULL;
+
+	if (presplit_str[0] == '(')
+		query = prefixed = psprintf("AT VALUES %s", presplit_str);
+	else if (pg_strncasecmp(presplit_str, "SPLIT", 5) == 0 ||
+			 pg_strncasecmp(presplit_str, "INTO", 4) == 0 ||
+			 pg_strncasecmp(presplit_str, "AT", 2) == 0)
+		query = presplit_str;
+	else
+		/* Treat anything else as the operand of SPLIT INTO N TABLETS. */
+		query = prefixed = psprintf("INTO %s TABLETS", presplit_str);
+
+	parsetree = raw_parser(query, RAW_PARSE_YB_SPLIT_CLAUSE);
+
+	if (prefixed)
+		pfree(prefixed);
+
+	if (list_length(parsetree) != 1)
+		return NULL;
+	return castNode(YbOptSplit, linitial(parsetree));
+}
+
+char *
+YbSplitOptionsToPresplitString(YbOptSplit *split_options)
+{
+	if (split_options == NULL)
+		return NULL;
+
+	if (split_options->split_type == NUM_TABLETS)
+	{
+		/* Format: just the number */
+		return psprintf("%d", split_options->num_tablets);
+	}
+	else if (split_options->split_type == SPLIT_POINTS &&
+			 split_options->split_points != NIL)
+	{
+		/* Format: ((val1), (val2), ...) */
+		return YbSplitPointsToString(split_options->split_points);
+	}
+
+	return NULL;
+}
+
+/*
+ * Reconcile a statement's SPLIT clause and its yb_presplit reloption prior
+ * to relation creation.
+ *
+ *   - If *split_options is set and yb_presplit is also in *options, the
+ *     user has specified both: the SPLIT clause governs the relation's
+ *     initial tablet layout, and the yb_presplit entry is persisted as-is
+ *     into pg_class.reloptions to serve as the user-recorded intent for
+ *     future operations (TRUNCATE/REFRESH/dump/restore).  The two are
+ *     allowed to disagree; the SPLIT clause "wins" for the immediate
+ *     layout, and the reloption "wins" for everything that later asks
+ *     "what did the user want?".  As a special case, an empty-string
+ *     yb_presplit is a "suppress auto-derive" sentinel: drop the entry so
+ *     it does not persist (ysql_dump --include-yb-metadata uses this on
+ *     CREATE statements for relations whose source had no yb_presplit but
+ *     for which the dump still emits a SPLIT clause to preserve the
+ *     current tablet count; without the sentinel, the auto-derive would
+ *     add yb_presplit=N to the restored relation and diverge from the
+ *     source).
+ *
+ *   - If *split_options is set and yb_presplit is not in *options, serialize
+ *     the SPLIT clause into a yb_presplit entry and append it to *options
+ *     so that the reloption tracks what the user just asked for.  If the
+ *     SPLIT clause contains expressions that cannot be serialized,
+ *     *split_options is left intact (so the relation is still created with
+ *     the original clause) and no yb_presplit entry is added.
+ *
+ *   - Otherwise, if a yb_presplit entry is present in *options, parse it
+ *     back into *split_options so the relation is created with the
+ *     persisted pre-split values (e.g., on pg_dump restore).
+ *
+ * Used by both CREATE TABLE and CREATE INDEX paths.
+ */
+void
+YbSyncSplitOptionsAndPresplit(YbOptSplit **split_options, List **options)
+{
+	ListCell   *lc;
+
+	if (*split_options)
+	{
+		char	   *presplit_str;
+		ListCell   *presplit_cell = NULL;
+		bool		presplit_is_sentinel = false;
+
+		foreach(lc, *options)
+		{
+			DefElem    *def = (DefElem *) lfirst(lc);
+
+			if (strcmp(def->defname, "yb_presplit") == 0)
+			{
+				char	   *val = defGetString(def);
+
+				presplit_cell = lc;
+				presplit_is_sentinel = (val != NULL && val[0] == '\0');
+				break;
+			}
+		}
+
+		if (presplit_cell != NULL)
+		{
+			if (presplit_is_sentinel)
+			{
+				/*
+				 * Drop the empty sentinel so it does not persist; the
+				 * SPLIT clause alone governs the relation's layout and no
+				 * yb_presplit reloption is recorded.
+				 */
+				*options = list_delete_cell(*options, presplit_cell);
+			}
+			/*
+			 * Otherwise keep both: the SPLIT clause governs the immediate
+			 * layout and the user-supplied yb_presplit is recorded as-is.
+			 */
+			return;
+		}
+
+		/*
+		 * No yb_presplit in *options: auto-derive it from the SPLIT clause
+		 * so the reloption tracks what the user just asked for.  If the
+		 * split options contain expressions we can't serialize (e.g.
+		 * function calls), YbSplitOptionsToPresplitString returns NULL and
+		 * we skip storing yb_presplit.  *split_options is left intact so
+		 * the relation is still created with the original SPLIT clause;
+		 * those expressions are evaluated at creation time by
+		 * YBTransformPartitionSplitValue.
+		 */
+		presplit_str = YbSplitOptionsToPresplitString(*split_options);
+		if (presplit_str != NULL)
+			*options = lappend(*options,
+							   makeDefElem("yb_presplit",
+										   (Node *) makeString(presplit_str),
+										   -1));
+		return;
+	}
+
+	/*
+	 * Derive split_options from yb_presplit if not already set.  An empty
+	 * sentinel here (no SPLIT clause given) is meaningless -- nothing to
+	 * suppress -- so strip it to avoid persisting an empty value into
+	 * pg_class.reloptions.
+	 */
+	foreach(lc, *options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (strcmp(def->defname, "yb_presplit") == 0)
+		{
+			char	   *val = defGetString(def);
+
+			if (val != NULL && val[0] == '\0')
+			{
+				*options = list_delete_cell(*options, lc);
+				return;
+			}
+			*split_options = YbParsePresplitString(val);
+			break;
+		}
+	}
 }
 
 /*
@@ -7312,6 +9002,18 @@ bool		yb_ysql_conn_mgr_superuser_existed = false;
  * are/were held by the current session.
  */
 bool		yb_ysql_conn_mgr_sticky_locks = false;
+
+/*
+ * `yb_ysql_conn_mgr_sticky_nontxn_object` denotes whether the session created
+ * state that a rollback does not undo. It is never cleared once set.
+ */
+bool		yb_ysql_conn_mgr_sticky_nontxn_object = false;
+
+bool		yb_ysql_conn_mgr_sticky_replication_origin = false;
+
+bool		yb_conn_mgr_replication_origin_permanent_sticky = false;
+
+bool		yb_enable_mage = false;
 
 bool
 YbIsSuperuserConnSticky()
@@ -7358,7 +9060,10 @@ YbIsStickyConnection(int *change)
 	elog(DEBUG5, "Number of sticky objects: %d", ysql_conn_mgr_sticky_object_count);
 	return (ysql_conn_mgr_sticky_object_count > 0) ||
 		YbIsConnectionMadeStickyUsingGUC() ||
-		yb_ysql_conn_mgr_sticky_locks;
+		yb_ysql_conn_mgr_sticky_locks ||
+		yb_ysql_conn_mgr_sticky_nontxn_object ||
+		yb_ysql_conn_mgr_sticky_replication_origin ||
+		YbHasReplicationOriginSetup();
 }
 
 void	  **
@@ -7463,8 +9168,9 @@ yb_use_tserver_key_auth_check_hook(bool *newval, void **extra, GucSource source)
 	if (MyProcPort->raddr.addr.ss_family != AF_UNIX)
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("yb_use_tserver_key_auth can only be set if the "
-						"connection is made over unix domain socket")));
+				 errmsg("%s can only be set if the connection is made over "
+						"unix domain socket",
+						YB_YCM_USE_TSERVER_KEY_AUTH)));
 
 	/*
 	 * If yb_use_tserver_key_auth is set, authentication method used
@@ -7566,7 +9272,8 @@ YbATCopyPrimaryKeyToCreateStmt(Relation rel, Relation pg_constraint,
  */
 void
 YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
-						 bool yb_copy_split_options)
+						 bool yb_copy_split_options,
+						 YbOptSplit *preserved_index_split_options)
 {
 	bool		isNull;
 	HeapTuple	indexTuple;
@@ -7576,6 +9283,7 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 	IndexInfo  *indexInfo;
 	oidvector  *indclass = NULL;
 	Datum		indclassDatum;
+	YbOptSplit *splitOpt = NULL;
 
 	tuple = SearchSysCache1(RELOID,
 							ObjectIdGetDatum(RelationGetRelid(indexRel)));
@@ -7591,7 +9299,8 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 							ShareLock);
 	indexInfo = BuildIndexInfo(indexRel);
 
-	YbGetTableProperties(indexRel);
+	YbTryGetTableProperties(indexRel);
+	YbGetTableProperties(indexedRel);
 
 	indexTuple = SearchSysCache1(INDEXRELID,
 								 ObjectIdGetDatum(RelationGetRelid(indexRel)));
@@ -7605,6 +9314,21 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 		indclass = (oidvector *) DatumGetPointer(indclassDatum);
 	ReleaseSysCache(indexTuple);
 
+	/*
+	 * If yb_copy_split_options is true, preserve the current table's split
+	 * state (including any automatic tablet splitting). Otherwise, use
+	 * default split options.
+	 *
+	 * Future work: When yb_copy_split_options is false, we could read from
+	 * the yb_presplit reloption to restore the original split configuration.
+	 */
+	if (yb_copy_split_options)
+	{
+		splitOpt = indexRel->yb_table_properties
+					? YbGetSplitOptions(indexRel)
+					: preserved_index_split_options;
+	}
+
 	YBCCreateIndex(RelationGetRelationName(indexRel),
 				   indexInfo,
 				   RelationGetDescr(indexRel),
@@ -7612,14 +9336,15 @@ YbIndexSetNewRelfileNode(Relation indexRel, Oid newRelfileNodeId,
 				   reloptions,
 				   RelationGetRelid(indexRel),
 				   indexedRel,
-				   yb_copy_split_options ? YbGetSplitOptions(indexRel) : NULL,
+				   splitOpt,
 				   true /* skip_index_backfill */ ,
-				   indexRel->yb_table_properties->is_colocated,
-				   indexRel->yb_table_properties->tablegroup_oid,
+				   indexedRel->yb_table_properties->is_colocated,
+				   indexedRel->yb_table_properties->tablegroup_oid,
 				   InvalidOid /* colocation ID */ ,
 				   indexRel->rd_rel->reltablespace,
 				   newRelfileNodeId,
-				   YbGetRelfileNodeId(indexRel),
+				   !indexRel->yb_table_properties ?
+					   InvalidOid : YbGetRelfileNodeId(indexRel) /* oldRelfileNodeId */ ,
 				   indclass ? indclass->values : NULL);
 
 	table_close(indexedRel, ShareLock);
@@ -7702,6 +9427,24 @@ YbIsUpdateOptimizationEnabled()
 }
 
 /*
+ * DO NOTHING and DO UPDATE use separate settings so that each pushdown path
+ * can be enabled independently.
+ */
+bool
+YbIsIocPushdownEnabled(OnConflictAction action)
+{
+	switch (action)
+	{
+		case ONCONFLICT_NOTHING:
+			return yb_enable_ioc_do_nothing_pushdown;
+		case ONCONFLICT_UPDATE:
+			return false;
+		default:
+			return false;
+	}
+}
+
+/*
  * In YB, a "relfilenode" corresponds to a DocDB table.
  * This function creates a new DocDB table for the given table,
  * with UUID corresponding to the given relfileNodeId.
@@ -7719,11 +9462,11 @@ YbRelationSetNewRelfileNode(Relation rel, Oid newRelfileNodeId,
 
 	YbATCopyPrimaryKeyToCreateStmt(rel, pg_constraint, dummyStmt);
 	table_close(pg_constraint, RowExclusiveLock);
-	if (yb_copy_split_options)
-	{
-		YbGetTableProperties(rel);
-		dummyStmt->split_options = YbGetSplitOptions(rel);
-	}
+
+	/*
+	 * Read reloptions from pg_class into dummyStmt->options.
+	 * This includes yb_presplit if it was set at table creation time.
+	 */
 	bool		is_null;
 	HeapTuple	tuple = SearchSysCache1(RELOID,
 										ObjectIdGetDatum(RelationGetRelid(rel)));
@@ -7733,6 +9476,20 @@ YbRelationSetNewRelfileNode(Relation rel, Oid newRelfileNodeId,
 	if (!is_null)
 		dummyStmt->options = untransformRelOptions(datum);
 	ReleaseSysCache(tuple);
+
+	/*
+	 * If yb_copy_split_options is true, we want to preserve the current
+	 * table's split state (including any automatic tablet splitting that
+	 * may have occurred). Otherwise, use default split options.
+	 *
+	 * Future work: When yb_copy_split_options is false, we could read from
+	 * the yb_presplit reloption to restore the original split configuration.
+	 */
+	if (yb_copy_split_options)
+	{
+		YbGetTableProperties(rel);
+		dummyStmt->split_options = YbGetSplitOptions(rel);
+	}
 	YBCCreateTable(dummyStmt, RelationGetRelationName(rel),
 				   rel->rd_rel->relkind, RelationGetDescr(rel),
 				   RelationGetRelid(rel),
@@ -7769,15 +9526,64 @@ YBCUpdateYbReadTimeAndInvalidateRelcache(uint64_t read_time_ht)
 	char		read_time[50];
 
 	sprintf(read_time, "%llu ht", (unsigned long long) read_time_ht);
-	elog(DEBUG1, "Setting yb_read_time to %s ", read_time);
 	assign_yb_read_time(read_time, NULL);
+	YBCPgResetHistoricalReadContext();
 	YbRelationCacheInvalidate();
+}
+
+void
+YBCSetHistoricalReadContext(uint64_t read_time_ht,
+							uint64_t in_txn_limit_ht,
+							const char *docdb_txn_id,
+							const uint32_t *aborted_subtxn_set,
+							int aborted_subtxn_set_size)
+{
+	elog(DEBUG1,
+		 "Setting historical read context to read_time_ht: %" PRIu64
+		 ", in_txn_limit_ht: %" PRIu64 ", docdb_txn_id: %s"
+		 ", aborted_subtxn_set_size: %d",
+		 read_time_ht, in_txn_limit_ht, docdb_txn_id, aborted_subtxn_set_size);
+
+	YbcReadHybridTime read_time = {
+		.read = read_time_ht,
+		.local_limit = read_time_ht,
+		.global_limit = read_time_ht,
+		.in_txn_limit = in_txn_limit_ht,
+		.serial_no = 0
+	};
+
+	YBCPgSetHistoricalReadContext(read_time, docdb_txn_id, aborted_subtxn_set,
+								  aborted_subtxn_set_size);
+}
+
+void
+YBCInvalidateCachesForHistoricalReadContext(void)
+{
+	YbRelationCacheInvalidate();
+}
+
+void
+YBCSetHistoricalReadContextAndInvalidateCaches(uint64_t read_time_ht,
+											   uint64_t in_txn_limit_ht,
+											   const char *docdb_txn_id,
+											   const uint32_t *aborted_subtxn_set,
+											   int aborted_subtxn_set_size)
+{
+	YBCSetHistoricalReadContext(read_time_ht, in_txn_limit_ht, docdb_txn_id,
+								aborted_subtxn_set, aborted_subtxn_set_size);
+	YBCInvalidateCachesForHistoricalReadContext();
+}
+
+void
+YBCResetHistoricalReadContextAndInvalidateRelcache(void)
+{
+	YBCPgResetHistoricalReadContext();
+	YBCInvalidateCachesForHistoricalReadContext();
 }
 
 void
 YBCResetYbReadTimeAndInvalidateRelcache()
 {
-	elog(DEBUG1, "Setting yb_read_time to 0");
 	assign_yb_read_time("0", NULL);
 	YbRelationCacheInvalidate();
 }
@@ -7794,28 +9600,45 @@ YbCalculateTimeDifferenceInMicros(TimestampTz yb_start_time)
 }
 
 static bool
-YbIsDDLOrInitDBMode()
+YbIsSeparateDDLOrInitDBMode()
 {
-	return YBCPgIsDdlMode() || YBCIsInitDbModeEnvVarSet();
+	return (YBCPgIsDdlMode() && !YBCPgIsDdlModeWithRegularTransactionBlock()) || YBCIsInitDbModeEnvVarSet();
 }
 
 bool
 YbIsReadCommittedTxn()
 {
-	return IsYBReadCommitted() && !YbIsDDLOrInitDBMode();
+	return IsYBReadCommitted() && !YbIsSeparateDDLOrInitDBMode();
 }
 
 bool
 YbSkipPgSnapshotManagement()
 {
+	if (!YBCIsLegacyModeForCatalogOps())
+		return false;
+
 	/*
-	 * YSQL doesn't use Pg's snapshot management in DDL or initdb mode. Also, for SERIALIZABLE
-	 * isolation level, YSQL doesn't use SSI. Instead it uses 2 phase locking and reads the latest
-	 * data on DocDB always.
+	 * In legacy pre-object locking mode, YSQL was skipping Pg's snapshot management for:
 	 *
-	 * TODO: Integrate with Pg's snapshot management for DDLs.
+	 * (1) Separate DDL transactions (i.e., DDLs that are not part of a regular transaction block):
+	 *     This is because changing snapshots would affect the ongoing active DML transaction.
+	 * (2) Initdb mode. Actually, even if we didn't skip for initdb mode, it would be okay because the
+	 *     snapshot's read time serial number wouldn't be used anyway. This is because initdb uses
+	 *     the kRegular session type in PgSession.
+	 * (3) Serializable isolation level: since YSQL doesn't use SSI (and instead uses
+	 *     2 phase locking), it reads the latest data on DocDB always for this isolation level. So,
+	 *     we just skipped the snapshot management. However, allowing snapshot management wouldn't
+	 *     result in any issues because for serializable isolation, we anyway don't set a read time
+	 *     for a read time serial number in PgClientSession.
+	 *
+	 * For the new object locking mode, we can ignore (1) because separate DDL transactions can't
+	 * run in parallel with active DML transactions. This is because transactional DDL is enabled if
+	 * object locking is enabled. We can ignore (2) because that check isn't required anyway. For
+	 * (3), we need to enable snapshot management for catalog snapshots in serializable isolation.
+	 * So, the handling of still using the latest read time instead of using snapshots for DMLs is
+	 * done elsewhere.
 	 */
-	return YbIsDDLOrInitDBMode() || IsolationIsSerializable();
+	return YbIsSeparateDDLOrInitDBMode() || IsolationIsSerializable();
 }
 
 static YbOptionalReadPointHandle
@@ -7857,7 +9680,7 @@ YbRegisterSnapshotReadTime(uint64_t read_time)
 }
 
 YbOptionalReadPointHandle
-YbResetTransactionReadPoint()
+YbResetTransactionReadPoint(bool is_catalog_snapshot)
 {
 	if (YbSkipPgSnapshotManagement())
 		return (YbOptionalReadPointHandle)
@@ -7866,22 +9689,23 @@ YbResetTransactionReadPoint()
 
 	/*
 	 * If this is a query layer retry for a kReadRestart error, avoid resetting the read point.
+	 *
+	 * TODO(#29272): Ensure that this logic of not resetting the read point works fine even when there
+	 * are multiple snapshots being used by Pg.
 	 */
 	if (!YBCIsRestartReadPointRequested())
 	{
-		YbcFlushDebugContext debug_context = {
-			.reason = YB_GET_TRANSACTION_SNAPSHOT,
-			.uintarg = YBCPgGetCurrentReadPoint(),
-		};
-
 		/*
 		 * Flush all earlier operations so that they complete on the previous snapshot.
 		 */
-		HandleYBStatus(YBCPgFlushBufferedOperations(&debug_context));
-		HandleYBStatus(YBCPgResetTransactionReadPoint());
+		YBFlushBufferedOperations(YBCMakeFlushDebugContextGetTxnSnapshot());
+		HandleYBStatus(YBCPgResetTransactionReadPoint(is_catalog_snapshot));
 	}
 
-	return YbMakeReadPointHandle(YBCPgGetCurrentReadPoint());
+	if (!YBCIsLegacyModeForCatalogOps() && is_catalog_snapshot)
+		return YbMakeReadPointHandle(YBCPgGetMaxReadPoint());
+	else
+		return YbMakeReadPointHandle(YBCPgGetCurrentReadPoint());
 }
 
 /*
@@ -7914,6 +9738,12 @@ bool
 YbIsAuthBackend()
 {
 	return yb_is_auth_backend;
+}
+
+bool
+YbIsAuthPassthroughControlBackend()
+{
+	return yb_conn_mgr_is_auth_passthrough_backend;
 }
 
 /* Used in YB to check if an attribute is a key column. */
@@ -7992,14 +9822,14 @@ YbGetDatabaseOidToIncrementCatalogVersion()
 }
 
 bool
-YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
+YbCanApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
 {
 	/*
-	 * First pass: run through all the lists to ensure that every message
-	 * can be applied. Note that each list of messages are generated by a
-	 * DDL transaction and therefore must be applied all together. If any
-	 * one of the messages cannot be applied, there is no point to apply
-	 * any of the others because a catalog cache refresh is needed anyway.
+	 * Run through all the lists to ensure that every message can be applied.
+	 * Note that each list of messages are generated by a DDL transaction and
+	 * therefore must be applied all together. If any one of the messages
+	 * cannot be applied, there is no point to apply any of the others because
+	 * a catalog cache refresh is needed anyway.
 	 */
 	for (YbcCatalogMessageList *msglist = message_lists->message_lists;
 		 msglist < message_lists->message_lists + message_lists->num_lists;
@@ -8061,8 +9891,33 @@ YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
 			if (!YbCanApplyMessage(invalMessages + i))
 				return false;
 	}
+	return true;
+}
 
-	/* Second pass: run through all the lists and apply every message. */
+/*
+ * Hand the result of applying invalidation messages to pggate. The messages set
+ * NeedInvalidateAllTableCache when one of them could not be narrowed to a relation, so a caller
+ * must clear that flag with YbResetNeedInvalidateAllTableCache() before it applies them and call
+ * this after -- the pairing spans the apply, and both callers are in other files.
+ */
+void
+YbUpdatePggateTableCacheAfterApply(void)
+{
+	if (!yb_enable_invalidate_table_cache_entry || YbGetNeedInvalidateAllTableCache())
+	{
+		elog(LOG, "calling YBCPgInvalidateCache");
+		HandleYBStatus(YBCPgInvalidateCache(YbGetCatalogCacheVersion()));
+	}
+	else
+		HandleYBStatus(YBCPgUpdateTableCacheMinVersion(YbGetCatalogCacheVersion()));
+}
+
+bool
+YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists)
+{
+	if (!YbCanApplyInvalidationMessages(message_lists))
+		return false;
+
 	pid_t		mypid = getpid();
 
 	for (YbcCatalogMessageList *msglist = message_lists->message_lists;
@@ -8112,7 +9967,6 @@ YbInvalidationMessagesTableExists()
 }
 
 bool		yb_is_calling_internal_sql_for_ddl = false;
-
 char *
 YbGetPotentiallyHiddenOidText(Oid oid)
 {
@@ -8215,36 +10069,71 @@ YbCheckTserverResponseCacheForAuthGflags()
 		yb_enable_invalidation_messages;
 }
 
+/*
+ * Decide whether the current backend should serve its connection-auth catalog
+ * prefetch (pg_authid, pg_database, ...) from the tserver response cache.
+ *
+ * Treats connection manager auth backends and regular backends uniformly:
+ * when ysql_enable_read_request_cache_for_connection_auth is set (and the
+ * response cache + invalidation messages are available), both serve the
+ * prefetch from cache. Login profiles disable the cache because
+ * pg_yb_role_profile is written during login without bumping the catalog
+ * version (the cache would go stale); such backends fall back to the
+ * no-cache prefetch.
+ *
+ * Note this only governs the connection-auth prefetch. After authentication
+ * the backend still resolves the latest master catalog version and rebuilds
+ * its full catalog cache (and the shared relcache init file) from fresh data
+ * in RelationCacheInitializePhase3, so only the per-connection authentication
+ * lookup is served from the (version-keyed) cache.
+ */
 bool
 YbUseTserverResponseCacheForAuth(uint64_t shared_catalog_version)
 {
-	if (!YbIsAuthBackend())
-		return false;
-	/* We should only see auth backend if connection manager is enabled. */
-	Assert(YbIsYsqlConnMgrEnabled());
-
 	if (!YbCheckTserverResponseCacheForAuthGflags())
 		return false;
 
 	/*
-	 * For now we do not allow using tserver response cache for auth processing
-	 * if login profile is enabled. This is because the login process itself
-	 * writes to pg_yb_role_profile table but this is not done under a DDL
-	 * statement context. As a result the catalog version isn't incremented
-	 * but the tserver response cache becomes stale. Newer login processing
-	 * will continue to use the stale cache which isn't right.
+	 * initdb and major-version-upgrade catalog restore run DDLs that do not
+	 * increment the catalog version, so cached responses could go stale -- the
+	 * same reason YbRunWithPrefetcher does not use the response cache for them.
 	 */
+	if (YBCIsInitDbModeEnvVarSet() || IsBinaryUpgrade)
+		return false;
+
 	if (*YBCGetGFlags()->ysql_enable_profile && YbLoginProfileCatalogsExist)
 		return false;
 
-	/*
-	 * Tserver response cache requires a valid catalog version. Use the shared
-	 * memory catalog version as an approximation of the latest master catalog
-	 * version.
-	 */
 	if (shared_catalog_version == YB_CATCACHE_VERSION_UNINITIALIZED)
 		return false;
+
 	return true;
+}
+
+bool
+YbCatalogPreloadRequired()
+{
+	return YbNeedAdditionalCatalogTables() || !*YBCGetGFlags()->ysql_use_relcache_file;
+}
+
+bool
+YbUseMinimalCatalogCachesPreload()
+{
+	YbInternalConnKind kind;
+
+	if (*YBCGetGFlags()->ysql_minimal_catalog_caches_preload)
+		return true;
+	if (YbNeedAdditionalCatalogTables())
+		return false;
+	/*
+	 * Per-kind preload behavior comes from the registry (yb_internal_conn.h).
+	 * Only kinds whose descriptor sets use_minimal_preload = true (e.g. the
+	 * relcache-init builder) run with minimal preload; the rest preload
+	 * normally even though they are tserver-owned internal connections.
+	 */
+	kind = YbLookupInternalConnKindByBackendType(MyBackendType);
+	return kind != YB_INTERNAL_CONN_KIND_NONE &&
+		YbInternalConnKindDescriptors[kind].use_minimal_preload;
 }
 
 /* Comparison function for sorting strings in a List */
@@ -8259,6 +10148,7 @@ string_list_compare(const ListCell *a, const ListCell *b)
  * The returned data structure is a row type with the following columns:
  * - tablet_id: text
  * - object_uuid: text
+ * - oid: oid (stable pg_class.oid for YSQL tables, NULL otherwise)
  * - namespace: text
  * - object_name: text
  * - type: text
@@ -8266,10 +10156,24 @@ string_list_compare(const ListCell *a, const ListCell *b)
  * - end_hash_code: int32
  * - leader: text
  * - replicas: text[]
+ * - start_range: text
+ * - end_range: text
+ * - tablet_attrs: json
+ * - tablet_state: text
  *
- * The start_hash_code and end_hash_code are the hash codes of the start and end
- * keys of the tablet for hash sharded tables. Leader is provided as a separate
- * column for simpler querying and self-explanatory access.
+ * For hash-partitioned tables (primary key contains at least one HASH column),
+ * start_hash_code (inclusive) and end_hash_code (exclusive) contain the
+ * partition bounds, while start_range and end_range are NULL. This includes
+ * tables with composite (HASH, ASC) primary keys -- only the hash boundaries
+ * are reported; the range component is not currently surfaced.
+ * For purely range-partitioned tables, start_hash_code and end_hash_code are
+ * NULL, and start_range/end_range contain the decoded range partition key
+ * boundaries.
+ * Leader is provided as a separate column for simpler querying.
+ * tablet_attrs is a json object with tablet leader disk size fields when
+ * available: sst_bytes, wal_bytes, uncompressed_sst_bytes, total_bytes
+ * (sst+wal), and optionally vector_index_bytes. NULL when sizes are
+ * unavailable or the row is privilege-masked.
  */
 Datum
 yb_get_tablet_metadata(PG_FUNCTION_ARGS)
@@ -8279,7 +10183,7 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 	Tuplestorestate *tupstore;
 	MemoryContext per_query_ctx;
 	MemoryContext oldcontext;
-	static int	ncols = 9;
+	int ncols = YbGetNumberOfFunctionOutputColumns(F_YB_GET_TABLET_METADATA);
 
 	/* check to see if caller supports us returning a tuplestore */
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
@@ -8311,6 +10215,17 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 	rsinfo->setResult = tupstore;
 	rsinfo->setDesc = tupdesc;
 
+	/*
+	 * Privilege gating: superusers and yb_db_admin members see real values
+	 * for every row. Other roles see real values only for rows whose table
+	 * lives in the current database and on which they hold SELECT (checked
+	 * per row below). The system 'transactions' tablet is always shown.
+	 */
+	const Oid	caller_uid = GetUserId();
+	const bool	is_privileged = superuser() || IsYbDbAdminUser(caller_uid);
+	const char *current_db = is_privileged ? NULL : get_database_name(MyDatabaseId);
+	static const char *const masked_placeholder = "<insufficient privilege>";
+
 	YbcPgGlobalTabletsDescriptor *tablets = NULL;
 	size_t		num_tablets = 0;
 
@@ -8326,26 +10241,130 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 		memset(values, 0, sizeof(values));
 		memset(nulls, 0, sizeof(nulls));
 
+		/*
+		 * Decide whether this row's sensitive columns (relname and the range
+		 * bounds) should show real values or the masked placeholder. Always
+		 * unmasked for superusers and yb_db_admin members; for other users,
+		 * only when the row belongs to the current database and the user
+		 * holds SELECT on the underlying relation. The system 'transactions'
+		 * tablet is exempt -- its name is fixed and non-sensitive.
+		 *
+		 * YCQL and system tablets (other than 'transactions') are always
+		 * masked for unprivileged users: the type gate (table_type == "YSQL")
+		 * ensures they never enter the OID/ACL check branch, so show_real
+		 * stays false.
+		 */
+		Oid			pg_table_oid = tablet->pg_table_oid;
+		bool		show_real = is_privileged;
+
+		if (!is_privileged)
+		{
+			/*
+			 * Pass a non-NULL is_missing so a rewritten or orphaned relation (a
+			 * valid-looking OID with no live pg_class row) returns ACLCHECK_NO_PRIV
+			 * and gets masked, instead of erroring out the whole view query.
+			 */
+			bool		acl_is_missing = false;
+
+			if (strcmp(tablet_descriptor->namespace_name, "system") == 0 &&
+				strcmp(tablet_descriptor->table_name, "transactions") == 0)
+			{
+				show_real = true;
+			}
+			else if (current_db != NULL &&
+					 strcmp(tablet_descriptor->table_type, "YSQL") == 0 &&
+					 strcmp(tablet_descriptor->namespace_name, current_db) == 0 &&
+					 OidIsValid(pg_table_oid) &&
+					 pg_class_aclcheck_ext(pg_table_oid, caller_uid, ACL_SELECT,
+										   &acl_is_missing) == ACLCHECK_OK)
+			{
+				show_real = true;
+			}
+		}
+
 		values[0] = CStringGetTextDatum(tablet_descriptor->tablet_id);
 		values[1] = CStringGetTextDatum(tablet_descriptor->table_id);
-		values[2] = CStringGetTextDatum(tablet_descriptor->namespace_name);
-		values[3] = CStringGetTextDatum(tablet_descriptor->table_name);
-		values[4] = CStringGetTextDatum(tablet_descriptor->table_type);
+
+		/*
+		 * The stable PG table oid is computed by the master, which handles
+		 * table rewrites (where relfilenode diverges from the oid). It is
+		 * InvalidOid for non-YSQL tables and colocation parents, which surface
+		 * as NULL.
+		 */
+		if (OidIsValid(tablet->pg_table_oid))
+			values[2] = ObjectIdGetDatum(tablet->pg_table_oid);
+		else
+			nulls[2] = true;
+
+		values[3] = CStringGetTextDatum(tablet_descriptor->namespace_name);
+		values[4] = CStringGetTextDatum(show_real
+										? tablet_descriptor->table_name
+										: masked_placeholder);
+		values[5] = CStringGetTextDatum(tablet_descriptor->table_type);
 
 		if (tablet->is_hash_partitioned)
 		{
-			values[5] =
+			values[6] =
 				UInt16GetDatum(YBCDecodeMultiColumnHashLeftBound(tablet_descriptor->partition_key_start,
 																 tablet_descriptor->partition_key_start_len));	/* start_hash is
 																												 * inclusive */
-			values[6] =
+			values[7] =
 				UInt16GetDatum(YBCDecodeMultiColumnHashRightBound(tablet_descriptor->partition_key_end,
 																  tablet_descriptor->partition_key_end_len) + 1);	/* end_hash is exclusive */
+			nulls[10] = true;
+			nulls[11] = true;
 		}
 		else
 		{
-			nulls[5] = true;
 			nulls[6] = true;
+			nulls[7] = true;
+
+			if (!show_real && OidIsValid(pg_table_oid))
+			{
+				/*
+				 * Valid table but the caller lacks privilege: mask both
+				 * range bounds uniformly -- including edge tablets whose
+				 * value would have been NULL -- to prevent leaking the
+				 * table's tablet count and edge positions.
+				 */
+				values[10] = CStringGetTextDatum(masked_placeholder);
+				nulls[10] = false;
+				values[11] = CStringGetTextDatum(masked_placeholder);
+				nulls[11] = false;
+			}
+			else if (show_real)
+			{
+				char	   *start_range =
+					YBCDecodeRangePartitionKey(tablet_descriptor->partition_key_start,
+											   tablet_descriptor->partition_key_start_len);
+				if (start_range != NULL)
+				{
+					values[10] = CStringGetTextDatum(start_range);
+					pfree(start_range);
+				}
+				else
+					nulls[10] = true;
+
+				char	   *end_range =
+					YBCDecodeRangePartitionKey(tablet_descriptor->partition_key_end,
+											   tablet_descriptor->partition_key_end_len);
+				if (end_range != NULL)
+				{
+					values[11] = CStringGetTextDatum(end_range);
+					pfree(end_range);
+				}
+				else
+					nulls[11] = true;
+			}
+			else
+			{
+				/*
+				 * InvalidOid (e.g. colocation parent): no meaningful
+				 * partition bounds exist to mask, so leave ranges NULL.
+				 */
+				nulls[10] = true;
+				nulls[11] = true;
+			}
 		}
 
 		/* Convert replicas array to PostgreSQL text array */
@@ -8354,7 +10373,7 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 			Assert(tablet->replicas != NULL);
 
 			/* The last replica is the leader. */
-			values[7] = CStringGetTextDatum(tablet->replicas[tablet->replicas_count - 1]);
+			values[8] = CStringGetTextDatum(tablet->replicas[tablet->replicas_count - 1]);
 
 			/* Convert char ** to List * */
 			List	   *replicas_list = NIL;
@@ -8367,13 +10386,55 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 			 * with same replicas have same entries.
 			 */
 			list_sort(replicas_list, string_list_compare);
-			values[8] = PointerGetDatum(strlist_to_textarray(replicas_list));
+			values[9] = PointerGetDatum(strlist_to_textarray(replicas_list));
 		}
 		else
 		{
-			nulls[7] = true;
 			nulls[8] = true;
+			nulls[9] = true;
 		}
+
+		/*
+		 * tablet_attrs: leader SST/WAL sizes. Omit when privilege-masked or
+		 * when master did not report drive info for the leader.
+		 */
+		if (show_real && tablet->has_disk_size)
+		{
+			char		attrs_buf[256];
+			int64		total_bytes =
+				tablet->sst_files_disk_size + tablet->wal_files_disk_size;
+
+			if (tablet->vector_index_disk_size > 0)
+			{
+				snprintf(attrs_buf, sizeof(attrs_buf),
+						 "{\"sst_bytes\":%lld,\"wal_bytes\":%lld,"
+						 "\"uncompressed_sst_bytes\":%lld,\"total_bytes\":%lld,"
+						 "\"vector_index_bytes\":%lld}",
+						 (long long) tablet->sst_files_disk_size,
+						 (long long) tablet->wal_files_disk_size,
+						 (long long) tablet->uncompressed_sst_files_disk_size,
+						 (long long) total_bytes,
+						 (long long) tablet->vector_index_disk_size);
+			}
+			else
+			{
+				snprintf(attrs_buf, sizeof(attrs_buf),
+						 "{\"sst_bytes\":%lld,\"wal_bytes\":%lld,"
+						 "\"uncompressed_sst_bytes\":%lld,\"total_bytes\":%lld}",
+						 (long long) tablet->sst_files_disk_size,
+						 (long long) tablet->wal_files_disk_size,
+						 (long long) tablet->uncompressed_sst_files_disk_size,
+						 (long long) total_bytes);
+			}
+			values[12] = DirectFunctionCall1(json_in, CStringGetDatum(attrs_buf));
+		}
+		else
+			nulls[12] = true;
+
+		if (tablet->tablet_state)
+			values[13] = CStringGetTextDatum(tablet->tablet_state);
+		else
+			nulls[13] = true;
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 	}
@@ -8383,4 +10444,963 @@ yb_get_tablet_metadata(PG_FUNCTION_ARGS)
 
 	MemoryContextSwitchTo(oldcontext);
 	return (Datum) 0;
+}
+
+typedef struct
+{
+	Oid			docdb_oid;		/* hash key; must be first */
+	Oid			relid;
+} YbDocdbOidToRelidEntry;
+
+/*
+ * Map from docdb oid (relfilenode, or original oid for mapped catalogs) to
+ * pg_class.oid. Caller must hash_destroy the result.
+ */
+static HTAB *
+yb_build_docdb_oid_to_relid_map(void)
+{
+	HASHCTL		hash_ctl;
+	HTAB	   *map;
+	Relation	pg_class;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	MemSet(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize = sizeof(Oid);
+	hash_ctl.entrysize = sizeof(YbDocdbOidToRelidEntry);
+	hash_ctl.hcxt = CurrentMemoryContext;
+	map = hash_create("yb_stat_auto_analyze docdb oid map",
+					  1024,
+					  &hash_ctl,
+					  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	pg_class = table_open(RelationRelationId, AccessShareLock);
+	scan = systable_beginscan(pg_class, InvalidOid, false, NULL, 0, NULL);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_class classform = (Form_pg_class) GETSTRUCT(tuple);
+		YbDocdbOidToRelidEntry *entry;
+		Oid			docdb_oid = OidIsValid(classform->relfilenode)
+			? classform->relfilenode
+			: classform->oid;
+
+		entry = hash_search(map, &docdb_oid, HASH_ENTER, NULL);
+		entry->relid = classform->oid;
+	}
+	systable_endscan(scan);
+	table_close(pg_class, AccessShareLock);
+
+	return map;
+}
+
+Datum
+yb_stat_auto_analyze(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	int			i;
+	HTAB	   *docdb_oid_map;
+
+#define YB_AUTO_ANALYZE_TABLE_COLS 5
+
+	InitMaterializedSRF(fcinfo, 0);
+	YbcAutoAnalyzeInfo *auto_analyze_info = NULL;
+	size_t		num_rows = 0;
+
+	HandleYBStatus(YBCQueryAutoAnalyze(MyDatabaseId, &auto_analyze_info, &num_rows));
+
+	docdb_oid_map = yb_build_docdb_oid_to_relid_map();
+
+	for (i = 0; i < num_rows; ++i)
+	{
+		YbcAutoAnalyzeInfo *row_info = (YbcAutoAnalyzeInfo *) auto_analyze_info + i;
+		YbDocdbOidToRelidEntry *entry;
+		Relation	rel;
+		Datum		values[YB_AUTO_ANALYZE_TABLE_COLS];
+		bool		nulls[YB_AUTO_ANALYZE_TABLE_COLS];
+
+		memset(values, 0, sizeof(values));
+		memset(nulls, 0, sizeof(nulls));
+
+		/*
+		 * We may temporarily have stale YCQL rows corresponding to older
+		 * DocDB oids for this table; skip them.
+		 */
+		entry = hash_search(docdb_oid_map, &row_info->table_oid, HASH_FIND,
+							NULL);
+		if (!entry)
+			continue;
+
+		rel = RelationIdGetRelation(entry->relid);
+		if (!RelationIsValid(rel))
+			continue;
+		values[0] = ObjectIdGetDatum(entry->relid);
+		values[1] = CStringGetTextDatum(get_namespace_name(RelationGetNamespace(rel)));
+		values[2] = CStringGetTextDatum(RelationGetRelationName(rel));
+		values[3] = UInt64GetDatum(row_info->mutations);
+		if (strlen(row_info->last_analyze_info))
+		{
+			values[4] = DirectFunctionCall1(jsonb_in, CStringGetDatum(row_info->last_analyze_info));
+		}
+		else
+		{
+			nulls[4] = true;
+		}
+
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+		RelationClose(rel);
+	}
+
+	hash_destroy(docdb_oid_map);
+
+#undef YB_AUTO_ANALYZE_TABLE_COLS
+
+	return (Datum) 0;
+}
+
+/*
+ * Return the tablet ID that would contain the row identified by the given
+ * key values. Supports both same-database and cross-database lookups.
+ *
+ * Table and database are identified by OID and name; key/row values are
+ * validated and encoded into a partition key in the pggate layer, then the
+ * tserver looks up the tablet containing that partition key.
+ *
+ * Arguments:
+ *   db_name   - name of the database containing the table
+ *   table_oid - OID of the table (in the target database)
+ *   row_values - record of key column values (PK columns only, or full row)
+ *
+ * Returns: tablet ID as text (hex string).
+ */
+Datum
+yb_get_tablet_for_key(PG_FUNCTION_ARGS)
+{
+	char	   *db_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	Oid			table_oid = PG_GETARG_OID(1);
+	Oid			db_oid = get_database_oid(db_name, false);
+
+	HeapTupleHeader rec = PG_GETARG_HEAPTUPLEHEADER(2);
+	Oid			tupType = HeapTupleHeaderGetTypeId(rec);
+	int32		tupTypmod = HeapTupleHeaderGetTypMod(rec);
+	TupleDesc	rec_tupdesc = lookup_rowtype_tupdesc(tupType, tupTypmod);
+	int			num_rec_cols = rec_tupdesc->natts;
+
+	if (num_rec_cols == 0)
+	{
+		ReleaseTupleDesc(rec_tupdesc);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("at least one key column value is required for yb_get_tablet_for_key")));
+	}
+
+	/* Deform the tuple to get values and nulls. */
+	HeapTupleData tuple;
+	tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
+	ItemPointerSetInvalid(&tuple.t_self);
+	tuple.t_tableOid = InvalidOid;
+	tuple.t_data = rec;
+
+	Datum	   *values = (Datum *) palloc(num_rec_cols * sizeof(Datum));
+	bool	   *nulls = (bool *) palloc(num_rec_cols * sizeof(bool));
+	heap_deform_tuple(&tuple, rec_tupdesc, values, nulls);
+
+	/* Build key values array to pass to pggate (validates, encodes). */
+	YbcPgKeyValue *key_values = (YbcPgKeyValue *) palloc(num_rec_cols * sizeof(YbcPgKeyValue));
+
+	for (int i = 0; i < num_rec_cols; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(rec_tupdesc, i);
+		Oid			type_oid = attr->atttypid;
+
+		/* UNKNOWNOID values are stored as cstrings; convert to text datum. */
+		if (type_oid == UNKNOWNOID && !nulls[i])
+		{
+			values[i] = CStringGetTextDatum(DatumGetCString(values[i]));
+			type_oid = TEXTOID;
+		}
+
+		key_values[i].type_entity = YBCPgFindTypeEntity(type_oid);
+		key_values[i].datum = values[i];
+		key_values[i].is_null = nulls[i];
+	}
+
+	pfree(values);
+	pfree(nulls);
+	ReleaseTupleDesc(rec_tupdesc);
+
+	/* Pggate validates key values, encodes the partition key. */
+	const char *tablet_id = NULL;
+	HandleYBStatus(YBCGetTabletForKey(db_oid, table_oid, key_values, num_rec_cols, &tablet_id));
+
+	pfree(key_values);
+	Assert(tablet_id != NULL);
+
+	PG_RETURN_TEXT_P(cstring_to_text(tablet_id));
+}
+
+YbcPgStatement
+YbNewSample(Relation rel,
+			int targrows,
+			double rstate_w,
+			uint64_t rand_state_s0,
+			uint64_t rand_state_s1)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewSample(YBCGetDatabaseOid(rel), YbGetRelfileNodeId(rel),
+								  YbBuildTableLocalityInfo(rel), YbGetSkipIntentsOptimizationInfoRead(rel),
+								  targrows, rstate_w, rand_state_s0,
+								  rand_state_s1, &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewSelect(Relation rel, const YbcPgPrepareParameters *prepare_params)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewSelect(YBCGetDatabaseOid(rel), YbGetRelfileNodeId(rel), prepare_params,
+								  YbBuildTableLocalityInfo(rel),
+								  YbGetSkipIntentsOptimizationInfoRead(rel), &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewUpdateForDb(Oid db_oid, Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewUpdate(db_oid, YbGetRelfileNodeId(rel),
+								  YbBuildTableLocalityInfo(rel), transaction_setting,
+								  YbGetSkipIntentsOptimizationInfoWrite(rel), &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewUpdate(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	return YbNewUpdateForDb(YBCGetDatabaseOid(rel), rel, transaction_setting);
+}
+
+YbcPgStatement
+YbNewDelete(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewDelete(YBCGetDatabaseOid(rel), YbGetRelfileNodeId(rel),
+								  YbBuildTableLocalityInfo(rel), transaction_setting,
+								  YbGetSkipIntentsOptimizationInfoWrite(rel), &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewInsertForDb(Oid db_oid, Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewInsert(db_oid, YbGetRelfileNodeId(rel),
+								  YbBuildTableLocalityInfo(rel), transaction_setting,
+								  YbGetSkipIntentsOptimizationInfoWrite(rel), &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewInsert(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	return YbNewInsertForDb(YBCGetDatabaseOid(rel), rel, transaction_setting);
+}
+
+extern YbcPgStatement
+YbNewInsertBlock(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YBCPgNewInsertBlock(YBCGetDatabaseOid(rel), YbGetRelfileNodeId(rel),
+									   YbBuildTableLocalityInfo(rel), transaction_setting,
+									   YbGetSkipIntentsOptimizationInfoWrite(rel), &result));
+	return result;
+}
+
+static YbcStatus
+YbNewTruncateColocatedImpl(Relation rel, YbcPgTransactionSetting transaction_setting,
+						   YbcPgStatement *result)
+{
+	return YBCPgNewTruncateColocated(YBCGetDatabaseOid(rel), YbGetRelfileNodeId(rel),
+									 YbBuildTableLocalityInfo(rel), transaction_setting, result);
+}
+
+YbcPgStatement
+YbNewTruncateColocated(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	YbcPgStatement result = NULL;
+	HandleYBStatus(YbNewTruncateColocatedImpl(rel, transaction_setting, &result));
+	return result;
+}
+
+YbcPgStatement
+YbNewTruncateColocatedIgnoreNotFound(Relation rel, YbcPgTransactionSetting transaction_setting)
+{
+	bool not_found = false;
+	YbcPgStatement result = NULL;
+	HandleYBStatusIgnoreNotFound(YbNewTruncateColocatedImpl(rel, transaction_setting, &result),
+								 &not_found);
+	return not_found ? NULL : result;
+}
+
+/*
+ * Check yb_test_fail_next_ddl and trigger the appropriate error if set.
+ * 0 = disabled, 1 = ERROR, 2 = FATAL, 3 = PANIC, 4 = crash.
+ * Resets to 0 after triggering.
+ */
+static void
+yb_maybe_test_fail_ddl(void)
+{
+	int fail_mode = yb_test_fail_next_ddl;
+	if (fail_mode == 0)
+		return;
+	yb_test_fail_next_ddl = 0;
+	if (YbIsClientYsqlConnMgr())
+		YbSendParameterStatusForConnectionManager("yb_test_fail_next_ddl", "0");
+
+	switch (fail_mode)
+	{
+		case 1:
+			elog(ERROR, "Failed DDL operation as requested");
+			break;
+		case 2:
+			elog(FATAL, "FATAL on DDL as requested");
+			break;
+		case 3:
+			elog(PANIC, "PANIC on DDL as requested");
+			break;
+		case 4:
+			{
+				/* Intentional null pointer dereference for crash testing */
+				volatile int *null_ptr = NULL;
+				*null_ptr = 0;
+				break;
+			}
+		case 5:
+			ereport(ERROR,
+					(errcode(ERRCODE_YB_TXN_CONFLICT),
+					 errmsg("failed DDL operation with conflict as requested")));
+			break;
+		default:
+			break;
+	}
+}
+
+const char *
+YbGetTraceparentResultErrmsg(YbTraceparentResult result)
+{
+	switch (result)
+	{
+		case YB_TRACEPARENT_OK:
+			return NULL;
+		case YB_TRACEPARENT_NO_COMMENT:
+			return "no traceparent comment found";
+		case YB_TRACEPARENT_NO_FIELD:
+			return "no traceparent field found";
+		case YB_TRACEPARENT_WRONG_SIZE:
+			return "traceparent field doesn't have the correct size";
+		case YB_TRACEPARENT_MISSING_OPEN_QUOTE:
+			return "traceparent value missing opening quote";
+		case YB_TRACEPARENT_MISSING_CLOSE_QUOTE:
+			return "traceparent value missing closing quote";
+	}
+
+	Assert(false);
+	return "unknown traceparent error";
+}
+
+/*
+ * Extract the traceparent value from a W3C trace context string of the form
+ * "traceparent='<55char>'".  On success, copies the 55-char traceparent into
+ * traceparent_out and returns YB_TRACEPARENT_OK.
+ */
+YbTraceparentResult
+YbGetTraceparentFromTraceContext(const char *trace_context, size_t trace_context_len,
+								 char *traceparent_out)
+{
+	StaticAssertStmt(sizeof(YB_TRACEPARENT_KEY_PREFIX) - 1 == YB_TRACEPARENT_KEY_PREFIX_LEN,
+					 "YB_TRACEPARENT_KEY_PREFIX_LEN must match YB_TRACEPARENT_KEY_PREFIX");
+
+	const char *trace_context_end;
+	const char *tp_start;
+	const char *tp_end;
+
+	trace_context_end = trace_context + trace_context_len;
+
+	tp_start = memmem(trace_context, trace_context_len,
+					  YB_TRACEPARENT_KEY_PREFIX, YB_TRACEPARENT_KEY_PREFIX_LEN);
+	if (!tp_start)
+		return YB_TRACEPARENT_NO_FIELD;
+
+	tp_start += YB_TRACEPARENT_KEY_PREFIX_LEN;
+
+	if (tp_start >= trace_context_end ||
+		trace_context_end - tp_start < (2 * YB_TRACEPARENT_QUOTE_LEN) +
+										YB_TRACEPARENT_VALUE_LEN)
+		return YB_TRACEPARENT_WRONG_SIZE;
+
+	if (*tp_start != '\'')
+		return YB_TRACEPARENT_MISSING_OPEN_QUOTE;
+	tp_start += YB_TRACEPARENT_QUOTE_LEN;
+
+	tp_end = memchr(tp_start, '\'', trace_context_end - tp_start);
+	if (!tp_end)
+		return YB_TRACEPARENT_MISSING_CLOSE_QUOTE;
+
+	if (tp_end - tp_start != YB_TRACEPARENT_VALUE_LEN)
+		return YB_TRACEPARENT_WRONG_SIZE;
+
+	memcpy(traceparent_out, tp_start, YB_TRACEPARENT_VALUE_LEN);
+	traceparent_out[YB_TRACEPARENT_VALUE_LEN] = '\0';
+
+	return YB_TRACEPARENT_OK;
+}
+
+/*
+ * YbAddFederatedPartitionTserverUuid
+ *		Record that the per-tserver child at 'rti' targets the tablet server
+ *		identified by 'tserver_uuid'.
+ *
+ * The 'tserver_uuid' string is borrowed; the caller should ensure that it is
+ * allocated in a memory context that lives at least as long as the planner state.
+ *
+ * The backing yb_tserver_uuids array on PlannerInfo is lazily allocated here,
+ * so non-federated queries do not pay for it.  expand_planner_arrays() takes
+ * care of growing it in lockstep with simple_rte_array.
+ */
+void
+YbAddFederatedPartitionTserverUuid(PlannerInfo *root, Index rti,
+								   const char *tserver_uuid)
+{
+	Assert(rti < root->simple_rel_array_size);
+
+	if (root->yb_tserver_uuids == NULL)
+		root->yb_tserver_uuids = (const char **)
+			palloc0(sizeof(const char *) * root->simple_rel_array_size);
+
+	root->yb_tserver_uuids[rti] = tserver_uuid;
+}
+
+/*
+ * YbGetFederatedPartitionTserverUuid
+ *		Look up the tablet server UUID previously recorded for 'rti', or
+ *		return NULL if 'rti' is not a per-tserver federated child.
+ */
+const char *
+YbGetFederatedPartitionTserverUuid(const PlannerInfo *root, Index rti)
+{
+	if (root->yb_tserver_uuids == NULL)
+		return NULL;
+
+	Assert(rti < root->simple_rel_array_size);
+	return root->yb_tserver_uuids[rti];
+}
+
+/*
+ * YbInvalidatePlannerRelcache -- test hook implementation for
+ * yb_test_invalidate_relcache_in_planner.  Invalidates every base relation
+ * and its index relcache entries on the given PlannerInfo so that
+ * subsequent relation_open() calls rebuild fresh entries.
+ */
+void
+YbInvalidatePlannerRelcache(PlannerInfo *root)
+{
+	Index		rti;
+
+	for (rti = 1; rti < root->simple_rel_array_size; rti++)
+	{
+		RelOptInfo *brel = root->simple_rel_array[rti];
+		RangeTblEntry *brte = root->simple_rte_array[rti];
+		ListCell   *lc;
+
+		if (brel == NULL)
+			continue;
+
+		/* Invalidate the base relation itself (if it's a real table). */
+		if (brte != NULL && brte->rtekind == RTE_RELATION &&
+			OidIsValid(brte->relid))
+			RelationCacheInvalidateEntry(brte->relid);
+
+		/* Invalidate each of its indexes. */
+		foreach(lc, brel->indexlist)
+		{
+			IndexOptInfo *idx = (IndexOptInfo *) lfirst(lc);
+
+			RelationCacheInvalidateEntry(idx->indexoid);
+		}
+	}
+}
+
+void
+YbEnableSkipIntentsForNewTransaction()
+{
+	skip_intents_txn_state = (YbSkipIntentsTxnState){};
+}
+
+bool
+YBHasSkippedIntentsWrite()
+{
+	return skip_intents_txn_state.has_skipped_write;
+}
+
+/*
+ * Decides both halves of the skip intents optimization for one operation on rel. See
+ * YbcPgSkipIntentsOptimizationInfo: the relation-static checks below decide
+ * read_at_in_txn_limit and hold for the whole transaction, while the transaction-state checks
+ * after them gate skip_intents alone and may disable the optimization for the rest of the
+ * transaction.
+ */
+static YbcPgSkipIntentsOptimizationInfo
+YbGetSkipIntentsOptimizationInfo(Relation rel, bool is_write)
+{
+	YbcPgSkipIntentsOptimizationInfo info = {0};
+
+	if (!yb_enable_new_relation_fastpath_write)
+		return info;
+
+	/*
+	 * 1. rd_createSubid: The logical table was created in this txn.
+	 * 2. rd_newRelfilenodeSubid: The physical storage was swapped/created
+	 * in this txn (typical for ALTER TABLE / REINDEX).
+	 */
+	if (rel->rd_createSubid == InvalidSubTransactionId &&
+		rel->rd_newRelfilenodeSubid == InvalidSubTransactionId)
+	{
+		elog(DEBUG3, "Skip intents not applicable: relation %u was neither created nor swapped in this txn", rel->rd_id);
+		return info;
+	}
+
+	if (rel->rd_id < FirstNormalObjectId)
+	{
+		elog(DEBUG3, "Skip intents not applicable: relation %u is a system catalog", rel->rd_id);
+		return info;
+	}
+
+	if (YbIsTempRelation(rel))
+	{
+		elog(DEBUG2, "Skip intents not applicable: relation %u is a temporary relation", rel->rd_id);
+		return info;
+	}
+
+	if (YbGetTableDistribution(rel) == YB_COLOCATED)
+	{
+		elog(DEBUG2, "Skip intents not applicable: relation %u is colocated", rel->rd_id);
+		return info;
+	}
+
+	/*
+	 * Only this transaction can write to the relation, and it may already have put rows in the
+	 * regular db, so the read time has to account for them regardless of what the checks below
+	 * decide about this particular operation.
+	 */
+	info.read_at_in_txn_limit = true;
+
+	if (skip_intents_txn_state.disabled)
+		return info;
+
+	/*
+	 * Serializable is the one isolation level restricted to top-level DDL. Its operations
+	 * carry no read time and read at the latest time, so there is no read time to point at
+	 * in_txn_limit. Nor is there an in_txn_limit to point it at, which
+	 * leaves the Halloween problem open even without this optimization (#33802). Every
+	 * other isolation level carries a read time that read_at_in_txn_limit moves, so it may
+	 * run inside a transaction block.
+	 */
+	bool is_serializable = XactIsoLevel == XACT_SERIALIZABLE;
+	bool top_level_only = !yb_enable_new_relation_fastpath_write_in_txn_blocks || is_serializable;
+	bool is_top_level = !IsTransactionBlock() &&
+						GetCurrentTransactionNestLevel() == 1 &&
+						YbGetTriggerDepth() == 0 &&
+						!skip_intents_txn_state.has_seen_non_top_level;
+	if (top_level_only)
+	{
+		if (!is_top_level)
+		{
+			elog(DEBUG1, "Disable skip intents due to non-toplevel ddl, "
+						 "relation %u", rel->rd_id);
+			skip_intents_txn_state.disabled = true;
+			return info;
+		}
+		/*
+		 * A top-level statement is the whole transaction, so nothing reads the relation
+		 * after it. Here we assume that a top-level DDL (e.g. CREATE TABLE AS SELECT)
+		 * never needs to read its own newly created table. Otherwise this optimization
+		 * will not be valid in Serializable, which cannot read at the in_txn_limit.
+		 */
+	}
+
+	/*
+	 * Non-top-level work requires transactional DDL support. Only a transaction block can
+	 * reach here with is_top_level false, so the GUC that allows it is known to be on.
+	 */
+	if (!is_top_level && !YBIsDdlTransactionBlockEnabled())
+	{
+		elog(DEBUG2, "Skip intents not applicable: relation %u requires transactional DDL support", rel->rd_id);
+		return info;
+	}
+
+	/*
+	 * Savepoints (internal/ external) requires the use of intents db: on ROLLBACK
+	 * TO SAVEPOINT sp, all intents in the current transaction that have a
+	 * SubTransactionId >= sp will be marked as aborted.
+	 *
+	 * Since writes to regular db can't be rolled back, so block the optimization if
+	 * we have a sub-transaction.
+	 *
+	 * Note that we can still do the optimization if the only sub-transactions are
+	 * those generated by internal read committed savepoints because statement-level
+	 * retries are blocked if this optimization is active.
+	 */
+	if (GetCurrentSubTransactionId() > TopSubTransactionId &&
+		YBTransactionContainsNonReadCommittedSavepoint(true /* skip_backward_compat_escape_hatch */ ))
+	{
+		elog(DEBUG1, "Disable skip intents due to savepoint on relation %u write", rel->rd_id);
+		skip_intents_txn_state.disabled = true;
+		return info;
+	}
+
+	if (is_write)
+		skip_intents_txn_state.has_skipped_write = true;
+	elog(DEBUG2, "Skipping intents db %s for relation %u",
+		 is_write ? "write" : "read", rel->rd_id);
+	info.skip_intents = true;
+	return info;
+}
+
+YbcPgSkipIntentsOptimizationInfo
+YbGetSkipIntentsOptimizationInfoWrite(Relation rel)
+{
+	return YbGetSkipIntentsOptimizationInfo(rel, true /* is_write */ );
+}
+
+static YbcPgSkipIntentsOptimizationInfo
+YbGetSkipIntentsOptimizationInfoRead(Relation rel)
+{
+	return YbGetSkipIntentsOptimizationInfo(rel, false /* is_write */ );
+}
+
+/* Session-level cache for YbDatabaseHasPublications(). */
+static bool yb_publications_cache_valid = false;
+static bool yb_database_has_publications = false;
+static bool yb_publication_callback_registered = false;
+
+static void
+YbPublicationCacheCallback(Datum arg, int cacheid, uint32 hashvalue)
+{
+	yb_publications_cache_valid = false;
+}
+
+/*
+ * Check whether pg_publication has any rows, indicating that publication-based
+ * CDCSDK may be active in this database.  The result is cached at the session
+ * level and invalidated via a syscache callback when publications change.
+ */
+static bool
+YbDatabaseHasPublications(void)
+{
+	if (!yb_publication_callback_registered)
+	{
+		CacheRegisterSyscacheCallback(PUBLICATIONOID,
+									  YbPublicationCacheCallback,
+									  (Datum) 0);
+		yb_publication_callback_registered = true;
+	}
+
+	if (!yb_publications_cache_valid)
+	{
+		Relation	rel;
+		SysScanDesc scan;
+
+		rel = table_open(PublicationRelationId, AccessShareLock);
+		scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+		yb_database_has_publications =
+			HeapTupleIsValid(systable_getnext(scan));
+		systable_endscan(scan);
+		table_close(rel, AccessShareLock);
+
+		yb_publications_cache_valid = true;
+	}
+
+	return yb_database_has_publications;
+}
+
+void
+YbMaybeDisableSkipIntentsForCDCSDK(Oid database_oid)
+{
+	if (!yb_enable_new_relation_fastpath_write)
+		return;
+
+	if (skip_intents_txn_state.disabled)
+		return;
+
+	/*
+	 * Fast path: check if any publication exists in this database.  The result
+	 * is session-cached and invalidated via syscache callback, so only the
+	 * first call (or the first after a publication change) pays the scan cost.
+	 *
+	 * TODO(myang): Only disable skip intents if the database has a publication
+	 * that replicates all tables (e.g. FOR ALL TABLES). Currently we disable it
+	 * if *any* publication exists.
+	 *
+	 * TODO(#31768): Re-evaluate this with object locking enabled. We may need
+	 * to take a conflicting object lock in CREATE TABLE and CREATE PUBLICATION
+	 * to prevent race conditions. If object locking is off, we might miss disabling
+	 * the optimization due to cache invalidation delays. We should also add validation
+	 * in the stress test to ensure that no table has missing intents if a publication
+	 * exists concurrently.
+	 *
+	 * The best scenario for both TODOs above is that we enhance CDC to work with
+	 * skip intents optimization.
+	 */
+	if (YbDatabaseHasPublications())
+	{
+		elog(DEBUG1, "Disable skip intents: database %u has publications",
+			 database_oid);
+		skip_intents_txn_state.disabled = true;
+		return;
+	}
+
+	/*
+	 * No publications found.  If old-style namespace-level CDCSDK streams
+	 * (without replication slots) may still exist, fall back to a master RPC.
+	 */
+	if (!*YBCGetGFlags()->ysql_cdcsdk_enable_old_namespace_streams)
+		return;
+
+	bool		is_namespace_part_of_xrepl = false;
+	YbcStatus	status = YBCIsNamespacePartOfCDCSDK(database_oid,
+												   &is_namespace_part_of_xrepl);
+	if (status)
+	{
+		YBC_LOG_WARNING("YBCIsNamespacePartOfCDCSDK failed for database %u: %s. Conservatively disabling skip-intents.",
+						database_oid, YBCMessageAsCString(status));
+		skip_intents_txn_state.disabled = true;
+		YBCFreeStatus(status);
+		return;
+	}
+
+	if (is_namespace_part_of_xrepl)
+	{
+		elog(DEBUG1, "Disable skip intents: database %u has old-style "
+			 "CDCSDK stream", database_oid);
+		skip_intents_txn_state.disabled = true;
+	}
+}
+
+void
+YbHandleConflictError(Relation rel, LockWaitPolicy wait_policy)
+{
+	if (wait_policy == LockWaitError)
+	{
+		/*
+		 * In case the user has specified NOWAIT, the intention is to error out
+		 * immediately. If we raise ERRCODE_YB_TXN_CONFLICT, the statement might
+		 * be retried by our retry logic in yb_attempt_to_restart_on_error().
+		 */
+
+		if (rel)
+			ereport(ERROR,
+					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+					 errmsg("could not obtain lock on row in relation \"%s\"",
+							RelationGetRelationName(rel))));
+		else
+		{
+			/*
+			 * It is not expected that relation is null. Raise an error wihout
+			 * relation name in release mode.
+			 */
+			Assert(false);
+			ereport(ERROR,
+					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+					 errmsg("could not obtain lock on row")));
+		}
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_YB_TXN_CONFLICT),
+			 errmsg("could not serialize access due to concurrent update")));
+}
+
+static bool
+YbIsExplicitRowLockConflict(YbcStatus status)
+{
+	Assert(status);
+	const uint32_t err_code = YBCStatusPgsqlError(status);
+
+	return err_code == ERRCODE_YB_TXN_CONFLICT || err_code == ERRCODE_YB_TXN_ABORTED;
+}
+
+void
+HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status)
+{
+	if (!(status.error_info.is_initialized && YbIsExplicitRowLockConflict(status.ybc_status)))
+	{
+		HandleYBStatus(status.ybc_status);
+		return;
+	}
+	YBCFreeStatus(status.ybc_status);
+	YbHandleConflictError((OidIsValid(status.error_info.conflicting_table_id) ?
+						   RelationIdGetRelation(status.error_info.conflicting_table_id) :
+						   NULL),
+						   status.error_info.pg_wait_policy);
+}
+
+static int
+YBCAdjustElevel(int elevel, YbcStatus status)
+{
+	return (elevel < FATAL && YBCStatusIsUnknownSession(status)) ? FATAL : elevel;
+}
+
+static YbStatusErrorData
+YBCMakeStatusErrorData(YbcStatus status)
+{
+	const uint32_t pg_err_code = YBCStatusPgsqlError(status);
+	YbStatusErrorData result = {};
+	YbStatusErrorDataFormatText *msg = &result.msg;
+	YbStatusErrorDataFormatText *detail = &result.detail;
+	YbStatusErrorDataFormatText *detail_log = &result.detail_log;
+
+	msg->fmt = YBCMessageAsCString(status);
+	msg->args = YBCStatusArguments(status, &msg->nargs);
+
+	elog(DEBUG2, "status_msg=%s pg_err_code=%d", msg->fmt, pg_err_code);
+
+	switch (pg_err_code)
+	{
+		case ERRCODE_UNIQUE_VIOLATION:
+			{
+				const Oid	relation_oid = YBCStatusRelationOid(status);
+
+				/*
+				 * A status without a relation OID (e.g. an index backfill
+				 * failure) already carries a full PG error message.
+				 */
+				if (!OidIsValid(relation_oid))
+					break;
+				*msg = (YbStatusErrorDataFormatText) {"duplicate key value violates unique constraint \"%s\"",
+													   1, (const char **) palloc(sizeof(const char *))};
+				(msg->args)[0] = FetchUniqueConstraintName(relation_oid);
+				break;
+			}
+		case ERRCODE_YB_TXN_ABORTED:
+			*detail = *msg;
+			*msg = (YbStatusErrorDataFormatText) {"current transaction is expired or aborted"};
+			break;
+		case ERRCODE_YB_TXN_CONFLICT:
+			*detail = *msg;
+			*msg = (YbStatusErrorDataFormatText) {"could not serialize access due to concurrent update"};
+			break;
+		case ERRCODE_YB_RESTART_READ:
+			/*
+			 * Read restart errors occur when writes fall within the uncertianty
+			 * interval [read_time, global_limit).
+			 *
+			 * Moreover, read_time can be less than the current time since it
+			 * is picked as the docdb tablet's safe time as an optimization in
+			 * some cases.
+			 *
+			 * As a consequence, read_time may be lower than the commit time of the
+			 * previous transaction from the same session.
+			 *
+			 * In this case, a read restart error may be issued to move the read
+			 * time past the commit time.
+			 *
+			 * To capture such cases, print the start time of the statement. This
+			 * allows comparison between the start time and the original read time.
+			 */
+			*detail_log = *msg;
+			detail_log->fmt = psprintf("%s, stmt_start_time: %s, txn_start_time: %s, iso:%d",
+									   detail_log->fmt,
+									   timestamptz_to_str(GetCurrentStatementStartTimestamp()),
+									   timestamptz_to_str(GetCurrentTransactionStartTimestamp()),
+									   XactIsoLevel);
+			*msg = (YbStatusErrorDataFormatText) {"Restart read required"};
+			break;
+		case ERRCODE_YB_DEADLOCK:
+			*detail = *msg;
+			*msg = (YbStatusErrorDataFormatText) {"deadlock detected"};
+			break;
+		default:
+			break;
+	}
+	YbcStatusErrorLocationInfo loc = YBCStatusErrorLocation(status);
+	result.location = (YbStatusErrorDataErrorLocation) {loc.filename, loc.lineno, loc.funcname};
+	return result;
+}
+
+void
+HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_domain,
+							   const char *filename, int lineno, const char *funcname)
+{
+	Assert(status);
+	const int adjusted_elevel = YBCAdjustElevel(elevel, status);
+	if (adjusted_elevel >= ERROR)
+	{
+		/*
+		 * Execution is going to be interrupted (adjusted_elevel >= ERROR) because of
+		 * the error status, check for postgres interruptions first to prefer native postgres error
+		 * over the error status.
+		 */
+		PG_TRY();
+		{
+			CHECK_FOR_INTERRUPTS();
+		}
+		PG_CATCH();
+		{
+			YBCFreeStatus(status);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+	}
+	if (errstart(adjusted_elevel, text_domain))
+	{
+		const uint32_t pg_err_code = YBCStatusPgsqlError(status);
+		const YbStatusErrorData status_data = YBCMakeStatusErrorData(status);
+		YBCFreeStatus(status);
+		yb_errapply_yb_status(&status_data, 1);
+		errcode(pg_err_code);
+		errhidecontext(true);
+		if (yb_debug_log_docdb_error_backtrace)
+			errbacktrace();
+		errfinish(filename, lineno, funcname);
+		if (adjusted_elevel >= ERROR)
+			pg_unreachable();
+	}
+	else
+		YBCFreeStatus(status);
+}
+
+Oid
+YbGetFederatedForeignTableBackingRelid(Oid ft_relid)
+{
+	ListCell   *lc;
+	char	   *schema_name = NULL;
+	char	   *table_name = NULL;
+
+	if (!yb_is_federated_yb_foreign_table(ft_relid))
+		return InvalidOid;
+
+	/*
+	 * The backing schema is read from the foreign table options rather than
+	 * hardcoded to pg_catalog: yb_create_global_view can create the foreign
+	 * table and its aux view in any schema (only the base view must live in
+	 * pg_catalog), ad-hoc global views can't be created in pg_catalog.
+	 */
+	foreach(lc, GetForeignTable(ft_relid)->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (strcmp(def->defname, "schema_name") == 0)
+			schema_name = defGetString(def);
+		else if (strcmp(def->defname, "table_name") == 0)
+			table_name = defGetString(def);
+	}
+
+	if (!schema_name || !table_name)
+		return InvalidOid;
+
+	Oid			namespace_oid = get_namespace_oid(schema_name, true /* missing_ok */ );
+
+	if (!OidIsValid(namespace_oid))
+		return InvalidOid;
+
+	return get_relname_relid(table_name, namespace_oid);
 }

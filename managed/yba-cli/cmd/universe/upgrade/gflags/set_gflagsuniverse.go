@@ -44,12 +44,12 @@ var setGflagsUniverseCmd = &cobra.Command{
 		if err != nil {
 			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-		if len(strings.TrimSpace(specificGFlagsString)) == 0 {
+		if util.IsEmptyString(specificGFlagsString) {
 			filePath, err := cmd.Flags().GetString("specific-gflags-file-path")
 			if err != nil {
 				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
-			if len(strings.TrimSpace(filePath)) == 0 {
+			if util.IsEmptyString(filePath) {
 				logrus.Fatalln(
 					formatter.Colorize(
 						"No specific gflags found to upgrade. "+
@@ -104,13 +104,8 @@ var setGflagsUniverseCmd = &cobra.Command{
 			))
 		}
 
-		primaryCluster := universeutil.FindClusterByType(clusters, util.PrimaryClusterType)
-		if primaryCluster == (ybaclient.Cluster{}) {
-			err := fmt.Errorf(
-				"No primary cluster found in universe " + universeName + " (" + universeUUID + ")\n",
-			)
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
-		}
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universeUUID)
 
 		primaryUserIntent := primaryCluster.GetUserIntent()
 		version := primaryUserIntent.GetYbSoftwareVersion()
@@ -121,12 +116,12 @@ var setGflagsUniverseCmd = &cobra.Command{
 		if err != nil {
 			logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-		if len(strings.TrimSpace(specificGFlagsString)) == 0 {
+		if util.IsEmptyString(specificGFlagsString) {
 			filePath, err := cmd.Flags().GetString("specific-gflags-file-path")
 			if err != nil {
 				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
-			if len(strings.TrimSpace(filePath)) != 0 {
+			if !util.IsEmptyString(filePath) {
 				fileByte, err := os.ReadFile(filePath)
 				if err != nil {
 					logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
@@ -256,13 +251,16 @@ var setGflagsUniverseCmd = &cobra.Command{
 			UpgradeOption:                  upgradeOption,
 			SleepAfterTServerRestartMillis: tserverDelay,
 			SleepAfterMasterRestartMillis:  masterDelay,
+			RollMaxBatchSize: universeutil.RollMaxBatchSizeFromFlags(
+				cmd,
+				upgradeOption,
+			),
 		}
 
 		rUpgrade, response, err := authAPI.UpgradeGFlags(universeUUID).
 			GflagsUpgradeParams(req).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err, "Universe", "Upgrade GFlags")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Upgrade GFlags")
 		}
 
 		logrus.Info(
@@ -305,6 +303,8 @@ func init() {
 		18000, "[Optional] Upgrade delay between Master servers (in miliseconds).")
 	setGflagsUniverseCmd.Flags().Int32("delay-between-tservers",
 		18000, "[Optional] Upgrade delay between Tservers (in miliseconds).")
+
+	universeutil.AddRollMaxBatchSizeFlags(setGflagsUniverseCmd)
 
 	setGflagsUniverseCmd.Flags().Bool("dry-run", false,
 		"[Optional] Only validate the input and do not actually set the GFlags.")

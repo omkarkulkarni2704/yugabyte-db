@@ -15,19 +15,28 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.*;
 
+import java.io.File;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.commons.io.IOUtils;
 
 import org.hamcrest.CoreMatchers;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.yb.client.TestUtils;
 import org.yb.minicluster.MiniYBClusterBuilder;
@@ -41,14 +50,13 @@ import com.google.common.collect.ImmutableMap;
  */
 @RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgEncryption extends BasePgSQLTest {
+  private static final Logger LOG = LoggerFactory.getLogger(TestPgEncryption.class);
+
 
   private final ConnectionEndpoint connectionEndpoint;
 
   @Parameterized.Parameters
   public static List<ConnectionEndpoint> parameters() {
-    final String enableYsqlConnMgr = System.getenv("YB_ENABLE_YSQL_CONN_MGR_IN_TESTS");
-    if (enableYsqlConnMgr != null && enableYsqlConnMgr.equalsIgnoreCase("true"))
-      return Arrays.asList(ConnectionEndpoint.YSQL_CONN_MGR);
     if (SystemUtil.IS_LINUX)
       return Arrays.asList(ConnectionEndpoint.YSQL_CONN_MGR, ConnectionEndpoint.POSTGRES);
     else
@@ -102,8 +110,6 @@ public class TestPgEncryption extends BasePgSQLTest {
       // ysql conn mgr layer itself and returns required / below error.
       assertThat(
         sqle.getMessage(),
-        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR ?
-        CoreMatchers.containsString("SSL is required") :
         CoreMatchers.containsString("no pg_hba.conf entry for")
       );
     }
@@ -113,8 +119,6 @@ public class TestPgEncryption extends BasePgSQLTest {
     } catch (SQLException sqle) {
       assertThat(
         sqle.getMessage(),
-        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR ?
-        CoreMatchers.containsString("SSL is required") :
         CoreMatchers.containsString("no pg_hba.conf entry for")
       );
     }
@@ -148,8 +152,6 @@ public class TestPgEncryption extends BasePgSQLTest {
     } catch (SQLException sqle) {
       assertThat(
         sqle.getMessage(),
-        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR ?
-        CoreMatchers.containsString("SSL is required") :
         CoreMatchers.containsString("no pg_hba.conf entry for")
       );
     }
@@ -159,8 +161,6 @@ public class TestPgEncryption extends BasePgSQLTest {
     } catch (SQLException sqle) {
       assertThat(
         sqle.getMessage(),
-        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR ?
-        CoreMatchers.containsString("SSL is required") :
         CoreMatchers.containsString("no pg_hba.conf entry for")
       );
     }
@@ -168,9 +168,6 @@ public class TestPgEncryption extends BasePgSQLTest {
 
   @Test
   public void testSslWithCustomAuth() throws Exception {
-    Assume.assumeFalse("Skipping this test for Ysql Connection Manager as CERT Authentication " +
-        "is currently not supported in Ysql Connection Manager.",
-        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
 
     String sslcertFile = String.format("%s/ysql.crt", certsDir());
     String sslkeyFile = String.format("%s/ysql.key.der", certsDir());
@@ -189,6 +186,7 @@ public class TestPgEncryption extends BasePgSQLTest {
 
     // Client connection with SSL and cert -- should only allow connection with pass (+cert/SSL).
     ConnectionBuilder tsConnBldr = getConnectionBuilder().withSslMode("require")
+                                                         .withConnectionEndpoint(connectionEndpoint)
                                                          .withSslCert(sslcertFile)
                                                          .withSslKey(sslkeyFile)
                                                          .withSslRootCert(sslrootcertFile)
@@ -209,6 +207,7 @@ public class TestPgEncryption extends BasePgSQLTest {
     // (+cert/SSL). 'verify-full' will verify the server host name and root certificate chain to
     // ensure we are connecting to the right server.
     tsConnBldr = getConnectionBuilder().withSslMode("verify-full")
+                                       .withConnectionEndpoint(connectionEndpoint)
                                        .withSslCert(sslcertFile)
                                        .withSslKey(sslkeyFile)
                                        .withSslRootCert(sslrootcertFile)
@@ -226,7 +225,9 @@ public class TestPgEncryption extends BasePgSQLTest {
     }
 
     // Client connection with SSL enabled but no cert -- should *not* allow connection.
-    tsConnBldr = getConnectionBuilder().withSslMode("require").withTServer(tserver);
+    tsConnBldr = getConnectionBuilder().withSslMode("require")
+                                       .withConnectionEndpoint(connectionEndpoint)
+                                       .withTServer(tserver);
     try (Connection ignored = tsConnBldr.withUser("yugabyte").withPassword("yugabyte").connect()) {
       fail("Expected login attempt to fail");
     } catch (SQLException sqle) {
@@ -245,7 +246,9 @@ public class TestPgEncryption extends BasePgSQLTest {
     }
 
     // Client connection with SSL disabled -- should *not* allow connection (with or without pass).
-    tsConnBldr = getConnectionBuilder().withSslMode("disable").withTServer(tserver);
+    tsConnBldr = getConnectionBuilder().withSslMode("disable")
+                                       .withConnectionEndpoint(connectionEndpoint)
+                                       .withTServer(tserver);
     try (Connection ignored = tsConnBldr.withUser("yugabyte").withPassword("yugabyte").connect()) {
       fail("Expected login attempt to fail");
     } catch (SQLException sqle) {
@@ -263,5 +266,138 @@ public class TestPgEncryption extends BasePgSQLTest {
       );
     }
 
+  }
+
+  /*
+   * SCRAM-SHA-256-PLUS (channel binding) with ysqlsh, since the JDBC driver always uses SCRAM
+   * without channel binding. With channel_binding=require, libpq refuses to connect unless the
+   * server offered SCRAM-SHA-256-PLUS and the exchange was actually channel-bound, so a successful
+   * connection proves PLUS was used. Through the connection manager, the backend checks the
+   * binding against the certificate hash forwarded by the connection manager.
+   */
+  @Test
+  public void testScramChannelBinding() throws Exception {
+    runScramChannelBindingTest(ImmutableMap.of());
+  }
+
+  /*
+   * Same as testScramChannelBinding, but the connection manager authenticates through a dedicated
+   * auth backend, so the hash is forwarded from od_backend_startup(). The flag is not runtime
+   * settable, so it is set only on the tservers this test spawns; other tests keep the default
+   * auth passthrough mode.
+   */
+  @Test
+  public void testScramChannelBindingAuthBackend() throws Exception {
+    Assume.assumeTrue("Auth backend applies only to the connection manager",
+        connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR);
+    runScramChannelBindingTest(ImmutableMap.of("ysql_conn_mgr_use_auth_backend", "true"));
+  }
+
+  private void runScramChannelBindingTest(Map<String, String> extraFlags) throws Exception {
+    final String user = "scram_plus_user";
+    final String password = "scram_plus_pass";
+
+    int plusTserver = spawnTServerWithFlags(ImmutableMap.<String, String>builder()
+        .put("ysql_hba_conf_csv", "hostssl all all all scram-sha-256")
+        .put("ysql_enable_scram_channel_binding", "true")
+        .putAll(extraFlags)
+        .build());
+
+    int noPlusTserver = spawnTServerWithFlags(ImmutableMap.<String, String>builder()
+        .put("ysql_hba_conf_csv", "hostssl all all all scram-sha-256")
+        .put("ysql_enable_scram_channel_binding", "false")
+        .putAll(extraFlags)
+        .build());
+
+    // Tserver 0 has the default (trust) hba; the role is visible from every tserver.
+    try (Connection conn = getConnectionBuilder().withSslMode("require")
+                                                 .withConnectionEndpoint(connectionEndpoint)
+                                                 .withUser("yugabyte")
+                                                 .connect();
+         Statement stmt = conn.createStatement()) {
+      stmt.execute("SET password_encryption = 'scram-sha-256'");
+      stmt.execute(String.format("DROP ROLE IF EXISTS %s", user));
+      stmt.execute(String.format("CREATE ROLE %s LOGIN PASSWORD '%s'", user, password));
+    }
+
+    // spawnTServerWithFlags() does not wait for YSQL to come up, and ysqlsh does not retry.
+    waitForYsql(plusTserver, user, password);
+    waitForYsql(noPlusTserver, user, password);
+
+    assertYsqlshSucceeds(plusTserver, user, password, "require");
+    assertYsqlshFails(plusTserver, user, password + "x", "require",
+        "password authentication failed");
+
+    // PLUS is not offered when channel binding is disabled: require fails, prefer falls back to
+    // SCRAM-SHA-256.
+    assertYsqlshFails(noPlusTserver, user, password, "require",
+        "server did not offer an authentication method that supports channel binding");
+    assertYsqlshSucceeds(noPlusTserver, user, password, "prefer");
+  }
+
+  private void waitForYsql(int tserver, String user, String password) throws Exception {
+    ConnectionBuilder builder = getConnectionBuilder().withSslMode("require")
+                                                      .withConnectionEndpoint(connectionEndpoint)
+                                                      .withTServer(tserver)
+                                                      .withUser(user)
+                                                      .withPassword(password);
+    TestUtils.waitFor(() -> {
+      try (Connection ignored = builder.connect()) {
+        return true;
+      } catch (SQLException e) {
+        return false;
+      }
+    }, 60000);
+  }
+
+  private void assertYsqlshSucceeds(int tserver, String user, String password,
+                                    String channelBinding) throws Exception {
+    YsqlshResult result = runYsqlsh(tserver, user, password, channelBinding);
+    assertEquals("ysqlsh with channel_binding=" + channelBinding + " failed: " + result.output,
+        0, result.exitCode);
+  }
+
+  private void assertYsqlshFails(int tserver, String user, String password,
+                                 String channelBinding, String expectedError) throws Exception {
+    YsqlshResult result = runYsqlsh(tserver, user, password, channelBinding);
+    assertNotEquals("ysqlsh with channel_binding=" + channelBinding + " unexpectedly succeeded",
+        0, result.exitCode);
+    assertThat(result.output, CoreMatchers.containsString(expectedError));
+  }
+
+  private static class YsqlshResult {
+    final int exitCode;
+    final String output;
+
+    YsqlshResult(int exitCode, String output) {
+      this.exitCode = exitCode;
+      this.output = output;
+    }
+  }
+
+  private YsqlshResult runYsqlsh(int tserver, String user, String password,
+                                 String channelBinding) throws Exception {
+    File ysqlsh = new File(new File(TestUtils.getBuildRootDir(), "postgres/bin"), "ysqlsh");
+    InetSocketAddress addr = connectionEndpoint == ConnectionEndpoint.YSQL_CONN_MGR
+        ? miniCluster.getYsqlConnMgrContactPoints().get(tserver)
+        : miniCluster.getPostgresContactPoints().get(tserver);
+    String connStr = String.format(
+        "host=%s port=%d user=%s dbname=yugabyte sslmode=require channel_binding=%s",
+        addr.getHostString(), addr.getPort(), user, channelBinding);
+
+    ProcessBuilder pb = new ProcessBuilder(
+        ysqlsh.toString(), "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1", connStr);
+    pb.environment().put("PGPASSWORD", password);
+    pb.environment().put("PGCONNECT_TIMEOUT", "30");
+    pb.redirectErrorStream(true);
+
+    Process proc = pb.start();
+    if (!proc.waitFor(60, TimeUnit.SECONDS)) {
+      proc.destroyForcibly();
+      fail("ysqlsh timed out: " + connStr);
+    }
+    String output = IOUtils.toString(proc.getInputStream(), StandardCharsets.UTF_8);
+    LOG.info("ysqlsh [{}] exited with {}: {}", connStr, proc.exitValue(), output);
+    return new YsqlshResult(proc.exitValue(), output);
   }
 }

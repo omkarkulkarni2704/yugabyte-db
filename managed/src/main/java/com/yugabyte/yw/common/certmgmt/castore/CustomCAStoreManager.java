@@ -11,6 +11,8 @@ import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.CustomTrustStoreListener;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.models.CustomCaCertificateInfo;
 import com.yugabyte.yw.models.Customer;
@@ -43,26 +45,31 @@ public class CustomCAStoreManager {
   // Reference to the listeners who want to get notified about updates in this custom trust-store.
   private final List<CustomTrustStoreListener> trustStoreListeners = new ArrayList<>();
   private final YBATrustStoreManager ybaTrustStoreManager;
+  private final RuntimeConfGetter runtimeConfGetter;
 
   @Inject
-  public CustomCAStoreManager(YBATrustStoreManager ybaTrustStoreManager) {
+  public CustomCAStoreManager(
+      YBATrustStoreManager ybaTrustStoreManager, RuntimeConfGetter runtimeConfGetter) {
     trustStoreManagers.add(ybaTrustStoreManager);
     this.ybaTrustStoreManager = ybaTrustStoreManager;
+    this.runtimeConfGetter = runtimeConfGetter;
   }
 
   public UUID addCACert(UUID customerId, String name, String contents, String storagePath) {
-    Customer.getOrBadRequest(customerId);
+    Customer customer = Customer.getOrBadRequest(customerId);
 
     boolean suppressErrors = false;
     UUID certId = UUID.randomUUID();
-    char[] trustStorePassword = getTruststorePassword();
     log.info("Uploading custom CA certificate => name: '{}', customerId: '{}'", name, customerId);
 
+    boolean validate =
+        runtimeConfGetter.getConfForScope(customer, CustomerConfKeys.CheckCertificateConfig);
     List<TrustStoreManager> trustStoreManagersToRollback = new ArrayList<>();
     List<X509Certificate> x509CACerts = null;
     try {
       x509CACerts = getCertChain(customerId, name, contents);
-      validateNewCert(name, x509CACerts);
+      validateNewCert(name, x509CACerts, validate);
+      verifyFipsCompliance(x509CACerts);
     } catch (CertificateException e) {
       log.error(String.format("Failed to validate certificate %s", name), e);
       throw new PlatformServiceException(BAD_REQUEST, e.getLocalizedMessage());
@@ -74,7 +81,7 @@ public class CustomCAStoreManager {
       CertificateHelper.writeCertBundleToCertPath(x509CACerts, certPath);
       log.debug("CA certificate {} written to local filesystem and DB", certId);
       for (TrustStoreManager caMgr : trustStoreManagers) {
-        caMgr.addCertificate(certPath, name, trustStoreHome, trustStorePassword, suppressErrors);
+        caMgr.addCertificate(certPath, name, trustStoreHome, suppressErrors);
         trustStoreManagersToRollback.add(caMgr);
       }
 
@@ -96,7 +103,7 @@ public class CustomCAStoreManager {
         boolean deleted = CustomCaCertificateInfo.delete(customerId, certId);
         log.debug(deleted ? "DB rolled back" : "Nothing to rollback in DB");
         for (TrustStoreManager tsm : trustStoreManagersToRollback) {
-          tsm.remove(certPath, name, trustStoreHome, trustStorePassword, suppressErrors);
+          tsm.remove(certPath, name, trustStoreHome, suppressErrors);
         }
         log.debug("Rolled back runtime trust-stores");
         purge(new File(certPath).getParentFile());
@@ -108,17 +115,32 @@ public class CustomCAStoreManager {
     }
 
     notifyListeners();
-    log.debug("All trust-store listeners notified");
 
     return certId;
   }
 
-  private void validateNewCert(String name, List<X509Certificate> x509CACerts) {
+  /**
+   * Not gated by yb.tls.enable_config_validation, as for universe certificates: in FIPS mode YBA
+   * cannot verify a chain with such a key or signature, so the CA would only fail in use.
+   */
+  private static void verifyFipsCompliance(List<X509Certificate> x509CACerts) {
+    if (AppConfigHelper.isFipsEnabled()) {
+      CertificateHelper.verifyFipsCompliance(x509CACerts);
+    }
+  }
+
+  private void validateNewCert(String name, List<X509Certificate> x509CACerts, boolean validate) {
     CustomCaCertificateInfo cert = CustomCaCertificateInfo.getByName(name);
     if (cert != null) {
       String errMsg = String.format("CA certificate by name '%s' already exists", name);
       log.error(errMsg);
       throw new PlatformServiceException(BAD_REQUEST, errMsg);
+    }
+    if (!validate) {
+      log.info(
+          "Skipping custom CA certificate validation."
+              + " Set yb.tls.enable_config_validation to true to enable it.");
+      return;
     }
     // Verify the uploaded cert has a verified cert-chain and not expired.
     CertificateHelper.verifyCertValidity(x509CACerts);
@@ -127,7 +149,7 @@ public class CustomCAStoreManager {
   public UUID updateCA(
       UUID customerId, UUID oldCertId, String name, String newCertContents, String storagePath) {
 
-    Customer.getOrBadRequest(customerId);
+    Customer customer = Customer.getOrBadRequest(customerId);
     CustomCaCertificateInfo oldCert = validateAndGetCert(oldCertId, customerId, name);
     log.info("Refreshing custom CA => name: '{}', customerId: '{}' ...", name, customerId);
 
@@ -139,10 +161,19 @@ public class CustomCAStoreManager {
       throw new PlatformServiceException(INTERNAL_SERVER_ERROR, errMsg);
     }
 
+    boolean validate =
+        runtimeConfGetter.getConfForScope(customer, CustomerConfKeys.CheckCertificateConfig);
     try {
       // Validate new certificate's chain and expiry.
       List<X509Certificate> x509CACerts = getCertChain(customerId, name, newCertContents);
-      CertificateHelper.verifyCertValidity(x509CACerts);
+      verifyFipsCompliance(x509CACerts);
+      if (validate) {
+        CertificateHelper.verifyCertValidity(x509CACerts);
+      } else {
+        log.info(
+            "Skipping custom CA certificate validation."
+                + " Set yb.tls.enable_config_validation to true to enable it.");
+      }
     } catch (CertificateException e) {
       log.error("Verification of certificate failed", e);
       throw new PlatformServiceException(BAD_REQUEST, e.getLocalizedMessage());
@@ -157,7 +188,6 @@ public class CustomCAStoreManager {
     UUID newCertId = null;
     String newCertPath = null;
     boolean suppressErrors = false;
-    char[] truststorePassword = getTruststorePassword();
     List<TrustStoreManager> trustStoreManagersToRollback = new ArrayList<>();
     try {
       List<X509Certificate> newX509CACerts = getCertChain(customerId, name, newCertContents);
@@ -167,7 +197,7 @@ public class CustomCAStoreManager {
 
       for (TrustStoreManager caStoreManager : trustStoreManagers) {
         caStoreManager.replaceCertificate(
-            oldCertPath, newCertPath, name, trustStoreHome, truststorePassword, suppressErrors);
+            oldCertPath, newCertPath, name, trustStoreHome, suppressErrors);
         trustStoreManagersToRollback.add(caStoreManager);
       }
       log.debug("Replaced on all runtime trust-stores");
@@ -195,13 +225,7 @@ public class CustomCAStoreManager {
       suppressErrors = true; // Rollback errors need not be reported to user.
       try {
         for (TrustStoreManager tSM : trustStoreManagersToRollback) {
-          tSM.replaceCertificate(
-              newCertPath,
-              oldCertPath,
-              name,
-              trustStoreHome,
-              getTruststorePassword(),
-              suppressErrors);
+          tSM.replaceCertificate(newCertPath, oldCertPath, name, trustStoreHome, suppressErrors);
         }
         log.debug("Rolled back all runtime trust-stores");
 
@@ -233,7 +257,6 @@ public class CustomCAStoreManager {
     }
 
     notifyListeners();
-    log.debug("All trust-store listeners notified");
 
     return newCertId;
   }
@@ -249,12 +272,11 @@ public class CustomCAStoreManager {
 
     boolean deleted = false;
     boolean suppressErrors = false;
-    char[] truststorePassword = getTruststorePassword();
     List<TrustStoreManager> trustStoreManagersToRollback = new ArrayList<>();
 
     try {
       for (TrustStoreManager caMgr : trustStoreManagers) {
-        caMgr.remove(certPath, cert.getName(), trustStoreHome, truststorePassword, suppressErrors);
+        caMgr.remove(certPath, cert.getName(), trustStoreHome, suppressErrors);
         trustStoreManagersToRollback.add(caMgr);
       }
       log.debug("Removed from all runtime trust-stores");
@@ -271,8 +293,7 @@ public class CustomCAStoreManager {
       try {
         suppressErrors = true;
         for (TrustStoreManager tSM : trustStoreManagersToRollback) {
-          tSM.addCertificate(
-              certPath, cert.getName(), trustStoreHome, truststorePassword, suppressErrors);
+          tSM.addCertificate(certPath, cert.getName(), trustStoreHome, suppressErrors);
         }
       } catch (Exception ex) {
         log.warn("Cannot complete rollback delete operation due to: ", ex);
@@ -291,9 +312,36 @@ public class CustomCAStoreManager {
     log.info("Deleted CA certificate {}", certId);
 
     notifyListeners();
-    log.debug("All trust-store listeners notified");
 
     return deleted;
+  }
+
+  /**
+   * Adds the certificates of active custom CAs that are missing from the YBA trust store. Before
+   * PLAT-23769 only the first certificate of a multi-certificate upload was stored.
+   */
+  public void addMissingTrustStoreCertificates(String storagePath) {
+    String trustStoreHome = getTruststoreHome(storagePath);
+    int added = 0;
+    for (CustomCaCertificateInfo cert : getAll()) {
+      if (!cert.isActive()) {
+        continue;
+      }
+      String certPath = getCustomCACertsPath(trustStoreHome, cert.getId());
+      if (!Files.exists(Path.of(certPath))) {
+        log.warn("CA certificate file {} of '{}' does not exist", certPath, cert.getName());
+        continue;
+      }
+      try {
+        added +=
+            ybaTrustStoreManager.addMissingCertificates(certPath, cert.getName(), trustStoreHome);
+      } catch (Exception e) {
+        log.error("Failed to add missing certificates of CA '{}'", cert.getName(), e);
+      }
+    }
+    if (added > 0) {
+      notifyListeners();
+    }
   }
 
   public List<CustomCaCertificateInfo> getAll() {
@@ -322,12 +370,12 @@ public class CustomCAStoreManager {
         Map<String, String> trustStoreMap = new HashMap<>();
         trustStoreMap.put("path", javaTrustStorePathStr);
         trustStoreMap.put("type", trustStoreInfo.getType());
-        trustStoreMap.put("password", new String(getTruststorePassword()));
+        trustStoreMap.put("password", trustStoreInfo.getPassword());
         ybaJavaKeyStoreConfig.add(trustStoreMap);
       }
     }
 
-    log.debug("YBA's custom java trust store config is {}", ybaJavaKeyStoreConfig);
+    log.debug("YBA custom java trust store config is {}", ybaJavaKeyStoreConfig);
     return ybaJavaKeyStoreConfig;
   }
 
@@ -340,10 +388,7 @@ public class CustomCAStoreManager {
       // Truststore file is not created yet.
       return null;
     }
-    KeyStore pkcs12Store =
-        ybaTrustStoreManager.getTrustStore(
-            trustStoreInfo.getPath(), getTruststorePassword(), trustStoreInfo.getType());
-    return pkcs12Store;
+    return ybaTrustStoreManager.getTrustStore(trustStoreInfo, false, true);
   }
 
   public KeyStore getYbaAndJavaKeyStore() {
@@ -360,7 +405,7 @@ public class CustomCAStoreManager {
         }
       }
     } catch (KeyStoreException e) {
-      log.error("Failed to get aliases from YBA's custom keystore", e);
+      log.error("Failed to get aliases from YBA custom keystore", e);
       throw new PlatformServiceException(INTERNAL_SERVER_ERROR, e.getLocalizedMessage());
     }
     return ybaJavaKeyStore;
@@ -424,11 +469,6 @@ public class CustomCAStoreManager {
         });
   }
 
-  private char[] getTruststorePassword() {
-    // TODO: remove hard coded password.
-    return "global-truststore-password".toCharArray();
-  }
-
   public boolean isEnabled() {
     return true;
   }
@@ -442,6 +482,7 @@ public class CustomCAStoreManager {
     for (CustomTrustStoreListener listener : trustStoreListeners) {
       listener.truststoreUpdated();
     }
+    log.debug("All trust-store listeners notified");
   }
 
   public boolean areCustomCAsPresent() {

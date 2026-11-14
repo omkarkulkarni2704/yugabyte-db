@@ -5,16 +5,17 @@ package com.yugabyte.yw.commissioner.tasks;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import java.util.Collections;
 import java.util.Set;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import play.libs.Json;
 
 @Slf4j
 @Abortable
@@ -41,26 +42,45 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
     addBasicPrecheckTasks();
     if (isFirstTry()) {
       NodeDetails currentNode = universe.getNode(taskParams().nodeName);
+      if (currentNode == null) {
+        String msg =
+            "No node " + taskParams().nodeName + " found in universe " + universe.getName();
+        log.error(msg);
+        throw new RuntimeException(msg);
+      }
+      createCheckNodesAreSafeToTakeDownTask(
+          Collections.singletonList(
+              UpgradeTaskBase.MastersAndTservers.from(currentNode, currentNode.getAllProcesses())),
+          null,
+          false);
 
       // Generate new nodeDetails from existing node.
-      NodeDetails newNode = PlacementInfoUtil.createToBeAddedNode(currentNode);
+      NodeDetails newNode = PlacementInfoUtil.createToBeAddedNode(universe, currentNode);
       // Set the replacement node to toBeRemoved state.
       setToBeRemovedState(currentNode);
 
       // Add the new nodeDetails to the universe.
       taskParams().nodeDetailsSet.add(newNode);
 
-      configureTaskParams(universe);
+      configureTaskParams(universe, true /* moveMastersFirst */);
     }
+    createComprehensivePrecheckTasks(universe);
   }
 
+  @Override
   protected void freezeUniverseInTxn(Universe universe) {
-    log.debug("taskParams replace node: {}", Json.toJson(taskParams()));
+    // Set before the parent persists the task params, so that a retry resolves the same cluster.
+    NodeDetails currentNode = universe.getNode(taskParams().nodeName);
+    taskParams().azUuid = currentNode.azUuid;
+    taskParams().placementUuid = currentNode.placementUuid;
     super.freezeUniverseInTxn(universe);
   }
 
   @Override
   public void run() {
+    if (maybeRunOnlyPrechecks()) {
+      return;
+    }
     log.info("Started {} task for uuid={}", getName(), taskParams().getUniverseUUID());
     checkUniverseVersion();
     String errorString = null;
@@ -72,7 +92,7 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
               taskParams().expectedUniverseVersion, this::freezeUniverseInTxn);
       // On retry, the current node may already be removed from the universe
       //   but task may have failed after destroy subtask, hence need to find by taskParams.
-      Cluster taskParamsCluster = taskParams().getClusterByNodeName(taskParams().nodeName);
+      Cluster taskParamsCluster = universe.getCluster(taskParams().placementUuid);
       log.debug(
           "Replacing node: {} in cluster: {} for universe: {}",
           taskParams().nodeName,
@@ -86,6 +106,7 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
           .getUniverseDetails()
           .upsertCluster(
               taskParamsCluster.userIntent,
+              taskParamsCluster.getPartitions(),
               taskParamsCluster.placementInfo,
               taskParamsCluster.uuid);
 
@@ -96,7 +117,8 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
           taskParamsCluster,
           getNodesInCluster(taskParamsCluster.uuid, addedMasters),
           getNodesInCluster(taskParamsCluster.uuid, removedMasters),
-          true /* force */);
+          node -> true /* force */,
+          true /* moveMastersFirst */);
 
       createUpdateUniverseIntentTask(taskParamsCluster);
 
@@ -105,6 +127,15 @@ public class ReplaceNodeInUniverse extends EditUniverseTaskBase {
       // is down externally for >15 minutes and the master leader then marks the node down for
       // real. Then that down TServer will timeout this task and universe expansion will fail.
       createWaitForTServerHeartBeatsTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+
+      // Configure cross-cloud federated IAM on the cluster's nodes (so the replacement is set up)
+      // only if the universe is already federated.
+      if (isUniverseFederationConfigured()) {
+        createConfigureCloudFederationTasks(
+            taskParamsCluster.userIntent,
+            taskParams().getNodesInCluster(taskParamsCluster.uuid),
+            true);
+      }
 
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
       createMarkUniverseUpdateSuccessTasks()

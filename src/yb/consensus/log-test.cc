@@ -34,10 +34,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <thread>
 #include <vector>
 
 #include <boost/function.hpp>
-
 #include <glog/stl_logging.h>
 
 #include "yb/common/schema_pbutil.h"
@@ -49,24 +49,30 @@
 #include "yb/consensus/opid_util.h"
 
 #include "yb/gutil/stl_util.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/drive_io_stats.h"
+#include "yb/util/format.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/sync_point.h"
 
 DEFINE_NON_RUNTIME_int32(num_batches, 10000,
              "Number of batches to write to/read from the Log in TestWriteManyBatches");
 
-DECLARE_int32(log_min_segments_to_retain);
-DECLARE_bool(never_fsync);
-DECLARE_bool(writable_file_use_fsync);
-DECLARE_int32(o_direct_block_alignment_bytes);
-DECLARE_int32(o_direct_block_size_bytes);
 DECLARE_bool(TEST_simulate_abrupt_server_restart);
 DECLARE_bool(TEST_skip_file_close);
-DECLARE_int64(reuse_unclosed_segment_threshold_bytes);
+DECLARE_bool(never_fsync);
+DECLARE_bool(writable_file_use_fsync);
+
+DECLARE_int32(log_min_segments_to_retain);
 DECLARE_int32(min_segment_size_bytes_to_rollover_at_flush);
+DECLARE_int32(o_direct_block_alignment_bytes);
+DECLARE_int32(o_direct_block_size_bytes);
+
+DECLARE_int64(reuse_unclosed_segment_threshold_bytes);
+
+DECLARE_int64(TEST_simulate_free_space_bytes);
 
 namespace yb::log {
 
@@ -76,7 +82,6 @@ using std::shared_ptr;
 using std::vector;
 using std::string;
 using consensus::MakeOpId;
-using strings::Substitute;
 
 extern const char* kTestTable;
 extern const char* kTestTablet;
@@ -120,10 +125,38 @@ class LogTest : public LogTestBase {
     return Status::OK();
   }
 
+  // Writes ops 1.1 to 1.10, then reopens the log and replays them the way bootstrap does, which
+  // leaves the log without an active segment until the next append.
+  void ReplayWithoutActiveSegment() {
+    options_.durable_wal_write = false;
+    options_.interval_durable_wal_write = MonoDelta::FromSeconds(3600);
+    options_.bytes_durable_wal_write_mb = 1024;
+    BuildLog();
+    auto op_id = MakeOpId(1, 1);
+    ASSERT_OK(AppendNoOps(&op_id, 10));
+    ASSERT_OK(log_->Close());
+
+    BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+    log_->DisableSync();
+    SegmentSequence segments;
+    ASSERT_OK(ASSERT_RESULT(log_->GetLogReader())->GetSegmentsSnapshot(&segments));
+    for (const auto& segment : segments) {
+      auto read_result = segment->ReadEntries();
+      ASSERT_OK(read_result.status);
+      for (size_t i = 0; i != read_result.entries.size(); ++i) {
+        ASSERT_OK(log_->Append(
+            read_result.entries[i], read_result.entry_metadata[i], SkipWalWrite::kTrue));
+      }
+    }
+    ASSERT_OK(log_->EnsureSegmentInitialized());
+    ASSERT_OK(log_->ReEnableSyncIfRequired());
+    ASSERT_EQ(log_->GetLatestEntryOpId(), OpId(1, 10));
+  }
+
   Status AppendNewEmptySegmentToReader(int sequence_number,
                                        int first_repl_index,
                                        LogReader* reader) {
-    string fqp = GetTestPath(strings::Substitute("wal-00000000$0", sequence_number));
+    string fqp = GetTestPath(Format("wal-00000000$0", sequence_number));
     std::unique_ptr<WritableFile> w_log_seg;
     RETURN_NOT_OK(fs_manager_->env()->NewWritableFile(fqp, &w_log_seg));
     std::unique_ptr<RandomAccessFile> r_log_seg;
@@ -167,23 +200,23 @@ class LogTest : public LogTestBase {
 
   void DoReuseLastSegmentTest(bool durable_wal_write);
 
+  void DoCopyToFromInitializedStateWithReuseThresholdTest(
+      int64_t reuse_unclosed_segment_threshold_bytes);
+
   Result<std::vector<OpId>> AppendAndCopy(size_t num_batches, size_t num_entries_per_batch);
 
   std::string GetLogCopyPath(size_t copy_idx) {
     return Format("$0.copy-$1", tablet_wal_path_, copy_idx);
   }
 
-  Result<std::unique_ptr<LogReader>> GetLogCopyReader(const size_t copy_idx) {
+  Result<LogReaderPtr> GetLogCopyReader(const size_t copy_idx) {
     const auto log_copy_dir = GetLogCopyPath(copy_idx);
-    std::unique_ptr<LogReader> copied_log_reader;
     auto log_index = VERIFY_RESULT(LogIndex::NewLogIndex(log_copy_dir));
-    RETURN_NOT_OK(LogReader::Open(
+    return LogReader::Open(
         fs_manager_->env(), log_index, "Log reader: ", log_copy_dir,
         /*table_metric_entity=*/nullptr,
         /*tablet_metric_entity=*/nullptr,
-        /*read_wal_mem_tracker=*/nullptr, &copied_log_reader));
-
-    return copied_log_reader;
+        /*read_wal_mem_tracker=*/nullptr);
   }
 
   Result<SegmentSequence> GetSegmentsAndCheckMaxOpIndex(
@@ -237,7 +270,8 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
   }
   // Check number of entries.
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   uint32_t num_entries = ASSERT_RESULT(GetEntries(segments));
   ASSERT_EQ(num_entries, num_batches);
 
@@ -245,7 +279,8 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
   size_t segment_num_before_crash = segments.size();
   ASSERT_OK(log_->Close());
   BuildLog();
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   // Make sure segments number didn't get increase after restart.
   ASSERT_EQ(segments.size(), segment_num_before_crash);
   num_entries = ASSERT_RESULT(GetEntries(segments));
@@ -253,7 +288,7 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
   LOG_TIMING(INFO, "Wrote batches to log") {
     AppendReplicateBatchToLog(num_batches);
   }
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   num_entries = ASSERT_RESULT(GetEntries(segments));
   ASSERT_EQ(num_entries, num_batches*2);
 
@@ -263,7 +298,7 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
   LOG_TIMING(INFO, "Wrote batches to log") {
     AppendReplicateBatchToLog(num_batches);
   }
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   num_entries = ASSERT_RESULT(GetEntries(segments));
   ASSERT_EQ(num_entries, num_batches*3);
 
@@ -273,7 +308,8 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
   ASSERT_OK(log_->TEST_WriteCorruptedEntryBatchAndSync());
   ASSERT_OK(log_->Close());
   BuildLog();
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   // Make sure segments number didn't get increase after restart.
   ASSERT_EQ(segments.size(), segment_num_before_crash);
   num_entries = ASSERT_RESULT(GetEntries(segments));
@@ -281,10 +317,10 @@ void LogTest::DoReuseLastSegmentTest(bool durable_wal_write) {
 
   // Test log index.
   int64_t wal_segment_number = ASSERT_RESULT(
-                    log_->GetLogReader()->LookupOpWalSegmentNumber(/*op_index=*/1));
+      log_reader->LookupOpWalSegmentNumber(/*op_index=*/1));
   ASSERT_EQ(1, wal_segment_number);
   wal_segment_number = ASSERT_RESULT(
-                    log_->GetLogReader()->LookupOpWalSegmentNumber(/*op_index=*/num_entries));
+      log_reader->LookupOpWalSegmentNumber(/*op_index=*/num_entries));
   ASSERT_EQ(segments.size(), wal_segment_number);
   options_.durable_wal_write = temp;
 }
@@ -312,7 +348,8 @@ TEST_F(LogTest, TestMultipleEntriesInABatch) {
   ASSERT_OK(log_->AllocateSegmentAndRollOver());
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
   auto read_entries = first_segment->ReadEntries();
@@ -340,11 +377,11 @@ TEST_F(LogTest, TestMultipleEntriesInABatch) {
 
   // Test LookupOpId
   {
-    auto loaded_op = ASSERT_RESULT(log_->GetLogReader()->LookupOpId(1));
+    auto loaded_op = ASSERT_RESULT(log_reader->LookupOpId(1));
     ASSERT_EQ(yb::OpId(1, 1), loaded_op);
-    loaded_op = ASSERT_RESULT(log_->GetLogReader()->LookupOpId(2));
+    loaded_op = ASSERT_RESULT(log_reader->LookupOpId(2));
     ASSERT_EQ(yb::OpId(1, 2), loaded_op);
-    auto result = log_->GetLogReader()->LookupOpId(3);
+    auto result = log_reader->LookupOpId(3);
     ASSERT_TRUE(!result.ok() && result.status().IsNotFound())
         << "unexpected status: " << result.status();
   }
@@ -396,7 +433,8 @@ TEST_F(LogTest, TestFsyncIntervalPhysical) {
   opid.set_index(1);
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
   int64_t orig_size = first_segment->file_size();
@@ -406,7 +444,7 @@ TEST_F(LogTest, TestFsyncIntervalPhysical) {
   SleepFor(MonoDelta::FromMilliseconds(interval + 1));
   ASSERT_OK(AppendNoOp(&opid));
 
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
   const ReadableLogSegmentPtr& segment = ASSERT_RESULT(segments.front());
   int64_t new_size = segment->file_size();
@@ -446,6 +484,156 @@ TEST_F(LogTest, TestFsyncDataSize) {
   LOG(INFO)<< "Wrote " << size << " batches to log";
 }
 
+// A log that takes one append and then goes quiet must still get that append fsynced within
+// interval_durable_wal_write_ms.
+//
+// This is deliberately the inverse of the three tests above. Each of them appends a *second* op
+// after its sleep, which is what actually provokes the fsync, so they pass whether or not the
+// interval bounds anything - they encode the lazy behaviour rather than checking the guarantee.
+// Here nothing is appended after the sleep, only Log::MaybeSyncInBackground() is called, which is
+// what a heartbeat arriving at an idle follower does.
+TEST_F(LogTest, TestOverdueEntrySyncsWithoutFurtherAppends) {
+  constexpr int kIntervalMs = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_never_fsync) = false;
+  options_.interval_durable_wal_write = MonoDelta::FromMilliseconds(kIntervalMs);
+  // Put the size arm far out of reach so that only the time arm can explain an fsync here.
+  options_.bytes_durable_wal_write_mb = 1024;
+
+  // Registered before BuildLog() on purpose: PosixWritableFile resolves its drive once, in its
+  // constructor, and Log::Open() creates the first WAL segment. tablet_wal_path_ lives under this
+  // test's own temp directory, so no other test in the process shares these counters.
+  auto& drive_stats = DriveIoStatsRegistry::Instance().Register(tablet_wal_path_, nullptr);
+
+  BuildLog();
+  const auto syncs_before = drive_stats.sync_count();
+
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+
+  // Nothing is overdue yet, so the check declines to do anything.
+  ASSERT_FALSE(log_->MaybeSyncInBackground());
+  ASSERT_EQ(drive_stats.sync_count(), syncs_before);
+
+  SleepFor(MonoDelta::FromMilliseconds(kIntervalMs + 10));
+
+  // The appender is still parked in its drain wait and will not call Sync() again on its own, so
+  // this call is the only thing that can get the entry to disk.
+  ASSERT_TRUE(log_->MaybeSyncInBackground());
+  ASSERT_OK(WaitFor(
+      [&drive_stats, syncs_before] { return drive_stats.sync_count() > syncs_before; },
+      MonoDelta::FromSeconds(10), "the overdue entry to be fsynced"));
+
+  // With nothing left unsynced the check is a no-op again, which is what keeps its cost on the
+  // per-tablet-per-heartbeat path down to a single atomic load.
+  ASSERT_FALSE(log_->MaybeSyncInBackground());
+
+  ASSERT_OK(log_->Close());
+}
+
+// Under durable_wal_write every Sync() from the appender already fsyncs in-line, so the background
+// check has nothing to add. It tests this before consulting periodic_sync_needed_, because
+// FindSyncType() returns kForceFsync unconditionally in that mode and would otherwise have every
+// heartbeat submit a redundant fsync racing the in-line one.
+TEST_F(LogTest, TestBackgroundSyncIsNoOpUnderDurableWalWrite) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_never_fsync) = false;
+  options_.durable_wal_write = true;
+  // Well past the interval by the time the check below runs, so nothing but the durable_wal_write
+  // short-circuit itself can explain it declining.
+  options_.interval_durable_wal_write = MonoDelta::FromMilliseconds(1);
+  options_.preallocate_segments = false;
+  BuildLog();
+
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+  SleepFor(MonoDelta::FromMilliseconds(20));
+
+  // Asserted on the return value and not on the drive's fsync counter, which would be the obvious
+  // instrument and is the wrong one: durable_wal_write also selects O_DIRECT for the segment, and
+  // PosixDirectIOWritableFile overrides Sync() to be its own write rather than reaching
+  // PosixWritableFile::Sync(), so drive_sync_count legitimately stays at zero in this mode and the
+  // device cost shows up in drive_write_time instead. The return value being false is the property
+  // anyway: nothing was submitted.
+  ASSERT_FALSE(log_->MaybeSyncInBackground());
+
+  ASSERT_OK(log_->Close());
+}
+
+// The same guarantee must not be claimed when the operator has asked for it not to apply:
+// with interval_durable_wal_write_ms disabled and the size arm far away, nothing is overdue no
+// matter how long the log sits, and the check must stay silent rather than fsync on every
+// heartbeat.
+TEST_F(LogTest, TestNoBackgroundSyncWhenIntervalDisabled) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_never_fsync) = false;
+  // How LogOptions spells "--interval_durable_wal_write_ms=0": an uninitialized MonoDelta, not a
+  // zero one (log_util.cc). MonoDelta's operator bool tests Initialized(), so a zero delta would
+  // read as enabled.
+  options_.interval_durable_wal_write = MonoDelta();
+  options_.bytes_durable_wal_write_mb = 1024;
+
+  auto& drive_stats = DriveIoStatsRegistry::Instance().Register(tablet_wal_path_, nullptr);
+
+  BuildLog();
+  const auto syncs_before = drive_stats.sync_count();
+
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+
+  SleepFor(MonoDelta::FromMilliseconds(200));
+  ASSERT_FALSE(log_->MaybeSyncInBackground());
+  ASSERT_EQ(drive_stats.sync_count(), syncs_before);
+
+  ASSERT_OK(log_->Close());
+}
+
+// An uncommitted tail can be replaced by entries from an earlier term. Fsyncs of the replaced
+// tail, including the one done by a rollover, must not make the replacing entries durable.
+TEST_F(LogTest, WalStateAfterTailReplacedByEarlierTerm) {
+  options_.durable_wal_write = false;
+  options_.interval_durable_wal_write = MonoDelta::FromSeconds(3600);
+  options_.bytes_durable_wal_write_mb = 1024;
+  BuildLog();
+
+  auto wait_durable = [this](const OpId& op_id) {
+    return WaitFor(
+        [this, op_id] { return log_->WalState(op_id) == WalEntryState::kDurable; },
+        MonoDelta::FromSeconds(10), Format("$0 to become durable", op_id));
+  };
+
+  OpIdPB op_id = MakeOpId(2, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 50));
+  OpIdPB replaced_op_id = MakeOpId(3, 51);
+  ASSERT_OK(AppendNoOps(&replaced_op_id, 50));
+  ASSERT_OK(wait_durable(OpId(3, 100)));
+
+  ASSERT_OK(log_->ResetLastSyncedEntryOpId(OpId(2, 50)));
+  ASSERT_OK(log_->AllocateSegmentAndRollOver());
+  ASSERT_OK(AppendNoOps(&op_id, 10));
+
+  ASSERT_EQ(log_->WalState(OpId(2, 55)), WalEntryState::kAppended);
+  ASSERT_OK(wait_durable(OpId(2, 60)));
+
+  ASSERT_OK(log_->Close());
+}
+
+// Entries replayed from closed segments become durable before the first append starts a segment,
+// otherwise memtable flushes of them would wait for a WAL fsync.
+TEST_F(LogTest, WalStateOfReplayedEntriesWithoutActiveSegment) {
+  ASSERT_NO_FATALS(ReplayWithoutActiveSegment());
+  const OpId last_op_id(1, 10);
+  ASSERT_OK(WaitFor(
+      [this, &last_op_id] { return log_->WalState(last_op_id) == WalEntryState::kDurable; },
+      10s, "Replayed entries durable"));
+  ASSERT_OK(log_->Close());
+}
+
+// WalState can no longer start a sync once the log is closed, so Close makes the replayed entries
+// durable itself, otherwise waiters for them would never finish.
+TEST_F(LogTest, WalStateOfReplayedEntriesAfterCloseWithoutActiveSegment) {
+  ASSERT_NO_FATALS(ReplayWithoutActiveSegment());
+  ASSERT_OK(log_->Close());
+  ASSERT_EQ(log_->WalState(OpId(1, 10)), WalEntryState::kDurable);
+}
+
 // Regression test for part of KUDU-735:
 // if a log is not preallocated, we should properly track its on-disk size as we append to
 // it.
@@ -457,14 +645,15 @@ TEST_F(LogTest, TestSizeIsMaintained) {
   ASSERT_OK(AppendNoOp(&opid));
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ReadableLogSegmentPtr first_segment = ASSERT_RESULT(segments.front());
   int64_t orig_size = first_segment->file_size();
   ASSERT_GT(orig_size, 0);
 
   ASSERT_OK(AppendNoOp(&opid));
 
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   first_segment = ASSERT_RESULT(segments.front());
   int64_t new_size = first_segment->file_size();
   ASSERT_GT(new_size, orig_size);
@@ -485,7 +674,8 @@ TEST_F(LogTest, TestLogNotTrimmed) {
 
   LogEntries entries;
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
   ASSERT_OK(first_segment->ReadEntries().status);
@@ -502,11 +692,12 @@ TEST_F(LogTest, TestBlankLogFile) {
   BuildLog();
 
   // The log's reader will have a segment...
-  ASSERT_EQ(log_->GetLogReader()->num_segments(), 1);
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_EQ(log_reader->num_segments(), 1);
 
   // ...and we're able to read from it.
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
   auto read_entries = first_segment->ReadEntries();
@@ -543,12 +734,11 @@ void LogTest::DoCorruptionTest(CorruptionType type, CorruptionPosition place,
 
   // Open a new reader -- we don't reuse the existing LogReader from log_
   // because it has a cached header.
-  std::unique_ptr<LogReader> reader;
   auto log_index = ASSERT_RESULT(LogIndex::NewLogIndex(log_->wal_dir_));
-  ASSERT_OK(LogReader::Open(
+  auto reader = ASSERT_RESULT(LogReader::Open(
       fs_manager_->env(), log_index, "Log reader: ", tablet_wal_path_,
       /*table_metric_entity=*/nullptr, /*tablet_metric_entity=*/nullptr,
-      /*read_wal_mem_tracker=*/nullptr, &reader));
+      /*read_wal_mem_tracker=*/nullptr));
   ASSERT_EQ(1, reader->num_segments());
 
   SegmentSequence segments;
@@ -593,7 +783,8 @@ TEST_F(LogTest, TestLogMetrics) {
   log_->SetMaxSegmentSizeForTests(990);
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
 
   // Verify the active segment size tracker was initialized to the segment pre-allocation size.
@@ -608,7 +799,7 @@ TEST_F(LogTest, TestLogMetrics) {
   while (segments.size() < 3) {
     ASSERT_OK(AppendNoOps(&op_id, kNumEntriesPerBatch));
     // Update the segments
-    ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+    ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   }
 
   uint64_t metrics_wal_size = log_->metrics_->wal_size->value();
@@ -635,7 +826,8 @@ TEST_F(LogTest, TestLogMetricsWithSegmentReuse) {
 
   BuildLog();
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
 
   // Fill segment about half-way to the reuse-threshold.
@@ -648,7 +840,7 @@ TEST_F(LogTest, TestLogMetricsWithSegmentReuse) {
   }
 
   // Verify we are still in the first segment.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   size_t segment_num_before_crash = segments.size();
   ASSERT_EQ(segment_num_before_crash, 1);
 
@@ -656,7 +848,8 @@ TEST_F(LogTest, TestLogMetricsWithSegmentReuse) {
   ASSERT_OK(log_->Close());
 
   BuildLog();
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   // Make sure segments number didn't get increase after restart; segment was reused.
   ASSERT_EQ(segments.size(), segment_num_before_crash);
 
@@ -666,6 +859,82 @@ TEST_F(LogTest, TestLogMetricsWithSegmentReuse) {
   ASSERT_EQ(stat(path.c_str(), &st), 0);
   ASSERT_EQ(log_->active_segment_ondisk_size_, st.st_size);
   ASSERT_EQ(log_->metrics_->wal_size->value(), st.st_size);
+}
+
+// log_wal_sync_overdue_ms reads 0 while the oldest unsynced entry is within
+// interval_durable_wal_write_ms, grows once it is past it, and returns to 0 after the fsync.
+TEST_F(LogTest, TestWalSyncOverdueMetric) {
+  constexpr int kIntervalMs = 1000;
+  options_.interval_durable_wal_write = MonoDelta::FromMilliseconds(kIntervalMs);
+  // Keep the size arm out of reach so only the time arm decides when the fsync happens.
+  options_.bytes_durable_wal_write_mb = 1024;
+  BuildLog();
+  const auto& gauge = *log_->metrics_->wal_sync_overdue_ms;
+
+  ASSERT_EQ(gauge.value(), 0);
+
+  const auto appended_at = MonoTime::Now();
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+  // The gauge is only ever the age beyond the interval, so a freshly appended entry reads 0 even
+  // though it is unsynced.
+  ASSERT_EQ(gauge.value(), 0);
+
+  SleepFor(MonoDelta::FromMilliseconds(kIntervalMs + 200));
+  const auto overdue_ms = gauge.value();
+  ASSERT_GT(overdue_ms, 0);
+  ASSERT_LE(overdue_ms, (MonoTime::Now() - appended_at).ToMilliseconds() - kIntervalMs);
+
+  // The next append finds the entry past the interval and fsyncs in line before acknowledging, so
+  // nothing is unsynced once it returns. Not via WaitUntilAllFlushed(): its flush marker re-arms
+  // periodic_sync_needed_ with zero bytes, which would make the 0 below come from the byte guard.
+  ASSERT_OK(AppendNoOp(&opid));
+  ASSERT_FALSE(log_->periodic_sync_needed_);
+  ASSERT_EQ(gauge.value(), 0);
+
+  // Reopening the log reuses the tablet metric entity. The gauge must follow the new Log rather
+  // than stay bound to the closed one, which reads a constant 0 once detached.
+  ASSERT_OK(log_->Close());
+  constexpr int kShortIntervalMs = 100;
+  options_.interval_durable_wal_write = MonoDelta::FromMilliseconds(kShortIntervalMs);
+  BuildLog();
+  ASSERT_OK(AppendNoOp(&opid));
+  SleepFor(MonoDelta::FromMilliseconds(kShortIntervalMs + 100));
+  ASSERT_GT(log_->metrics_->wal_sync_overdue_ms->value(), 0);
+
+  ASSERT_OK(log_->Close());
+}
+
+// With durable_wal_write every append is fsynced before it is acknowledged, so there is never an
+// overdue entry to report.
+TEST_F(LogTest, TestWalSyncOverdueMetricUnderDurableWalWrite) {
+  options_.durable_wal_write = true;
+  options_.interval_durable_wal_write = MonoDelta::FromMilliseconds(1);
+  options_.preallocate_segments = false;
+  BuildLog();
+
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+  SleepFor(MonoDelta::FromMilliseconds(20));
+  ASSERT_EQ(log_->metrics_->wal_sync_overdue_ms->value(), 0);
+
+  ASSERT_OK(log_->Close());
+}
+
+// With the interval disabled there is no bound to be overdue against, so the gauge stays 0 however
+// long an entry sits unsynced.
+TEST_F(LogTest, TestWalSyncOverdueMetricWhenIntervalDisabled) {
+  // How LogOptions spells --interval_durable_wal_write_ms=0: an uninitialized MonoDelta.
+  options_.interval_durable_wal_write = MonoDelta();
+  options_.bytes_durable_wal_write_mb = 1024;
+  BuildLog();
+
+  OpIdPB opid = MakeOpId(0, 1);
+  ASSERT_OK(AppendNoOp(&opid));
+  SleepFor(MonoDelta::FromMilliseconds(200));
+  ASSERT_EQ(log_->metrics_->wal_sync_overdue_ms->value(), 0);
+
+  ASSERT_OK(log_->Close());
 }
 
 // Verify presence of min_start_time_running_txns in footer of closed segments.
@@ -715,13 +984,14 @@ TEST_F(LogTest, TestSegmentRollover) {
   int num_entries = 0;
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   while (segments.size() < 3) {
     ASSERT_OK(AppendNoOps(&op_id, kNumEntriesPerBatch));
     num_entries += kNumEntriesPerBatch;
     // Update the segments
-    ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+    ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   }
 
   ReadableLogSegmentPtr last_segment = ASSERT_RESULT(segments.back());
@@ -729,11 +999,10 @@ TEST_F(LogTest, TestSegmentRollover) {
   VerifyClosedSegmentsHaveMinStartTimeRunningTxns(segments);
   ASSERT_OK(log_->Close());
 
-  std::unique_ptr<LogReader> reader;
-  ASSERT_OK(LogReader::Open(
+  auto reader = ASSERT_RESULT(LogReader::Open(
       fs_manager_->env(), /*index=*/nullptr, "Log reader: ", tablet_wal_path_,
       /*table_metric_entity=*/nullptr, /*tablet_metric_entity=*/nullptr,
-      /*read_wal_mem_tracker=*/nullptr, &reader));
+      /*read_wal_mem_tracker=*/nullptr));
   ASSERT_OK(reader->GetSegmentsSnapshot(&segments));
 
   last_segment = ASSERT_RESULT(segments.back());
@@ -759,7 +1028,8 @@ TEST_F(LogTest, TestWriteAndReadToAndFromInProgressSegment) {
   BuildLog();
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
   scoped_refptr<ReadableLogSegment> readable_segment = ASSERT_RESULT(segments.front());
 
@@ -821,7 +1091,7 @@ TEST_F(LogTest, TestWriteAndReadToAndFromInProgressSegment) {
 
   // Now that we closed the original segment. If we get a segment from the reader
   // again, we should get one with a footer and we should be able to read all entries.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 2);
   readable_segment = ASSERT_RESULT(segments.front());
   read_entries = readable_segment->ReadEntries();
@@ -856,11 +1126,12 @@ TEST_F(LogTest, TestGCWithLogRunning) {
   ASSERT_EQ(anchors.size(), 4);
 
   // Anchors should prevent GC.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(4, segments.size()) << DumpSegmentsToString(segments);
   ASSERT_OK(log_anchor_registry_->GetEarliestRegisteredLogIndex(&anchored_index));
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(4, segments.size()) << DumpSegmentsToString(segments);
 
   // Freeing the first 2 anchors should allow GC of them.
@@ -875,31 +1146,32 @@ TEST_F(LogTest, TestGCWithLogRunning) {
   {
     google::FlagSaver saver;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 10;
-    ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
+    ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
     ASSERT_EQ(0, num_gced_segments);
   }
 
   // Try again without the modified flag.
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
   ASSERT_EQ(2, num_gced_segments) << DumpSegmentsToString(segments);
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(2, segments.size()) << DumpSegmentsToString(segments);
 
   // Release the remaining "rolled segment" anchor. GC will not delete the
   // last rolled segment.
   ASSERT_OK(log_anchor_registry_->Unregister(anchors[2]));
   ASSERT_OK(log_anchor_registry_->GetEarliestRegisteredLogIndex(&anchored_index));
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
   ASSERT_EQ(0, num_gced_segments) << DumpSegmentsToString(segments);
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(2, segments.size()) << DumpSegmentsToString(segments);
 
   // Check that we get a NotFound if we try to read before the GCed point.
   {
     ReplicateMsgs repls;
     int64_t starting_op_segment_seq_num;
-    Status s = log_->GetLogReader()->ReadReplicatesInRange(
-      1, 2, LogReader::kNoSizeLimit, &repls, &starting_op_segment_seq_num);
+    Status s = log_reader->ReadReplicatesInRange(
+        1, 2, LogReader::kNoSizeLimit, log::ObeyMemoryLimit::kFalse, &repls,
+        &starting_op_segment_seq_num);
     ASSERT_TRUE(s.IsNotFound()) << s.ToString();
   }
 
@@ -910,6 +1182,41 @@ TEST_F(LogTest, TestGCWithLogRunning) {
   for (int i = 3; i < kNumTotalSegments; i++) {
     ASSERT_OK(log_anchor_registry_->Unregister(anchors[i]));
   }
+}
+
+TEST_F(LogTest, ReadReplicatesInRangeDuringConcurrentLogClose) {
+  constexpr int kNumBatches = 10;
+  BuildLog();
+  AppendReplicateBatchToLog(kNumBatches);
+  ASSERT_OK(log_->AllocateSegmentAndRollOver());
+
+  // Park the reader thread right after the first batch is read from disk, close the log from the
+  // main thread, then let the reader resume.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"LogReader::ReadBatchUsingIndexEntry::BatchRead", "LogCloseDuringRead::CloseStart"},
+       {"LogCloseDuringRead::CloseDone",
+        "LogReader::ReadBatchUsingIndexEntry::BeforeMetricsUpdate"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  Status read_status;
+  ReplicateMsgs replicates;
+  std::thread reader_thread([&] {
+    int64_t starting_op_segment_seq_num;
+    read_status = log_reader->ReadReplicatesInRange(
+        1, kNumBatches, LogReader::kNoSizeLimit, ObeyMemoryLimit::kFalse, &replicates,
+        &starting_op_segment_seq_num);
+  });
+
+  TEST_SYNC_POINT("LogCloseDuringRead::CloseStart");
+  ASSERT_OK(log_->Close());
+  TEST_SYNC_POINT("LogCloseDuringRead::CloseDone");
+
+  reader_thread.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  ASSERT_OK(read_status);
+  ASSERT_EQ(replicates.size(), kNumBatches);
 }
 
 // Test that, when we are set to retain a given number of log segments,
@@ -930,27 +1237,76 @@ TEST_F(LogTest, TestGCOfIndexChunks) {
   const int kNumOpsPerSegment = 5;
   OpIdPB op_id = MakeOpId(1, entries_per_chunk - 10);
   ASSERT_OK(AppendMultiSegmentSequence(kNumTotalSegments, kNumOpsPerSegment,
-                                              &op_id, /* anchors = */ nullptr));
+                                              &op_id, /*anchors=*/ nullptr));
 
   // Run a GC on an op in the second index chunk. We should remove only the
   // earliest segment, because we are set to retain 4.
   int num_gced_segments = 0;
-  ASSERT_OK(log_->GC(entries_per_chunk + 6, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(entries_per_chunk + 6, &num_gced_segments));
   ASSERT_EQ(1, num_gced_segments);
 
   // And we should still be able to read ops in the retained segment, even though
   // the GC index was higher.
-  auto loaded_op = ASSERT_RESULT(log_->GetLogReader()->LookupOpId(entries_per_chunk - 5));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  auto loaded_op = ASSERT_RESULT(
+      log_reader->LookupOpId(entries_per_chunk - 5));
   ASSERT_EQ(yb::OpId(1, entries_per_chunk - 5), loaded_op);
 
   // If we drop the retention count down to 1, we can now GC, and the log index
   // chunk should also be GCed.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
-  ASSERT_OK(log_->GC(entries_per_chunk + 3, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(entries_per_chunk + 3, &num_gced_segments));
   ASSERT_EQ(1, num_gced_segments);
 
-  auto result = log_->GetLogReader()->LookupOpId(entries_per_chunk - 5);
+  auto result = log_reader->LookupOpId(entries_per_chunk - 5);
   ASSERT_TRUE(!result.ok() && result.status().IsNotFound()) << "unexpected result: " << result;
+}
+
+TEST_F(LogTest, TestRetentionDiagnostics) {
+  BuildLog();
+  const int kNumTotalSegments = 4;
+  const int kNumOpsPerSegment = 5;
+  OpIdPB op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendMultiSegmentSequence(
+      kNumTotalSegments, kNumOpsPerSegment, &op_id, /*anchors=*/ nullptr));
+
+  auto GetWalDiagnostics =
+      [this](const MinRetainLogIndexInfo& info) -> Result<WalRetentionDiagnostics> {
+    int64_t gcable_bytes = 0;
+    WalRetentionDiagnostics diagnostics;
+    RETURN_NOT_OK(log_->GetGCableDataSize(info, &gcable_bytes, &diagnostics));
+    return diagnostics;
+  };
+
+  // Verify the index-retention reason is printed.
+  auto diagnostics = ASSERT_RESULT(GetWalDiagnostics(
+      MinRetainLogIndexInfo{/*earliest_needed_log_index=*/ 3}));
+  ASSERT_STR_CONTAINS(diagnostics.details, "Idx retention: start retain at");
+  ASSERT_STR_CONTAINS(diagnostics.details, ">= earliest needed op ID idx (3)");
+  ASSERT_STR_NOT_CONTAINS(diagnostics.details, ">= cdc_min_replicated_index (");
+  ASSERT_GE(diagnostics.first_retained_segment_age_secs, 0);
+
+  // Verify the xrepl reason is printed.
+  diagnostics = ASSERT_RESULT(GetWalDiagnostics(
+      MinRetainLogIndexInfo{/*earliest_needed_log_index=*/ op_id.index(),
+                            /*log_index_needed_by_cdc=*/ 3}));
+  ASSERT_STR_CONTAINS(diagnostics.details, "cdc_min_replicated_index = min of");
+  ASSERT_STR_CONTAINS(diagnostics.details, ">= cdc_min_replicated_index (3)");
+  ASSERT_STR_CONTAINS(diagnostics.details, "<max_int>");
+  ASSERT_STR_NOT_CONTAINS(diagnostics.details, "9223372036854775807");
+
+  // Verify the min-segments cap reason is printed
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 10;
+  diagnostics = ASSERT_RESULT(GetWalDiagnostics(
+      MinRetainLogIndexInfo{/*earliest_needed_log_index=*/ op_id.index()}));
+  ASSERT_STR_CONTAINS(diagnostics.details, "capped GC at");
+
+  // Verify the time-retention reason is printed
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 500;
+  diagnostics = ASSERT_RESULT(GetWalDiagnostics(
+      MinRetainLogIndexInfo{/*earliest_needed_log_index=*/ op_id.index()}));
+  ASSERT_STR_CONTAINS(diagnostics.details, "Time retention: retain start at");
 }
 
 // Tests that we can append FLUSH_MARKER messages to the log queue to make sure
@@ -965,7 +1321,8 @@ TEST_F(LogTest, TestWaitUntilAllFlushed) {
 
   // Make sure we only get 4 entries back and that no FLUSH_MARKER commit is found.
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
   auto read_entries = first_segment->ReadEntries();
@@ -994,11 +1351,12 @@ TEST_F(LogTest, TestLogReopenAndGC) {
   ASSERT_OK(AppendMultiSegmentSequence(kNumTotalSegments, kNumOpsPerSegment,
                                               &op_id, &anchors));
   // Anchors should prevent GC.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(3, segments.size());
   ASSERT_OK(log_anchor_registry_->GetEarliestRegisteredLogIndex(&anchored_index));
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(3, segments.size());
 
   ASSERT_OK(log_->Close());
@@ -1008,7 +1366,8 @@ TEST_F(LogTest, TestLogReopenAndGC) {
   BuildLog();
 
   // The "old" data consists of 3 segments. We still hold anchors.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(4, segments.size());
 
   // Write to a new log segment, as if we had taken new requests and the
@@ -1025,19 +1384,19 @@ TEST_F(LogTest, TestLogReopenAndGC) {
   // If we set the min_seconds_to_retain high, then we'll retain the logs even
   // though we could GC them based on our anchoring.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 500;
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
   ASSERT_EQ(0, num_gced_segments);
 
   // Turn off the time-based retention and try GCing again. This time
   // we should succeed.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 0;
   log_->set_wal_retention_secs(0);
-  ASSERT_OK(log_->GC(anchored_index, &num_gced_segments));
+  ASSERT_OK(log_->TEST_GC(anchored_index, &num_gced_segments));
   ASSERT_EQ(2, num_gced_segments);
 
   // After GC there should be only one left, besides the one currently being
   // written to. That is because min_segments_to_retain defaults to 2.
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(2, segments.size()) << DumpSegmentsToString(segments);
   ASSERT_OK(log_->Close());
 
@@ -1066,11 +1425,10 @@ TEST_F(LogTest, TestWriteManyBatches) {
     LOG(INFO) << "Starting to read log";
     uint32_t num_entries = 0;
 
-    std::unique_ptr<LogReader> reader;
-    ASSERT_OK(LogReader::Open(
+    auto reader = ASSERT_RESULT(LogReader::Open(
         fs_manager_->env(), /*index=*/nullptr, "Log reader: ", tablet_wal_path_,
         /*table_metric_entity=*/nullptr, /*tablet_metric_entity=*/nullptr,
-        /*read_wal_mem_tracker=*/nullptr, &reader));
+        /*read_wal_mem_tracker=*/nullptr));
 
     SegmentSequence segments;
     ASSERT_OK(reader->GetSegmentsSnapshot(&segments));
@@ -1094,7 +1452,7 @@ TEST_F(LogTest, TestWriteManyBatches) {
 TEST_F(LogTest, TestLogReader) {
   LogReader reader(
       fs_manager_->env(), scoped_refptr<LogIndex>(), "Log reader: ", nullptr, nullptr,
-      /*read_wal_mem_tracker=*/nullptr);
+      /*read_wal_mem_tracker=*/nullptr, LogReader::PrivateTag());
   ASSERT_OK(reader.InitEmptyReaderForTests());
   ASSERT_OK(AppendNewEmptySegmentToReader(2, 10, &reader));
   ASSERT_OK(AppendNewEmptySegmentToReader(3, 20, &reader));
@@ -1162,7 +1520,8 @@ TEST_F(LogTest, TestLogReaderReturnsLatestSegmentIfIndexEmpty) {
   });
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 1);
 
   const ReadableLogSegmentPtr& first_segment = ASSERT_RESULT(segments.front());
@@ -1282,9 +1641,9 @@ TEST_F(LogTest, TestReadLogWithReplacedReplicates) {
   // We'll advance 'gc_index' randomly through the log until we've gotten to
   // the end. This ensures that, when we GC, we don't ever remove the latest
   // version of a replicate message unintentionally.
-  LogReader* reader = log_->GetLogReader();
+  auto reader = ASSERT_RESULT(log_->GetLogReader());
   for (int gc_index = 1; gc_index < max_repl_index;) {
-    SCOPED_TRACE(Substitute("after GCing $0", gc_index));
+    SCOPED_TRACE(Format("after GCing $0", gc_index));
 
     // Test reading random ranges of indexes and verifying that we get back the
     // REPLICATE messages with the correct terms
@@ -1293,11 +1652,11 @@ TEST_F(LogTest, TestReadLogWithReplacedReplicates) {
       auto end_index = RandomUniformInt<int64_t>(start_index, max_repl_index);
       int64_t starting_op_segment_seq_num;
       {
-        SCOPED_TRACE(Substitute("Reading $0-$1", start_index, end_index));
+        SCOPED_TRACE(Format("Reading $0-$1", start_index, end_index));
         consensus::ReplicateMsgs repls;
-        ASSERT_OK(reader->ReadReplicatesInRange(start_index, end_index,
-                                                LogReader::kNoSizeLimit, &repls,
-                                                &starting_op_segment_seq_num));
+        ASSERT_OK(reader->ReadReplicatesInRange(
+            start_index, end_index, LogReader::kNoSizeLimit, log::ObeyMemoryLimit::kFalse, &repls,
+            &starting_op_segment_seq_num));
         ASSERT_EQ(end_index - start_index + 1, repls.size());
         auto expected_index = start_index;
         for (const auto& repl : repls) {
@@ -1317,11 +1676,12 @@ TEST_F(LogTest, TestReadLogWithReplacedReplicates) {
       // Test a size-limited read.
       int size_limit = RandomUniformInt(1, 1000);
       {
-        SCOPED_TRACE(Substitute("Reading $0-$1 with size limit $2",
-                                start_index, end_index, size_limit));
+        SCOPED_TRACE(
+            Format("Reading $0-$1 with size limit $2", start_index, end_index, size_limit));
         ReplicateMsgs repls;
-        ASSERT_OK(reader->ReadReplicatesInRange(start_index, end_index, size_limit, &repls,
-                                                &starting_op_segment_seq_num));
+        ASSERT_OK(reader->ReadReplicatesInRange(
+            start_index, end_index, size_limit, log::ObeyMemoryLimit::kFalse, &repls,
+            &starting_op_segment_seq_num));
         ASSERT_LE(repls.size(), end_index - start_index + 1);
         int total_size = 0;
         auto expected_index = start_index;
@@ -1344,7 +1704,7 @@ TEST_F(LogTest, TestReadLogWithReplacedReplicates) {
     }
 
     int num_gced = 0;
-    ASSERT_OK(log_->GC(gc_index, &num_gced));
+    ASSERT_OK(log_->TEST_GC(gc_index, &num_gced));
     gc_index += RandomUniformInt(0, 9);
   }
 }
@@ -1361,13 +1721,82 @@ TEST_F(LogTest, TestReadReplicatesHighIndex) {
   op_id.set_index(first_log_index);
   ASSERT_OK(AppendNoOps(&op_id, kSequenceLength));
 
-  auto* reader = log_->GetLogReader();
+  auto reader = ASSERT_RESULT(log_->GetLogReader());
   ReplicateMsgs repls;
   int64_t starting_op_segment_seq_num;
-  ASSERT_OK(reader->ReadReplicatesInRange(first_log_index, first_log_index + kSequenceLength - 1,
-                                          LogReader::kNoSizeLimit, &repls,
-                                          &starting_op_segment_seq_num));
+  ASSERT_OK(reader->ReadReplicatesInRange(
+      first_log_index, first_log_index + kSequenceLength - 1, LogReader::kNoSizeLimit,
+      log::ObeyMemoryLimit::kFalse, &repls, &starting_op_segment_seq_num));
   ASSERT_EQ(kSequenceLength, repls.size());
+}
+
+TEST_F(LogTest, TestReadReplicatesWithInsufficientMemory) {
+  const int64_t first_log_index = 1;
+  const int kSequenceLength = 10000;
+
+  BuildLog(10);
+  OpIdPB op_id;
+  op_id.set_term(first_log_index);
+  op_id.set_index(first_log_index);
+  ASSERT_OK(AppendNoOps(&op_id, kSequenceLength));
+
+  // Here the limit is so severe that we can't even read in a single batch; accordingly we expect to
+  // get Status Busy return.
+  auto reader = ASSERT_RESULT(log_->GetLogReader());
+  ReplicateMsgs repls;
+  int64_t starting_op_segment_seq_num;
+  auto s = reader->ReadReplicatesInRange(
+      first_log_index, first_log_index + kSequenceLength - 1, LogReader::kNoSizeLimit,
+      log::ObeyMemoryLimit::kTrue, &repls, &starting_op_segment_seq_num);
+  ASSERT_TRUE(s.IsBusy()) << s;
+}
+
+TEST_F(LogTest, TestReadReplicatesWithOnlyPartialMemory) {
+  const int64_t first_log_index = 1;
+  const int kSequenceLength = 10000;
+
+  BuildLog(10000);
+  OpIdPB op_id;
+  op_id.set_term(first_log_index);
+  op_id.set_index(first_log_index);
+  ASSERT_OK(AppendNoOps(&op_id, kSequenceLength));
+
+  // Here the limit is sufficient to get several batches but not all of them.  Accordingly we expect
+  // to get only some of the replicas returned.
+  auto reader = ASSERT_RESULT(log_->GetLogReader());
+  ReplicateMsgs repls;
+  int64_t starting_op_segment_seq_num;
+  auto s = reader->ReadReplicatesInRange(
+      first_log_index, first_log_index + kSequenceLength - 1, LogReader::kNoSizeLimit,
+      log::ObeyMemoryLimit::kTrue, &repls, &starting_op_segment_seq_num);
+  ASSERT_OK(s);
+  ASSERT_NE(repls.size(), kSequenceLength);
+  ASSERT_GE(repls.size(), 2);
+
+}
+
+// Regression test for GH-30437: max_bytes_to_read=0 must be treated as a real limit,
+// not as kNoSizeLimit. Before the fix, the condition (max_bytes_to_read <= 0) caused 0
+// to bypass the size check entirely, reading all entries without limit.
+TEST_F(LogTest, TestReadReplicatesInRangeWithZeroMaxBytes) {
+  const int kSequenceLength = 10;
+
+  BuildLog();
+  OpIdPB op_id;
+  op_id.set_term(1);
+  op_id.set_index(1);
+  ASSERT_OK(AppendNoOps(&op_id, kSequenceLength));
+
+  auto reader = ASSERT_RESULT(log_->GetLogReader());
+  ReplicateMsgs replica_messages;
+  int64_t starting_op_segment_seq_num;
+  ASSERT_OK(reader->ReadReplicatesInRange(
+      /*starting_at=*/1, kSequenceLength, /*max_bytes_to_read=*/0, log::ObeyMemoryLimit::kFalse,
+      &replica_messages, &starting_op_segment_seq_num));
+  // The "at least one" guarantee means we always read 1 entry even if the size limit is 0,
+  // but we must not read all entries as the old buggy code did.
+  ASSERT_EQ(1, replica_messages.size());
+  ASSERT_EQ(1, replica_messages[0]->id().index());
 }
 
 TEST_F(LogTest, AllocateSegmentAndRollOver) {
@@ -1537,7 +1966,7 @@ TEST_F(LogTest, CopyToWithConcurrentGc) {
     while (!stop_gc.load()) {
       auto gc_index = log->GetLatestEntryOpId().index;
       int num_gced = 0;
-      ASSERT_OK(log->GC(gc_index, &num_gced));
+      ASSERT_OK(log->TEST_GC(gc_index, &num_gced));
     }
   });
 
@@ -1591,11 +2020,15 @@ Result<std::vector<LogTest::Op>> LogTest::GenerateOpsAndAppendToLog(
 
         if (RandomActWithProbability(commit_probability)) {
           last_committed_op_id = current_op_id;
-          // Commit not yet committed ops from this term.
-          for (auto op = ops.end() - 1;
-               op >= ops.begin() && op->id.term == current_op_id.term && !op->committed;
-               op--) {
-            op->committed = true;
+          // Commit every op up to this one that no later op has overwritten, including earlier-term
+          // ops that this commit commits implicitly. An op survives if all later ops have larger
+          // indexes.
+          auto min_later_index = std::numeric_limits<int64_t>::max();
+          for (auto op = ops.rbegin(); op != ops.rend() && !op->committed; ++op) {
+            if (op->id.index < min_later_index) {
+              op->committed = true;
+              min_later_index = op->id.index;
+            }
           }
         }
         if (RandomActWithProbability(1.0 * num_approx_term_changes / num_entries)) {
@@ -1713,6 +2146,11 @@ TEST_F(LogTest, CopyUpTo) {
   const auto log_copy_path = GetLogCopyPath(kLogCopyIdx);
   for (size_t copy_num_ops = 1; copy_num_ops <= ops.size(); ++copy_num_ops) {
     const auto& max_included_op = ops[copy_num_ops - 1];
+    // CopyTo requires a committed op: an uncommitted one can be overwritten by later entries with
+    // the same or a smaller index.
+    if (!max_included_op.committed) {
+      continue;
+    }
     const auto& max_included_op_id = max_included_op.id;
     ASSERT_OK(options_.env->DeleteRecursively(log_copy_path));
     VLOG(1) << "max_included_op_id: " << AsString(max_included_op_id);
@@ -1789,6 +2227,191 @@ TEST_F(LogTest, CopyUpTo) {
   ASSERT_OK(log_->Close());
 }
 
+struct RaftLogData {
+  LogEntries entries;
+  std::vector<LogEntryMetadata> entries_metadata;
+};
+
+Result<RaftLogData> ReadRaftLogData(LogReader* log_reader) {
+  SegmentSequence segments;
+  RETURN_NOT_OK(log_reader->GetSegmentsSnapshot(&segments));
+  RaftLogData result;
+  for (const auto& segment : segments) {
+    auto read_entries = segment->ReadEntries();
+    RETURN_NOT_OK(read_entries.status);
+    for (size_t i = 0; i < read_entries.entries.size(); ++i) {
+      result.entries.push_back(read_entries.entries[i]);
+      result.entries_metadata.push_back(read_entries.entry_metadata[i]);
+    }
+  }
+  return result;
+}
+
+// Verifies a Raft log holds exactly the expected entries in the same order and that the on-disk log
+// index is correct.
+void VerifyRaftLogOps(LogReader* log_reader, const LogEntries& expected_entries) {
+  auto log_data = ASSERT_RESULT(ReadRaftLogData(log_reader));
+
+  const auto num_entries = log_data.entries.size();
+  ASSERT_EQ(num_entries, expected_entries.size());
+  for (size_t i = 0; i < num_entries; ++i) {
+    ASSERT_EQ(log_data.entries[i]->ShortDebugString(), expected_entries[i]->ShortDebugString());
+  }
+
+  std::map<int64_t, std::pair<OpId, LogEntryMetadata>> meta_by_index;
+  for (size_t i = 0; i < num_entries; ++i) {
+    if (!log_data.entries[i]->has_replicate()) {
+      continue;
+    }
+    const auto op_id = OpId::FromPB(log_data.entries[i]->replicate().id());
+    meta_by_index[op_id.index] = std::make_pair(op_id, log_data.entries_metadata[i]);
+  }
+  const int64_t last_op_index = meta_by_index.empty() ? 0 : meta_by_index.rbegin()->first;
+  ASSERT_OK(CheckLogIndex(log_reader, meta_by_index, last_op_index));
+}
+
+// The first segment's max index equals the copied op's index, but only because of an older-term
+// entry that the second segment overwrites. The copy must not stop at the first segment.
+TEST_F(LogTest, CopyUpToPastOverwrittenEntryWithSameIndex) {
+  options_.segment_size_bytes = std::numeric_limits<size_t>::max();
+  BuildLog();
+
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  ASSERT_OK(RollLog());
+  op_id = MakeOpId(2, 4);
+  ASSERT_OK(AppendNoOps(&op_id, 2));
+  ASSERT_OK(RollLog());
+
+  auto source_reader = ASSERT_RESULT(log_->GetLogReader());
+  const auto source_entries = ASSERT_RESULT(ReadRaftLogData(source_reader.get())).entries;
+  ASSERT_EQ(source_entries.size(), 7U);
+
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(0), OpId(2, 5)));
+  // Both segments are classified from their footers.
+  ASSERT_EQ(log_->TEST_NumSegmentOpIdRelationReads(), 0U);
+  auto copy_reader = ASSERT_RESULT(GetLogCopyReader(0));
+  VerifyRaftLogOps(copy_reader.get(), source_entries);
+
+  ASSERT_OK(log_->Close());
+}
+
+// Copying up to the last entry of a segment, as tablet split apply usually does, must not read the
+// segment. Copying up to an entry inside it still has to.
+TEST_F(LogTest, CopyUpToLastEntryOfSegmentSkipsRead) {
+  options_.segment_size_bytes = std::numeric_limits<size_t>::max();
+  BuildLog();
+
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 10));
+  ASSERT_OK(RollLog());
+
+  auto source_reader = ASSERT_RESULT(log_->GetLogReader());
+  const auto source_entries = ASSERT_RESULT(ReadRaftLogData(source_reader.get())).entries;
+
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(0), OpId(1, 10)));
+  ASSERT_EQ(log_->TEST_NumSegmentOpIdRelationReads(), 0U);
+  auto copy_reader = ASSERT_RESULT(GetLogCopyReader(0));
+  VerifyRaftLogOps(copy_reader.get(), source_entries);
+
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(1), OpId(1, 5)));
+  ASSERT_EQ(log_->TEST_NumSegmentOpIdRelationReads(), 1U);
+
+  ASSERT_OK(log_->Close());
+}
+
+// Parametrized on reuse_unclosed_segment_threshold_bytes to test both Log::CopyTo ->
+// EnsureSegmentInitialized branches when it closes the footerless last segment before rolling over:
+// large threshold -> the segment is reused as the writable active segment.
+// small threshold -> the segment's footer is rebuilt and a fresh active segment is allocated.
+void LogTest::DoCopyToFromInitializedStateWithReuseThresholdTest(
+    int64_t reuse_unclosed_segment_threshold_bytes) {
+  constexpr auto kFirstSegmentEntries = 5;
+  constexpr auto kLastSegmentEntries = 5;
+
+  // Rollovers are triggered manually below.
+  options_.segment_size_bytes = std::numeric_limits<size_t>::max();
+
+  BuildLog();
+
+  // First segment: append then roll over cleanly so it gets a proper footer.
+  AppendReplicateBatchToLog(kFirstSegmentEntries, AppendSync::kTrue);
+  ASSERT_OK(log_->AllocateSegmentAndRollOver());
+
+  // Last segment: append, then crash without closing it, so it is left without a footer.
+  AppendReplicateBatchToLog(kLastSegmentEntries, AppendSync::kTrue);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_file_close) = true;
+  ASSERT_OK(log_->Close());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_reuse_unclosed_segment_threshold_bytes) =
+      reuse_unclosed_segment_threshold_bytes;
+
+  // Reopen lazily so CopyTo runs in kLogInitialized state.
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+
+  const auto total_entries = kFirstSegmentEntries + kLastSegmentEntries;
+
+  auto source_reader = ASSERT_RESULT(log_->GetLogReader());
+  const auto expected = ASSERT_RESULT(ReadRaftLogData(source_reader.get()));
+  ASSERT_EQ(expected.entries.size(), static_cast<size_t>(total_entries));
+
+  const auto copy_idx = 0;
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(copy_idx)));
+
+  auto log_reader = ASSERT_RESULT(GetLogCopyReader(copy_idx));
+  VerifyRaftLogOps(log_reader.get(), expected.entries);
+
+  ASSERT_OK(log_->Close());
+}
+
+// Large threshold: the footerless last segment is reused as the active segment.
+TEST_F(LogTest, CopyToFromInitializedStateReusingLastSegment) {
+  DoCopyToFromInitializedStateWithReuseThresholdTest(
+      /* reuse_unclosed_segment_threshold_bytes = */ std::numeric_limits<int64_t>::max());
+}
+
+// Zero threshold: the footerless last segment's footer is rebuilt and a new segment is allocated.
+TEST_F(LogTest, CopyToFromInitializedStateRebuildingLastSegment) {
+  DoCopyToFromInitializedStateWithReuseThresholdTest(
+      /* reuse_unclosed_segment_threshold_bytes = */ 0);
+}
+
+// All operations live in a single footerless segment.  Reopens the log lazily (kLogInitialized,
+// as tablet bootstrap does), and verifies Log::CopyTo copies every operation - including those
+// in the reopened footerless last segment.
+TEST_F(LogTest, CopyToFromInitializedStateFooterlessSingleSegment) {
+  constexpr auto kNumEntries = 10;
+
+  options_.segment_size_bytes = std::numeric_limits<size_t>::max();
+
+  BuildLog();
+
+  AppendReplicateBatchToLog(kNumEntries, AppendSync::kTrue);
+
+  // Crash without closing the only segment, leaving it footerless.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_abrupt_server_restart) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_file_close) = true;
+  ASSERT_OK(log_->Close());
+
+  // Reopen lazily: the log stays in kLogInitialized (no active segment) until first append, so the
+  // subsequent CopyTo exercises the kLogInitialized code path.
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+
+  auto source_reader = ASSERT_RESULT(log_->GetLogReader());
+  const auto source_log_entries = ASSERT_RESULT(ReadRaftLogData(source_reader.get())).entries;
+  ASSERT_EQ(source_log_entries.size(), static_cast<size_t>(kNumEntries));
+
+  // Copy while still in kLogInitialized state.
+  const auto copy_idx = 0;
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(copy_idx)));
+
+  auto log_reader = ASSERT_RESULT(GetLogCopyReader(copy_idx));
+  VerifyRaftLogOps(log_reader.get(), source_log_entries);
+
+  ASSERT_OK(log_->Close());
+}
+
 // This test generate segments with random commits, term changes and some empty segments. We should
 // be able to read older ops that are not in the log cache after a log restart.
 TEST_F(LogTest, TestLogIndex) {
@@ -1807,7 +2430,8 @@ TEST_F(LogTest, TestLogIndex) {
   auto read_all_indexes = [this](int64_t last_index) -> Status {
     SCHECK_GT(last_index, 0, IllegalState, "last_index should be > 0");
     for (auto index = last_index; index > 0; --index) {
-      auto log_index_entry = VERIFY_RESULT(log_->GetLogReader()->TEST_GetIndexEntry(index));
+      auto log_index_entry = VERIFY_RESULT(
+          VERIFY_RESULT(log_->GetLogReader())->TEST_GetIndexEntry(index));
       SCHECK_EQ(log_index_entry.op_id.index, index, IllegalState, "index mismatch");
     }
     return Status::OK();
@@ -1821,7 +2445,8 @@ TEST_F(LogTest, TestLogIndex) {
   ASSERT_GT(ops.size(), 0);
 
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), kNumSegments + 1);
   ASSERT_OK(read_all_indexes(ops.rbegin()->id.index));
 
@@ -1830,7 +2455,8 @@ TEST_F(LogTest, TestLogIndex) {
   // have max_replicate_index.
   ASSERT_OK(log_->Close());
   BuildLog();
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), kNumSegments + 2);
   auto read_entries = segments.rbegin()->get()->ReadEntries();
   ASSERT_EQ(read_entries.entries.size(), 0);
@@ -1843,7 +2469,7 @@ TEST_F(LogTest, TestLogIndex) {
       kNumApproxTermChanges, kNumApproxTermChangesWithIndexRollback));
   ASSERT_GT(ops.size(), 0);
 
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 2 * kNumSegments + 2);
   ASSERT_OK(read_all_indexes(ops.rbegin()->id.index));
 
@@ -1851,7 +2477,8 @@ TEST_F(LogTest, TestLogIndex) {
   ASSERT_OK(log_->Close());
   BuildLog();
 
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(segments.size(), 2 * kNumSegments + 3);
   read_entries = segments.rbegin()->get()->ReadEntries();
   ASSERT_EQ(read_entries.entries.size(), 0);
@@ -1879,11 +2506,235 @@ TEST_F(LogTest, AsyncRolloverMarker) {
   }, 10s, "allocation finished"));
   ASSERT_EQ(log_->active_segment_sequence_number(), seq_no);
   SegmentSequence segments;
-  ASSERT_OK(log_->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log_->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   VerifyClosedSegmentsHaveMinStartTimeRunningTxns(segments);
 
   AppendReplicateBatchToLog(kNumEntriesPerBatch, AppendSync::kTrue);
   ASSERT_EQ(log_->active_segment_sequence_number(), seq_no + 1);
+}
+
+// Verifies that when asynchronous WAL segment allocation fails (e.g., disk full), DoAppend
+// detects kAllocationFailed, returns the IO error to the caller, and resets allocation_state_
+// to kAllocationNotStarted. Then, after the fault condition clears (disk space restored), the
+// next append retriggers allocation and the WAL segment rolls over normally.
+TEST_F(LogTest, YB_RELEASE_ONLY_TEST(TestSegmentAllocationFailureAndRecovery)) {
+  const int kSmallSegmentSize = 500;
+  options_.segment_size_bytes = kSmallSegmentSize;
+  options_.async_preallocate_segments = true;
+
+  BuildLog();
+
+  ASSERT_EQ(log_->num_segments(), 1);
+  const auto initial_seq_no = log_->active_segment_sequence_number();
+
+  // Phase 1: Simulate disk full:  PreAllocate will fail with ENOSPC.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_free_space_bytes) = 0;
+
+  const int kEntriesPerBatch = 20;
+  OpIdPB op_id = MakeOpId(1, 1);
+
+  // Appending entries will trigger segment allocation (due to overflow), which will fail with
+  // ENOSPC. When DoAppend detects kAllocationFailed, it returns the IO error and resets
+  // allocation_state_ to kAllocationNotStarted for retry.
+  auto s = AppendNoOps(&op_id, kEntriesPerBatch);
+  ASSERT_TRUE(s.IsIOError()) << "Expected IOError, got: " << s;
+
+  // Rollover never happened: still on the same segment.
+  ASSERT_EQ(log_->active_segment_sequence_number(), initial_seq_no);
+
+  // Verify that SegmentAllocationTask captured the IOError in allocation_status_.
+  auto alloc_status = log_->TEST_GetAllocationStatus();
+  ASSERT_TRUE(alloc_status.IsIOError()) << "Expected IOError, got: " << alloc_status;
+
+  // DoAppend's kAllocationFailed handler already reset the state to kAllocationNotStarted.
+  ASSERT_EQ(log_->allocation_state(), SegmentAllocationState::kAllocationNotStarted);
+
+  // Phase 2: Simulate disk space recovery and verify WAL rollover.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_free_space_bytes) = -1;
+
+  // Write more data. The segment is already past the size limit, so the next append will
+  // trigger a new allocation attempt. With the fault cleared, it succeeds.
+  ASSERT_OK(AppendNoOps(&op_id, kEntriesPerBatch));
+
+  // The allocation should succeed and rollover should happen.
+  ASSERT_OK(WaitFor([&] {
+    return log_->active_segment_sequence_number() > initial_seq_no;
+  }, 10s, "segment rollover after recovery"));
+
+  ASSERT_GT(log_->active_segment_sequence_number(), initial_seq_no);
+  ASSERT_GT(log_->num_segments(), 1);
+
+  ASSERT_OK(log_->Close());
+}
+
+// Reopening a log with a closed last segment starts no segment until the first append.
+TEST_F(LogTest, LazySegmentAllocation) {
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 3));
+  ASSERT_OK(log_->Close());
+  CheckRightNumberOfSegmentFiles(1);
+
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+  ASSERT_OK(log_->EnsureSegmentInitialized());
+  ASSERT_EQ(log_->TEST_ActiveSegment(), nullptr);
+  ASSERT_EQ(log_->num_segments(), 1);
+
+  ASSERT_OK(AppendNoOp(&op_id));
+  ASSERT_NE(log_->TEST_ActiveSegment(), nullptr);
+  ASSERT_EQ(log_->num_segments(), 2);
+  ASSERT_EQ(log_->GetLatestEntryOpId(), OpId(1, 4));
+  // The index of the segment before the new one is loaded lazily.
+  ASSERT_EQ(ASSERT_RESULT(log_->LookupOpId(1)), OpId(1, 1));
+  ASSERT_OK(log_->Close());
+  CheckRightNumberOfSegmentFiles(2);
+}
+
+// Replaces all segments with a marker, reopens the log and continues it after the marker.
+TEST_F(LogTest, QuiescentMarker) {
+  options_.segment_size_bytes = std::numeric_limits<size_t>::max();
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  ASSERT_OK(RollLog());
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  const OpId last_op_id(1, 10);
+  ASSERT_EQ(log_->num_segments(), 2);
+  ASSERT_EQ(ASSERT_RESULT(log_->MinAnchorableIndex()), 1);
+
+  QuiescentMarkerPB marker;
+  ASSERT_TRUE(log_->CloseActiveSegment(OpId(1, 9), &marker).IsTryAgain());
+  ASSERT_NE(log_->TEST_ActiveSegment(), nullptr);
+
+  ASSERT_OK(log_->CloseActiveSegment(last_op_id, &marker));
+  ASSERT_EQ(log_->TEST_ActiveSegment(), nullptr);
+  ASSERT_EQ(OpId::FromPB(marker.op_id()), last_op_id);
+  ASSERT_EQ(marker.tablet_id(), kTestTablet);
+  ASSERT_NE(marker.hybrid_time(), 0);
+  marker.set_monotonic_counter(42);
+  ASSERT_OK(log_->WriteQuiescentMarker(marker));
+  // Every bootstrap reads it.
+  ASSERT_LT(ASSERT_RESULT(env_->GetFileSize(Log::QuiescentMarkerPath(tablet_wal_path_))), 1_KB);
+  ASSERT_EQ(ASSERT_RESULT(log_->DeleteSegmentsCoveredByQuiescentMarker()), 2);
+  ASSERT_EQ(log_->num_segments(), 0);
+  CheckRightNumberOfSegmentFiles(0);
+  ASSERT_EQ(ASSERT_RESULT(log_->LookupOpId(last_op_id.index)), last_op_id);
+  ASSERT_NOK(log_->LookupOpId(last_op_id.index - 1));
+  ASSERT_EQ(log_->GetMinReplicateIndex(), last_op_id.index + 1);
+  // A peer at L can be sent the ops after it.
+  ASSERT_EQ(ASSERT_RESULT(log_->MinAnchorableIndex()), last_op_id.index);
+  int num_gced = 0;
+  ASSERT_OK(log_->TEST_GC(last_op_id.index, &num_gced));
+  ASSERT_EQ(num_gced, 0);
+  ASSERT_OK(log_->Close());
+  // Remote bootstrap may recreate the WAL dir of a closed log.
+  ASSERT_TRUE(log_->WriteQuiescentMarker(marker).IsIllegalState());
+
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+  ASSERT_OK(log_->EnsureSegmentInitialized());
+  ASSERT_EQ(log_->num_segments(), 0);
+  ASSERT_EQ(log_->GetLatestEntryOpId(), last_op_id);
+  auto loaded_marker = log_->quiescent_marker();
+  ASSERT_TRUE(loaded_marker);
+  ASSERT_EQ(loaded_marker->monotonic_counter(), 42);
+  ASSERT_EQ(ASSERT_RESULT(log_->LookupOpId(last_op_id.index)), last_op_id);
+  ASSERT_EQ(log_->GetMinReplicateIndex(), last_op_id.index + 1);
+  ASSERT_EQ(ASSERT_RESULT(log_->MinAnchorableIndex()), last_op_id.index);
+
+  ASSERT_OK(AppendNoOps(&op_id, 2));
+  SegmentSequence segments;
+  ASSERT_OK(log_->GetSegmentsSnapshot(&segments));
+  ASSERT_EQ(segments.size(), 1);
+  ASSERT_EQ(
+      ASSERT_RESULT(segments.front()).get()->header().sequence_number(),
+      marker.last_segment_sequence_number() + 1);
+  ASSERT_OK(log_->CopyTo(GetLogCopyPath(0), OpId(), "child"));
+  ASSERT_NOK(log_->CopyTo(GetLogCopyPath(1)));
+  ASSERT_OK(log_->Close());
+
+  auto child_marker = ASSERT_RESULT(Log::ReadQuiescentMarkerFile(env_.get(), GetLogCopyPath(0)));
+  ASSERT_EQ(child_marker.tablet_id(), "child");
+  ASSERT_EQ(OpId::FromPB(child_marker.op_id()), last_op_id);
+
+  // The marker is kept after the log continues past it. CopyTo rolled over to the second segment.
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+  ASSERT_OK(log_->EnsureSegmentInitialized());
+  ASSERT_EQ(log_->num_segments(), 2);
+  ASSERT_EQ(log_->quiescent_marker_op_id(), last_op_id);
+  ASSERT_EQ(ASSERT_RESULT(log_->MinAnchorableIndex()), last_op_id.index);
+  ASSERT_OK(log_->Close());
+}
+
+// Segments covered by the marker are deleted when the log is opened.
+TEST_F(LogTest, QuiescentMarkerLeftoverSegments) {
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 5));
+  const OpId last_op_id(1, 5);
+  QuiescentMarkerPB marker;
+  ASSERT_OK(log_->CloseActiveSegment(last_op_id, &marker));
+  ASSERT_OK(log_->WriteQuiescentMarker(marker));
+  ASSERT_OK(log_->Close());
+  CheckRightNumberOfSegmentFiles(1);
+  // A crash during a later marker write leaves its temp file.
+  const auto temp_file = JoinPathSegments(tablet_wal_path_, "quiescent_marker.tmp.abc123");
+  ASSERT_OK(WriteStringToFile(env_.get(), Slice("x"), temp_file));
+
+  BuildLog(/* byte_limit = */ -1, CreateNewSegment::kFalse);
+  CheckRightNumberOfSegmentFiles(0);
+  ASSERT_FALSE(env_->FileExists(temp_file));
+  ASSERT_OK(log_->EnsureSegmentInitialized());
+  ASSERT_EQ(log_->GetLatestEntryOpId(), last_op_id);
+  // Otherwise memtable flushes of ops up to the marker would wait for a WAL fsync.
+  ASSERT_OK(WaitFor(
+      [this, &last_op_id] { return log_->WalState(last_op_id) == WalEntryState::kDurable; },
+      10s, "Marker op durable"));
+  ASSERT_OK(log_->Close());
+}
+
+// Closing the active segment drops a segment allocated in advance.
+TEST_F(LogTest, CloseActiveSegmentDropsAllocatedSegment) {
+  options_.async_preallocate_segments = true;
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 3));
+  ASSERT_OK(log_->AsyncAllocateSegmentAndRollover());
+  ASSERT_OK(WaitFor([this] {
+    return log_->allocation_state() == SegmentAllocationState::kAllocationFinished;
+  }, 10s, "Segment allocated"));
+
+  QuiescentMarkerPB marker;
+  ASSERT_OK(log_->CloseActiveSegment(OpId(1, 3), &marker));
+  ASSERT_EQ(log_->allocation_state(), SegmentAllocationState::kAllocationNotStarted);
+  auto files = ASSERT_RESULT(env_->GetChildren(tablet_wal_path_, ExcludeDots::kTrue));
+  for (const auto& file : files) {
+    ASSERT_FALSE(HasPrefixString(file, ".tmp.newsegment")) << file;
+  }
+
+  ASSERT_OK(AppendNoOp(&op_id));
+  ASSERT_EQ(log_->num_segments(), 2);
+  ASSERT_OK(log_->Close());
+}
+
+// The first segment after the marker starts at the initial size, not at the size the log grew to.
+TEST_F(LogTest, QuiescentMarkerResetsSegmentSize) {
+  options_.initial_segment_size_bytes = 1_KB;
+  options_.segment_size_bytes = 1_MB;
+  options_.async_preallocate_segments = false;
+  BuildLog();
+  auto op_id = MakeOpId(1, 1);
+  ASSERT_OK(AppendNoOps(&op_id, 5000));
+  ASSERT_GE(log_->num_segments(), 6);
+  QuiescentMarkerPB marker;
+  ASSERT_OK(log_->CloseActiveSegment(log_->GetLatestEntryOpId(), &marker));
+  ASSERT_OK(log_->WriteQuiescentMarker(marker));
+  ASSERT_GT(ASSERT_RESULT(log_->DeleteSegmentsCoveredByQuiescentMarker()), 0);
+
+  // A few KB fit into a segment of the grown size, but not into one of the initial size.
+  ASSERT_OK(AppendNoOps(&op_id, 100));
+  ASSERT_GT(log_->num_segments(), 1);
+  ASSERT_OK(log_->Close());
 }
 
 } // namespace yb::log

@@ -15,7 +15,7 @@ Installing YugabyteDB involves completing prerequisites and downloading the Yuga
 
 ## Prerequisites
 
-{{% readfile "/preview/quick-start/include-prerequisites-linux.md" %}}
+{{% readfile "/stable/quick-start/include-prerequisites-linux.md" %}}
 
 ### Using disk encryption software with YugabyteDB
 
@@ -25,7 +25,7 @@ To avoid issues, stop YugabyteDB services on the node _before_ enabling or disab
 
 ## Download YugabyteDB
 
-The following instructions are for downloading the latest stable release of YugabyteDB, which is recommended for production deployments. For other versions, see [Releases](/preview/releases/).
+The following instructions are for downloading the latest stable release of YugabyteDB, which is recommended for production deployments. For other versions, see [Releases](/stable/releases/).
 
 {{<note title="Which release should I use?">}}
 For production deployments, install a stable release.
@@ -37,21 +37,23 @@ YugabyteDB supports both x86 and ARM (aarch64) CPU architectures. Download packa
 
 Download and extract YugabyteDB as follows:
 
-{{< tabpane text=true >}}
+{{< tabpane text=true plain=true >}}
 
-  {{% tab header="x86" lang="x86" %}}
+  {{% tab header="<i class='fa-brands fa-linux' aria-hidden='true'></i> x86" lang="x86" %}}
 
 ```sh
 wget https://software.yugabyte.com/releases/{{< yb-version version="stable">}}/yugabyte-{{< yb-version version="stable" format="build">}}-linux-x86_64.tar.gz
+echo "$(curl -L https://software.yugabyte.com/releases/{{< yb-version version="stable">}}/yugabyte-{{< yb-version version="stable" format="build">}}-linux-x86_64-tar.gz.sha) *yugabyte-{{< yb-version version="stable" format="build">}}-linux-x86_64.tar.gz" | shasum --check && \
 tar xvfz yugabyte-{{< yb-version version="stable" format="build">}}-linux-x86_64.tar.gz && cd yugabyte-{{< yb-version version="stable">}}/
 ```
 
   {{% /tab %}}
 
-  {{% tab header="aarch64" lang="aarch64" %}}
+  {{% tab header="<i class='fa-brands fa-linux' aria-hidden='true'></i> ARM" lang="aarch64" %}}
 
 ```sh
 wget https://software.yugabyte.com/releases/{{< yb-version version="stable">}}/yugabyte-{{< yb-version version="stable" format="build">}}-el8-aarch64.tar.gz
+echo "$(curl -L https://software.yugabyte.com/releases/{{< yb-version version="stable">}}/yugabyte-{{< yb-version version="stable" format="build">}}-el8-aarch64-tar.gz.sha) *yugabyte-{{< yb-version version="stable" format="build">}}-el8-aarch64.tar.gz" | shasum --check && \
 tar xvfz yugabyte-{{< yb-version version="stable" format="build">}}-el8-aarch64.tar.gz && cd yugabyte-{{< yb-version version="stable">}}/
 ```
 

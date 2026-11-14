@@ -15,6 +15,7 @@
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
 #include "yb/docdb/docdb_fwd.h"
+#include "yb/docdb/docdb_types.h"
 
 #include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/db.h"
@@ -26,8 +27,7 @@
 
 #include "yb/util/slice.h"
 
-namespace yb {
-namespace docdb {
+namespace yb::docdb {
 
 // Map from old cotable id to new cotable id.
 // Used to restore snapshot to a new database/tablegroup and update cotable ids in the frontiers.
@@ -52,6 +52,9 @@ class BloomFilterOptions {
   static BloomFilterOptions Fixed(Slice key) {
     return BloomFilterOptions(BloomFilterMode::kFixed, key);
   }
+
+  static Result<BloomFilterOptions> Make(
+      const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable);
 
   BloomFilterMode mode() const {
     return mode_;
@@ -88,9 +91,9 @@ BoundedRocksDbIterator CreateRocksDBIterator(
 
 // Values and transactions committed later than high_ht can be skipped, so we won't spend time
 // for re-requesting pending transaction status if we already know it wasn't committed at high_ht.
-// Set `use_fast_backward_scan` to true only if an iterator will be used for a backward scan. In
-// this case the iterator would use an optimized version of backward scan. Tested for YSQL only.
-std::unique_ptr<IntentAwareIterator> CreateIntentAwareIterator(
+// Set `kFastBackwardScan` flag only if an iterator will be used for a backward scan. In this
+// case the iterator would use an optimized version of backward scan. Tested for YSQL only.
+IntentAwareIteratorPtr CreateIntentAwareIterator(
     const DocDB& doc_db,
     const BloomFilterOptions& bloom_filter,
     const rocksdb::QueryId query_id,
@@ -98,7 +101,7 @@ std::unique_ptr<IntentAwareIterator> CreateIntentAwareIterator(
     const ReadOperationData& read_operation_data,
     std::shared_ptr<rocksdb::ReadFileFilter> file_filter = nullptr,
     const Slice* iterate_upper_bound = nullptr,
-    FastBackwardScan use_fast_backward_scan = FastBackwardScan::kFalse);
+    IntentAwareIteratorFlags flags = {});
 
 // Set `cache_restart_block_keys` to kTrue to allow underlying block iterator to cache block
 // entries per restart block. This could be useful for a backward scan, but should not be used for
@@ -109,7 +112,8 @@ BoundedRocksDbIterator CreateIntentsIteratorWithHybridTimeFilter(
     const KeyBounds* docdb_key_bounds,
     const Slice* iterate_upper_bound,
     rocksdb::CacheRestartBlockKeys cache_restart_block_keys,
-    rocksdb::Statistics* statistics = nullptr);
+    rocksdb::Statistics* statistics = nullptr,
+    bool use_ht_file_filter = true);
 
 std::shared_ptr<rocksdb::RocksDBPriorityThreadPoolMetrics> CreateRocksDBPriorityThreadPoolMetrics(
     scoped_refptr<yb::MetricEntity> entity);
@@ -138,14 +142,36 @@ RateLimiterSharingMode GetRocksDBRateLimiterSharingMode();
 // calls `rocksdb::NewGenericRateLimiter` internally
 std::shared_ptr<rocksdb::RateLimiter> CreateRocksDBRateLimiter();
 
-// Initialize the RocksDB 'options'.
+// Initialize the RocksDB base 'options' that are common for regular DB and intents DB.
 // The 'statistics' object provided by the caller will be used by RocksDB to maintain the stats for
 // the tablet.
+void InitRocksDBBaseOptions(
+    rocksdb::Options* options, const std::string& log_prefix, const TabletId& tablet_id,
+    const tablet::TabletOptions& tablet_options,
+    const uint64_t group_no = kDefaultGroupNo);
+
+// Table factory for a docdb RocksDB instance: tablet block cache, table options from flags, and
+// the docdb-aware bloom filter policy, which is only installed for the regular DB.
+std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
+    const tablet::TabletOptions& tablet_options, StorageDbType db_type, rocksdb::Logger* info_log,
+    rocksdb::BlockBasedTableOptions table_options = rocksdb::BlockBasedTableOptions());
+
+// Base options plus log prefix and statistics, with options->table_factory left at the RocksDB
+// default. Only for callers that cannot name the DB type: DestroyDB over both DBs, or a tool given
+// an arbitrary path. Everything that opens a known DB uses InitRocksDBOptions.
+void InitRocksDBOptionsWithoutTableFactory(
+    rocksdb::Options* options, const std::string& log_prefix,
+    const TabletId& tablet_id,
+    const std::shared_ptr<rocksdb::Statistics>& statistics,
+    const tablet::TabletOptions& tablet_options,
+    const uint64_t group_no = kDefaultGroupNo);
+
 void InitRocksDBOptions(
     rocksdb::Options* options, const std::string& log_prefix,
     const TabletId& tablet_id,
     const std::shared_ptr<rocksdb::Statistics>& statistics,
     const tablet::TabletOptions& tablet_options,
+    StorageDbType db_type,
     rocksdb::BlockBasedTableOptions table_options = rocksdb::BlockBasedTableOptions(),
     const uint64_t group_no = kDefaultGroupNo);
 
@@ -188,5 +214,4 @@ class RocksDBPatcher {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace docdb
-}  // namespace yb
+}  // namespace yb::docdb

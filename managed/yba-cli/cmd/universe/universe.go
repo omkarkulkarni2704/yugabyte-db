@@ -7,10 +7,12 @@ package universe
 import (
 	"github.com/spf13/cobra"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/edit"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/filecollection"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/node"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/readreplica"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/security"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/supportbundle"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/supportbundlev2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/table"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/upgrade"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
@@ -51,6 +53,9 @@ func init() {
 			detachUniverseCmd,
 			deleteMetadataCmd,
 			attachUniverseCmd,
+			filecollection.FileCollectionCmd,
+			runScriptCmd,
+			supportbundlev2.SupportBundleV2Cmd,
 		},
 	)
 

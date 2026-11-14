@@ -20,5 +20,5 @@ AS 'MODULE_PATHNAME', $function$bson_true_match$function$;
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_query_match(document __CORE_SCHEMA__.bson, query __CORE_SCHEMA__.bson, variableSpec __CORE_SCHEMA__.bson, collationString text)
  RETURNS bool
  LANGUAGE c
- IMMUTABLE PARALLEL SAFE
+ IMMUTABLE PARALLEL SAFE STRICT
 AS 'MODULE_PATHNAME', $function$bson_query_match$function$;

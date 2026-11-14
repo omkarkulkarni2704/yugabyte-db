@@ -3,6 +3,12 @@ title: Deploy on OSS Kubernetes using Helm Chart
 headerTitle: Open source Kubernetes
 linkTitle: Open source Kubernetes
 description: Deploy a YugabyteDB cluster on OSS Kubernetes using Helm Chart.
+aliases:
+  - /stable/deploy/kubernetes/oss/
+  - /stable/deploy/kubernetes/oss/helm-chart/
+  - /stable/deploy/kubernetes/single-zone/oss/
+  - /stable/deploy/kubernetes/helm-chart/
+  - /stable/deploy/kubernetes/helm-configuration/
 menu:
   stable:
     parent: deploy-kubernetes-sz
@@ -38,7 +44,7 @@ The YugabyteDB Helm chart has been tested with the following software versions:
 - Kubernetes 1.20 or later with nodes such that a total of 12 CPU cores and 18 GB RAM can be allocated to YugabyteDB. This can be three nodes with 4 CPU core and 6 GB RAM allocated to YugabyteDB.
 - Helm 3.4 or later.
 - YugabyteDB Docker image (yugabytedb/yugabyte) 2.1.0 or later
-- For optimal performance, ensure you have set the appropriate [system limits using `ulimit`](../../../../manual-deployment/system-config/#set-ulimits) on each node in your Kubernetes cluster.
+- For optimal performance, ensure you have set the appropriate [system configuration](../../../../manual-deployment/system-config/) on each node in your Kubernetes cluster.
 
 Confirm that `helm` and `kubectl` are configured correctly, as follows:
 
@@ -296,21 +302,33 @@ partition:
   tserver: 3
 ```
 
-If you want to change the defaults, you can use the following command. You can even do `helm install` instead of `helm upgrade` when you are installing on a Kubernetes cluster with configuration different than the defaults:
+If you want to change the defaults, use the `helm upgrade --set` command; or, if you are installing on a Kubernetes cluster with a configuration different than the defaults, you can use `helm install` instead of `helm upgrade`.
+
+For example, to change the TServer resource:
 
 ```sh
 helm upgrade --set resource.tserver.requests.cpu=8,resource.tserver.requests.memory=15Gi yb-demo ./yugabyte
 ```
 
-Replica count can be changed using the following command. Note that only the YB-TServers need to be scaled in a replication factor 3 cluster which keeps the masters count at `3`:
+To change replica count:
 
 ```sh
 helm upgrade --set replicas.tserver=5 yb-demo ./yugabyte
 ```
 
+Note that only the YB-TServers need to be scaled in a replication factor 3 cluster, which keeps the masters count at 3.
+
+#### Memory limits for Kubernetes deployments
+
+For Kubernetes deployments, memory limits are controlled via Kubernetes resource specifications in the Helm chart (the `resource.master.limits.memory` and `resource.tserver.limits.memory` values).
+
+The Helm chart automatically converts these Kubernetes pod memory limits to the `--memory_limit_hard_bytes` command-line flag, which is passed to the YugabyteDB processes (yb-tserver and yb-master) when the pods start. The [--default_memory_limit_to_ram_ratio](../../../../../reference/configuration/yb-tserver/#default-memory-limit-to-ram-ratio) flag does not apply to Kubernetes universes because memory resources are specified natively in the Kubernetes YAML rather than as a percentage of system RAM.
+
+For example, if you set `resource.tserver.limits.memory: 4Gi` in your Helm chart, the Helm chart automatically converts this to bytes and sets `--memory_limit_hard_bytes=4294967296` as a command-line argument when starting the TServer pods.
+
 ### Readiness probes
 
-Readiness probes provide readiness checks for your Kubernetes deployment. Probes are compatible with both direct Helm deployments and [YugabyteDB Anywhere-managed deployments](../../../../../yugabyte-platform/create-deployments/create-universe-multi-zone-kubernetes/#helm-overrides), and work with TLS enabled or restricted authorization environments. Use the probes to ensure pods are ready before being marked as available. The probes verify connectivity using ysqlsh for YSQL and ycqlsh for YCQL.
+Readiness probes provide readiness checks for your Kubernetes deployment. Probes are compatible with both direct Helm deployments and [YugabyteDB Anywhere-managed deployments](../../../../../yugabyte-platform/scale-deployments/edit-helm-overrides/#readiness-probes), and work with TLS enabled or restricted authorization environments. Use the probes to ensure pods are ready before being marked as available. The probes verify connectivity using ysqlsh for YSQL and ycqlsh for YCQL.
 
 The following probes are available:
 
@@ -347,6 +365,44 @@ tserver:
     periodSeconds: 20
     timeoutSeconds: 10
 ```
+
+### Liveness probes
+
+[Liveness probes](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#container-probes) determine whether Kubernetes should restart the YugabyteDB container. After enough consecutive failures, the [kubelet](https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet/) restarts the container. Readiness probes only govern whether traffic is sent to the pod.
+
+Like readiness, liveness behavior comes from the Helm chart used for direct installs and for [YugabyteDB Anywhere-managed deployments](../../../../../yugabyte-platform/scale-deployments/edit-helm-overrides/).
+
+YB-Master and YB-TServer pods share the top-level `livenessProbe` and `customLivenessProbe` entries in [`values.yaml`](https://github.com/yugabyte/charts/blob/master/stable/yugabyte/values.yaml).
+
+With persistent volume storage (`storage.ephemeral` is false), the chart installs a default `exec` probe that writes a timestamp into `disk.check` under each data directory (`/mnt/disk0`, `/mnt/disk1`, and so on, according to the configured disk count) and runs `sync` on those files. That touches the data disks so stuck or read-only volumes are more likely to fail the probe than a socket-only check.
+
+If `storage.ephemeral` is true, the chart omits this disk-based liveness probe and the startup probes rendered in the same conditional block.
+
+`livenessProbe.enabled` defaults to true. Tune `failureThreshold`, `periodSeconds`, `successThreshold`, and `timeoutSeconds` on the default probe.
+
+Disable the default probe:
+
+```yaml
+livenessProbe:
+  enabled: false
+```
+
+Set `customLivenessProbe` to a complete Kubernetes probe specification (`exec`, `httpGet`, or `tcpSocket`) to replace the default disk probe.
+
+```yaml
+customLivenessProbe:
+  exec:
+    command:
+      - /custom/health/check
+  failureThreshold: 3
+  periodSeconds: 10
+  timeoutSeconds: 1
+  successThreshold: 1
+```
+
+On each `Services` entry for `yb-masters` or `yb-tservers`, `skipHealthChecks: true` skips the disk-based liveness and startup probes from that template; readiness is still configured on its own.
+
+Preflight values (`preflight.skipAll` and related flags) affect startup checks only and do not change liveness probes.
 
 ### Independent LoadBalancers
 
@@ -399,6 +455,26 @@ If you want to use a storage class other than the standard class for your deploy
 helm install yugabyte --version {{<yb-version version="stable" format="short">}} --namespace yb-demo --name yb-demo --set storage.master.storageClass=<desired storage class>,storage.tserver.storageClass=<desired storage class> --wait
 ```
 
+### Run as non-root
+
+Starting in YugabyteDB v2026.1.2, YugabyteDB Docker images are STIG-compliant and hardened, and Helm deployments run as a non-root user (UID 10001) by default.
+
+{{< note title="OpenShift" >}}
+
+This section does not apply to OpenShift. OpenShift always runs YugabyteDB pods as non-root and enforces that policy itself, not through `podSecurityContext`. Do not set or modify `podSecurityContext` on OpenShift.
+
+{{< /note >}}
+
+If you upgrade an existing non-OpenShift Helm deployment that does not pin a user in `podSecurityContext`, the pods migrate to the non-root user from the image. Disabling `podSecurityContext` is not enough to keep running as root, because the image itself no longer defaults to root.
+
+To keep running as root, add the following to your values file before you upgrade:
+
+```yaml
+podSecurityContext:
+  enabled: true
+  runAsUser: 0
+```
+
 ### Configure YB-Master and YB-TServer pods
 
 Flags on the YB-Master and YB-TServer pods can be specified via the command line or by overriding the `values.yaml` file in the charts repository. The following example shows how to set the three geo-distribution-related flags `placement_cloud`, `placement_region`, and `placement_zone` on a Minikube cluster:
@@ -416,6 +492,8 @@ gflags.tserver.placement_cloud=myk8s-cloud,gflags.tserver.placement_region=myk8s
 ## Upgrade the software version of YugabyteDB
 
 You can upgrade the software on the YugabyteDB cluster with the following command. By default, this performs a [rolling update](https://github.com/yugabyte/charts/blob/853d7ac744cf6d637b5877f4681940825beda8f6/stable/yugabyte/values.yaml#L60) of the pods.
+
+Starting in v2026.1.2, the Docker image runs as a non-root user by default. If you haven't pinned a user in `podSecurityContext` on a non-OpenShift deployment, this upgrade migrates the pods to a non-root user. To keep running as root on a non-OpenShift deployment, see [Run as non-root](#run-as-non-root).
 
 ```sh
 helm repo update

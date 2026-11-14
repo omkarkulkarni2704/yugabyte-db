@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <utility>
 
+#include <boost/container/small_vector.hpp>
+
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_service_context.h"
 
@@ -45,6 +47,8 @@
 
 #include "yb/common/common_flags.h"
 #include "yb/common/common_util.h"
+#include "yb/common/entity_ids.h"
+#include "yb/common/hybrid_time.h"
 #include "yb/common/pg_catversions.h"
 #include "yb/common/schema.h"
 #include "yb/common/wire_protocol.h"
@@ -58,7 +62,7 @@
 
 #include "yb/fs/fs_manager.h"
 
-#include "yb/gutil/strings/substitute.h"
+#include "yb/gutil/walltime.h"
 
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_heartbeat.pb.h"
@@ -74,7 +78,7 @@
 #include "yb/server/async_client_initializer.h"
 #include "yb/server/hybrid_clock.h"
 #include "yb/server/rpc_server.h"
-#include "yb/server/ycql_stat_provider.h"
+#include "yb/server/ycql_server_external_if.h"
 
 #include "yb/tablet/maintenance_manager.h"
 #include "yb/tablet/tablet_bootstrap_if.h"
@@ -92,28 +96,39 @@
 #include "yb/tserver/stateful_services/pg_cron_leader_service.h"
 #include "yb/tserver/stateful_services/test_echo_service.h"
 #include "yb/tserver/tablet_service.h"
-#include "yb/tserver/ts_local_lock_manager.h"
+#include "yb/tserver/thin_client_service.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver-path-handlers.h"
 #include "yb/tserver/tserver_auto_flags_manager.h"
+#include "yb/tserver/tserver_cgroup_manager.h"
 #include "yb/tserver/tserver_service.proxy.h"
 #include "yb/tserver/tserver_shared_mem.h"
+#include "yb/tserver/tserver_types.pb.h"
 #include "yb/tserver/tserver_xcluster_context.h"
 #include "yb/tserver/xcluster_consumer_if.h"
-#include "yb/tserver/ysql_lease_poller.h"
 
+#include "yb/util/cgroups.h"
+#include "yb/util/env.h"
+#include "yb/util/flag_validators.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/metric_entity.h"
+#include "yb/util/metrics.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/ntp_clock.h"
+#include "yb/util/path_util.h"
 #include "yb/util/pg_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/string_util.h"
 
+#include "yb/yql/pggate/util/ybc_util.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_wrapper.h"
 
@@ -133,38 +148,44 @@ DEPRECATE_FLAG(int32, tablet_server_svc_num_threads, "02_2024");
 DEPRECATE_FLAG(int32, ts_admin_svc_num_threads, "02_2024");
 DEPRECATE_FLAG(int32, ts_consensus_svc_num_threads, "02_2024");
 DEPRECATE_FLAG(int32, ts_remote_bootstrap_svc_num_threads, "02_2024");
-DEFINE_UNKNOWN_int32(tablet_server_svc_queue_length,
+DEFINE_NON_RUNTIME_int32(tablet_server_svc_queue_length,
     yb::tserver::TabletServer::kDefaultSvcQueueLength,
     "RPC queue length for the TS service.");
 TAG_FLAG(tablet_server_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_int32(ts_admin_svc_queue_length, 50,
+DEFINE_NON_RUNTIME_int32(ts_admin_svc_queue_length, 50,
              "RPC queue length for the TS admin service");
 TAG_FLAG(ts_admin_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_int32(ts_consensus_svc_queue_length,
+DEFINE_NON_RUNTIME_int32(ts_consensus_svc_queue_length,
     yb::tserver::TabletServer::kDefaultSvcQueueLength,
     "RPC queue length for the TS consensus service.");
 TAG_FLAG(ts_consensus_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_int32(ts_remote_bootstrap_svc_queue_length, 50,
+DEFINE_NON_RUNTIME_int32(ts_remote_bootstrap_svc_queue_length, 50,
              "RPC queue length for the TS remote bootstrap service");
 TAG_FLAG(ts_remote_bootstrap_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_int32(pg_client_svc_queue_length, yb::tserver::TabletServer::kDefaultSvcQueueLength,
+DEFINE_NON_RUNTIME_int32(pg_client_svc_queue_length,
+             yb::tserver::TabletServer::kDefaultSvcQueueLength,
              "RPC queue length for the Pg Client service.");
 TAG_FLAG(pg_client_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_bool(enable_direct_local_tablet_server_call,
+DEFINE_NON_RUNTIME_int32(thin_client_svc_queue_length,
+             yb::tserver::TabletServer::kDefaultSvcQueueLength,
+             "RPC queue length for the Thin Client service.");
+TAG_FLAG(thin_client_svc_queue_length, advanced);
+
+DEFINE_NON_RUNTIME_bool(enable_direct_local_tablet_server_call,
             true,
             "Enable direct call to local tablet server");
 TAG_FLAG(enable_direct_local_tablet_server_call, advanced);
 
-DEFINE_UNKNOWN_string(redis_proxy_bind_address, "", "Address to bind the redis proxy to");
-DEFINE_UNKNOWN_int32(redis_proxy_webserver_port, 0, "Webserver port for redis proxy");
+DEFINE_NON_RUNTIME_string(redis_proxy_bind_address, "", "Address to bind the redis proxy to");
+DEFINE_NON_RUNTIME_int32(redis_proxy_webserver_port, 0, "Webserver port for redis proxy");
 
-DEFINE_UNKNOWN_string(cql_proxy_bind_address, "", "Address to bind the CQL proxy to");
-DEFINE_UNKNOWN_int32(cql_proxy_webserver_port, 0, "Webserver port for CQL proxy");
+DEFINE_NON_RUNTIME_string(cql_proxy_bind_address, "", "Address to bind the CQL proxy to");
+DEFINE_NON_RUNTIME_int32(cql_proxy_webserver_port, 0, "Webserver port for CQL proxy");
 
 DEFINE_NON_RUNTIME_string(pgsql_proxy_bind_address, "", "Address to bind the PostgreSQL proxy to");
 DECLARE_int32(pgsql_proxy_webserver_port);
@@ -176,10 +197,22 @@ DEFINE_NON_RUNTIME_bool(enable_ysql_conn_mgr, false,
 DEFINE_NON_RUNTIME_int32(ysql_conn_mgr_max_pools, 10000,
     "Max total pools supported in YSQL Connection Manager.");
 
-DEFINE_UNKNOWN_int64(inbound_rpc_memory_limit, 0, "Inbound RPC memory limit");
+DEFINE_NON_RUNTIME_int64(inbound_rpc_memory_limit, 0, "Inbound RPC memory limit");
 
-DEFINE_UNKNOWN_bool(tserver_enable_metrics_snapshotter, false,
+DEFINE_NON_RUNTIME_bool(tserver_enable_metrics_snapshotter, false,
     "Should metrics snapshotter be enabled");
+
+DEFINE_RUNTIME_bool(enable_active_table_metrics_filtering, true,
+    "Kill switch for filtering table-level metrics on /prometheus-metrics using the latest active "
+    "table list supplied through SetActiveTableIdsForMetrics. The opt-in is the scrape URL: a "
+    "scrape is filtered only if it passes version=v2 and apply_table_IDs_filter=true, and such a "
+    "scrape exports no filtered table metrics until the first list is received. When this flag is "
+    "disabled, all table metrics are exported regardless of the URL parameters.");
+
+DEFINE_RUNTIME_uint32(max_active_table_metrics_table_count, 1000,
+    "Safety cap on the number of table IDs accepted by SetActiveTableIdsForMetrics. Requests "
+    "exceeding this limit are rejected and the previously accepted list remains active. Zero "
+    "allows only an empty list.");
 
 DEFINE_test_flag(uint64, pg_auth_key, 0, "Forces an auth key for the postgres user when non-zero");
 
@@ -198,11 +231,11 @@ DEFINE_test_flag(bool, select_all_status_tablets, false, "");
 
 DEPRECATE_FLAG(int32, ts_backup_svc_num_threads, "02_2024");
 
-DEFINE_UNKNOWN_int32(ts_backup_svc_queue_length, 50,
+DEFINE_NON_RUNTIME_int32(ts_backup_svc_queue_length, 50,
              "RPC queue length for the TS backup service");
 TAG_FLAG(ts_backup_svc_queue_length, advanced);
 
-DEFINE_UNKNOWN_int32(xcluster_svc_queue_length, 5000,
+DEFINE_NON_RUNTIME_int32(xcluster_svc_queue_length, 5000,
              "RPC queue length for the xCluster service");
 TAG_FLAG(xcluster_svc_queue_length, advanced);
 
@@ -211,15 +244,13 @@ DEFINE_NON_RUNTIME_bool(allow_encryption_at_rest, true,
                         "flag does not turn on or off encryption at rest, but rather allows or "
                         "disallows a user from enabling it on in the future.");
 
-DEFINE_UNKNOWN_int32(
-    get_universe_key_registry_backoff_increment_ms, 100,
+DEFINE_NON_RUNTIME_int32(get_universe_key_registry_backoff_increment_ms, 100,
     "Number of milliseconds added to the delay between retries of fetching the full universe key "
     "registry from master leader. This delay is applied after the RPC reties have been exhausted.");
 TAG_FLAG(get_universe_key_registry_backoff_increment_ms, stable);
 TAG_FLAG(get_universe_key_registry_backoff_increment_ms, advanced);
 
-DEFINE_UNKNOWN_int32(
-    get_universe_key_registry_max_backoff_sec, 3,
+DEFINE_NON_RUNTIME_int32(get_universe_key_registry_max_backoff_sec, 3,
     "Maximum number of seconds to delay between retries of fetching the full universe key registry "
     "from master leader. This delay is applied after the RPC reties have been exhausted.");
 TAG_FLAG(get_universe_key_registry_max_backoff_sec, stable);
@@ -232,11 +263,24 @@ DEFINE_NON_RUNTIME_uint32(ysql_conn_mgr_port, yb::pgwrapper::PgProcessConf::kDef
 DEFINE_NON_RUNTIME_bool(start_pgsql_proxy, false,
             "Whether to run a PostgreSQL server as a child process of the tablet server");
 
-DEFINE_RUNTIME_uint32(ysql_min_new_version_ignored_count, 10,
-    "Minimum consecutive number of times that a tserver is allowed to ignore an older catalog "
-    "version that is retrieved from a tserver-master heartbeat response.");
+DEPRECATE_FLAG(uint32, ysql_min_new_version_ignored_count, "2026_05");
 
-DECLARE_bool(enable_object_locking_for_table_locks);
+DEFINE_RUNTIME_uint32(ysql_stale_catalog_version_min_seconds, 30,
+    "Minimum duration in seconds that a tserver may receive only older per-db catalog versions "
+    "(without ever seeing an advance) from the master before crashing itself to resync. The "
+    "duration is how far the master's pg_yb_catalog_version read time advances, not the "
+    "tserver's own elapsed time, so a master that cannot read that table does not consume it. A "
+    "random per-episode threshold is picked from [min, min + "
+    "ysql_stale_catalog_version_random_extra_seconds]. Replaces the count-based check "
+    "controlled by ysql_min_new_version_ignored_count, which was sensitive to heartbeat "
+    "frequency (a burst of zero-delay heartbeats could trip the count even though the master "
+    "had only been stale for tens of milliseconds).");
+
+DEFINE_RUNTIME_uint32(ysql_stale_catalog_version_random_extra_seconds, 150,
+    "Width of the random window added on top of ysql_stale_catalog_version_min_seconds when "
+    "picking a per-episode fatal threshold. The randomization exists so that all tservers do "
+    "not crash at the same moment. Set to 0 to make the threshold exactly "
+    "ysql_stale_catalog_version_min_seconds, which tests use to bound their runtime.");
 
 DECLARE_uint32(ysql_max_invalidation_message_queue_size);
 
@@ -250,31 +294,72 @@ DEFINE_NON_RUNTIME_int32(stateful_svc_default_queue_length, 50,
 DEFINE_RUNTIME_bool(tserver_heartbeat_add_replication_status, true,
     "Add replication status to heartbeats tserver sends to master");
 
-DEFINE_RUNTIME_int32(
-    check_lagging_catalog_versions_interval_secs, 900,
+DEFINE_RUNTIME_int32(check_lagging_catalog_versions_interval_secs, 900,
     "Interval at which pg backends are checked for lagging catalog versions.");
 TAG_FLAG(check_lagging_catalog_versions_interval_secs, advanced);
 
-DEFINE_RUNTIME_int32(
-    min_invalidation_message_retention_time_secs, 60,
+DEFINE_RUNTIME_int32(min_invalidation_message_retention_time_secs, 60,
     "Minimal time at which a catalog version with invalidation message is retained.");
 TAG_FLAG(min_invalidation_message_retention_time_secs, advanced);
 
-DEFINE_test_flag(int32, delay_set_catalog_version_table_mode_count, 0,
-    "Delay set catalog version table mode by this many times of heartbeat responses "
-    "after tserver starts");
+DEFINE_RUNTIME_int32(history_retention_pins_persist_interval_sec, 60,
+    "Interval at which the cluster-wide per-database history retention pins received in the "
+    "heartbeat response are persisted to local disk, so that they can be applied on startup "
+    "before the first heartbeat response arrives.");
+TAG_FLAG(history_retention_pins_persist_interval_sec, advanced);
+DEFINE_validator(history_retention_pins_persist_interval_sec, FLAG_GT_VALUE_VALIDATOR(0));
 
+DECLARE_bool(enable_db_history_retention_pins);
+DECLARE_bool(enable_object_lock_fastpath);
+DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(enable_qos);
+DECLARE_bool(enable_tiered_storage);
+DECLARE_bool(enable_update_local_peer_min_index);
+DECLARE_bool(qos_system_dbs_use_shared_pool);
+DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
 DECLARE_bool(ysql_enable_auto_analyze_infra);
 DECLARE_int32(update_min_cdc_indices_interval_secs);
+DECLARE_uint64(ysql_lease_refresher_rpc_timeout_ms);
+DECLARE_string(tmp_dir);
+DECLARE_string(ysql_hba_conf_csv);
+DECLARE_string(ysql_ident_conf_csv);
+DECLARE_string(ysql_pg_conf_csv);
+
+METRIC_DEFINE_gauge_int64(server, xcluster_guarded_info_lease_held,
+    "xCluster-Guarded Information Lease Held",
+    yb::MetricUnit::kUnits,
+    "1 if this TServer holds an unexpired xCluster-guarded information lease, 0 otherwise.");
 
 namespace yb::tserver {
 
+METRIC_DEFINE_gauge_uint64(
+    server, active_table_metrics_last_update_time, "Active Table Metrics Last Update Time",
+    MetricUnit::kMicroseconds,
+    "Physical time of the last SetActiveTableIdsForMetrics request received by this tablet server. "
+    "Zero means no request has been received since process start.");
+
+METRIC_DEFINE_gauge_uint64(
+    server, active_table_metrics_table_count, "Active Table Metrics Table Count",
+    MetricUnit::kEntries,
+    "Number of table IDs in the active table list last accepted by SetActiveTableIdsForMetrics.");
+
+METRIC_DEFINE_gauge_uint64(
+    server, active_table_metrics_list_version, "Active Table Metrics List Version",
+    MetricUnit::kUnits,
+    "Version supplied by the caller with the active table list last accepted by "
+    "SetActiveTableIdsForMetrics. Zero means no list has been received since process start, or "
+    "the caller did not supply a version.");
+
+constexpr auto kYsqlPgConfCsvFlag = "ysql_pg_conf_csv";
+constexpr auto kYsqlHbaConfCsvFlag = "ysql_hba_conf_csv";
+constexpr auto kYsqlIdentConfCsvFlag = "ysql_ident_conf_csv";
+
 namespace {
 
-uint16_t GetPostgresPort() {
+uint16_t GetPostgresPort(const std::string& pgsql_proxy_bind_address) {
   yb::HostPort postgres_address;
   CHECK_OK(postgres_address.ParseString(
-      FLAGS_pgsql_proxy_bind_address, yb::pgwrapper::PgProcessConf().kDefaultPort));
+      pgsql_proxy_bind_address, yb::pgwrapper::PgProcessConf().kDefaultPort));
   return postgres_address.port();
 }
 
@@ -283,10 +368,10 @@ bool PostgresAndYsqlConnMgrPortValidator(const char* flag_name, uint32 value) {
   // pgsql_proxy_bind_address.
   DELAY_FLAG_VALIDATION_ON_STARTUP(flag_name);
 
-  if (!FLAGS_enable_ysql_conn_mgr) {
+  if (!FINAL_FLAG_VALUE(enable_ysql_conn_mgr)) {
     return true;
   }
-  const auto pg_port = GetPostgresPort();
+  const auto pg_port = GetPostgresPort(FINAL_FLAG_VALUE(pgsql_proxy_bind_address));
   if (value == pg_port) {
     if (pg_port != pgwrapper::PgProcessConf::kDefaultPort) {
       LOG_FLAG_VALIDATION_ERROR(flag_name, value)
@@ -311,7 +396,7 @@ bool ValidateEnableYsqlConnMgr(const char* flag_name, bool value) {
   // This validation depends on the value of other flag(s): start_pgsql_proxy, enable_ysql.
   DELAY_FLAG_VALIDATION_ON_STARTUP(flag_name);
 
-  if (!FLAGS_start_pgsql_proxy && !FLAGS_enable_ysql) {
+  if (!FINAL_FLAG_VALUE(start_pgsql_proxy) && !FINAL_FLAG_VALUE(enable_ysql)) {
     LOG_FLAG_VALIDATION_ERROR(flag_name, value)
         << "YSQL must be enabled to start the YSQL connection manager.";
     return false;
@@ -343,6 +428,23 @@ class CDCServiceContextImpl : public cdc::CDCServiceContext {
     return tablet_server_.ValidateAndGetAutoFlagsConfigVersion();
   }
 
+  Result<HostPort> GetDesiredHostPortForLocal() const override {
+    ServerRegistrationPB reg;
+    RETURN_NOT_OK(tablet_server_.GetRegistration(&reg, server::RpcOnly::kTrue));
+    return HostPortFromPB(DesiredHostPort(reg, tablet_server_.options().MakeCloudInfoPB()));
+  }
+
+  bool ShouldLocalPeerUpdateOwnBarriers() const override {
+    return FLAGS_enable_update_local_peer_min_index;
+  }
+
+#ifdef __linux__
+  Cgroup* SystemHighCgroup() const override {
+    auto* cm = tablet_server_.cgroup_manager();
+    return cm ? cm->SystemHighCgroup() : nullptr;
+  }
+#endif
+
  private:
   TabletServer& tablet_server_;
 };
@@ -351,14 +453,18 @@ bool MinimalRetentionTimePassed(CoarseTimePoint message_time, CoarseTimePoint no
   return message_time + FLAGS_min_invalidation_message_retention_time_secs * 1s < now;
 }
 
+bool ObjectLockFastpathEnabled() {
+  return FLAGS_enable_object_lock_fastpath && FLAGS_enable_object_locking_for_table_locks;
+}
+
 }  // namespace
 
 struct TabletServer::PgClientServiceHolder {
   template <class... Args>
   explicit PgClientServiceHolder(Args&&... args) : impl(std::forward<Args>(args)...) {}
 
-  PgClientServiceImpl impl;
   std::optional<PgClientServiceMockImpl> mock;
+  PgClientServiceImpl impl;
 };
 
 TabletServer::TabletServer(const TabletServerOptions& opts)
@@ -373,14 +479,27 @@ TabletServer::TabletServer(const TabletServerOptions& opts)
       xcluster_context_(new TserverXClusterContext()),
       object_lock_tracker_(std::make_shared<ObjectLockTracker>()),
       object_lock_shared_state_manager_(
-          new docdb::ObjectLockSharedStateManager(object_lock_tracker_)) {
+          new docdb::ObjectLockSharedStateManager(object_lock_tracker_, metric_entity()))
+#ifdef __linux__
+      ,
+      cgroup_manager_(FLAGS_enable_qos ? new TServerCgroupManager() : nullptr)
+#endif
+      {
+  active_table_metrics_last_update_time_ =
+      METRIC_active_table_metrics_last_update_time.Instantiate(metric_entity(), 0);
+  active_table_metrics_table_count_ =
+      METRIC_active_table_metrics_table_count.Instantiate(metric_entity(), 0);
+  active_table_metrics_list_version_ =
+      METRIC_active_table_metrics_list_version.Instantiate(metric_entity(), 0);
+  METRIC_xcluster_guarded_info_lease_held.InstantiateFunctionGauge(
+      metric_entity(),
+      Bind(&TabletServer::GetXClusterGuardedInfoLeaseHeldForMetrics, Unretained(this)))
+    ->AutoDetachToLastValue(&xcluster_guarded_info_lease_metric_detacher_);
   SetConnectionContextFactory(rpc::CreateConnectionContextFactory<rpc::YBInboundConnectionContext>(
       FLAGS_inbound_rpc_memory_limit, mem_tracker()));
-  if (FLAGS_ysql_enable_db_catalog_version_mode) {
-    ysql_db_catalog_version_index_used_ =
+  ysql_db_catalog_version_index_used_ =
       std::make_unique<std::array<bool, TServerSharedData::kMaxNumDbCatalogVersions>>();
-    ysql_db_catalog_version_index_used_->fill(false);
-  }
+  ysql_db_catalog_version_index_used_->fill(false);
   LOG(INFO) << "yb::tserver::TabletServer created at " << this;
   LOG(INFO) << "yb::tserver::TSTabletManager created at " << tablet_manager_.get();
 }
@@ -390,9 +509,54 @@ TabletServer::~TabletServer() {
 }
 
 std::string TabletServer::ToString() const {
-  return strings::Substitute("TabletServer : rpc=$0, uuid=$1",
-                             yb::ToString(first_rpc_address()),
-                             fs_manager_->uuid());
+  return Format("TabletServer : rpc=$0, uuid=$1",
+                yb::ToString(first_rpc_address()),
+                fs_manager_->uuid());
+}
+
+// The list is accepted and stored regardless of enable_active_table_metrics_filtering. The flag
+// only gates whether scrapes may use the list, so an operator turning it on takes effect
+// immediately instead of waiting for the caller's next push.
+Status TabletServer::SetActiveTableIdsForMetrics(
+    std::unordered_set<std::string> table_ids, uint32_t list_version) {
+  // The RPC handler already rejects oversized lists while copying the request; this covers other
+  // callers.
+  if (table_ids.size() > FLAGS_max_active_table_metrics_table_count) {
+    return STATUS_FORMAT(
+        InvalidArgument, "Active table list contains $0 tables, exceeding the limit of $1",
+        table_ids.size(), FLAGS_max_active_table_metrics_table_count);
+  }
+  const auto table_count = table_ids.size();
+  const auto update_time = static_cast<uint64_t>(GetCurrentTimeMicros());
+  std::lock_guard lock(active_table_metrics_mutex_);
+  active_table_ids_for_metrics_ = ActiveTableIdsForMetrics{
+    .table_ids = std::make_shared<const std::unordered_set<std::string>>(std::move(table_ids)),
+    .list_version = list_version,
+    .last_update_time = update_time,
+  };
+  // Updated under the lock so that the gauges always describe the stored list, even when requests
+  // race.
+  active_table_metrics_table_count_->set_value(table_count);
+  active_table_metrics_list_version_->set_value(list_version);
+  active_table_metrics_last_update_time_->set_value(update_time);
+  return Status::OK();
+}
+
+ActiveTableIdsForMetrics TabletServer::GetActiveTableIdsForMetrics() const {
+  std::lock_guard lock(active_table_metrics_mutex_);
+  return active_table_ids_for_metrics_;
+}
+
+void TabletServer::ConfigurePrometheusMetricsOptions(MetricPrometheusOptions* options) const {
+  // apply_table_ids_filter is only parsed for v2 scrapes.
+  if (!FLAGS_enable_active_table_metrics_filtering || !options->apply_table_ids_filter) {
+    return;
+  }
+  static const auto kNoActiveTables =
+      std::make_shared<const std::unordered_set<std::string>>();
+  std::lock_guard lock(active_table_metrics_mutex_);
+  const auto& table_ids = active_table_ids_for_metrics_.table_ids;
+  options->active_table_ids = table_ids ? table_ids : kNoActiveTables;
 }
 
 MonoDelta TabletServer::default_client_timeout() {
@@ -408,6 +572,12 @@ void TabletServer::SetupAsyncClientInit(client::AsyncClientInitializer* async_cl
       client->SetLocalTabletServer(uuid, proxy, tserver);
     });
   }
+#ifdef __linux__
+  async_client_init->AddPostCreateHook([this](client::YBClient* client) {
+    client->SetCallbackCgroupProvider(
+        [this](uint64_t tag) { return PerDbCgroupProvider(tag); });
+  });
+#endif
 }
 
 Status TabletServer::ValidateMasterAddressResolution() const {
@@ -418,10 +588,10 @@ Status TabletServer::UpdateMasterAddresses(const consensus::RaftConfigPB& new_co
                                            bool is_master_leader) {
   shared_ptr<server::MasterAddresses> new_master_addresses;
   if (is_master_leader) {
-    SetCurrentMasterIndex(new_config.opid_index());
+    SetCurrentMasterIndex(new_config.committed_op_index());
     new_master_addresses = make_shared<server::MasterAddresses>();
 
-    SetCurrentMasterIndex(new_config.opid_index());
+    SetCurrentMasterIndex(new_config.committed_op_index());
 
     for (const auto& peer : new_config.peers()) {
       std::vector<HostPort> list;
@@ -463,17 +633,23 @@ Status TabletServer::UpdateMasterAddresses(const consensus::RaftConfigPB& new_co
   }
 
   LOG(INFO) << "Got new list of " << new_config.peers_size() << " masters at index "
-            << new_config.opid_index() << " old masters = "
+            << new_config.committed_op_index() << " old masters = "
             << yb::ToString(opts_.GetMasterAddresses())
             << " new masters = " << yb::ToString(new_master_addresses) << " from "
             << (is_master_leader ? "leader." : "follower.");
 
   opts_.SetMasterAddresses(new_master_addresses);
 
-  heartbeater_->set_master_addresses(new_master_addresses);
-  ysql_lease_poller_->set_master_addresses(new_master_addresses);
+  DoUpdateMasterAddresses();
 
   return Status::OK();
+}
+
+void TabletServer::DoUpdateMasterAddresses() {
+  auto new_master_addresses = opts_.GetMasterAddresses();
+  heartbeater_->set_master_addresses(new_master_addresses);
+  ysql_lease_manager_->UpdateMasterAddresses(new_master_addresses);
+  connectivity_poller_->UpdateMasterAddresses(new_master_addresses);
 }
 
 Status TabletServer::Init() {
@@ -485,17 +661,28 @@ Status TabletServer::Init() {
   // our heartbeat thread will loop until successfully connecting.
   RETURN_NOT_OK(ValidateMasterAddressResolution());
 
+#ifdef __linux__
+  if (cgroup_manager_) {
+    RETURN_NOT_OK_PREPEND(cgroup_manager_->Init(),
+                          "Could not init TServer cgroup manager");
+    RETURN_NOT_OK_PREPEND(cgroup_manager_->RegisterMetrics(metric_registry()),
+                          "Could not register cgroup metrics");
+  }
+#endif
+
   RETURN_NOT_OK(DbServerBase::Init());
 
   RETURN_NOT_OK(path_handlers_->Register(web_server_.get()));
 
-  log_prefix_ = Format("P $0: ", permanent_uuid());
+  log_prefix_ = server::MakeServerLogPrefix(permanent_uuid());
 
   heartbeater_ = CreateHeartbeater(opts_, this);
 
-  ysql_lease_poller_ = std::make_unique<YsqlLeaseClient>(*this, opts_.GetMasterAddresses());
+  ysql_lease_manager_.emplace(*this);
+  connectivity_poller_.emplace(*this, permanent_uuid());
+  DoUpdateMasterAddresses();
 
-  if (GetAtomicFlag(&FLAGS_allow_encryption_at_rest)) {
+  if (FLAGS_allow_encryption_at_rest) {
     // Create the encrypted environment that will allow users to enable encryption.
     std::vector<std::string> master_addresses;
     for (const auto& list : *opts_.GetMasterAddresses()) {
@@ -551,6 +738,14 @@ Status TabletServer::Init() {
     RETURN_NOT_OK(SkipSharedMemoryNegotiation());
   }
 
+  // Must happen before tablet_manager_->Init(), which opens tablets and thereby makes their
+  // compactions (and the history cutoff those pick) eligible to run.
+  if (FLAGS_enable_db_history_retention_pins) {
+    WARN_NOT_OK(
+        LoadClusterYsqlDbOldestPinnedReadTimes(),
+        "Could not load persisted YSQL DB history retention pins");
+  }
+
   RETURN_NOT_OK_PREPEND(tablet_manager_->Init(),
                         "Could not init Tablet Manager");
 
@@ -569,8 +764,8 @@ Status TabletServer::Init() {
   shared->SetTserverUuid(fs_manager()->uuid());
 
   shared_mem_manager_->SetReadyCallback([this] {
-    if (auto* object_lock_state = shared_mem_manager_->SharedData()->object_lock_state()) {
-      object_lock_shared_state_manager_->SetupShared(*object_lock_state);
+    if (ObjectLockFastpathEnabled()) {
+      CHECK_OK(object_lock_shared_state_manager_->SetupShared(shared_mem_manager_->allocator()));
     }
   });
 
@@ -589,6 +784,92 @@ Result<std::unordered_set<std::string>> TabletServer::GetAvailableAutoFlagsForSe
 
 uint32_t TabletServer::GetAutoFlagConfigVersion() const {
   return auto_flags_manager_->GetConfigVersion();
+}
+
+std::map<std::string, std::string> TabletServer::ExtendedFlagValidation(
+    const std::map<std::string, std::string>& flags_to_validate, CoarseTimePoint deadline) {
+  std::map<std::string, std::string> conf_flags;
+  for (const auto& [flag_name, value] : flags_to_validate) {
+    if (flag_name == kYsqlPgConfCsvFlag || flag_name == kYsqlHbaConfCsvFlag ||
+        flag_name == kYsqlIdentConfCsvFlag) {
+      conf_flags[flag_name] = value;
+    }
+  }
+  if (!conf_flags.empty()) {
+    return ValidateConfCsvViaPg(conf_flags, deadline);
+  }
+  return {};
+}
+
+std::map<std::string, std::string> TabletServer::ValidateConfCsvViaPg(
+    const std::map<std::string, std::string>& conf_flags, CoarseTimePoint deadline) {
+  std::map<std::string, std::string> errors;
+  if (!pg_config_generator_) {
+    return errors;
+  }
+
+  auto start_time = MonoTime::Now();
+
+  // Generate expected postgres conf files from gflags
+  auto it = conf_flags.find(kYsqlPgConfCsvFlag);
+  const std::string& ysql_pg_conf_csv =
+      it != conf_flags.end() ? it->second : FLAGS_ysql_pg_conf_csv;
+  it = conf_flags.find(kYsqlHbaConfCsvFlag);
+  const std::string& hba_conf_csv = it != conf_flags.end() ? it->second : FLAGS_ysql_hba_conf_csv;
+  it = conf_flags.find(kYsqlIdentConfCsvFlag);
+  const std::string& ident_conf_csv =
+      it != conf_flags.end() ? it->second : FLAGS_ysql_ident_conf_csv;
+
+  auto fail_all = [&](const Status& status) {
+    for (const auto& [flag_name, _] : conf_flags) {
+      errors[flag_name] = status.CloneAndPrepend("Could not run validation").ToString();
+    }
+    return errors;
+  };
+
+  auto tmp_dir =
+      JoinPathSegments(FLAGS_tmp_dir, Format("yb_conf_validate_$0", Uuid::Generate()));
+  auto s = Env::Default()->CreateDir(tmp_dir);
+  if (!s.ok()) return fail_all(s);
+
+  auto cleanup = ScopeExit([&tmp_dir] {
+    auto s = Env::Default()->DeleteRecursively(tmp_dir);
+    WARN_NOT_OK(s, "Failed to clean up temp validation dir: " + tmp_dir);
+  });
+
+  auto paths_result = pg_config_generator_(tmp_dir, ysql_pg_conf_csv, hba_conf_csv, ident_conf_csv);
+  if (!paths_result.ok()) return fail_all(paths_result.status());
+  auto paths = std::move(*paths_result);
+
+  auto conn_result = CreateInternalPGConn(
+      "yugabyte", kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline);
+  if (!conn_result.ok()) return fail_all(conn_result.status());
+  auto conn = std::move(*conn_result);
+
+  using OptStr = std::optional<std::string>;
+  auto result = (conn.FetchRow<OptStr, OptStr, OptStr>(Format(
+      "SELECT * FROM yb_pg_validate_conf_file($0, $1, $2)",
+      pgwrapper::PqEscapeLiteral(paths.hba_conf_path),
+      pgwrapper::PqEscapeLiteral(paths.guc_conf_path),
+      pgwrapper::PqEscapeLiteral(paths.ident_conf_path))));
+  if (!result.ok()) return fail_all(result.status());
+  const auto& [hba_error, guc_error, ident_error] = *result;
+
+  if (guc_error.has_value() && conf_flags.count(kYsqlPgConfCsvFlag)) {
+    errors[kYsqlPgConfCsvFlag] = *guc_error;
+  }
+  if (hba_error.has_value() && conf_flags.count(kYsqlHbaConfCsvFlag)) {
+    errors[kYsqlHbaConfCsvFlag] = *hba_error;
+  }
+  if (ident_error.has_value() && conf_flags.count(kYsqlIdentConfCsvFlag)) {
+    errors[kYsqlIdentConfCsvFlag] = *ident_error;
+  }
+
+  auto elapsed = MonoTime::Now() - start_time;
+  VLOG(1) << "Validated all PG conf files (guc, hba, ident) in " << elapsed
+          << " errors : " << yb::ToString(errors);
+
+  return errors;
 }
 
 Result<std::unordered_set<std::string>> TabletServer::GetFlagsForServer() const {
@@ -617,6 +898,16 @@ Status TabletServer::GetRegistration(ServerRegistrationPB* reg, server::RpcOnly 
   } else {
     reg->set_pg_port(pgsql_proxy_bind_address().port());
   }
+  // Tiered storage is a preview feature: with it off the master must not learn or persist tiers,
+  // so a tserver registers none and the master treats its tiers as unknown, as for a tserver that
+  // predates the field. With it on, unlabeled data dirs are on kDefaultStorageTier, so this is
+  // never empty once the fs is open.
+  reg->clear_storage_tiers();
+  if (FLAGS_enable_tiered_storage) {
+    for (const auto& [tier, _] : fs_manager_->GetDataRootsByTier()) {
+      reg->add_storage_tiers(tier);
+    }
+  }
   return Status::OK();
 }
 
@@ -625,7 +916,7 @@ Status TabletServer::WaitInited() {
 }
 
 void TabletServer::AutoInitServiceFlags() {
-  const int32 num_cores = base::NumCPUs();
+  const int32 num_cores = NumEffectiveCPUs();
 
   if (FLAGS_num_concurrent_backfills_allowed == -1) {
     const int32 num_threads = std::max(1, std::min(8, num_cores / 2));
@@ -645,9 +936,10 @@ Status TabletServer::RegisterServices() {
       std::make_unique<CDCServiceContextImpl>(this), metric_entity(), metric_registry(),
       client_future(), []() { return FLAGS_update_min_cdc_indices_interval_secs; });
 
-  RETURN_NOT_OK(RegisterService(
-      FLAGS_ts_backup_svc_queue_length,
-      std::make_shared<TabletServiceBackupImpl>(tablet_manager_.get(), metric_entity())));
+  auto backup_service =
+      std::make_shared<TabletServiceBackupImpl>(tablet_manager_.get(), metric_entity());
+  backup_service_ = backup_service;
+  RETURN_NOT_OK(RegisterService(FLAGS_ts_backup_svc_queue_length, std::move(backup_service)));
 
   RETURN_NOT_OK(RegisterService(FLAGS_xcluster_svc_queue_length, cdc_service_));
 
@@ -679,6 +971,7 @@ Status TabletServer::RegisterServices() {
 
   auto pg_client_service_holder = std::make_shared<PgClientServiceHolder>(
         *this, tablet_manager_->client_future(), clock(),
+        std::bind(&TabletServer::TransactionManager, this),
         std::bind(&TabletServer::TransactionPool, this), mem_tracker(), metric_entity(),
         messenger(), permanent_uuid(), options(), xcluster_context_.get(),
         &pg_node_level_mutation_counter_);
@@ -688,6 +981,7 @@ Status TabletServer::RegisterServices() {
   if (PREDICT_FALSE(FLAGS_TEST_enable_pg_client_mock)) {
     pg_client_service_holder->mock.emplace(metric_entity(), pg_client_service_if);
     pg_client_service_if = &pg_client_service_holder->mock.value();
+    pg_client_service_holder->impl.TEST_SetMockService(&pg_client_service_holder->mock.value());
     LOG(INFO) << "Mock created for yb::tserver::PgClientServiceImpl";
   }
 
@@ -695,6 +989,13 @@ Status TabletServer::RegisterServices() {
   RETURN_NOT_OK(RegisterService(
       FLAGS_pg_client_svc_queue_length, std::shared_ptr<PgClientServiceIf>(
           std::move(pg_client_service_holder), pg_client_service_if)));
+
+  auto thin_client_service = std::make_shared<ThinClientServiceImpl>(
+      tablet_manager_->client_future(), clock(), metric_entity(), messenger(),
+      &pg_node_level_mutation_counter_);
+  LOG(INFO) << "yb::tserver::ThinClientServiceImpl created at " << thin_client_service.get();
+  RETURN_NOT_OK(RegisterService(
+      FLAGS_thin_client_svc_queue_length, std::move(thin_client_service)));
 
   if (FLAGS_TEST_echo_service_enabled) {
     auto test_echo_service = std::make_unique<stateful_service::TestEchoService>(
@@ -708,10 +1009,10 @@ Status TabletServer::RegisterServices() {
 
   if (FLAGS_ysql_enable_auto_analyze_infra) {
     auto connect_to_pg = [this](const std::string& database_name,
-                                const std::optional<CoarseTimePoint>& deadline) {
-      return pgwrapper::CreateInternalPGConnBuilder(pgsql_proxy_bind_address(), database_name,
-                                                    GetSharedMemoryPostgresAuthKey(),
-                                                    deadline).Connect();
+                                const CoarseTimePoint& deadline) {
+      return CreateInternalPGConn(
+          database_name, kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline,
+          pgwrapper::YbInternalConnKindWireName::kAutoAnalyze);
     };
     auto pg_auto_analyze_service =
         std::make_shared<stateful_service::PgAutoAnalyzeService>(metric_entity(), client_future(),
@@ -725,7 +1026,8 @@ Status TabletServer::RegisterServices() {
 
   if (FLAGS_enable_pg_cron) {
     auto pg_cron_leader_service = std::make_unique<stateful_service::PgCronLeaderService>(
-        std::bind(&TabletServer::SetCronLeaderLease, this, _1), metric_entity(), client_future());
+        std::bind(&TabletServer::SetCronLeaseEnd, this, _1),
+        std::bind(&TabletServer::SetCronCanStartJobs, this, _1), metric_entity(), client_future());
     LOG(INFO) << "yb::tserver::stateful_service::PgCronLeaderService created at "
               << pg_cron_leader_service.get();
     RETURN_NOT_OK(pg_cron_leader_service->Init(tablet_manager_.get()));
@@ -748,8 +1050,16 @@ Status TabletServer::Start() {
   RETURN_NOT_OK(tablet_manager_->Start());
 
   RETURN_NOT_OK(heartbeater_->Start());
-
-  StartTSLocalLockManager();
+  ysql_lease_manager_->StartTSLocalLockManager();
+  {
+    Cgroup* conn_cgroup = nullptr;
+#ifdef __linux__
+    if (cgroup_manager_) {
+      conn_cgroup = cgroup_manager_->SystemHighCgroup();
+    }
+#endif
+    RETURN_NOT_OK(connectivity_poller_->Start(conn_cgroup));
+  }
 
   if (FLAGS_tserver_enable_metrics_snapshotter) {
     RETURN_NOT_OK(metrics_snapshotter_->Start());
@@ -760,6 +1070,11 @@ Status TabletServer::Start() {
   }
 
   RETURN_NOT_OK(maintenance_manager_->Init());
+#ifdef __linux__
+  if (cgroup_manager_) {
+    maintenance_manager_->SetCgroup(cgroup_manager_->SystemMedCgroup());
+  }
+#endif
 
   if (FLAGS_enable_ysql) {
     ScheduleCheckLaggingCatalogVersions();
@@ -771,6 +1086,10 @@ Status TabletServer::Start() {
 }
 
 void TabletServer::Shutdown() {
+  bool expected = true;
+  if (!initted_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    return;
+  }
   if (!shutting_down_.Set()) {
     return;
   }
@@ -780,25 +1099,25 @@ void TabletServer::Shutdown() {
   // todo(zdrudi): there's lifetime issues trying to access the pg_supervisor here through
   // callbacks. Probably due to the way the MiniCluster sets up the PgSupervisor.
   // Fix them and ensure PG is stopped here.
-  std::optional<std::future<Status>> relinquish_lease_future;
-  if (ysql_lease_poller_) {
-    WARN_NOT_OK(ysql_lease_poller_->Stop(), "Failed to stop ysql lease poller");
-    relinquish_lease_future = ysql_lease_poller_->RelinquishLease();
-  }
+  ysql_lease_manager_->Shutdown();
+  auto relinquish_lease_future = ysql_lease_manager_->RelinquishLease(
+      MonoDelta::FromMilliseconds(FLAGS_ysql_lease_refresher_rpc_timeout_ms));
 
-  bool expected = true;
-  if (!initted_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
-    return;
-  }
+  connectivity_poller_->Shutdown();
 
   auto xcluster_consumer = GetXClusterConsumer();
   if (xcluster_consumer) {
     xcluster_consumer->Shutdown();
   }
 
+#ifdef __linux__
+  if (cgroup_manager_) {
+    cgroup_manager_->Shutdown();
+  }
+#endif
+
   maintenance_manager_->Shutdown();
-  WARN_NOT_OK(heartbeater_->Stop(), "Failed to stop TS Heartbeat thread");
-  WARN_NOT_OK(ysql_lease_poller_->Stop(), "Failed to stop ysql lease client thread");
+  heartbeater_->Shutdown();
 
   if (FLAGS_tserver_enable_metrics_snapshotter) {
     WARN_NOT_OK(metrics_snapshotter_->Stop(), "Failed to stop TS Metrics Snapshotter thread");
@@ -809,16 +1128,37 @@ void TabletServer::Shutdown() {
         "Failed to stop table mutation count sender thread");
   }
 
-  if (auto local_lock_manager = ts_local_lock_manager(); local_lock_manager) {
-    local_lock_manager->Shutdown();
-  }
-
   client()->RequestAbortAllRpcs();
 
-  tablet_manager_->StartShutdown();
-  if (relinquish_lease_future.has_value()) {
-    WARN_NOT_OK(relinquish_lease_future->get(), "Couldn't relinquish ysql lease");
+  // Mark the transaction manager as closing before aborting tablet operations below. Aborting
+  // in-flight transaction status operations (e.g. heartbeats) completes their client RPCs, and
+  // unless the manager is already flagged as closing those completions are treated as retryable
+  // failures and re-registered as new operations on tablets that are already shutting down. Those
+  // late operations never get aborted (their tablet peers finish shutdown only after the txn
+  // manager), leaving the RPCs stuck until the txn manager's shutdown deadline elapses, which
+  // trips a CHECK(calls_.empty()) fatal failure. See DbServerBase::Shutdown for the later call.
+  if (auto* txn_manager = transaction_manager_.load()) {
+    txn_manager->SetClosing();
   }
+
+  // Start shutting the remote bootstrap service down before the tablets, so peers bootstrapping
+  // from this server fail fast (terminal error) instead of retrying a source whose tablets are
+  // shutting down, which would otherwise wedge their own shutdown. See issue #32211.
+  if (auto remote_bootstrap_service = remote_bootstrap_service_.lock()) {
+    remote_bootstrap_service->StartShutdown();
+  }
+
+  // Release pending snapshot history guards before tablet storage teardown. Outstanding flush
+  // callbacks retain only their result/admission state, not the backup service or snapshot RPC.
+  if (auto backup_service = backup_service_.lock()) {
+    backup_service->Shutdown();
+  }
+  tablet_manager_->StartShutdown();
+  WARN_NOT_OK(relinquish_lease_future.get(), "Couldn't relinquish ysql lease");
+
+  // Unblock PG backends still waiting on a relcache-init connection before we join reactors below;
+  // otherwise their orphaned RPCs keep their connections open and wedge reactor shutdown.
+  AbortInFlightRelcacheInitConnections();
 
   DbServerBase::Shutdown();
   RpcAndWebServerBase::Shutdown();
@@ -827,84 +1167,73 @@ void TabletServer::Shutdown() {
   LOG(INFO) << "TabletServer shut down complete. Bye!";
 }
 
-tserver::TSLocalLockManagerPtr TabletServer::ResetAndGetTSLocalLockManager() {
-  ts_local_lock_manager()->Shutdown();
-  std::lock_guard l(lock_);
-  StartTSLocalLockManagerUnlocked();
-  return ts_local_lock_manager_;
-}
-
-void TabletServer::StartTSLocalLockManager() {
-  std::lock_guard l(lock_);
-  StartTSLocalLockManagerUnlocked();
-}
-
-void TabletServer::StartTSLocalLockManagerUnlocked() {
-  if (opts_.server_type == TabletServerOptions::kServerType &&
-      PREDICT_FALSE(FLAGS_enable_object_locking_for_table_locks) &&
-      PREDICT_TRUE(FLAGS_enable_ysql)) {
-    ts_local_lock_manager_ = std::make_shared<tserver::TSLocalLockManager>(
-        clock_, this /* TabletServerIf* */, *this /* RpcServerBase& */,
-        tablet_manager_->waiting_txn_pool(), metric_entity(),
-        object_lock_tracker_, object_lock_shared_state_manager_.get());
-    ts_local_lock_manager_->Start(tablet_manager_->waiting_txn_registry());
-  }
-}
-
-bool TabletServer::HasBootstrappedLocalLockManager() const {
-  auto lock_manager = ts_local_lock_manager();
-  return lock_manager && lock_manager->IsBootstrapped();
-}
-
-Status TabletServer::ProcessLeaseUpdate(const master::RefreshYsqlLeaseInfoPB& lease_refresh_info) {
-  VLOG(2) << __func__;
-  auto lock_manager = ts_local_lock_manager();
-  if (lease_refresh_info.new_lease() && lock_manager) {
-    if (lock_manager->IsBootstrapped()) {
-      // Reset the local lock manager to bootstrap from the given DDL lock entries.
-      lock_manager = ResetAndGetTSLocalLockManager();
-    }
-    RETURN_NOT_OK(lock_manager->BootstrapDdlObjectLocks(lease_refresh_info.ddl_lock_entries()));
-  }
-  // It is safer to end the pg-sessions after resetting the local lock manager.
-  // This way, if a new session gets created it will also be reset. But that is better than
-  // having it the other way around, and having an old-session that is not reset.
-  auto pg_client_service = pg_client_service_.lock();
-  if (pg_client_service) {
-    pg_client_service->impl.ProcessLeaseUpdate(lease_refresh_info);
-  }
-  return Status::OK();
-}
-
-
 Result<YSQLLeaseInfo> TabletServer::GetYSQLLeaseInfo() const {
   if (!IsYsqlLeaseEnabled()) {
     return STATUS(NotSupported, "YSQL lease is not enabled");
   }
-  auto pg_client_service = pg_client_service_.lock();
-  if (!pg_client_service) {
-    RSTATUS_DCHECK(pg_client_service, InternalError, "Unable to get pg_client_service");
-  }
-  return pg_client_service->impl.GetYSQLLeaseInfo();
+  return ysql_lease_manager_->GetYSQLLeaseInfo();
 }
 
 Status TabletServer::RestartPG() const {
-  if (pg_restarter_) {
-    return pg_restarter_();
+  std::lock_guard lock(pg_start_mutex_);
+  if (!IsXClusterLeaseRequirementMet()) {
+    LOG(DETAIL) << "Keeping Postgres paused until this TServer holds an xCluster-guarded "
+                << "information lease";
+    pg_awaiting_xcluster_lease_ = true;
+    return KillPgUnlocked();
   }
-  return STATUS(IllegalState, "PG restarter callback not registered, cannot restart PG");
+  pg_awaiting_xcluster_lease_ = false;
+  return RestartPgUnlocked();
 }
 
 Status TabletServer::KillPg() const {
+  std::lock_guard lock(pg_start_mutex_);
+  pg_awaiting_xcluster_lease_ = false;
+  return KillPgUnlocked();
+}
+
+void TabletServer::MaybeStartPg() const {
+  std::lock_guard lock(pg_start_mutex_);
+  if (!pg_awaiting_xcluster_lease_ || !IsXClusterLeaseRequirementMet()) {
+    return;
+  }
+  // The YSQL lease checker marks the lease dead before its KillPg clears
+  // pg_awaiting_xcluster_lease_, so check the lease itself too.  This does not check the lease
+  // epoch: a new epoch's RestartPG may still arrive just after this start, which then restarts
+  // Postgres once more, so no backend outlives its epoch.
+  if (auto lease_info = GetYSQLLeaseInfo(); lease_info.ok() && !lease_info->is_live) {
+    return;
+  }
+  LOG(DETAIL)
+      << "Starting Postgres now that this TServer holds an xCluster-guarded information lease";
+  pg_awaiting_xcluster_lease_ = false;
+  WARN_NOT_OK(RestartPgUnlocked(), "Failed to start PG postmaster");
+}
+
+bool TabletServer::IsXClusterLeaseRequirementMet() const {
+  return !IsPersistenceGateEnforced() || xcluster_context_->HasXClusterGuardedInfoLease();
+}
+
+int64_t TabletServer::GetXClusterGuardedInfoLeaseHeldForMetrics() const {
+  return xcluster_context_->HasUnexpiredXClusterGuardedInfoLease() ? 1 : 0;
+}
+
+Status TabletServer::RestartPgUnlocked() const {
+  if (!pg_restarter_) {
+    return STATUS(IllegalState, "PG restarter callback not registered, cannot restart PG");
+  }
+  RETURN_NOT_OK(pg_restarter_());
+  if (!conn_manager_restarter_) {
+    return Status::OK();
+  }
+  return conn_manager_restarter_();
+}
+
+Status TabletServer::KillPgUnlocked() const {
   if (pg_killer_) {
     return pg_killer_();
   }
   return STATUS(IllegalState, "Pg killer callback not registered, cannot restart PG");
-}
-
-bool TabletServer::IsYsqlLeaseEnabled() {
-  return GetAtomicFlag(&FLAGS_enable_object_locking_for_table_locks) ||
-         GetAtomicFlag(&FLAGS_enable_ysql_operation_lease);
 }
 
 Status TabletServer::PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp) {
@@ -1000,8 +1329,15 @@ Status GetDynamicUrlTile(
   }
   hp.set_port(port);
 
-  *url = strings::Substitute("http://$0$1", hp.ToString(), path);
+  *url = Format("http://$0$1", hp.ToString(), path);
   return Status::OK();
+}
+
+void TabletServer::DisplayGeneralInfoIcons(std::stringstream* output) {
+  DbServerBase::DisplayGeneralInfoIcons(output);
+  if (TServerCgroupManagementEnabled()) {
+    DisplayIconTile(output, "fa-sitemap", "Cgroups", "/cgroups");
+  }
 }
 
 Status TabletServer::DisplayRpcIcons(std::stringstream* output) {
@@ -1192,8 +1528,8 @@ Status TabletServer::SetTserverCatalogMessageList(
                             << " catalog version: " << new_catalog_version
                             << " is_breaking_change: " << is_breaking_change;
       }
-      InvalidatePgTableCache({{db_oid, new_catalog_version}} /* db_oids_updated */,
-                             {} /* db_oids_deleted */);
+      DbCatalogVersionUpdate updated_db[]{{db_oid, new_catalog_version}};
+      InvalidatePgTableCache(PgTableCacheInvalidationFilter{updated_db});
     }
     // We may have added one more message to the queue that exceeded the max size.
     if (db_message_lists &&
@@ -1245,7 +1581,13 @@ Status TabletServer::SetTserverCatalogMessageList(
       existing_entry.last_breaking_version = new_catalog_version;
     }
     UpdateCatalogVersionsFingerprintUnlocked();
-    existing_entry.new_version_ignored_count = 0;
+    // Track the time the entry was updated so we can alert if master is stale. Reset as a set:
+    // SetYsqlDBCatalogVersionsUnlocked() reads stale_since_read_ht for any episode whose
+    // stale_since it finds, so leaving one behind without the other invites a measurement
+    // against a baseline from an episode that already ended.
+    existing_entry.stale_since = MonoTime();
+    existing_entry.stale_since_read_ht = HybridTime::kInvalid;
+    existing_entry.stale_fatal_threshold = MonoDelta();
     shm_index = existing_entry.shm_index;
     CHECK(shm_index >= 0 &&
           shm_index < static_cast<int>(TServerSharedData::kMaxNumDbCatalogVersions))
@@ -1293,6 +1635,169 @@ Status TabletServer::SetTserverCatalogMessageList(
   return Status::OK();
 }
 
+void TabletServer::SetYsqlDbLastPrefetchedCatalogVersion(
+    uint32_t db_oid, uint64_t catalog_version) {
+  std::lock_guard l(lock_);
+  auto it = ysql_db_catalog_version_map_.find(db_oid);
+  if (it == ysql_db_catalog_version_map_.end()) {
+    // No slot for this database yet. Keep it until one arrives rather than dropping it.
+    // Otherwise nothing will fill this key again, so the node would hold a prefetch it
+    // never admits to holding.
+    //
+    // Every entry here is waiting for a slot, so there can never be more of them than there are
+    // slots. Past that, stop. An entry is only consumed when its slot arrives, so one for a
+    // database that never gets a slot stays, and a node in global catalog version mode allocates
+    // none at all. Leaving one costs a starting backend in a database that later reuses the oid
+    // the catch-up and fallback described where the deletion loop clears a dropped slot; keeping
+    // the map from growing without end is what the bound is for.
+    if (ysql_db_pending_last_prefetched_.size() >= TServerSharedData::kMaxNumDbCatalogVersions &&
+        !ysql_db_pending_last_prefetched_.contains(db_oid)) {
+      YB_LOG_EVERY_N_SECS(WARNING, 60)
+          << "Not holding last prefetched catalog version for db_oid " << db_oid << ": already "
+          << "holding " << ysql_db_pending_last_prefetched_.size() << " databases with no slot";
+      return;
+    }
+    auto& pending = ysql_db_pending_last_prefetched_[db_oid];
+    pending = std::max(pending, catalog_version);
+    return;
+  }
+  const auto shm_index = it->second.shm_index;
+  CHECK(shm_index >= 0 &&
+        shm_index < static_cast<int>(TServerSharedData::kMaxNumDbCatalogVersions))
+    << "shm_index: " << shm_index << ", db_oid: " << db_oid;
+  // Fills for different versions complete in whatever order their reads finish, so an older one
+  // can land last. Keep the newest, which is the one with the fewest invalidation messages to
+  // apply on top of it.
+  const auto index = static_cast<size_t>(shm_index);
+  if (catalog_version > shared_object()->ysql_db_last_prefetched_catalog_version(index)) {
+    shared_object()->SetYsqlDbLastPrefetchedCatalogVersion(index, catalog_version);
+    if (FLAGS_log_ysql_catalog_versions) {
+      LOG_WITH_FUNC(INFO) << "set db " << db_oid
+                          << " last prefetched catalog version: " << catalog_version;
+    }
+  }
+}
+
+void TabletServer::TriggerRelcacheInitConnection(
+    const TriggerRelcacheInitConnectionRequestPB& req,
+    StdStatusCallback callback) {
+  const std::string dbname = req.database_name();
+
+  bool started_superuser_connection = false;
+  bool aborted_due_to_shutdown = false;
+  {
+    std::lock_guard l(lock_);
+    // Registering under lock_ while reading shutting_down_ keeps us ordered against
+    // AbortInFlightRelcacheInitConnections: either we observe the shutdown and bail here, or our
+    // entry is already in the map when the drain runs and it completes our callback.
+    if (shutting_down_) {
+      aborted_due_to_shutdown = true;
+    } else {
+      auto& callbacks = in_flight_superuser_connections_[dbname];
+      if (callbacks.empty()) {
+        started_superuser_connection = true;
+        LOG(INFO) << "Relcache init connection request to database " << dbname
+                  << " starting from tserver " << this << " to " << pgsql_proxy_bind_address();
+      } else {
+        LOG(INFO) << "Relcache init connection request to database " << dbname << " in progress";
+      }
+      callbacks.push_back(std::move(callback));
+    }
+  }
+
+  if (aborted_due_to_shutdown) {
+    callback(STATUS(ShutdownInProgress, "TabletServer is shutting down"));
+    return;
+  }
+
+  if (!started_superuser_connection) {
+    return;
+  }
+
+  messenger()->scheduler().Schedule(
+      [this, dbname](const Status& status) {
+        // Don't open a new (blocking) connection once shutdown has begun; the drain owns completion
+        // of the already-registered callbacks for this database.
+        if (shutting_down_) {
+          return;
+        }
+        if (!status.ok()) {
+          LOG(INFO) << status;
+          RelcacheInitConnectionDone(dbname, status);
+          return;
+        }
+        MakeRelcacheInitConnection(dbname);
+      },
+      std::chrono::steady_clock::duration(0));
+}
+
+void TabletServer::RelcacheInitConnectionDone(
+    const std::string& dbname, const Status& status) {
+  std::vector<StdStatusCallback> callbacks;
+  {
+    std::lock_guard l(lock_);
+    auto it = in_flight_superuser_connections_.find(dbname);
+    if (it == in_flight_superuser_connections_.end()) {
+      // During shutdown AbortInFlightRelcacheInitConnections may have already drained this entry
+      // before an in-flight connection finished, so a missing entry is expected then.
+      LOG_IF(DFATAL, !shutting_down_)
+          << "Cannot find in-flight superuser connection for database " << dbname;
+      return;
+    }
+    callbacks = std::move(it->second);
+    in_flight_superuser_connections_.erase(it);
+  }
+  for (auto& cb : callbacks) {
+    cb(status);
+  }
+}
+
+void TabletServer::AbortInFlightRelcacheInitConnections() {
+  std::map<std::string, std::vector<StdStatusCallback>> pending;
+  {
+    std::lock_guard l(lock_);
+    pending.swap(in_flight_superuser_connections_);
+  }
+
+  size_t num_callbacks = 0;
+  for (const auto& [dbname, callbacks] : pending) {
+    num_callbacks += callbacks.size();
+  }
+  if (num_callbacks == 0) {
+    return;
+  }
+  LOG(INFO) << "Aborting " << num_callbacks << " in-flight relcache-init connection callback(s) "
+            << "across " << pending.size() << " database(s) due to shutdown";
+
+  const auto status = STATUS(ShutdownInProgress, "TabletServer is shutting down");
+  for (auto& [dbname, callbacks] : pending) {
+    for (auto& cb : callbacks) {
+      cb(status);
+    }
+  }
+}
+
+void TabletServer::MakeRelcacheInitConnection(const std::string& dbname) {
+  auto deadline = CoarseMonoClock::Now() + default_client_timeout();
+  // Identify this connection as the dedicated relcache-init builder so the
+  // backend takes on YB_RELCACHE_INIT_BACKEND, runs with minimal preload, and
+  // does not recursively trigger another internal connection
+  // (relcache.c:RelationCacheInitializePhase3).
+  auto status = ResultToStatus(CreateInternalPGConn(
+      dbname, kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline,
+      pgwrapper::YbInternalConnKindWireName::kRelcacheInit));
+  if (status.ok()) {
+    LOG(INFO) << "Relcache init connection to database " << dbname << " succeeded";
+  } else {
+    LOG(INFO) << "Relcache init connection to database " << dbname << " failed: " << status;
+  }
+  RelcacheInitConnectionDone(dbname, status);
+}
+
+void TabletServer::SetYsqlCatalogPrefetchLoad(uint32_t load) {
+  shared_object()->SetYsqlCatalogPrefetchLoad(load);
+}
+
 void TabletServer::SetYsqlCatalogVersion(uint64_t new_version, uint64_t new_breaking_version) {
   {
     std::lock_guard l(lock_);
@@ -1321,13 +1826,19 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
 
   bool catalog_changed = false;
   std::unordered_set<uint32_t> db_oid_set;
-  std::unordered_map<uint32_t, uint64_t> db_oids_updated;
-  std::unordered_set<uint32_t> db_oids_deleted;
-  for (int i = 0; i < db_catalog_version_data.db_catalog_versions_size(); i++) {
-    const auto& db_catalog_version = db_catalog_version_data.db_catalog_versions(i);
-    const uint32_t db_oid = db_catalog_version.db_oid();
-    const uint64_t new_version = db_catalog_version.current_version();
-    const uint64_t new_breaking_version = db_catalog_version.last_breaking_version();
+  boost::container::small_vector<DbCatalogVersionUpdate, 32> updated_dbs;
+  boost::container::small_vector<PgOid, 16> dropped_dbs;
+  bool has_stale_new_version = false;
+  // Invalid when the sender reports no read time: a pre-upgrade master, or one of the senders
+  // that has none to report (the DDL-commit broadcast, which sets
+  // ignore_catalog_version_staleness_check and so never reaches the check below anyway).
+  const auto master_read_ht = db_catalog_version_data.has_catalog_versions_read_time()
+      ? HybridTime(db_catalog_version_data.catalog_versions_read_time())
+      : HybridTime::kInvalid;
+  for (const auto& db_catalog_version : db_catalog_version_data.db_catalog_versions()) {
+    const auto db_oid = db_catalog_version.db_oid();
+    const auto new_version = db_catalog_version.current_version();
+    const auto new_breaking_version = db_catalog_version.last_breaking_version();
     if (FLAGS_TEST_check_catalog_version_overflow) {
       CHECK_GE(static_cast<int64_t>(new_version), 0)
           << new_version << " db_oid: " << db_oid
@@ -1351,26 +1862,14 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
     // refresh which involves a call to YBIsDBConnectionValid, thus terminates that connection.
     // Also in per-db catalog version mode we will reject a connection if we cannot find a slot
     // in db_catalog_versions_ that is allocated for its MyDatabaseId.
-    const auto it = ysql_db_catalog_version_map_.insert(
-      std::make_pair(db_oid, CatalogVersionInfo({.current_version = new_version,
-                                                 .last_breaking_version = new_breaking_version,
-                                                 .shm_index = -1,
-                                                 .new_version_ignored_count = 0})));
-    if (ysql_db_catalog_version_map_.size() > 1) {
-      if (!catalog_version_table_in_perdb_mode_.has_value() ||
-          !catalog_version_table_in_perdb_mode_.value()) {
-        if (PREDICT_FALSE(FLAGS_TEST_delay_set_catalog_version_table_mode_count > 0)) {
-          --FLAGS_TEST_delay_set_catalog_version_table_mode_count;
-        } else {
-          LOG(INFO) << "set pg_yb_catalog_version table in perdb mode"
-                    << ", debug_id: " << debug_id;
-          catalog_version_table_in_perdb_mode_ = true;
-          shared_object()->SetCatalogVersionTableInPerdbMode(true);
-        }
-      }
-    } else {
-      DCHECK_EQ(ysql_db_catalog_version_map_.size(), 1);
-    }
+    const auto it = ysql_db_catalog_version_map_.insert(std::make_pair(
+        db_oid, CatalogVersionInfo(
+                    {.current_version = new_version,
+                     .last_breaking_version = new_breaking_version,
+                     .shm_index = -1,
+                     .stale_since = MonoTime(),
+                     .stale_since_read_ht = HybridTime::kInvalid,
+                     .stale_fatal_threshold = MonoDelta()})));
     bool row_inserted = it.second;
     bool row_updated = false;
     int shm_index = -1;
@@ -1379,35 +1878,76 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
       if (new_version > existing_entry.current_version) {
         existing_entry.current_version = new_version;
         existing_entry.last_breaking_version = new_breaking_version;
-        existing_entry.new_version_ignored_count = 0;
+        // Advance ends any current stale episode.
+        existing_entry.stale_since = MonoTime();
+        existing_entry.stale_since_read_ht = HybridTime::kInvalid;
+        existing_entry.stale_fatal_threshold = MonoDelta();
         row_updated = true;
-        db_oids_updated.insert({db_oid, new_version});
+        updated_dbs.emplace_back(db_oid, new_version);
         shm_index = existing_entry.shm_index;
         CHECK(
             shm_index >= 0 &&
             shm_index < static_cast<int>(TServerSharedData::kMaxNumDbCatalogVersions))
             << "Invalid shm_index: " << shm_index;
       } else if (new_version < existing_entry.current_version) {
+        has_stale_new_version = true;
         if (!db_catalog_version_data.ignore_catalog_version_staleness_check()) {
-          ++existing_entry.new_version_ignored_count;
-          // If the new version is continuously older than what we have seen, it implies that
-          // master's current version has somehow gone backwards which isn't expected. Crash this
-          // tserver to sync up with master again. Do so with RandomUniformInt to reduce the chance
-          // that all tservers are crashed at the same time.
-          auto new_version_ignored_count = RandomUniformInt<uint32_t>(
-              FLAGS_ysql_min_new_version_ignored_count,
-              FLAGS_ysql_min_new_version_ignored_count + 180);
+          // First stale update for this episode: stamp the start time and pick a per-episode
+          // random fatal threshold so all tservers don't crash simultaneously. We use a
+          // duration-based check (not a count-based one) because heartbeats can sometimes
+          // be sent at different frequency during full reports.
+          if (!existing_entry.stale_since.Initialized()) {
+            existing_entry.stale_since = MonoTime::Now();
+            existing_entry.stale_since_read_ht = master_read_ht;
+            existing_entry.stale_fatal_threshold =
+                MonoDelta::FromSeconds(RandomUniformInt<uint32_t>(
+                    FLAGS_ysql_stale_catalog_version_min_seconds,
+                    FLAGS_ysql_stale_catalog_version_min_seconds +
+                        FLAGS_ysql_stale_catalog_version_random_extra_seconds));
+          }
+          const auto elapsed = MonoTime::Now() - existing_entry.stale_since;
+          // Measure the episode by how far the master's snapshot has advanced, not by our own
+          // clock: a master that cannot read pg_yb_catalog_version keeps reporting the snapshot
+          // it already had, and that gap means it has not looked yet, not that we disagree.
+          // An old master reports no read time, so fall back to the wall clock.
+          MonoDelta stale_for = elapsed;
+          if (master_read_ht.is_valid() && existing_entry.stale_since_read_ht.is_valid()) {
+            const auto snapshot_advance =
+                master_read_ht.PhysicalDiff(existing_entry.stale_since_read_ht);
+            // stale_since_read_ht came from whichever master was leader when the episode began,
+            // so a leader change can make master_read_ht older than it. Clamped for the log
+            // below; a negative stale_for is already under the threshold, so the 'fatal' decision
+            // below is unaffected.
+            stale_for = std::max(MonoDelta::kZero, snapshot_advance);
+          }
+          const bool fatal = stale_for >= existing_entry.stale_fatal_threshold;
           // Because the session that executes the DDL sets its incremented new version in the
-          // local tserver, for this local tserver it is possible the heartbeat response has
-          // not read the latest version from master yet. It is legitimate to see the following
-          // as a WARNING. However we should not see this continuously for new_version_ignored_count
-          // times.
-          (existing_entry.new_version_ignored_count >= new_version_ignored_count ? LOG(FATAL)
-                                                                                 : LOG(WARNING))
-              << "Ignoring ysql db " << db_oid << " catalog version update: new version too old. "
-              << "New: " << new_version << ", Old: " << existing_entry.current_version
-              << ", ignored count: " << existing_entry.new_version_ignored_count
-              << ", debug_id: " << debug_id;
+          // local tserver before the master sees it, brief master-side lag is expected and is
+          // logged as a WARNING. Persistent lag (over the per-episode threshold) is treated as
+          // a real divergence and we crash to resync.
+          const auto msg = Format(
+              "Ignoring ysql db $0 catalog version update: new version too old. New: $1, "
+              "Old: $2, stale_for: $3, threshold: $4, elapsed: $5, master_read_ht: $6, "
+              "debug_id: $7",
+              db_oid, new_version, existing_entry.current_version, stale_for,
+              existing_entry.stale_fatal_threshold, elapsed, master_read_ht, debug_id);
+          if (fatal) {
+            LOG(FATAL) << msg;
+          } else {
+            // Throttled because the crash used to bound this: an episode ran for at most the
+            // threshold. A master that never reads again now keeps one open indefinitely, and
+            // one line per heartbeat forever would bury everything else in the log.
+            YB_LOG_EVERY_N_SECS(WARNING, 10) << msg;
+          }
+          // Under the old wall-clock rule this tserver would have aborted by now. Say why it
+          // did not, or the WARNING above reads as an ordinary lag rather than a master outage.
+          if (!fatal && elapsed >= existing_entry.stale_fatal_threshold) {
+            YB_LOG_EVERY_N_SECS(WARNING, 60)
+                << "Master catalog versions snapshot for db " << db_oid << " has not advanced in "
+                << elapsed << " (read time " << existing_entry.stale_since_read_ht
+                << "); not counting it against the staleness threshold. The master is likely "
+                << "unable to read pg_yb_catalog_version.";
+          }
         }
       } else {
         // It is possible to have same current_version but a newer last_breaking_version.
@@ -1437,7 +1977,10 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
           CHECK_EQ(new_breaking_version, existing_entry.last_breaking_version)
               << "db_oid: " << db_oid << ", new_version: " << new_version;
         }
-        existing_entry.new_version_ignored_count = 0;
+        // Master sent us the version we already have, so end the staleness check window
+        existing_entry.stale_since = MonoTime();
+        existing_entry.stale_since_read_ht = HybridTime::kInvalid;
+        existing_entry.stale_fatal_threshold = MonoDelta();
       }
     } else {
       auto& inserted_entry = it.first->second;
@@ -1474,6 +2017,20 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
       }
       // update the newly inserted entry to have the allocated slot.
       inserted_entry.shm_index = shm_index;
+      // A prefetch cached before this slot existed had nowhere to record its version, and no
+      // later connection will fill that key again. Write it now that there is somewhere to put it.
+      if (auto pending = ysql_db_pending_last_prefetched_.find(db_oid);
+          pending != ysql_db_pending_last_prefetched_.end()) {
+        shared_object()->SetYsqlDbLastPrefetchedCatalogVersion(
+            static_cast<size_t>(shm_index), pending->second);
+        LOG_WITH_FUNC(INFO) << "applied pending last prefetched catalog version "
+                            << pending->second << " for db " << db_oid;
+        ysql_db_pending_last_prefetched_.erase(pending);
+      }
+      LOG_WITH_FUNC(INFO) << "inserted new db " << db_oid << ", shm_index: " << shm_index
+                          << ", catalog version: " << new_version
+                          << ", breaking version: " << new_breaking_version
+                          << ", debug_id: " << debug_id;
     }
 
     if (row_inserted || row_updated) {
@@ -1507,45 +2064,47 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
           std::make_pair(db_oid, InvalidationMessagesInfo()));
     }
   }
-  if (!catalog_version_table_in_perdb_mode_.has_value() &&
-      ysql_db_catalog_version_map_.size() == 1) {
-    // We can initialize to false at most one time. Once set,
-    // catalog_version_table_in_perdb_mode_ can only go from false to
-    // true (i.e., from global mode to perdb mode).
-    LOG(INFO) << "set pg_yb_catalog_version table in global mode"
-              << ", debug_id: " << debug_id;
-    catalog_version_table_in_perdb_mode_ = false;
-    shared_object()->SetCatalogVersionTableInPerdbMode(false);
-  }
 
   // We only do full catalog report for now, remove entries that no longer exist.
-  for (auto it = ysql_db_catalog_version_map_.begin();
-       it != ysql_db_catalog_version_map_.end();) {
-    const uint32_t db_oid = it->first;
-    if (db_oid_set.count(db_oid) == 0) {
-      // This means the entry for db_oid no longer exists.
-      db_oids_deleted.insert(db_oid);
-      catalog_changed = true;
-      auto shm_index = it->second.shm_index;
-      CHECK(shm_index >= 0 &&
-            shm_index < static_cast<int>(TServerSharedData::kMaxNumDbCatalogVersions))
-        << "shm_index: " << shm_index << ", db_oid: " << db_oid;
-      // Mark the corresponding shared memory array db_catalog_versions_ slot as free.
-      (*ysql_db_catalog_version_index_used_)[shm_index] = false;
-      it = ysql_db_catalog_version_map_.erase(it);
-      ysql_db_invalidation_messages_map_.erase(db_oid);
-      // Also reset the shared memory array db_catalog_versions_ slot to 0 to assist
-      // debugging the shared memory array db_catalog_versions_ (e.g., when we can dump
-      // the shared memory file to examine its contents).
-      shared_object()->SetYsqlDbCatalogVersion(static_cast<size_t>(shm_index), 0);
-      if (FLAGS_log_ysql_catalog_versions) {
+  if (!has_stale_new_version) {
+    for (auto it = ysql_db_catalog_version_map_.begin();
+         it != ysql_db_catalog_version_map_.end();) {
+      const auto db_oid = it->first;
+      if (!db_oid_set.contains(db_oid)) {
+        // This means the entry for db_oid no longer exists.
+        dropped_dbs.push_back(db_oid);
+        catalog_changed = true;
+        auto shm_index = it->second.shm_index;
+        CHECK(shm_index >= 0 &&
+              shm_index < static_cast<int>(TServerSharedData::kMaxNumDbCatalogVersions))
+          << "shm_index: " << shm_index << ", db_oid: " << db_oid;
+        // Mark the corresponding shared memory array db_catalog_versions_ slot as free.
+        (*ysql_db_catalog_version_index_used_)[shm_index] = false;
+        it = ysql_db_catalog_version_map_.erase(it);
+        ysql_db_invalidation_messages_map_.erase(db_oid);
+        ysql_db_pending_last_prefetched_.erase(db_oid);
+        // Also reset the shared memory array db_catalog_versions_ slot to 0 to assist
+        // debugging the shared memory array db_catalog_versions_ (e.g., when we can dump
+        // the shared memory file to examine its contents).
+        shared_object()->SetYsqlDbCatalogVersion(static_cast<size_t>(shm_index), 0);
+        // Clear the last prefetched version as well, and not only for debugging: a value left
+        // behind makes a starting backend in the next database believe this node holds a prefetch
+        // at that version. It does not, since the response cache is keyed per database, so that
+        // backend waits for the catalog version to catch up and fetches the invalidation messages,
+        // then finds nothing cached and falls back to the full prefetch anyway.
+        shared_object()->SetYsqlDbLastPrefetchedCatalogVersion(static_cast<size_t>(shm_index), 0);
         LOG_WITH_FUNC(INFO) << "reset deleted db " << db_oid << " catalog version to 0"
+                            << ", shm_index: " << shm_index
                             << ", debug_id: " << debug_id;
+      } else {
+        ++it;
       }
-    } else {
-      ++it;
     }
+  } else {
+    LOG_WITH_FUNC(INFO) << "Skipping database deletions because heartbeat contains stale "
+                        << "versions, debug_id: " << debug_id;
   }
+
   if (!catalog_changed) {
     return;
   }
@@ -1554,17 +2113,16 @@ void TabletServer::SetYsqlDBCatalogVersionsUnlocked(
 
   // If we only inserted new rows, then the existing databases do not have
   // any catalog version changes and the current catalog caches are valid.
-  if (db_oids_updated.empty() && db_oids_deleted.empty()) {
+  if (updated_dbs.empty() && dropped_dbs.empty()) {
     return;
   }
   // If many databases have their catalog versions changed, there is
   // a high chance that a global impact DDL statement has incremented the
   // catalog versions of all databases.
-  if (db_oids_updated.size() > ysql_db_catalog_version_map_.size() / 2) {
-    InvalidatePgTableCache();
-  } else {
-    InvalidatePgTableCache(db_oids_updated, db_oids_deleted);
-  }
+  InvalidatePgTableCache(
+      updated_dbs.size() > ysql_db_catalog_version_map_.size() / 2
+          ? std::nullopt
+          : std::make_optional<PgTableCacheInvalidationFilter>(updated_dbs, dropped_dbs));
 }
 
 void TabletServer::ResetCatalogVersionsFingerprint() {
@@ -1896,7 +2454,8 @@ void TabletServer::DoGarbageCollectionOfInvalidationMessages(
 
 Status TabletServer::CheckYsqlLaggingCatalogVersions() {
   auto deadline = CoarseMonoClock::Now() + default_client_timeout();
-  auto pg_conn = VERIFY_RESULT(CreateInternalPGConn("template1", deadline));
+  auto pg_conn = VERIFY_RESULT(
+      CreateInternalPGConn("template1", kDefaultInternalPgUser, false, deadline));
   const std::string query = "SELECT datid, local_catalog_version FROM "
                             "yb_pg_stat_get_backend_local_catalog_version(NULL) "
                             "ORDER BY datid ASC, local_catalog_version ASC";
@@ -1905,13 +2464,13 @@ Status TabletServer::CheckYsqlLaggingCatalogVersions() {
   for (const auto& [datid, local_catalog_version] : rows) {
     db_local_catalog_versions_map[datid].push_back(local_catalog_version);
   }
-  LOG(INFO) << "db_local_catalog_versions_map: " << yb::ToString(db_local_catalog_versions_map);
+  VLOG(1) << "db_local_catalog_versions_map: " << yb::ToString(db_local_catalog_versions_map);
   std::map<uint32_t, std::vector<uint64_t>> garbage_collected_db_versions;
   std::map<uint32_t, uint64_t> db_cutoff_catalog_versions;
   DoGarbageCollectionOfInvalidationMessages(
       db_local_catalog_versions_map, &garbage_collected_db_versions, &db_cutoff_catalog_versions);
-  LOG(INFO) << "garbage_collected_db_versions: " << yb::ToString(garbage_collected_db_versions);
-  LOG(INFO) << "db_cutoff_catalog_versions: " << yb::ToString(db_cutoff_catalog_versions);
+  VLOG(1) << "garbage_collected_db_versions: " << yb::ToString(garbage_collected_db_versions);
+  VLOG(1) << "db_cutoff_catalog_versions: " << yb::ToString(db_cutoff_catalog_versions);
   return Status::OK();
 }
 
@@ -2016,40 +2575,54 @@ Status TabletServer::ListMasterServers(const ListMasterServersRequestPB* req,
   return Status::OK();
 }
 
-void TabletServer::InvalidatePgTableCache() {
-  auto pg_client_service = pg_client_service_.lock();
-  if (!pg_client_service) {
-    return;
-  }
-
-  LOG(INFO) << "Invalidating the entire PgTableCache cache since catalog version incremented";
-  pg_client_service->impl.InvalidateTableCache();
-}
-
 void TabletServer::InvalidatePgTableCache(
-    const std::unordered_map<uint32_t, uint64_t>& db_oids_updated,
-    const std::unordered_set<uint32_t>& db_oids_deleted) {
-  auto pg_client_service = pg_client_service_.lock();
-  if (pg_client_service) {
-    string msg = "Invalidating db PgTableCache caches since ";
-    if (!db_oids_updated.empty()) {
-      msg += Format("catalog version incremented for $0 ", yb::ToString(db_oids_updated));
-    }
-    if (!db_oids_deleted.empty()) {
-      msg += Format("databases $0 are removed", yb::ToString(db_oids_deleted));
-    }
-    LOG(INFO) << msg;
-    pg_client_service->impl.InvalidateTableCache(db_oids_updated, db_oids_deleted);
+    const std::optional<PgTableCacheInvalidationFilter>& filter) {
+  if (auto pg_client_service = pg_client_service_.lock(); pg_client_service) {
+    LOG(INFO) << "Invalidating PgTableCache with filter=" << AsString(filter)
+              << (filter ? "" : " (entirely)");
+    pg_client_service->impl.InvalidateTableCache(filter);
   }
 }
 Status TabletServer::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   RETURN_NOT_OK(DbServerBase::SetupMessengerBuilder(builder));
+
+#ifdef __linux__
+  builder->SetThreadPoolCgroupProvider([this](auto tag) { return PerDbCgroupProvider(tag); });
+  if (cgroup_manager_) {
+    builder->SetSystemHighCgroup(cgroup_manager_->SystemHighCgroup());
+    builder->SetSystemMedCgroup(cgroup_manager_->SystemMedCgroup());
+  }
+#endif
 
   secure_context_ = VERIFY_RESULT(rpc::SetupInternalSecureContext(
       options_.HostsString(), fs_manager_->GetDefaultRootDir(), builder));
 
   return Status::OK();
 }
+
+#ifdef __linux__
+Cgroup* TabletServer::PerDbCgroupProvider(rpc::ThreadPoolTag tag) {
+  if (!tag || !cgroup_manager_ || !FLAGS_enable_qos) {
+    return nullptr;
+  }
+  if (tag > std::numeric_limits<PgOid>::max()) {
+    LOG(DFATAL) << "pool tag out of range of pg oid; does not correspond to a database: "
+                << tag;
+    return nullptr;
+  }
+  auto db_oid = static_cast<PgOid>(tag);
+  if (FLAGS_qos_system_dbs_use_shared_pool && IsQosSystemDatabaseOid(db_oid)) {
+    return nullptr;
+  }
+  auto cgroup_result = cgroup_manager_->CgroupForDb(db_oid);
+  if (!cgroup_result.ok()) {
+    LOG(DFATAL) << "failed to get cgroup for database " << tag << ": "
+                << cgroup_result.status();
+    return nullptr;
+  }
+  return &*cgroup_result;
+}
+#endif
 
 XClusterConsumerIf* TabletServer::GetXClusterConsumer() const {
   std::lock_guard l(xcluster_consumer_mutex_);
@@ -2079,10 +2652,9 @@ Status TabletServer::CreateXClusterConsumer() {
     return tablet_peer->LeaderTerm();
   };
   auto connect_to_pg = [this](const std::string& database_name, const CoarseTimePoint& deadline) {
-    return pgwrapper::CreateInternalPGConnBuilder(
-               pgsql_proxy_bind_address(), database_name, GetSharedMemoryPostgresAuthKey(),
-               deadline)
-        .Connect();
+    return CreateInternalPGConn(
+        database_name, kDefaultInternalPgUser, /*simple_query_protocol=*/false, deadline,
+        pgwrapper::YbInternalConnKindWireName::kXClusterDdlQueue);
   };
   auto get_namespace_info =
       [this](const TabletId& tablet_id) -> Result<std::pair<NamespaceId, NamespaceName>> {
@@ -2113,11 +2685,65 @@ Status TabletServer::XClusterPopulateMasterHeartbeatRequest(
   return Status::OK();
 }
 
+Status TabletServer::ClusterConfigHandleMasterHeartbeatResponse(
+  const master::TSHeartbeatResponsePB& resp) {
+  if (!resp.has_cluster_config_version() || !resp.has_cluster_replication_info()) {
+    return Status::OK();
+  }
+  const auto v = resp.cluster_config_version();
+  if (v > cluster_config_.version.load(std::memory_order_acquire)) {
+    std::lock_guard l(cluster_config_.mutex);
+    if (v > cluster_config_.version.load(std::memory_order_acquire)) {
+      cluster_config_.replication_info = resp.cluster_replication_info();
+      cluster_config_.version.store(v, std::memory_order_release);
+    }
+  }
+  return Status::OK();
+}
+
+void TabletServer::UpdateOidCacheInvalidationsCount(uint32_t oid_cache_invalidations_count) {
+  xcluster_context_->UpdateOidCacheInvalidationsCount(oid_cache_invalidations_count);
+}
+
+void TabletServer::ApplyXClusterGuardedInfoIfNewer(const XClusterGuardedInfoPB& info) {
+  const auto& version = info.xcluster_guarded_info_version();
+  const std::pair<int64_t, uint64_t> term_and_count{version.term(), version.count()};
+  std::lock_guard l(xcluster_guarded_info_version_mutex_);
+  if (term_and_count <= xcluster_guarded_info_version_) {
+    VLOG(2) << "Ignoring xCluster-guarded info with version " << version.ShortDebugString()
+            << "; already at (" << xcluster_guarded_info_version_.first << ", "
+            << xcluster_guarded_info_version_.second << ")";
+    return;
+  }
+  xcluster_guarded_info_version_ = term_and_count;
+
+  xcluster_context_->UpdateXClusterInfoPerNamespace(info.xcluster_info_per_namespace());
+  if (info.has_oid_cache_invalidations_count()) {
+    UpdateOidCacheInvalidationsCount(info.oid_cache_invalidations_count());
+  }
+  xcluster_context_->UpdatePersistenceBlockMap(info.persistence_block_map());
+}
+
 Status TabletServer::XClusterHandleMasterHeartbeatResponse(
-    const master::TSHeartbeatResponsePB& resp) {
+    const master::TSHeartbeatResponsePB& resp, MonoTime lease_expiration_time) {
   xcluster_context_->UpdateSafeTimeMap(resp.xcluster_namespace_to_safe_time());
-  xcluster_context_->UpdateXClusterInfoPerNamespace(
-      resp.xcluster_heartbeat_info().xcluster_info_per_namespace());
+  // A master with auto flag skip_fields_moved_to_xcluster_guarded_info off sends both the
+  // deprecated fields and xcluster_guarded_info; prefer the latter.  See TryHeartbeat.
+  if (!resp.has_xcluster_guarded_info() && !FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
+    xcluster_context_->UpdateXClusterInfoPerNamespace(
+        resp.deprecated_xcluster_heartbeat_info().xcluster_info_per_namespace());
+  }
+  // Update lease now that we have already updated the information it protects with fresh info.
+  // (ApplyXClusterGuardedInfoIfNewer is called by the heartbeater right before this function.)
+  //
+  // This ensures that when a TServer (re-)acquires a lease it has information at least as current
+  // as when that lease was issued.
+  if (lease_expiration_time) {
+    xcluster_context_->UpdateXClusterGuardedLease(lease_expiration_time);
+  }
+  // Called on every heartbeat, not just when the xCluster lease is acquired, so that disabling the
+  // persistence gate also starts a PG that RestartPG left paused.
+  MaybeStartPg();
 
   auto* xcluster_consumer = GetXClusterConsumer();
 
@@ -2152,6 +2778,7 @@ Status TabletServer::XClusterHandleMasterHeartbeatResponse(
         resp.xcluster_config_version()));
   }
 
+  xcluster_producer_state_known_.store(true, std::memory_order_release);
   return Status::OK();
 }
 
@@ -2189,15 +2816,13 @@ SchemaVersion TabletServer::GetMinXClusterSchemaVersion(const TableId& table_id,
   return xcluster_consumer_->GetMinXClusterSchemaVersion(table_id, colocation_id);
 }
 
+ReplicationInfoPB TabletServer::GetClusterReplicationInfo() const {
+  std::lock_guard l(cluster_config_.mutex);
+  return cluster_config_.replication_info;
+}
+
 int32_t TabletServer::cluster_config_version() const {
-  std::lock_guard l(xcluster_consumer_mutex_);
-  // If no CDC consumer, we will return -1, which will force the master to send the consumer
-  // registry if one exists. If we receive one, we will create a new CDC consumer in
-  // SetConsumerRegistry.
-  if (!xcluster_consumer_) {
-    return -1;
-  }
-  return xcluster_consumer_->cluster_config_version();
+  return cluster_config_.version.load(std::memory_order_acquire);
 }
 
 Result<uint32_t> TabletServer::XClusterConfigVersion() const {
@@ -2217,17 +2842,17 @@ Status TabletServer::SetPausedXClusterProducerStreams(
 }
 
 Status TabletServer::ReloadKeysAndCertificates() {
-  if (!secure_context_) {
-    return Status::OK();
+  if (secure_context_) {
+    RETURN_NOT_OK(rpc::ReloadSecureContextKeysAndCertificates(
+        secure_context_.get(), fs_manager_->GetDefaultRootDir(), rpc::SecureContextType::kInternal,
+        options_.HostsString()));
   }
 
-  RETURN_NOT_OK(rpc::ReloadSecureContextKeysAndCertificates(
-      secure_context_.get(), fs_manager_->GetDefaultRootDir(), rpc::SecureContextType::kInternal,
-      options_.HostsString()));
-
-  std::lock_guard l(xcluster_consumer_mutex_);
-  if (xcluster_consumer_) {
-    RETURN_NOT_OK(xcluster_consumer_->ReloadCertificates());
+  {
+    std::lock_guard l(xcluster_consumer_mutex_);
+    if (xcluster_consumer_) {
+      RETURN_NOT_OK(xcluster_consumer_->ReloadCertificates());
+    }
   }
 
   for (const auto& reloader : certificate_reloaders_) {
@@ -2248,16 +2873,37 @@ void TabletServer::RegisterCertificateReloader(CertificateReloader reloader) {
 }
 
 void TabletServer::RegisterPgProcessRestarter(std::function<Status(void)> restarter) {
+  std::lock_guard lock(pg_start_mutex_);
+  // PgSupervisor::Stop deregisters unconditionally, so a supervisor registering over another's
+  // callbacks would later lose them when the old one stops.
+  DCHECK(!restarter || !pg_restarter_) << "PG restarter callback already registered";
   pg_restarter_ = std::move(restarter);
 }
 
 void TabletServer::RegisterPgProcessKiller(std::function<Status(void)> killer) {
+  std::lock_guard lock(pg_start_mutex_);
+  // PgSupervisor::Stop deregisters unconditionally, so a supervisor registering over another's
+  // callbacks would later lose them when the old one stops.
+  DCHECK(!killer || !pg_killer_) << "PG killer callback already registered";
   pg_killer_ = std::move(killer);
 }
 
-Status TabletServer::StartYSQLLeaseRefresher() {
-  return ysql_lease_poller_->Start();
+void TabletServer::RegisterPgConfigGenerator(pgwrapper::PgConfigGenerator generator) {
+  pg_config_generator_ = std::move(generator);
 }
+
+void TabletServer::RegisterConnectionManagerRestarter(std::function<Status(void)> restarter) {
+  std::lock_guard lock(pg_start_mutex_);
+  conn_manager_restarter_ = std::move(restarter);
+}
+
+Status TabletServer::StartYSQLLeaseRefresher() {
+  return ysql_lease_manager_->StartYSQLLeaseRefresher();
+}
+
+void TabletServer::TriggerYSQLLeaseRefresh() { ysql_lease_manager_->TriggerLeaseRefresh(); }
+
+void TabletServer::ShutdownYSQLLeaseManager() { ysql_lease_manager_->Shutdown(); }
 
 Status TabletServer::SetCDCServiceEnabled() {
   if (!cdc_service_) {
@@ -2290,17 +2936,17 @@ void TabletServer::ScheduleCheckLaggingCatalogVersions() {
 }
 
 void TabletServer::SetCQLServer(yb::server::RpcAndWebServerBase* server,
-      server::YCQLStatementStatsProvider* stmt_provider) {
+      server::YCQLServerExternalInterface* cql_server_if) {
   DCHECK_EQ(cql_server_.load(), nullptr);
-  DCHECK_EQ(cql_stmt_provider_.load(), nullptr);
+  DCHECK_EQ(cql_server_external_.load(), nullptr);
 
   cql_server_.store(server);
-  cql_stmt_provider_.store(stmt_provider);
+  cql_server_external_.store(cql_server_if);
 }
 
 Status TabletServer::YCQLStatementStats(const tserver::PgYCQLStatementStatsRequestPB& req,
       tserver::PgYCQLStatementStatsResponsePB* resp) const {
-    auto* cql_stmt_provider = cql_stmt_provider_.load();
+    auto* cql_stmt_provider = cql_server_external_.load();
     SCHECK_NOTNULL(cql_stmt_provider);
     RETURN_NOT_OK(cql_stmt_provider->YCQLStatementStats(req, resp));
     return Status::OK();
@@ -2331,14 +2977,54 @@ Status TabletServer::ClearMetacache(const std::string& namespace_id) {
   return client()->ClearMetacache(namespace_id);
 }
 
+void TabletServer::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids) {
+  client()->MarkTServersAsFollowers(ts_uuids);
+}
+
+Status TabletServer::ClearYCQLMetaDataCache() {
+  auto* cql_server_api = cql_server_external_.load();
+  SCHECK_NOTNULL(cql_server_api);
+  cql_server_api->ClearMetaDataCache();
+  return Status::OK();
+}
+
 Result<std::vector<tablet::TabletStatusPB>> TabletServer::GetLocalTabletsMetadata() const {
   std::vector<tablet::TabletStatusPB> result;
   auto peers = tablet_manager_.get()->GetTabletPeers();
+
+  std::unordered_map<std::string, std::unordered_map<std::string, std::vector<size_t>>>
+      db_to_table_to_indices;
+
   for (const std::shared_ptr<tablet::TabletPeer>& peer : peers) {
     tablet::TabletStatusPB status;
     peer->GetTabletStatusPB(&status);
-    status.set_pgschema_name(peer->status_listener()->schema()->SchemaName());
+
+    // Group tablets by database (namespace)
+    if (status.has_namespace_name() && !status.namespace_name().empty() &&
+      status.has_table_type() && status.table_type() == TableType::PGSQL_TABLE_TYPE) {
+      db_to_table_to_indices[status.namespace_name()][status.table_id()].push_back(result.size());
+    }
     result.emplace_back(std::move(status));
+  }
+
+  // For each database, finding current schema names
+  for (const auto& [db_name, table_map] : db_to_table_to_indices) {
+    // Call Master server using RPC call for current schema names
+    auto list_result = client()->ListTables("", db_name);
+    if (!list_result.ok()) {
+      VLOG(1) << "Skipping database " << db_name << "status " << list_result.status();
+      continue;
+    }
+
+    // Update schema names for matching tables
+    for (const auto& table : list_result->tables()) {
+      auto it = table_map.find(table.id());
+      if (it != table_map.end()) {
+        for (auto& idx : it->second) {
+          result[idx].set_pgschema_name(table.pgschema_name());
+        }
+      }
+    }
   }
   return result;
 }
@@ -2391,21 +3077,121 @@ Result<std::vector<TserverMetricsInfoPB>> TabletServer::GetMetrics() const {
   return result;
 }
 
-void TabletServer::SetCronLeaderLease(MonoTime cron_leader_lease_end) {
-  SharedObject()->SetCronLeaderLease(cron_leader_lease_end);
+void TabletServer::SetCronLeaseEnd(MonoTime lease_end) {
+  SharedObject()->SetCronLeaseEnd(lease_end);
+}
+
+void TabletServer::SetCronCanStartJobs(bool can_start) {
+  SharedObject()->SetCronCanStartJobs(can_start);
 }
 
 Result<pgwrapper::PGConn> TabletServer::CreateInternalPGConn(
-    const std::string& database_name, const std::optional<CoarseTimePoint>& deadline) {
+    const std::string& database_name, std::string_view user, bool simple_query_protocol,
+    const std::optional<CoarseTimePoint>& deadline,
+    std::string_view yb_internal_conn_kind) {
   return pgwrapper::CreateInternalPGConnBuilder(
-             pgsql_proxy_bind_address(), database_name, GetSharedMemoryPostgresAuthKey(), deadline)
-      .Connect();
+             pgsql_proxy_bind_address(), database_name, user, GetSharedMemoryPostgresAuthKey(),
+             deadline, yb_internal_conn_kind,
+             // Abort the connect retry loop as soon as shutdown begins. Internal connects run on
+             // messenger threads and can hold the triggering backend's inbound RpcContext alive
+             // until they return; retrying the (also shutting-down) postgres for the full deadline
+             // keeps that RPC connection non-idle and makes Messenger::Shutdown() time out joining
+             // the reactor.
+             [this] { return static_cast<bool>(shutting_down_); })
+      .Connect(simple_query_protocol);
 }
 
 Result<PgTxnSnapshot> TabletServer::GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id) {
   auto pg_client_service = pg_client_service_.lock();
   RSTATUS_DCHECK(pg_client_service, InternalError, "Unable to get pg_client_service");
   return pg_client_service->impl.GetLocalPgTxnSnapshot(snapshot_id);
+}
+
+master::DbOidToHybridTimeMap TabletServer::GetYsqlDbOldestPinnedReadTimes() {
+  auto pg_client_service = pg_client_service_.lock();
+  if (!pg_client_service) {
+    return {};
+  }
+  return pg_client_service->impl.GetDatabasePins();
+}
+
+void TabletServer::UpdateClusterYsqlDbOldestPinnedReadTimes(
+  const master::TSHeartbeatResponsePB& resp) {
+  // The master's aggregated map may be incomplete (e.g. after failover, before every live tserver
+  // has heartbeated). Keep the last complete map until it is ready again.
+  if (!resp.cluster_ysql_db_pins_ready()) {
+    return;
+  }
+  master::DbOidToHybridTimeMap pins;
+  pins.reserve(resp.cluster_ysql_db_oldest_pinned_read_times().size());
+  for (const auto& [db_oid, db_pins] : resp.cluster_ysql_db_oldest_pinned_read_times()) {
+    auto pin = HybridTime::FromPB(db_pins.db_level_oldest_read_time());
+    if (pin.is_valid()) {
+      pins.emplace(static_cast<PgOid>(db_oid), pin);
+    }
+  }
+  PersistClusterYsqlDbOldestPinnedReadTimesIfNeeded(pins);
+  std::lock_guard lock(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+  cluster_ysql_db_oldest_pinned_read_times_ = std::move(pins);
+}
+
+Status TabletServer::LoadClusterYsqlDbOldestPinnedReadTimes() {
+  YsqlDbHistoryRetentionPinsPB pb;
+  auto status = fs_manager()->ReadYsqlDbHistoryRetentionPins(&pb);
+  if (!status.ok()) {
+    // No pins persisted yet: a fresh node, or the feature was enabled since the last write.
+    if (status.IsNotFound()) {
+      return Status::OK();
+    }
+    return status;
+  }
+
+  master::DbOidToHybridTimeMap pins;
+  pins.reserve(pb.db_oldest_pinned_read_times().size());
+  for (const auto& [db_oid, pin_value] : pb.db_oldest_pinned_read_times()) {
+    auto pin = HybridTime::FromPB(pin_value);
+    if (pin.is_valid()) {
+      pins.emplace(static_cast<PgOid>(db_oid), pin);
+    }
+  }
+
+  LOG(INFO) << "Loaded " << pins.size() << " YSQL DB history retention pins";
+  std::lock_guard lock(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+  cluster_ysql_db_oldest_pinned_read_times_ = std::move(pins);
+  return Status::OK();
+}
+
+void TabletServer::PersistClusterYsqlDbOldestPinnedReadTimesIfNeeded(
+    const master::DbOidToHybridTimeMap& pins) {
+  if (!FLAGS_enable_db_history_retention_pins) {
+    return;
+  }
+  const auto interval_sec = FLAGS_history_retention_pins_persist_interval_sec;
+  const auto now = CoarseMonoClock::Now();
+  if (now < last_ysql_db_pins_persist_time_ + interval_sec * 1s) {
+    return;
+  }
+  last_ysql_db_pins_persist_time_ = now;
+
+  // Transactions that started since the last write are missing from the persisted map. They are
+  // covered by the timestamp_history_retention_interval_sec safety window that
+  // TSTabletManager::ComputeDbHistoryRetentionPinCutoff applies on top of the pins, which is well
+  // above this interval plus db_history_retention_pin_min_txn_age_sec (the age at which a
+  // transaction first becomes eligible to be reported as a pin), so they need no special handling.
+  YsqlDbHistoryRetentionPinsPB pb;
+  auto& pb_pins = *pb.mutable_db_oldest_pinned_read_times();
+  for (const auto& [db_oid, pin] : pins) {
+    pb_pins[db_oid] = pin.ToPB();
+  }
+  WARN_NOT_OK(
+      fs_manager()->WriteYsqlDbHistoryRetentionPins(&pb),
+      "Could not persist YSQL DB history retention pins");
+}
+
+HybridTime TabletServer::GetClusterYsqlDbOldestPinnedReadTime(PgOid db_oid) const {
+  SharedLock l(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+  auto it = cluster_ysql_db_oldest_pinned_read_times_.find(db_oid);
+  return it != cluster_ysql_db_oldest_pinned_read_times_.end() ? it->second : HybridTime::kInvalid;
 }
 
 Result<std::string> TabletServer::GetUniverseUuid() const {
@@ -2420,6 +3206,23 @@ PgClientServiceImpl* TabletServer::TEST_GetPgClientService() {
 PgClientServiceMockImpl* TabletServer::TEST_GetPgClientServiceMock() {
   auto holder = pg_client_service_.lock();
   return holder && holder->mock.has_value() ? &holder->mock.value() : nullptr;
+}
+
+std::optional<docdb::ObjectLockSharedStateHolder>
+TabletServer::AllocateObjectLockSharedState() const {
+  if (ObjectLockFastpathEnabled()) {
+    auto result = object_lock_shared_state_manager_->AllocateShared();
+    if (result.ok()) {
+      return std::move(*result);
+    }
+    LOG_IF(DFATAL, !result.status().IsShutdownInProgress())
+        << "Failed to allocate new object lock shared state: " << result.status();
+  }
+  return std::nullopt;
+}
+
+ConnectivityStateResponsePB TabletServer::ConnectivityState() {
+  return connectivity_poller_->State();
 }
 
 }  // namespace yb::tserver

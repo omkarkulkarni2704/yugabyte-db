@@ -13,7 +13,7 @@
 
 #include "yb/tserver/xcluster_ddl_queue_handler.h"
 
-#include <regex>
+#include <boost/algorithm/string.hpp>
 
 #include <rapidjson/document.h>
 #include <rapidjson/error/en.h>
@@ -22,6 +22,7 @@
 
 #include "yb/cdc/xcluster_types.h"
 #include "yb/client/client.h"
+#include "yb/client/stateful_services/pg_auto_analyze_service_client.h"
 #include "yb/common/constants.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/json_util.h"
@@ -30,6 +31,7 @@
 #include "yb/tserver/tserver_xcluster_context_if.h"
 #include "yb/tserver/xcluster_output_client.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
@@ -43,6 +45,26 @@ DEFINE_RUNTIME_uint32(xcluster_ddl_queue_statement_timeout_ms, 0,
 DEFINE_RUNTIME_int64(xcluster_ddl_queue_advisory_lock_key, 8674896558949688690,
     "Advisory lock key to use for DDL queue handler sessions. This ensures only one handler "
     "processes the DDL queue at a time. A value of 0 means no advisory lock will be used.");
+
+DEFINE_RUNTIME_bool(xcluster_ddl_queue_enable_transactional_ddl, true,
+    "When enabled, multiple DDLs from the same source transaction are applied "
+    "atomically within a transaction block on the target.");
+
+DEFINE_RUNTIME_uint64(xcluster_ddl_queue_analyze_mutation_count, 1000000000000,
+    "Mutation count reported to the auto analyze service for a table that was analyzed on the "
+    "source. It has to exceed the target's analyze threshold, which grows with the size of "
+    "the table (threshold = ysql_auto_analyze_threshold + ysql_auto_analyze_scale_factor * "
+    "reltuples), so that the table is picked for an ANALYZE on the target. The default of 1e12 "
+    "covers tables of up to ten trillion rows with the default scale factor of 0.1. Note that "
+    "this does not bypass the auto analyze cooldown for the table.");
+
+DEFINE_RUNTIME_uint32(xcluster_ddl_queue_terminate_backend_new_conn_timeout_ms, 5000,
+    "Timeout for opening the Postgres connection used to terminate the backend running a "
+    "replicated DDL.");
+
+DEFINE_RUNTIME_uint32(xcluster_ddl_queue_terminate_backend_min_query_running_time_ms, 1000,
+    "Only terminate the Postgres backend of a paused xCluster ddl_queue poller if its current "
+    "query has been running for at least this long.");
 
 DEFINE_test_flag(bool, xcluster_ddl_queue_handler_cache_connection, true,
     "Whether we should cache the ddl_queue handler's connection, or always recreate it.");
@@ -65,18 +87,28 @@ DEFINE_test_flag(bool, xcluster_ddl_queue_handler_fail_before_incremental_safe_t
 DEFINE_test_flag(bool, xcluster_ddl_queue_handler_fail_ddl, false,
     "Whether the ddl_queue handler should fail the ddl command that it executes.");
 
+DEFINE_test_flag(string, xcluster_ddl_queue_handler_fail_ddl_matching, "",
+    "If non-empty, the ddl_queue handler fails only the ddl commands whose query contains this "
+    "substring.");
+
+DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_yb_enable_object_locking_infra);
+DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(ysql_yb_enable_advisory_locks);
+DECLARE_bool(ysql_enable_auto_analyze);
+DECLARE_bool(ysql_enable_auto_analyze_infra);
+DECLARE_int32(ysql_node_level_mutation_reporting_timeout_ms);
 
 #define VALIDATE_MEMBER(doc, member_name, expected_type) \
   SCHECK( \
-      doc.HasMember(member_name), NotFound, \
+      (doc).HasMember(member_name), NotFound, \
       Format("JSON parse error: '$0' member not found.", member_name)); \
   SCHECK( \
-      doc[member_name].Is##expected_type(), InvalidArgument, \
+      (doc)[member_name].Is##expected_type(), InvalidArgument, \
       Format("JSON parse error: '$0' member should be of type $1.", member_name, #expected_type))
 
 #define HAS_MEMBER_OF_TYPE(doc, member_name, is_type) \
-  (doc.HasMember(member_name) && doc[member_name].is_type())
+  ((doc).HasMember(member_name) && (doc)[member_name].is_type())
 
 namespace yb::tserver {
 
@@ -98,18 +130,23 @@ const char* kDDLJsonVersion = "version";
 const char* kDDLJsonSchema = "schema";
 const char* kDDLJsonUser = "user";
 const char* kDDLJsonNewRelMap = "new_rel_map";
+const char* kDDLJsonAnalyzeRels = "analyze_rels";
+const char* kAnalyzeCommandTag = "ANALYZE";
 const char* kDDLJsonRelName = "rel_name";
+const char* kDDLJsonRelPgSchemaName = "rel_namespace";
 const char* kDDLJsonRelFileOid = "relfile_oid";
 const char* kDDLJsonColocationId = "colocation_id";
 const char* kDDLJsonIsIndex = "is_index";
 const char* kDDLJsonEnumLabelInfo = "enum_label_info";
 const char* kDDLJsonTypeInfo = "type_info";
 const char* kDDLJsonSequenceInfo = "sequence_info";
+const char* kDDLJsonVariableMap = "variables";
 const char* kDDLJsonManualReplication = "manual_replication";
 const char* kDDLPrepStmtManualInsert = "manual_replication_insert";
 const char* kDDLPrepStmtAlreadyProcessed = "already_processed_row";
 const char* kDDLPrepStmtCommitTimesUpsert = "commit_times_insert";
 const char* kDDLPrepStmtCommitTimesSelect = "commit_times_select";
+const char* kDDLPrepStmtTargetRelfileNode = "target_relfilenode";
 const int kDDLReplicatedTableSpecialKey = 1;
 const char* kSafeTimeBatchCommitTimes = "commit_times";
 const char* kSafeTimeBatchApplySafeTime = "apply_safe_time";
@@ -121,10 +158,12 @@ const std::unordered_set<std::string> kSupportedCommandTags {
     "CREATE TABLE AS",
     "SELECT INTO",
     "CREATE INDEX",
+    "CREATE MATERIALIZED VIEW",
     "CREATE TYPE",
     "CREATE SEQUENCE",
     "DROP TABLE",
     "DROP INDEX",
+    "DROP MATERIALIZED VIEW",
     "DROP TYPE",
     "DROP SEQUENCE",
     "ALTER TABLE",
@@ -132,6 +171,8 @@ const std::unordered_set<std::string> kSupportedCommandTags {
     "ALTER TYPE",
     "ALTER SEQUENCE",
     "TRUNCATE TABLE",
+    "REFRESH MATERIALIZED VIEW",
+    "ANALYZE",
     // Pass thru DDLs
     "CREATE ACCESS METHOD",
     "CREATE AGGREGATE",
@@ -166,6 +207,7 @@ const std::unordered_set<std::string> kSupportedCommandTags {
     "ALTER DEFAULT PRIVILEGES",
     "ALTER DOMAIN",
     "ALTER FUNCTION",
+    "ALTER MATERIALIZED VIEW",
     "ALTER OPERATOR",
     "ALTER OPERATOR CLASS",
     "ALTER OPERATOR FAMILY",
@@ -214,6 +256,15 @@ const std::unordered_set<std::string> kSupportedCommandTags {
     "SECURITY LABEL",
 };
 
+bool IsAllowedGucVariable(const std::string& name) {
+  static const std::unordered_set<std::string> kAllowedGucVariableNames = {
+#define X(name) name,
+#include "postgres/yb-extensions/yb_xcluster_ddl_replication/xcluster_ddl_replication_gucs.def"
+#undef X
+  };
+  return kAllowedGucVariableNames.contains(boost::to_lower_copy(name));
+}
+
 Result<rapidjson::Document> ParseSerializedJson(const std::string& raw_json_data) {
   SCHECK(!raw_json_data.empty(), InvalidArgument, "Received empty json to parse.");
 
@@ -247,7 +298,7 @@ Result<XClusterDDLQueryInfo> GetDDLQueryInfo(
   VALIDATE_MEMBER(doc, kDDLJsonQuery, String);
   query_info.query = doc[kDDLJsonQuery].GetString();
 
-  query_info.schema =
+  query_info.search_path_schema =
       HAS_MEMBER_OF_TYPE(doc, kDDLJsonSchema, IsString) ? doc[kDDLJsonSchema].GetString() : "";
   query_info.user =
       HAS_MEMBER_OF_TYPE(doc, kDDLJsonUser, IsString) ? doc[kDDLJsonUser].GetString() : "";
@@ -279,6 +330,12 @@ Result<XClusterDDLQueryInfo> GetDDLQueryInfo(
       XClusterDDLQueryInfo::RelationInfo rel_info;
       rel_info.relfile_oid = rel[kDDLJsonRelFileOid].GetUint();
       rel_info.relation_name = rel[kDDLJsonRelName].GetString();
+      if (rel.HasMember(kDDLJsonRelPgSchemaName)) {
+        VALIDATE_MEMBER(rel, kDDLJsonRelPgSchemaName, String);
+        rel_info.relation_pgschema_name = rel[kDDLJsonRelPgSchemaName].GetString();
+      } else {
+        rel_info.relation_pgschema_name = query_info.search_path_schema;
+      }
       rel_info.is_index =
           HAS_MEMBER_OF_TYPE(rel, kDDLJsonIsIndex, IsBool) ? rel[kDDLJsonIsIndex].GetBool() : false;
       rel_info.colocation_id = HAS_MEMBER_OF_TYPE(rel, kDDLJsonColocationId, IsUint)
@@ -288,8 +345,32 @@ Result<XClusterDDLQueryInfo> GetDDLQueryInfo(
       query_info.relation_map.push_back(std::move(rel_info));
     }
   }
+  if (HAS_MEMBER_OF_TYPE(doc, kDDLJsonAnalyzeRels, IsArray)) {
+    for (const auto& rel : doc[kDDLJsonAnalyzeRels].GetArray()) {
+      VALIDATE_MEMBER(rel, kDDLJsonRelName, String);
+      VALIDATE_MEMBER(rel, kDDLJsonRelPgSchemaName, String);
+      query_info.analyze_relations.push_back(
+          {.relation_name = rel[kDDLJsonRelName].GetString(),
+           .relation_pgschema_name = rel[kDDLJsonRelPgSchemaName].GetString()});
+    }
+  }
+  if (HAS_MEMBER_OF_TYPE(doc, kDDLJsonVariableMap, IsObject)) {
+    auto variables = doc[kDDLJsonVariableMap].GetObject();
+    for (const auto& variable : variables) {
+      auto name = variable.name.GetString();
+      auto value = variable.value.GetString();
+      query_info.variables[name] = value;
+    }
+  }
 
   return query_info;
+}
+
+// The safe time is only bumped past a commit time after its DDLs have run. History at or below the
+// safe time may be compacted away, so reading ddl_queue there would fail with kSnapshotTooOld.
+bool IsCommitTimeAlreadyProcessed(
+    const HybridTime& commit_time, const HybridTime& published_safe_time) {
+  return !published_safe_time.is_special() && commit_time <= published_safe_time;
 }
 
 }  // namespace
@@ -310,6 +391,177 @@ XClusterDDLQueueHandler::XClusterDDLQueueHandler(
 
 XClusterDDLQueueHandler::~XClusterDDLQueueHandler() {}
 
+bool XClusterDDLQueueHandler::HasDdlInFlight() const {
+  return ddl_in_flight_.load(std::memory_order_acquire);
+}
+
+std::string XClusterDDLQueueHandler::GetRunningDdlDescription() const {
+  std::lock_guard l(running_ddl_mutex_);
+  return running_ddl_description_.empty() ? "none" : running_ddl_description_;
+}
+
+void XClusterDDLQueueHandler::KillPgConnection() {
+  if (!ddl_in_flight_.load(std::memory_order_acquire)) {
+    VLOG_WITH_PREFIX(1) << "KillPgConnection: no DDL in flight, nothing to terminate";
+    return;
+  }
+
+  // Open a separate short-lived connection to issue the terminate.
+  const auto deadline =
+      CoarseMonoClock::Now() +
+      MonoDelta::FromMilliseconds(FLAGS_xcluster_ddl_queue_terminate_backend_new_conn_timeout_ms);
+  auto conn = connect_to_pg_func_(namespace_name_, deadline);
+  if (!conn.ok()) {
+    // Will retry on the consumer's next pass.
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 30)
+        << "Failed to connect to PostgreSQL to terminate the backend: " << conn.status();
+    return;
+  }
+
+  // Read the flag and the pid together, after the connection is open.
+  if (!ddl_in_flight_.load(std::memory_order_acquire)) {
+    return;
+  }
+  auto pid = pg_backend_pid_.load(std::memory_order_acquire);
+  if (pid == 0) {
+    VLOG_WITH_PREFIX(1) << "KillPgConnection: no backend pid recorded, nothing to terminate";
+    return;
+  }
+
+  auto terminated = pgwrapper::TryTerminateBackendWithRunningQuery(
+      *conn, static_cast<int>(pid),
+      FLAGS_xcluster_ddl_queue_terminate_backend_min_query_running_time_ms);
+  if (!terminated.ok()) {
+    // Will retry on the consumer's next pass.
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 30)
+        << "Failed to terminate PostgreSQL backend " << pid << ": " << terminated.status();
+    return;
+  }
+  if (!*terminated) {
+    VLOG_WITH_PREFIX(1) << "PostgreSQL backend " << pid
+                        << " is not running a long query or has already exited";
+    return;
+  }
+
+  LOG_WITH_PREFIX(INFO) << "Terminated PostgreSQL backend " << pid
+                        << " to abort a replicated DDL, since replication has been paused";
+  pg_backend_pid_.compare_exchange_strong(pid, 0);
+}
+
+void XClusterDDLQueueHandler::Shutdown() {
+  if (pg_conn_ && FLAGS_ysql_yb_enable_advisory_locks &&
+      FLAGS_xcluster_ddl_queue_advisory_lock_key != 0) {
+    // Optimistically unlock the advisory lock so we don't have to wait for the connection to close.
+    // Use Fetch since pg_advisory_unlock_all() returns a (void) row.
+    auto s = ResultToStatus(pg_conn_->Fetch("SELECT pg_catalog.pg_advisory_unlock_all()"));
+    // Alright if we fail here, log an error and wait for the connection to close normally.
+    WARN_NOT_OK(s, "Encountered error unlocking advisory lock for xCluster DDL queue handler");
+    pg_conn_.reset();
+  }
+}
+
+bool XClusterDDLQueueHandler::ShouldUseTransactionalDDL(
+    const std::vector<XClusterDDLQueryInfo>& queries) const {
+  return queries.size() > 1 &&
+         FLAGS_xcluster_ddl_queue_enable_transactional_ddl &&
+         FLAGS_ysql_yb_ddl_transaction_block_enabled &&
+         // ysql_yb_ddl_transaction_block_enabled depends on object locking
+         FLAGS_enable_object_locking_for_table_locks && FLAGS_ysql_yb_enable_object_locking_infra;
+}
+
+Status XClusterDDLQueueHandler::ProcessQueriesForCommitTime(const HybridTime& commit_time) {
+  auto queries = VERIFY_RESULT(GetQueriesToProcess(commit_time));
+
+  std::vector<XClusterDDLQueryInfo> queries_to_process;
+  for (auto& query_info : queries) {
+    if (query_info.is_manual_execution) {
+      RETURN_NOT_OK(ProcessManualExecutionQuery(query_info));
+    } else {
+      queries_to_process.push_back(std::move(query_info));
+    }
+  }
+
+  if (queries_to_process.empty()) {
+    return Status::OK();
+  }
+
+  const bool is_txn_batch = ShouldUseTransactionalDDL(queries_to_process);
+
+  if (is_txn_batch) {
+    VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Starting transactional DDL batch with "
+                        << queries_to_process.size() << " DDLs for commit time " << commit_time;
+    RETURN_NOT_OK(RunAndLogQuery("BEGIN"));
+  }
+
+  // On failure, issue ABORT to return the postgres connection to idle, otherwise the next retry
+  // would loop on the transaction being aborted. We drop the connection only if ABORT itself fails.
+  bool txn_committed = !is_txn_batch;
+  auto txn_cleanup = ScopeExit([this, &txn_committed]() {
+    if (txn_committed) {
+      return;
+    }
+    auto abort_status = RunAndLogQuery("ABORT");
+    if (!abort_status.ok()) {
+      LOG_WITH_PREFIX(WARNING)
+          << "Failed to ABORT transactional DDL batch, dropping connection: " << abort_status;
+      pg_conn_.reset();
+      pg_backend_pid_.store(0, std::memory_order_release);
+    }
+  });
+
+  for (const auto& query_info : queries_to_process) {
+    VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Processing entry " << query_info.ToString();
+    SCHECK(
+        kSupportedCommandTags.contains(query_info.command_tag), InvalidArgument,
+        "Found unsupported command tag $0", query_info.command_tag);
+
+    {
+      std::lock_guard l(running_ddl_mutex_);
+      running_ddl_description_ = Format(
+          "$0 (ddl_end_time: $1, query_id: $2)", query_info.command_tag, query_info.ddl_end_time,
+          query_info.query_id);
+    }
+
+    // Register source table mappings for new relations before running the DDL.
+    // CREATE TABLE on the target needs the mapping to exist before it executes.
+    std::unordered_set<YsqlFullTableName> new_relations;
+    auto cleanup = ScopeExit([this, &new_relations]() {
+      for (const auto& new_rel : new_relations) {
+        xcluster_context_.ClearSourceTableInfoMappingForCreateTable(new_rel);
+      }
+      std::lock_guard l(running_ddl_mutex_);
+      running_ddl_description_.clear();
+    });
+    RETURN_NOT_OK(ProcessNewRelations(query_info, new_relations, commit_time));
+
+    auto s = query_info.command_tag == kAnalyzeCommandTag ? ProcessAnalyzeQuery(query_info)
+                                                          : ProcessDDLQuery(query_info);
+    if (!s.ok()) {
+      RETURN_NOT_OK(ProcessFailedDDLQuery(s, query_info));
+    }
+    TEST_SYNC_POINT("XClusterDDLQueueHandler::DDLQueryProcessed");
+
+    VLOG_WITH_PREFIX(2) << "ExecuteCommittedDDLs: "
+                        << (is_txn_batch ? "Executed entry inside open transaction "
+                                         : "Successfully processed entry ")
+                        << query_info.ToString();
+  }
+
+  if (is_txn_batch) {
+    RETURN_NOT_OK(RunAndLogQuery("COMMIT"));
+    VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Committed transactional DDL batch";
+  }
+  txn_committed = true;
+
+  // Reset failure tracking only after the whole batch commits, so that the retry counter
+  // accumulates across attempts when an earlier DDL keeps succeeding but a later one keeps failing.
+  num_fails_for_this_ddl_ = 0;
+  last_failed_query_.reset();
+  original_failed_status_ = Status::OK();
+
+  return Status::OK();
+}
+
 Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
   SCHECK(safe_time_batch_, InternalError, "Safe time batch is not initialized");
   if (!safe_time_batch_->IsComplete()) {
@@ -319,6 +571,12 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
     //    We need to wait until we get a safe apply time before processing this batch.
     return Status::OK();
   }
+
+  // Marks this handler as processing the DDL batch, so that a pause can terminate the backend if
+  // the batch cannot complete.
+  ddl_in_flight_.store(true, std::memory_order_release);
+  auto ddl_in_flight_clearer =
+      ScopeExit([this] { ddl_in_flight_.store(false, std::memory_order_release); });
 
   SCHECK(
       !FLAGS_TEST_xcluster_ddl_queue_handler_fail_at_start, InternalError,
@@ -336,6 +594,8 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
       safe_time_ht, apply_safe_time, TryAgain,
       "Waiting for other pollers to catch up to safe time");
 
+  const auto published_safe_time = VERIFY_RESULT(GetPublishedXClusterSafeTime());
+
   HybridTime last_commit_time_processed = safe_time_batch_->last_commit_time_processed;
   // For each commit time in order, we read the ddl_queue table and process the entries at that
   // time. This ensures that we process all of the DDLs in commit order. We use the ddl_end_time to
@@ -347,37 +607,16 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
       break;
     }
 
-    // TODO(Transactional DDLs): Could detect these here and run them in a transaction.
-    // TODO(#20928): Make these calls async.
-    for (const auto& query_info : VERIFY_RESULT(GetQueriesToProcess(commit_time))) {
-      if (query_info.is_manual_execution) {
-        // Just add to the replicated_ddls table.
-        RETURN_NOT_OK(ProcessManualExecutionQuery(query_info));
-        continue;
-      }
-
-      VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Processing entry " << query_info.ToString();
-
-      SCHECK(
-          kSupportedCommandTags.contains(query_info.command_tag), InvalidArgument,
-          "Found unsupported command tag $0", query_info.command_tag);
-
-      std::unordered_set<YsqlFullTableName> new_relations;
-      auto se = ScopeExit([this, &new_relations]() {
-        // Ensure that we always clear the xcluster_context.
-        for (const auto& new_rel : new_relations) {
-          xcluster_context_.ClearSourceTableInfoMappingForCreateTable(new_rel);
-        }
-      });
-
-      RETURN_NOT_OK(ProcessNewRelations(query_info, new_relations, commit_time));
-      RETURN_NOT_OK(ProcessDDLQuery(query_info));
-
-      TEST_SYNC_POINT("XClusterDDLQueueHandler::DDLQueryProcessed");
-
-      VLOG_WITH_PREFIX(2) << "ExecuteCommittedDDLs: Successfully processed entry "
-                          << query_info.ToString();
+    if (IsCommitTimeAlreadyProcessed(commit_time, published_safe_time)) {
+      VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Skipping commit time " << commit_time
+                          << " which is at or below the published safe time "
+                          << published_safe_time;
+      last_commit_time_processed = commit_time;
+      continue;
     }
+
+    // TODO(#20928): Make these calls async.
+    RETURN_NOT_OK(ProcessQueriesForCommitTime(commit_time));
     last_commit_time_processed = commit_time;
 
     SCHECK(
@@ -399,7 +638,9 @@ Status XClusterDDLQueueHandler::ExecuteCommittedDDLs() {
     // time is caught up.
     VLOG_WITH_PREFIX(1) << "ExecuteCommittedDDLs: Bumping safe time to " << commit_time;
     update_safe_time_func_(commit_time);
-    TEST_SYNC_POINT("XClusterDDLQueueHandler::DdlQueueSafeTimeBumped");
+    auto bumped_commit_time = commit_time;
+    TEST_SYNC_POINT_CALLBACK(
+        "XClusterDDLQueueHandler::DdlQueueSafeTimeBumped", &bumped_commit_time);
   }
 
   SCHECK(
@@ -426,9 +667,9 @@ Status XClusterDDLQueueHandler::ProcessNewRelations(
     const auto& backfill_time_opt = rel.is_index ? commit_time : HybridTime::kInvalid;
 
     RETURN_NOT_OK(xcluster_context_.SetSourceTableInfoMappingForCreateTable(
-        {namespace_name_, query_info.schema, rel.relation_name},
+        {namespace_name_, rel.relation_pgschema_name, rel.relation_name},
         PgObjectId(source_db_oid, rel.relfile_oid), rel.colocation_id, backfill_time_opt));
-    new_relations.insert({namespace_name_, query_info.schema, rel.relation_name});
+    new_relations.insert({namespace_name_, rel.relation_pgschema_name, rel.relation_name});
   }
 
   return Status::OK();
@@ -440,51 +681,63 @@ Status XClusterDDLQueueHandler::ProcessDDLQuery(const XClusterDDLQueryInfo& quer
 
   // Pass information needed to assign OIDs that need to be preserved across the universes.
   setup_query << Format(
-      "SELECT pg_catalog.yb_xcluster_set_next_oid_assignments('$0');",
-      std::regex_replace(query_info.json_for_oid_assignment, std::regex("'"), "''"));
+      "SELECT pg_catalog.yb_xcluster_set_next_oid_assignments($0);",
+      pgwrapper::PqEscapeLiteral(query_info.json_for_oid_assignment));
 
   // Set session variables in order to pass the key to the replicated_ddls table.
   setup_query << Format("SET $0 TO $1;", kLocalVariableDDLEndTime, query_info.ddl_end_time);
   setup_query << Format("SET $0 TO $1;", kLocalVariableQueryId, query_info.query_id);
 
   // Set schema and role after setting the superuser extension variables.
-  if (!query_info.schema.empty()) {
-    setup_query << Format("SET SCHEMA '$0';", query_info.schema);
+  if (!query_info.search_path_schema.empty()) {
+    setup_query << Format(
+        "SET SCHEMA $0;", pgwrapper::PqEscapeLiteral(query_info.search_path_schema));
   }
   if (!query_info.user.empty()) {
-    setup_query << Format("SET ROLE $0;", query_info.user);
+    setup_query << Format("SET ROLE $0;", pgwrapper::PqEscapeIdentifier(query_info.user));
   }
 
-  if (FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl) {
-    setup_query << "SET yb_test_fail_next_ddl TO true;";
+  // Set needed session variables as on source.
+  // Use set_config instead of SET to handle quoted strings.
+  for (const auto& [name, value] : query_info.variables) {
+    if (!IsAllowedGucVariable(name)) {
+      LOG_WITH_PREFIX(WARNING) << "Ignoring unexpected variable in DDL queue entry: " << name;
+      continue;
+    }
+    setup_query << Format(
+        "SELECT pg_catalog.set_config($0, $1, false);", pgwrapper::PqEscapeLiteral(name),
+        pgwrapper::PqEscapeLiteral(value));
+  }
+
+  const auto& fail_ddl_matching = FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl_matching;
+  if (FLAGS_TEST_xcluster_ddl_queue_handler_fail_ddl ||
+      (!fail_ddl_matching.empty() &&
+       query_info.query.find(fail_ddl_matching) != std::string::npos)) {
+    setup_query << "SET yb_test_fail_next_ddl TO 1;";
   }
 
   setup_query << Format(
       "SET statement_timeout TO $0;", FLAGS_xcluster_ddl_queue_statement_timeout_ms);
 
   RETURN_NOT_OK(RunAndLogQuery(setup_query.str()));
-  RETURN_NOT_OK(ProcessFailedDDLQuery(RunAndLogQuery(query_info.query), query_info));
+  RETURN_NOT_OK(RunAndLogQuery(query_info.query));
   RETURN_NOT_OK(
       // The SELECT here can't be last; otherwise, RunAndLogQuery complains that rows are returned.
       RunAndLogQuery(
-          "SELECT pg_catalog.yb_xcluster_set_next_oid_assignments('{}');SET ROLE NONE;"));
+          "SELECT pg_catalog.yb_xcluster_set_next_oid_assignments('{}');SET ROLE NONE;"
+          "RESET search_path;"));
   return Status::OK();
 }
 
 Status XClusterDDLQueueHandler::ProcessFailedDDLQuery(
     const Status& s, const XClusterDDLQueryInfo& query_info) {
-  if (s.ok()) {
-    num_fails_for_this_ddl_ = 0;
-    last_failed_query_.reset();
-    return Status::OK();
-  }
+  DCHECK(!s.ok());
 
   LOG_WITH_PREFIX(WARNING) << "Error when running DDL: " << s
                            << (FLAGS_TEST_xcluster_ddl_queue_handler_log_queries
                                    ? Format(". Query: $0", query_info.ToString())
                                    : "");
 
-  DCHECK(!last_failed_query_ || last_failed_query_->MatchesQueryInfo(query_info));
   if (last_failed_query_ && last_failed_query_->MatchesQueryInfo(query_info)) {
     num_fails_for_this_ddl_++;
     if (num_fails_for_this_ddl_ >= FLAGS_xcluster_ddl_queue_max_retries_per_ddl) {
@@ -494,33 +747,126 @@ Status XClusterDDLQueueHandler::ProcessFailedDDLQuery(
   } else {
     last_failed_query_ = QueryIdentifier{query_info.ddl_end_time, query_info.query_id};
     num_fails_for_this_ddl_ = 1;
+    original_failed_status_ = s;
   }
 
-  last_failed_status_ = s;
+  if (IsDdlReplicationPausedDueToStuckDdl()) {
+    return PausedStatus();
+  }
   return s;
 }
 
+bool XClusterDDLQueueHandler::IsDdlReplicationPausedDueToStuckDdl() const {
+  return num_fails_for_this_ddl_ >= FLAGS_xcluster_ddl_queue_max_retries_per_ddl;
+}
+
+Status XClusterDDLQueueHandler::PausedStatus() const {
+  return original_failed_status_.CloneAndPrepend(Format(
+      "DDL replication is paused due to repeated failures ($0 retries). Manual fix is "
+      "required, followed by a leader stepdown of the target's ddl_queue tablet leader. ",
+      num_fails_for_this_ddl_));
+}
+
 Status XClusterDDLQueueHandler::CheckForFailedQuery() {
-  if (num_fails_for_this_ddl_ >= FLAGS_xcluster_ddl_queue_max_retries_per_ddl) {
-    return last_failed_status_.CloneAndPrepend(
-        "DDL replication is paused due to repeated failures. Manual fix is required, followed by a "
-        "leader stepdown of the target's ddl_queue tablet. ");
+  if (IsDdlReplicationPausedDueToStuckDdl()) {
+    return PausedStatus();
   }
   return Status::OK();
 }
 
 Status XClusterDDLQueueHandler::ProcessManualExecutionQuery(
     const XClusterDDLQueryInfo& query_info) {
+  return InsertIntoReplicatedDDLs(query_info, /* is_manual_execution */ true);
+}
+
+Result<std::optional<uint32_t>> XClusterDDLQueueHandler::GetTargetRelfileNodeOid(
+    const XClusterDDLQueryInfo::AnalyzeRelationInfo& relation) {
+  // The relation is identified by name because the target assigns its own relfilenode, which a
+  // table rewrite on either side can change independently. A relation with no storage has no
+  // DocDB table for the auto analyze service to track, so it is treated as missing.
+  auto rows = VERIFY_RESULT(pg_conn_->FetchRows<pgwrapper::PGOid>(Format(
+      "EXECUTE $0($1, $2)", kDDLPrepStmtTargetRelfileNode,
+      pgwrapper::PqEscapeLiteral(relation.relation_pgschema_name),
+      pgwrapper::PqEscapeLiteral(relation.relation_name))));
+  if (rows.empty()) {
+    return std::nullopt;
+  }
+  return rows.front();
+}
+
+Status XClusterDDLQueueHandler::ProcessAnalyzeQuery(const XClusterDDLQueryInfo& query_info) {
+  // Reset the role in case an earlier query in this batch left one set; the queries below run
+  // against the catalog and the extension's tables.
+  RETURN_NOT_OK(RunAndLogQuery("SET ROLE NONE"));
+
+  if (!FLAGS_ysql_enable_auto_analyze_infra) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 300)
+        << "ysql_enable_auto_analyze_infra is disabled, so the statistics of relations analyzed "
+        << "on the xCluster source will remain stale on this universe. Dropped hint: "
+        << query_info.query;
+    return InsertIntoReplicatedDDLs(query_info, /* is_manual_execution */ false);
+  }
+
+  if (!FLAGS_ysql_enable_auto_analyze) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 300)
+        << "ysql_enable_auto_analyze is disabled, so the statistics of relations analyzed on the "
+        << "xCluster source will remain stale on this universe until it is enabled. "
+        << "Mutation counts will be accumulated (note that the count can be lost if the "
+        << "service leader moves). Hint: " << query_info.query;
+  }
+
+  const auto db_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(target_namespace_id_));
+
+  stateful_service::IncreaseMutationCountersRequestPB req;
+  for (const auto& relation : query_info.analyze_relations) {
+    auto relfilenode_oid = VERIFY_RESULT(GetTargetRelfileNodeOid(relation));
+    if (!relfilenode_oid) {
+      // The relation has been dropped since the source analyzed it. Nothing to refresh.
+      LOG_WITH_PREFIX(INFO) << "Skipping auto analyze hint for missing relation "
+                            << relation.ToString();
+      continue;
+    }
+    auto* table_mutation_count = req.add_table_mutation_counts();
+    table_mutation_count->set_table_id(PgObjectId(db_oid, *relfilenode_oid).GetYbTableId());
+    table_mutation_count->set_mutation_count(FLAGS_xcluster_ddl_queue_analyze_mutation_count);
+  }
+
+  // The mutation counter bump is best effort, a missed bump leaves the target with stale
+  // statistics until the source analyzes again, which is far less severe than failing the entry
+  // and eventually pausing DDL replication.
+  if (req.table_mutation_counts_size() > 0) {
+    if (!auto_analyze_client_) {
+      auto_analyze_client_ = std::make_unique<client::PgAutoAnalyzeServiceClient>(*local_client_);
+    }
+    VLOG_WITH_PREFIX(2) << "Reporting mutation counts for auto analyze: " << req.ShortDebugString();
+    auto status = ResultToStatus(auto_analyze_client_->IncreaseMutationCounters(
+        req, MonoDelta::FromMilliseconds(FLAGS_ysql_node_level_mutation_reporting_timeout_ms)));
+    if (!status.ok()) {
+      LOG_WITH_PREFIX(WARNING)
+          << "Failed to report mutation counts to the auto analyze service, the statistics of "
+          << "the analyzed relations will remain stale on this universe until the source "
+          << "analyzes them again: " << status << ". Request: " << req.ShortDebugString();
+    }
+  }
+
+  // ANALYZE is not a DDL, so nothing fired the event trigger that would have recorded this entry.
+  return InsertIntoReplicatedDDLs(query_info, /* is_manual_execution */ false);
+}
+
+Status XClusterDDLQueueHandler::InsertIntoReplicatedDDLs(
+    const XClusterDDLQueryInfo& query_info, bool is_manual_execution) {
   rapidjson::Document doc;
   doc.SetObject();
   doc.AddMember(
       rapidjson::StringRef(kDDLJsonQuery),
       rapidjson::Value(query_info.query.c_str(), doc.GetAllocator()), doc.GetAllocator());
-  doc.AddMember(rapidjson::StringRef(kDDLJsonManualReplication), true, doc.GetAllocator());
+  if (is_manual_execution) {
+    doc.AddMember(rapidjson::StringRef(kDDLJsonManualReplication), true, doc.GetAllocator());
+  }
 
   RETURN_NOT_OK(RunAndLogQuery(Format(
-      "EXECUTE $0($1, $2, $4$3$4)", kDDLPrepStmtManualInsert, query_info.ddl_end_time,
-      query_info.query_id, common::WriteRapidJsonToString(doc), "$manual_query$")));
+      "EXECUTE $0($1, $2, $3)", kDDLPrepStmtManualInsert, query_info.ddl_end_time,
+      query_info.query_id, pgwrapper::PqEscapeLiteral(common::WriteRapidJsonToString(doc)))));
   return Status::OK();
 }
 
@@ -542,6 +888,8 @@ Status XClusterDDLQueueHandler::RunDdlQueueHandlerPrepareQueries(pgwrapper::PGCo
   query << "SET yb_xcluster_consistency_level = tablet;";
   // Allow writes on target (read-only) cluster.
   query << "SET yb_non_ddl_txn_for_sys_tables_allowed = 1;";
+  // Keep reading the catalog as of now even when yb_read_time is set (see GetRowsToProcess).
+  query << "SET yb_read_time_skip_catalog = 1;";
   // Skip any data loads on the target since those records will be replicated (note that concurrent
   // index backfill uses a different flow). Skip sequence restart for TRUNCATE TABLE.
   query << "SET yb_xcluster_automatic_mode_target_ddl=true;";
@@ -566,6 +914,10 @@ Status XClusterDDLQueueHandler::RunDdlQueueHandlerPrepareQueries(pgwrapper::PGCo
       kDDLPrepStmtCommitTimesUpsert, kReplicatedDDLsFullTableName, kDDLReplicatedTableSpecialKey,
       xcluster::kDDLQueueDDLEndTimeColumn, xcluster::kDDLQueueQueryIdColumn,
       xcluster::kDDLQueueYbDataColumn);
+  query << "PREPARE " << kDDLPrepStmtTargetRelfileNode << "(text, text) AS "
+        << "SELECT c.relfilenode FROM pg_catalog.pg_class c "
+        << "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        << "WHERE n.nspname = $1 AND c.relname = $2 AND c.relfilenode != 0;";
 
   return pg_conn->Execute(query.str());
 }
@@ -573,6 +925,14 @@ Status XClusterDDLQueueHandler::RunDdlQueueHandlerPrepareQueries(pgwrapper::PGCo
 Status XClusterDDLQueueHandler::InitPGConnection() {
   if (!FLAGS_TEST_xcluster_ddl_queue_handler_cache_connection) {
     pg_conn_.reset();
+    pg_backend_pid_.store(0, std::memory_order_release);
+  }
+  if (pg_conn_ && pg_conn_->ConnStatus() != CONNECTION_OK) {
+    YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 30)
+        << "Dropping unhealthy PostgreSQL connection (status " << pg_conn_->ConnStatus()
+        << "), will reconnect";
+    pg_conn_.reset();
+    pg_backend_pid_.store(0, std::memory_order_release);
   }
   if (pg_conn_) {
     return Status::OK();
@@ -594,13 +954,26 @@ Status XClusterDDLQueueHandler::InitPGConnection() {
 
   RETURN_NOT_OK(RunDdlQueueHandlerPrepareQueries(pg_conn.get()));
 
+  // Record the backend pid now, while the connection is idle. It cannot be fetched later from
+  // another thread wanting to terminate a stuck DDL, since the connection will be busy by then.
+  const auto backend_pid = static_cast<uint32_t>(pg_conn->BackendPID());
+
   pg_conn_ = std::move(pg_conn);
+  pg_backend_pid_.store(backend_pid, std::memory_order_release);
   return Status::OK();
 }
 
 Result<HybridTime> XClusterDDLQueueHandler::GetXClusterSafeTimeForNamespace() {
   return local_client_->GetXClusterSafeTimeForNamespace(
       target_namespace_id_, master::XClusterSafeTimeFilter::DDL_QUEUE);
+}
+
+Result<HybridTime> XClusterDDLQueueHandler::GetPublishedXClusterSafeTime() {
+  auto safe_time = xcluster_context_.GetSafeTime(target_namespace_id_);
+  if (!safe_time.ok() && safe_time.status().IsTryAgain()) {
+    return HybridTime::kInvalid;
+  }
+  return VERIFY_RESULT(std::move(safe_time)).value_or(HybridTime::kInvalid);
 }
 
 // Fetch all DDL entries from ddl_queue at the specified commit_time that have not yet been
@@ -611,11 +984,16 @@ Result<HybridTime> XClusterDDLQueueHandler::GetXClusterSafeTimeForNamespace() {
 Result<std::vector<std::tuple<int64, int64, std::string>>>
 XClusterDDLQueueHandler::GetRowsToProcess(const HybridTime& commit_time) {
   // Since applies can come out of order, need to read at the apply_safe_time and not latest.
-  // Use yb_disable_catalog_version_check since we do not need to read from the latest catalog (the
-  // extension tables should not change).
+  // The catalog is read as of now instead (yb_read_time_skip_catalog).  Reading it as of the
+  // commit time fails when the commit time is from before the restore created ddl_queue on the
+  // target.  That is safe because the extension tables keep their definition and storage.
+  // yb_disable_catalog_version_check is needed to SET yb_read_time in a multi-statement query
+  // since that runs as a transaction block.  Skipping the check is fine because a new yb_read_time
+  // reloads the catalog anyway.
   RETURN_NOT_OK(pg_conn_->ExecuteFormat(
-      "SET ROLE NONE; SET yb_disable_catalog_version_check = 1; SET yb_read_time = $0",
-      commit_time.GetPhysicalValueMicros()));
+      "RESET search_path; SET ROLE NONE; SET yb_disable_catalog_version_check = 1; "
+      "SET yb_read_time TO '$0 ht'",
+      commit_time.ToUint64()));
   auto rows = VERIFY_RESULT((pg_conn_->FetchRows<int64_t, int64_t, std::string>(Format(
       "/*+ MergeJoin(q r) */ "
       "SELECT q.$0, q.$1, q.$2 FROM $3 AS q "
@@ -756,8 +1134,9 @@ Status XClusterDDLQueueHandler::DoPersistAndUpdateSafeTimeBatch(
   const auto json_str = buffer.GetString();
   VLOG_WITH_PREFIX(2) << "Persisting safe time batch: " << json_str;
 
-  RETURN_NOT_OK(ResetSafeTimeBatchOnFailure(
-      pg_conn_->ExecuteFormat("EXECUTE $0('$1')", kDDLPrepStmtCommitTimesUpsert, json_str)));
+  RETURN_NOT_OK(ResetSafeTimeBatchOnFailure(pg_conn_->ExecuteFormat(
+      "EXECUTE $0($1)", kDDLPrepStmtCommitTimesUpsert,
+      pgwrapper::PqEscapeLiteral(json_str))));
 
   safe_time_batch_ = std::move(new_safe_time_batch);
 
@@ -867,6 +1246,7 @@ Status XClusterDDLQueueHandler::UpdateSafeTimeForPause() {
   RETURN_NOT_OK(ReloadSafeTimeBatchFromTableIfRequired());
 
   auto max_commit_time = safe_time_batch_->last_commit_time_processed;
+  const auto published_safe_time = VERIFY_RESULT(GetPublishedXClusterSafeTime());
 
   for (const auto& commit_time : safe_time_batch_->commit_times) {
     if (safe_time_batch_->apply_safe_time.is_valid() &&
@@ -875,10 +1255,12 @@ Status XClusterDDLQueueHandler::UpdateSafeTimeForPause() {
       break;
     }
 
-    auto queries = VERIFY_RESULT(GetQueriesToProcess(commit_time));
-    if (!queries.empty()) {
-      // Unprocessed DDL found.
-      break;
+    if (!IsCommitTimeAlreadyProcessed(commit_time, published_safe_time)) {
+      auto queries = VERIFY_RESULT(GetQueriesToProcess(commit_time));
+      if (!queries.empty()) {
+        // Unprocessed DDL found.
+        break;
+      }
     }
     if (!max_commit_time.is_valid() || commit_time > max_commit_time) {
       max_commit_time = commit_time;

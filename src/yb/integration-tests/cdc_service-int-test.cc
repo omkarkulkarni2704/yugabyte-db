@@ -1,29 +1,31 @@
 // Copyright (c) YugabyteDB, Inc.
 
-#include "yb/util/flags.h"
-
-#include "yb/common/wire_protocol.h"
-#include "yb/common/wire_protocol-test-util.h"
-#include "yb/common/ql_value.h"
-
-#include "yb/consensus/log.h"
-#include "yb/consensus/log_reader.h"
+#include <algorithm>
 
 #include "yb/cdc/cdc_service.h"
 #include "yb/cdc/cdc_service.proxy.h"
 #include "yb/cdc/cdc_state_table.h"
-#include "yb/client/error.h"
+
+#include "yb/client/client-test-util.h"
 #include "yb/client/schema.h"
 #include "yb/client/session.h"
 #include "yb/client/table.h"
 #include "yb/client/table_handle.h"
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
-#include "yb/client/client-test-util.h"
-#include "yb/dockv/primitive_value.h"
-#include "yb/dockv/doc_key.h"
-#include "yb/dockv/value_type.h"
+
+#include "yb/common/opid.h"
+#include "yb/common/wire_protocol-test-util.h"
+#include "yb/common/wire_protocol.h"
+
+#include "yb/consensus/log.h"
+#include "yb/consensus/log_reader.h"
+#include "yb/consensus/raft_consensus.h"
+
 #include "yb/docdb/docdb_test_util.h"
+#include "yb/dockv/doc_key.h"
+#include "yb/dockv/primitive_value.h"
+#include "yb/dockv/value_type.h"
 
 #include "yb/gutil/casts.h"
 #include "yb/gutil/walltime.h"
@@ -34,30 +36,30 @@
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
 #include "yb/master/master_cluster.proxy.h"
-#include "yb/master/master_defaults.h"
+#include "yb/master/master_replication.proxy.h"
 #include "yb/master/mini_master.h"
+
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/rpc_controller.h"
-#include "yb/tablet/tablet.h"
-#include "yb/tablet/tablet_metadata.h"
-#include "yb/tablet/tablet_peer.h"
 
+#include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/env.h"
 #include "yb/util/format.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/slice.h"
 #include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tsan_util.h"
-#include "yb/yql/cql/ql/util/errcodes.h"
-#include "yb/yql/cql/ql/util/statement_result.h"
 
 using namespace std::chrono_literals;
 using std::string;
@@ -66,6 +68,7 @@ DECLARE_bool(TEST_record_segments_violate_max_time_policy);
 DECLARE_bool(TEST_record_segments_violate_min_space_policy);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(enable_log_retention_by_op_idx);
+DECLARE_bool(enable_maintenance_manager);
 DECLARE_bool(enable_ysql);
 DECLARE_double(leader_failure_max_missed_heartbeat_periods);
 DECLARE_int32(cdc_min_replicated_index_considered_stale_secs);
@@ -86,11 +89,13 @@ DECLARE_bool(enable_collect_cdc_metrics);
 DECLARE_bool(get_changes_honor_deadline);
 DECLARE_int32(cdc_read_rpc_timeout_ms);
 DECLARE_int32(TEST_get_changes_read_loop_delay_ms);
+DECLARE_int32(TEST_entries_per_log_index_chuck);
 DECLARE_double(cdc_read_safe_deadline_ratio);
 DECLARE_bool(TEST_xcluster_simulate_have_more_records);
 DECLARE_bool(TEST_xcluster_skip_meta_ops);
 DECLARE_bool(TEST_cdc_inject_replication_index_update_failure);
 DECLARE_bool(TEST_disable_wal_retention_time);
+DECLARE_bool(TEST_log_cache_evict_ignore_min_pinned);
 DECLARE_uint32(cdcsdk_retention_barrier_no_revision_interval_secs);
 
 DECLARE_double(cdc_get_changes_free_rpc_ratio);
@@ -132,8 +137,8 @@ class CDCServiceTest : public YBMiniClusterTestBase<MiniCluster> {
     YBMiniClusterTestBase::SetUp();
 
     MiniClusterOptions opts;
-    SetAtomicFlag(false, &FLAGS_enable_ysql);
-    SetAtomicFlag(1000, &FLAGS_update_metrics_interval_ms);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_metrics_interval_ms) = 1000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
     opts.num_tablet_servers = server_count();
     opts.num_masters = 1;
@@ -149,7 +154,7 @@ class CDCServiceTest : public YBMiniClusterTestBase<MiniCluster> {
   }
 
   Status DeleteXClusterStream(const xrepl::StreamId& stream_id) {
-    return client_->DeleteCDCStream(stream_id, true /*force_delete*/);
+    return client_->DeleteCDCStream(stream_id, /*force_delete=*/true);
   }
 
   void DoTearDown() override {
@@ -401,7 +406,11 @@ Status CDCServiceTest::WriteToProxyWithRetries(
     RpcController* rpc) {
   return LoggedWaitFor(
       [&req, resp, rpc, proxy]() -> Result<bool> {
-        auto s = proxy->Write(req, resp, rpc);
+        auto arena = SharedThreadSafeArena();
+        auto lw_req = arena->NewArenaObject<tserver::LWWriteRequestPB>(req);
+        auto lw_resp = arena->NewArenaObject<tserver::LWWriteResponsePB>();
+        auto s = proxy->Write(*lw_req, lw_resp, rpc);
+        lw_resp->ToGoogleProtobuf(resp);
         if (s.IsTryAgain() ||
             (resp->has_error() && StatusFromPB(resp->error().status()).IsTryAgain())) {
           rpc->Reset();
@@ -504,7 +513,7 @@ TEST_F(CDCServiceTest, TestCompoundKey) {
   // Now apply two ops with same hash key but different range key in a batch.
   auto session = client_->NewSession(15s);
   for (int i = 0; i < 2; i++) {
-    const auto op = table.NewUpdateOp();
+    const auto op = table.NewUpdateOp(session->arena());
     auto* const req = op->mutable_request();
     QLAddStringHashValue(req, "hk");
     QLAddStringRangeValue(req, Format("rk_$0", i));
@@ -529,12 +538,12 @@ TEST_F(CDCServiceTest, TestCompoundKey) {
     ASSERT_EQ(change_resp.records(i).key_size(), 1);
     // Check the key.
     auto key1 = ASSERT_RESULT(ExtractKey(
-        *schema, change_resp.records(i).key(0), "hash_key", /*col_loc=*/0,
+        *schema, change_resp.records(i).key(0), "hash_key", /*col_id=*/0,
         /*range_col=*/false));
     ASSERT_EQ(key1.string_value(), "hk");
 
     auto key2 = ASSERT_RESULT(
-        ExtractKey(*schema, change_resp.records(i).key(0), "range_key", /*col_loc=*/0,
+        ExtractKey(*schema, change_resp.records(i).key(0), "range_key", /*col_id=*/0,
         /*range_col=*/true));
     ASSERT_EQ(key2.string_value(), Format("rk_$0", i));
 
@@ -638,6 +647,22 @@ TEST_F(CDCServiceTest, TestDeleteXClusterStream) {
   }
 }
 
+TEST_F(CDCServiceTest, TestCleanupStaleCDCStreamsWithoutCDCStateTable) {
+  master::MasterReplicationProxy master_proxy(
+      &client_->proxy_cache(), cluster_->mini_master()->bound_rpc_addr());
+
+  master::CleanupStaleCDCStreamsRequestPB req;
+  req.set_dry_run(true);
+  master::CleanupStaleCDCStreamsResponsePB resp;
+  RpcController rpc;
+  rpc.set_timeout(MonoDelta::FromSeconds(10));
+
+  ASSERT_OK(master_proxy.CleanupStaleCDCStreams(req, &resp, &rpc));
+  ASSERT_TRUE(resp.has_error());
+  EXPECT_EQ(resp.error().code(), master::MasterErrorPB::OBJECT_NOT_FOUND);
+  ASSERT_STR_CONTAINS(resp.error().status().message(), "cdc_state table does not exist");
+}
+
 TEST_F(CDCServiceTest, TestSafeTime) {
   docdb::DisableYcqlPackedRow();
   stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
@@ -690,6 +715,7 @@ TEST_F(CDCServiceTest, TestSafeTime) {
 TEST_F(CDCServiceTest, TestMetricsOnDeletedReplication) {
   stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_collect_cdc_metrics) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_metrics_interval_ms) = 0;
 
   std::string tablet_id = GetTablet();
 
@@ -733,20 +759,16 @@ TEST_F(CDCServiceTest, TestMetricsOnDeletedReplication) {
       },
       MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for Lag > 0"));
 
-  // Now, delete the replication stream and assert that lag is 0.
+  // Now, delete the replication stream.
   ASSERT_OK(DeleteXClusterStream(stream_id_));
+  // Now check that UpdateMetrics deletes the metric.
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
-        return metrics->async_replication_sent_lag_micros->value() == 0 &&
-               metrics->async_replication_committed_lag_micros->value() == 0;
+        auto metrics_result = GetXClusterTabletMetrics(
+            *cdc_service, tablet_id, stream_id_, CreateMetricsEntityIfNotFound::kFalse);
+        return !metrics_result.ok() && metrics_result.status().IsNotFound();
       },
-      MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for Lag = 0"));
-
-  // Now check that UpdateLagMetrics deletes the metric.
-  cdc_service->UpdateMetrics();
-  auto metrics_result = GetXClusterTabletMetrics(
-      *cdc_service, tablet_id, stream_id_, CreateMetricsEntityIfNotFound::kFalse);
-  ASSERT_NOK(metrics_result) << metrics_result;
+      MonoDelta::FromSeconds(10) * kTimeMultiplier, "Wait for metrics to be deleted"));
 }
 
 TEST_F(CDCServiceTest, TestWALPrematureGCErrorCode) {
@@ -774,7 +796,7 @@ TEST_F(CDCServiceTest, TestWALPrematureGCErrorCode) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) = 0;
 
   int num_gced;
-  ASSERT_OK(tablet_peer->log()->GC(std::numeric_limits<int64_t>::max(), &num_gced));
+  ASSERT_OK(tablet_peer->log()->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced));
   ASSERT_EQ(1,  num_gced);
 
   bool has_error;
@@ -782,6 +804,56 @@ TEST_F(CDCServiceTest, TestWALPrematureGCErrorCode) {
   GetChanges(tablet_id, stream_id_, /* term */ 0, /* index */ 1, &has_error, &code);
   ASSERT_TRUE(has_error);
   ASSERT_EQ(cdc::CDCErrorPB::CHECKPOINT_TOO_OLD, code);
+}
+
+TEST_F(CDCServiceTest, TestGetChangesFromGCedCheckpointWithNewerWal) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_entries_per_log_index_chuck) = 1;
+  stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
+  const std::string tablet_id = GetTablet();
+  auto* ts = cluster_->mini_tablet_server(0)->server();
+  const auto& proxy = ts->proxy();
+  auto peer = ASSERT_RESULT(ts->tablet_manager()->GetTablet(tablet_id));
+
+  // Create two closed segments and one open segment.
+  // The second closed segment is needed to ensure log index is GCed.
+  WriteTestRow(0, kRowCount, "key0", tablet_id, proxy);
+  GetChangesResponsePB first;
+  ASSERT_NO_FATALS(GetChangesWithResp(tablet_id, stream_id_, 0, 0, &first));
+  ASSERT_FALSE(first.has_error());
+  const auto& cp = first.checkpoint().op_id();
+  ASSERT_GT(cp.index(), 0);
+  ASSERT_OK(peer->log()->AllocateSegmentAndRollOver());
+  WriteTestRow(42, kRowCount + 42, "mid", tablet_id, proxy);
+  ASSERT_OK(peer->log()->WaitUntilAllFlushed());
+  ASSERT_OK(peer->log()->AllocateSegmentAndRollOver());
+
+  // GC the oldest segment.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_wal_retention_time) = true;
+  ASSERT_OK(peer->log()->WaitUntilAllFlushed());
+  log::SegmentSequence segs;
+  auto log_reader = ASSERT_RESULT(peer->log()->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segs));
+  ASSERT_EQ(segs.size(), 3u);
+  const auto& oldest = ASSERT_RESULT(segs.front()).get();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_segments_to_retain) =
+      static_cast<int32_t>(segs.size() - 1);
+  int n_gced = 0;
+  ASSERT_OK(peer->log()->TEST_GC(std::numeric_limits<int64_t>::max(), &n_gced));
+  ASSERT_EQ(1, n_gced);
+  ASSERT_FALSE(Env::Default()->FileExists(oldest->path()));
+  ASSERT_RESULT(peer->GetRaftConsensus())->EvictLogCache(
+      std::numeric_limits<size_t>::max());  // all entries except 0 should be evicted
+
+  // Now write a new row and read changes from the GCed checkpoint.
+  WriteTestRow(1, kRowCount + 1, "key1", tablet_id, proxy);
+  bool has_error = false;
+  GetChangesResponsePB resumed;
+  ASSERT_NO_FATALS(GetChangesWithResp(
+      tablet_id, stream_id_, cp.term(), cp.index(), &resumed, &has_error, /*code=*/nullptr));
+  ASSERT_FALSE(has_error);
+  ASSERT_FALSE(resumed.has_error());
+  ASSERT_GT(resumed.records_size(), 0);
 }
 
 TEST_F(CDCServiceTest, TestGetChanges) {
@@ -954,8 +1026,11 @@ TEST_F(CDCServiceTest, YB_DISABLE_TEST_ON_MACOS(TestGetChangesWithDeadline)) {
   {
     // Get CDC changes. Note that the timeout value and read delay
     // should ensure that some, but not all records are read.
+    // The timeout also has to stay well clear of what answering one GetChanges costs: the server
+    // only reserves cdc_read_safe_deadline_ratio of it to stop reading, post-process and respond,
+    // which at 50ms left 15ms -- less than a cold call needs, so every attempt timed out.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_get_changes_read_loop_delay_ms) = 10 * kTimeMultiplier;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_read_rpc_timeout_ms) = 50 * kTimeMultiplier;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_read_rpc_timeout_ms) = 500 * kTimeMultiplier;
 
     ASSERT_OK(GetChangesWithRetries(change_req, &change_resp,
         FLAGS_cdc_read_rpc_timeout_ms));
@@ -1114,7 +1189,7 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestGetChangesRpcTabletConsensusI
 TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsAfterServerFailure) {
   // Test that the metric value is not time since epoch after a leadership change.
   docdb::DisableYcqlPackedRow();
-  SetAtomicFlag(0, &FLAGS_cdc_state_checkpoint_update_interval_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
   stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_collect_cdc_metrics) = false;
 
@@ -1158,13 +1233,13 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsAfterServerFailure) {
 TEST_F(CDCServiceTestMultipleServersOneTablet, TestUpdateLagMetrics) {
   docdb::DisableYcqlPackedRow();
   // Always update cdc_state with checkpoint info.
-  SetAtomicFlag(0, &FLAGS_cdc_state_checkpoint_update_interval_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
   // Enable BG thread to generate metrics.
-  SetAtomicFlag(true, &FLAGS_enable_collect_cdc_metrics);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_collect_cdc_metrics) = true;
 
   stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
   std::string tablet_id = GetTablet();
-  TabletStreamInfo tablet_info = {stream_id_, tablet_id};
+  TabletStreamInfo tablet_info = {.stream_id = stream_id_, .tablet_id = tablet_id};
   const auto& tservers = cluster_->mini_tablet_servers();
 
   // Test with t0 as the leader, by blacklisting other tservers.
@@ -1284,11 +1359,11 @@ TEST_F(CDCServiceTestMultipleServersOneTablet, TestUpdateLagMetrics) {
 TEST_F(CDCServiceTestMultipleServersOneTablet, TestMetricsUponRegainingLeadership) {
   docdb::DisableYcqlPackedRow();
   // Always update cdc_state with checkpoint info.
-  SetAtomicFlag(0, &FLAGS_cdc_state_checkpoint_update_interval_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_state_checkpoint_update_interval_ms) = 0;
   // Speed up leader moves.
-  SetAtomicFlag(1000, &FLAGS_min_leader_stepdown_retry_interval_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_min_leader_stepdown_retry_interval_ms) = 1000;
   // Trigger metrics updates manually in the test, instead of relying on background thread.
-  SetAtomicFlag(false, &FLAGS_enable_collect_cdc_metrics);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_collect_cdc_metrics) = false;
   stream_id_ = ASSERT_RESULT(CreateXClusterStream(*client_, table_.table()->id()));
   std::string tablet_id = GetTablet();
   const auto& tservers = cluster_->mini_tablet_servers();
@@ -1474,24 +1549,21 @@ TEST_F(CDCServiceTestMultipleServers, TestGetChangesProxyRouting) {
     for (int i = 0; i < resp.tablets_size(); ++i) {
       cur_tablets.push_back(resp.tablets(i).tablet_id());
     }
-    std::sort(cur_tablets.begin(), cur_tablets.end());
+    std::ranges::sort(cur_tablets);
   }
   ASSERT_LT(local_tablets.size(), all_tablets.size());
   ASSERT_LT(0, local_tablets.size());
   {
     // Overlap between these two lists should be all the local tablets
     std::vector<std::string> tablet_intersection;
-    std::set_intersection(local_tablets.begin(), local_tablets.end(),
-        all_tablets.begin(), all_tablets.end(),
-        std::back_inserter(tablet_intersection));
-    ASSERT_TRUE(std::equal(local_tablets.begin(), local_tablets.end(),
-        tablet_intersection.begin()));
+    std::ranges::set_intersection(
+        local_tablets, all_tablets, std::back_inserter(tablet_intersection));
+    ASSERT_TRUE(
+        std::equal(local_tablets.begin(), local_tablets.end(), tablet_intersection.begin()));
   }
   // Difference should be all tablets on the other server.
   std::vector<std::string> remote_tablets;
-  std::set_difference(all_tablets.begin(), all_tablets.end(),
-      local_tablets.begin(), local_tablets.end(),
-      std::back_inserter(remote_tablets));
+  std::ranges::set_difference(all_tablets, local_tablets, std::back_inserter(remote_tablets));
   ASSERT_LT(0, remote_tablets.size());
   ASSERT_EQ(all_tablets.size() - local_tablets.size(), remote_tablets.size());
 
@@ -1636,7 +1708,7 @@ TEST_F(CDCServiceTest, TestOnlyGetLocalChanges) {
     client::TableHandle table;
     EXPECT_OK(table.Open(table_.table()->name(), client_.get()));
     auto result = ScanTableToStrings(table);
-    std::sort(result.begin(), result.end());
+    std::ranges::sort(result);
 
     ASSERT_EQ(3, result.size());
 
@@ -1977,16 +2049,16 @@ TEST_F(CDCServiceTestMaxRentionTime, TestLogRetentionByOpId_MaxRentionTime) {
   // Since we haven't updated the minimum cdc index, and the elapsed time is less than
   // kMaxSecondsToRetain, no log files should be returned.
   log::SegmentSequence segment_sequence;
-  ASSERT_OK(
-      tablet_peer->log()->GetSegmentsToGC(std::numeric_limits<int64_t>::max(), &segment_sequence));
+  ASSERT_OK(tablet_peer->log()->TEST_GetSegmentsToGC(
+      std::numeric_limits<int64_t>::max(), &segment_sequence));
   ASSERT_EQ(segment_sequence.size(), 0);
   LOG(INFO) << "No segments to be GCed because less than " << kMaxSecondsToRetain
             << " seconds have elapsed";
 
   SleepFor(time_to_sleep);
 
-  ASSERT_OK(
-      tablet_peer->log()->GetSegmentsToGC(std::numeric_limits<int64_t>::max(), &segment_sequence));
+  ASSERT_OK(tablet_peer->log()->TEST_GetSegmentsToGC(
+      std::numeric_limits<int64_t>::max(), &segment_sequence));
   ASSERT_GT(segment_sequence.size(), 0);
   const auto& segments_violate =
       *(tablet_peer->log()->reader_->TEST_segments_violate_max_time_policy_);
@@ -2031,8 +2103,8 @@ TEST_F(CDCServiceTestDurableMinReplicatedIndex, TestBootstrapProducer) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_cdc_inject_replication_index_update_failure) = true;
 
   // Verify that the producer bootstrap request fails.
-  BootstrapProducerRequestPB req;
-  BootstrapProducerResponsePB resp;
+  cdc::BootstrapProducerRequestPB req;
+  cdc::BootstrapProducerResponsePB resp;
   req.add_table_ids(table_.table()->id());
   rpc::RpcController rpc;
   ASSERT_OK(cdc_proxy_->BootstrapProducer(req, &resp, &rpc));
@@ -2219,7 +2291,7 @@ TEST_F(CDCServiceTestDurableMinReplicatedIndex, TestCdcMinReplicatedIndexAreRese
 
   std::vector<CDCStateTableKey> keys_to_delete;
   for (auto& stream_id : stream_ids) {
-    keys_to_delete.push_back({tablet_id, stream_id});
+    keys_to_delete.emplace_back(tablet_id, stream_id);
   }
   ASSERT_OK(cdc_state_table.DeleteEntries(keys_to_delete));
   LOG(INFO) << "Successfully deleted all streams from cdc_state";
@@ -2247,6 +2319,12 @@ class CDCServiceTestMinSpace : public CDCServiceTest {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_max_seconds_to_retain) = 10 * 3600; // 10 hours.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_stop_retaining_min_disk_mb) = 1;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_record_segments_violate_min_space_policy) = true;
+
+    // TEST_segments_violate_min_space_policy_ is appended to on every GetSegmentPrefixNotIncluding
+    // call and never cleared. The maintenance manager's LogGCOp polls GetGCableDataSize, which goes
+    // down the same path, so leaving it enabled would mix background results into the list the test
+    // compares against its own GC query.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_maintenance_manager) = false;
 
     // This will rollover log segments a lot faster.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_segment_size_bytes) = 500;
@@ -2283,14 +2361,17 @@ TEST_F(CDCServiceTestMinSpace, TestLogRetentionByOpId_MinSpace) {
   }
 
   log::SegmentSequence segment_sequence;
-  ASSERT_OK(
-      tablet_peer->log()->GetSegmentsToGC(std::numeric_limits<int64_t>::max(), &segment_sequence));
+  ASSERT_OK(tablet_peer->log()->TEST_GetSegmentsToGC(
+      std::numeric_limits<int64_t>::max(), &segment_sequence));
   ASSERT_EQ(segment_sequence.size(), 0);
 
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_free_space_bytes) = 128;
+  // Just below the threshold. Not lower: WAL pre-allocation also reads this flag, and a value below
+  // the segment size fails it with ENOSPC, which DFATALs on the next append.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_free_space_bytes) =
+      FLAGS_log_stop_retaining_min_disk_mb * 1_KB - 1;
 
-  ASSERT_OK(
-      tablet_peer->log()->GetSegmentsToGC(std::numeric_limits<int64_t>::max(), &segment_sequence));
+  ASSERT_OK(tablet_peer->log()->TEST_GetSegmentsToGC(
+      std::numeric_limits<int64_t>::max(), &segment_sequence));
   ASSERT_GT(segment_sequence.size(), 0);
   const auto& segments_violate =
       *(tablet_peer->log()->reader_->TEST_segments_violate_min_space_policy_);
@@ -2303,8 +2384,11 @@ TEST_F(CDCServiceTestMinSpace, TestLogRetentionByOpId_MinSpace) {
   }
 
   int32_t num_gced(0);
-  ASSERT_OK(tablet_peer->log()->GC(std::numeric_limits<int64_t>::max(), &num_gced));
+  ASSERT_OK(tablet_peer->log()->TEST_GC(std::numeric_limits<int64_t>::max(), &num_gced));
   ASSERT_EQ(num_gced, segment_sequence.size());
+
+  // Reset before teardown so the master tablet's WAL pre-allocation doesn't hit simulated ENOSPC.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_free_space_bytes) = -1;
 
   // Read from 0.0.  This should start reading from the beginning of the logs.
   GetChanges(tablet_id, stream_id_, /* term */ 0, /* index */ 0);
@@ -2357,7 +2441,7 @@ void CDCServiceTestThreeServers::GetFirstTabletIdAndLeaderPeer(TabletId* tablet_
       ASSERT_GT(peers.size(), 0);
 
       for (const auto &peer : peers) {
-        auto it = std::find(tablet_ids.begin(), tablet_ids.end(), peer->tablet_id());
+        auto it = std::ranges::find(tablet_ids, peer->tablet_id());
         if (it != tablet_ids.end() &&
             peer->LeaderStatus() == consensus::LeaderStatus::LEADER_AND_READY) {
           *tablet_id = peer->tablet_id();
@@ -2551,7 +2635,7 @@ TEST_F(CDCServiceTestThreeServers, TestCheckpointIsMinOverMultipleStreams) {
       ASSERT_OK(cdc_proxy_->GetChanges(change_req, &change_resp, &rpc));
       ASSERT_TRUE(!change_resp.has_error());
     }
-    get_changes_req_resps.push_back({std::move(change_req), std::move(change_resp)});
+    get_changes_req_resps.emplace_back(std::move(change_req), std::move(change_resp));
   }
   // Test writing and sending GetChanges requests to update the checkpoints.
   for (int i = 0; i < kNRecords; i++) {

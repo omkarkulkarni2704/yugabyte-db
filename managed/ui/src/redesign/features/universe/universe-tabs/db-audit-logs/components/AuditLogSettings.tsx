@@ -14,6 +14,7 @@ import {
   YBToggle,
   YBToggleField,
   YBSelectField,
+  YBInputField,
   YBModal
 } from '../../../../../components';
 import { api, telemetryProviderQueryKey } from '@app/redesign/helpers/api';
@@ -33,6 +34,8 @@ import {
 } from '../utils/types';
 import { TP_FRIENDLY_NAMES } from '../../../../export-telemetry/constants';
 import { YSQL_AUDIT_CLASSES, YSQL_LOG_LEVEL_OPTIONS } from '../utils/constants';
+import { getIsLogsExportSupported } from '@app/redesign/features/export-telemetry/utils';
+
 //RBAC
 import { hasNecessaryPerm } from '../../../../rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../../rbac/ApiAndUserPermMapping';
@@ -41,9 +44,9 @@ import { RBAC_ERR_MSG_NO_PERM } from '../../../../rbac/common/validator/Validato
 //styles
 import { auditLogStyles } from '../utils/AuditLogStyles';
 //icons
-import TreeIcon from '../../../../../assets/tree.svg';
-import AddCircleIcon from '../.././../../../assets/add-circle.svg';
-import InfoMessageIcon from '../../../../../assets/info-message.svg';
+import TreeIcon from '../../../../../assets/tree.svg?img';
+import AddCircleIcon from '../.././../../../assets/add-circle.svg?img';
+import InfoMessageIcon from '../../../../../assets/info-message.svg?img';
 
 interface AuditLogSettingProps {
   open: boolean;
@@ -317,6 +320,21 @@ export const AuditLogSettings: FC<AuditLogSettingProps> = ({
                 'pgaudit.log_statement_once',
                 t('dbAuitLog.tooltips.logStatementOnce')
               )}
+              <Box className={classes.logOption}>
+                <LabelWithTooltip
+                  label={t('dbAuitLog.settingsModal.logRetentionDaysLabel')}
+                  tooltip={t('dbAuitLog.tooltips.logRetentionDays')}
+                />
+                <YBInputField
+                  control={control}
+                  name="logRetentionDays"
+                  type="number"
+                  inputProps={{
+                    min: 0,
+                    'data-testid': 'AuditLogSettings-LogRetentionDays'
+                  }}
+                />
+              </Box>
             </Box>
           </Box>
           <Box display={'flex'} flexDirection={'column'} mt={4.5}>
@@ -356,7 +374,7 @@ export const AuditLogSettings: FC<AuditLogSettingProps> = ({
                         'data-testid': 'AuditLogSettings-ExportSelect'
                       }}
                     >
-                      {telemetryProviders?.map((tp) => {
+                      {telemetryProviders?.filter(getIsLogsExportSupported).map((tp) => {
                         return (
                           <MenuItem
                             className={classes.exportMenuItem}

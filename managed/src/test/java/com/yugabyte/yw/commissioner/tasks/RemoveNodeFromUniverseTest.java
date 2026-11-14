@@ -14,7 +14,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -30,13 +29,14 @@ import com.yugabyte.yw.common.NodeActionType;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Region;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -48,21 +48,23 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
+import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.GetLoadMovePercentResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import play.libs.Json;
 
+@Slf4j
 @RunWith(MockitoJUnitRunner.class)
 public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private Universe defaultUniverse;
 
-  private YBClient mockClient;
+  private YBClientApi mockClient;
 
   public void setUp(boolean withMaster, int numNodes, int replicationFactor, boolean multiZone) {
     super.setUpBase();
@@ -76,11 +78,16 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
     // create default universe
     UserIntent userIntent = new UserIntent();
     userIntent.numNodes = numNodes;
-    userIntent.provider = defaultProvider.getUuid().toString();
     userIntent.ybSoftwareVersion = "2.8.1.0-b1";
-    userIntent.accessKeyCode = "demo-access";
     userIntent.replicationFactor = replicationFactor;
     userIntent.regionList = ImmutableList.of(region.getUuid());
+    TestUtils.initUserIntent(
+        userIntent,
+        defaultProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
+
     defaultUniverse = createUniverse(defaultCustomer.getId());
     Universe.saveDetails(
         defaultUniverse.getUniverseUUID(),
@@ -97,7 +104,10 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
             numZones = 3;
           }
           for (NodeDetails node : nodes) {
-            node.cloudInfo.az = "az-" + (count % numZones + 1);
+            node.cloudInfo.az = "az-" + (count++ % numZones + 1);
+            AvailabilityZone az = AvailabilityZone.getByCode(defaultProvider, node.cloudInfo.az);
+            node.azUuid = az.getUuid();
+            node.cloudInfo.region = az.getRegion().getCode();
             nodes.add(node);
           }
           universeDetails.nodeDetailsSet = nodes;
@@ -106,7 +116,7 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
     Universe.saveDetails(defaultUniverse.getUniverseUUID(), updater);
     defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
 
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     when(mockNodeManager.nodeCommand(any(), any()))
         .then(
             invocation -> {
@@ -160,6 +170,9 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
     setFollowerLagMock();
     setLeaderlessTabletsMock();
+    factory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.tabletsMovementVerificationTimeoutSec.getKey(), "1");
   }
 
   private TaskInfo submitTask(NodeTaskParams taskParams, String nodeName) {
@@ -175,7 +188,9 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private static final List<TaskType> REMOVE_NODE_TASK_SEQUENCE =
       ImmutableList.of(
+          TaskType.CheckTabletsMovementAvailableForNode,
           TaskType.CheckLeaderlessTablets,
+          TaskType.CheckNodesAreSafeToTakeDown,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
           TaskType.SetNodeState,
@@ -192,6 +207,8 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of("state", "Removing")),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -203,7 +220,9 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private static final List<TaskType> REMOVE_NODE_WITH_MASTER_REPLACE =
       ImmutableList.of(
+          TaskType.CheckTabletsMovementAvailableForNode,
           TaskType.CheckLeaderlessTablets,
+          TaskType.CheckNodesAreSafeToTakeDown,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
           TaskType.SetNodeState,
@@ -235,6 +254,8 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private static final List<JsonNode> REMOVE_NODE_WITH_MASTER_REPLACE_RESULTS =
       ImmutableList.of(
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -270,7 +291,9 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private static final List<TaskType> REMOVE_NODE_WITH_MASTER =
       ImmutableList.of(
+          TaskType.CheckTabletsMovementAvailableForNode,
           TaskType.CheckLeaderlessTablets,
+          TaskType.CheckNodesAreSafeToTakeDown,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
           TaskType.SetNodeState,
@@ -292,6 +315,8 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   private static final List<JsonNode> REMOVE_NODE_WITH_MASTER_RESULTS =
       ImmutableList.of(
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -326,6 +351,7 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
       boolean replaceMaster) {
     int position = 0;
     int taskPosition = 0;
+
     switch (type) {
       case WITH_MASTER:
         List<TaskType> taskSequence =
@@ -341,7 +367,7 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
           }
 
           List<TaskInfo> tasks = subTasksByPosition.get(taskPosition);
-          assertEquals(taskType, tasks.get(0).getTaskType());
+          assertEquals("At position " + taskPosition, taskType, tasks.get(0).getTaskType());
           JsonNode expectedResults = taskParams.get(position);
           List<JsonNode> taskDetails =
               tasks.stream().map(TaskInfo::getTaskParams).collect(Collectors.toList());
@@ -419,7 +445,6 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
             defaultUniverse.getUniverseDetails(), NodeTaskParams.class);
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     taskParams.expectedUniverseVersion = 3;
-
     assertThrows(PlatformServiceException.class, () -> submitTask(taskParams, "host-n9"));
   }
 
@@ -431,13 +456,8 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
             defaultUniverse.getUniverseDetails(), NodeTaskParams.class);
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     taskParams.expectedUniverseVersion = 3;
-    ShellResponse dummyShellResponse = new ShellResponse();
-    dummyShellResponse.message = null;
-    doReturn(dummyShellResponse).when(mockNodeManager).nodeCommand(any(), any());
-
     TaskInfo taskInfo = submitTask(taskParams, "host-n1");
     assertEquals(Success, taskInfo.getTaskState());
-
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
@@ -524,15 +544,29 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
     taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
     taskParams.expectedUniverseVersion = 3;
 
+    // There should be a single node without master
+    NodeDetails masterReplacementNode =
+        defaultUniverse.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> !n.isMaster)
+            .findFirst()
+            .get();
+
+    NodeDetails currentNode =
+        defaultUniverse.getUniverseDetails().nodeDetailsSet.stream()
+            .filter(n -> n.azUuid.equals(masterReplacementNode.azUuid))
+            .filter(n -> n != masterReplacementNode)
+            .findFirst()
+            .get();
+
     List<String> masters =
         defaultUniverse.getUniverseDetails().nodeDetailsSet.stream()
-            .filter(n -> !n.nodeName.equals("host-n1"))
-            .filter(n -> n.isMaster || n.nodeName.equals("host-n6"))
+            .filter(n -> !n.nodeName.equals(currentNode.getNodeName()))
+            .filter(n -> n.isMaster || n.nodeName.equals(masterReplacementNode.getNodeName()))
             .map(n -> n.cloudInfo.private_ip)
             .collect(Collectors.toList());
 
     UniverseModifyBaseTest.mockMasterAndPeerRoles(mockClient, masters);
-    TaskInfo taskInfo = submitTask(taskParams, "host-n1");
+    TaskInfo taskInfo = submitTask(taskParams, currentNode.nodeName);
     assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
 
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
@@ -559,7 +593,7 @@ public class RemoveNodeFromUniverseTest extends CommissionerBaseTest {
 
   @Test
   public void testRemoveNodeRetries() {
-    RuntimeConfigEntry.upsertGlobal("yb.checks.change_master_config.enabled", "false");
+    factory.globalRuntimeConf().setValue("yb.checks.change_master_config.enabled", "false");
     setUp(true, 4, 3, false);
     String nodeToRemove = "host-n1";
     NodeDetails node = defaultUniverse.getNode(nodeToRemove);

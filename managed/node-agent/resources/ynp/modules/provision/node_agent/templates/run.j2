@@ -50,6 +50,9 @@ _get_headers() {
     echo "Accept: application/json"
     echo "X-AUTH-YW-API-TOKEN: ${token}"
     echo "Content-Type: application/json"
+    # Marks these calls as made by YNP. YBA rejects user driven changes to the configuration,
+    # the instance types and the node instances of a YNP managed provider.
+    echo "X-YBA-YNP-REQUEST: true"
 }
 
 # Function to determine if TLS verification should be skipped
@@ -62,6 +65,14 @@ skip_tls_verify() {
     fi
 }
 
+dump_response_contents() {
+    if [ -f response.txt ]; then
+        echo -e "Response contents:\n"
+        cat response.txt
+        echo -e "\n"
+    fi
+}
+
 tls_verify_option=$(skip_tls_verify "$yba_url")
 
 readarray -t headers <<< "$(_get_headers "$token")"
@@ -71,11 +82,11 @@ for header in "${headers[@]}"; do
 done
 
 # Function calls to get URL and headers
-if test -f "{{ tmp_directory }}/create_provider.json"; then
+if test -f "{{ yba_payload_dir }}/create_provider.json"; then
     create_provider_endpoint=$(_create_provider_url $yba_url $customer_uuid)
 
     # Create the provider in case the provider create payload exists.
-    provider_data=$(cat "{{ tmp_directory }}/create_provider.json")
+    provider_data=$(cat "{{ yba_payload_dir }}/create_provider.json")
     response=$(curl -s -w "%{http_code}" -o response.txt -X POST \
         "${header_options[@]}" -d "$provider_data" \
         $tls_verify_option "$create_provider_endpoint")
@@ -105,25 +116,28 @@ if test -f "{{ tmp_directory }}/create_provider.json"; then
             # Check if provider creation failed
             if [ "$usability_state" != "READY" ]; then
                 echo "Provider Creation failed"
+                dump_response_contents
                 exit 1
             fi
         else
             echo "Error: GET request failed with HTTP status $http_status"
+            dump_response_contents
             exit 1
         fi
     else
         echo "Error: POST request failed with HTTP status $http_status"
+        dump_response_contents
         exit 1
     fi
     echo "Provider created successfully"
 fi
 
-if test -f "{{ tmp_directory }}/update_provider.json"; then
+if test -f "{{ yba_payload_dir }}/update_provider.json"; then
     # Update the provider
     update_provider_endpoint=$(_update_provider_url $yba_url $customer_uuid $provider_id)
 
     # Create the provider in case the provider create payload exists.
-    provider_data=$(cat "{{ tmp_directory }}/update_provider.json")
+    provider_data=$(cat "{{ yba_payload_dir }}/update_provider.json")
     response=$(curl -s -w "%{http_code}" -o response.txt -X PUT \
         "${header_options[@]}" -d "$provider_data" \
         $tls_verify_option "$update_provider_endpoint")
@@ -153,22 +167,25 @@ if test -f "{{ tmp_directory }}/update_provider.json"; then
             # Check if provider creation failed
             if [ "$usability_state" != "READY" ]; then
                 echo "Provider Creation failed"
+                dump_response_contents
                 exit 1
             fi
         else
             echo "Error: GET request failed with HTTP status $http_status"
+            dump_response_contents
             exit 1
         fi
     else
         echo "Error: PUT request failed with HTTP status $http_status"
+        dump_response_contents
         exit 1
     fi
     echo "Provider updated successfully"
 fi
 
-if test -f "{{ tmp_directory }}/create_instance.json"; then
+if test -f "{{ yba_payload_dir }}/create_instance.json"; then
     # Create the instance type
-    instance_data=$(cat "{{ tmp_directory }}/create_instance.json")
+    instance_data=$(cat "{{ yba_payload_dir }}/create_instance.json")
     instance_data=$(echo "$instance_data" | sed "s/\\\$provider_id/$provider_id/")
 
     create_instance_url=$(_instance_create_url $yba_url $customer_uuid $provider_id)
@@ -181,6 +198,7 @@ if test -f "{{ tmp_directory }}/create_instance.json"; then
         echo "Instance created successfully"
     else
         echo "Error: POST request failed with HTTP status $http_status"
+        dump_response_contents
         exit 1
     fi
 fi
@@ -191,34 +209,85 @@ airgap_flag="--airgap"
 {% else %}
 airgap_flag=""
 {% endif %}
+{% if configure_fips == 'True' %}
+fips_flag="--fips_enabled"
+{% else %}
+fips_flag=""
+{% endif %}
 
+installer_script="{{ ynp_dir }}/../../bin/node-agent-installer.sh"
+if [ ! -f "$installer_script" ]; then
+    # For backward compatibility when backported.
+    # Remove me later.
+    installer_script="{{ ynp_dir }}/../node-agent-installer.sh"
+fi
+# Copy node-agent binary to yugabyte home directory. This is needed so that yugabyte user
+# can read the binary in restricted environment.
 installer_dir="{{ yb_home_dir }}/.install"
-su - {{ yb_user }} -c "\"$installer_dir/node-agent-installer.sh\" -c install \
-    -u {{ url }} -p {{ node_agent_port }} -t {{ api_key }} --provider_id $provider_id \
-    --instance_type {{ instance_type_name }} --region_name {{ provider_region_name }} \
-    --zone_name {{ provider_region_zone_name }} --node_name {{ node_name }} \
-    --node_ip {{ node_external_fqdn }} --bind_ip {{ bind_ip }} --silent --skip_verify_cert $airgap_flag"
+dest_script="$installer_dir/$(basename "$installer_script")"
 
-if [ $? -eq 0 ]; then
-  echo "Node agent installation successful"
+if [ "$SUDO_ACCESS" = "true" ]; then
+    su - {{ yb_user }} -c "mkdir -p $installer_dir"
+    cp "$installer_script" "$installer_dir"
+    chown {{ yb_user }}:{{ yb_user }} "$dest_script"
+    chmod 755 "$dest_script"
 else
-  echo "Error: Node agent installation failed"
-  exit 1
+    mkdir -p "$installer_dir"
+    cp "$installer_script" "$installer_dir"
+    chmod 755 "$dest_script"
 fi
 
-loginctl enable-linger {{ yb_user }}
-# install node_agent service
-su - {{ yb_user }} -c "\"$installer_dir/node-agent-installer.sh\" -c install_service \
-    --user {{ yb_user }}"
-
-if [ $? -eq 0 ]; then
-  echo "Node agent service installation successful"
-else
-  echo "Error: Node agent serviceinstallation failed"
-  exit 1
+# Check if system-level node agent service exists.
+if systemctl list-units --all 2>/dev/null | grep -qF yb-node-agent.service; then
+    if [ "$SUDO_ACCESS" = "true" ]; then
+        # Uninstall root unit as node-agent-installer.sh run as non-root cannot handle it.
+        echo "Uninstalling root systemd unit of node agent service"
+        $installer_dir/node-agent-installer.sh -c uninstall -u {{ url }} -t {{ api_key }} \
+        --node_ip {{ node_ip }}
+    else
+        echo "Error: System-level yb-node-agent.service exists. Run with root provisioning to fix it first."
+        exit 1
+    fi
 fi
 
-if test -f "{{ tmp_directory }}/add_node_to_provider.json"; then
+# Install node agent as a systemd service.
+# Base64 keeps the label from rendering as code: pasted as is, na-x$(touch /tmp/m2) would run touch.
+{% if certificate_name is defined and certificate_name %}
+certificate_name=$(printf '%s' "{{ certificate_name | base64_encode }}" | base64 --decode)
+{% else %}
+certificate_name=""
+{% endif %}
+certificate_name_args=()
+certificate_name_flag=""
+if [ -n "$certificate_name" ]; then
+    certificate_name_args=(--certificate_name "$certificate_name")
+    # su -c parses its command string again, so quote the value for that shell.
+    printf -v certificate_name_flag -- '--certificate_name %q' "$certificate_name"
+fi
+if [ "$SUDO_ACCESS" = "true" ]; then
+    su - {{ yb_user }} -c "\"$installer_dir/node-agent-installer.sh\" -c install \
+        -u {{ url }} -p {{ node_agent_port }} -t {{ api_key }} --provider_id $provider_id \
+        --instance_type {{ instance_type_name }} --region_name {{ provider_region_name }} \
+        --zone_name {{ provider_region_zone_name }} --node_name {{ node_name }} \
+        --node_ip {{ node_external_fqdn }} --bind_ip {{ bind_ip }} --silent --skip_verify_cert $airgap_flag $fips_flag \
+        --install_path {{ yb_home_dir }} $certificate_name_flag"
+else
+    "$installer_dir/node-agent-installer.sh" -c install \
+        -u {{ url }} -p {{ node_agent_port }} -t {{ api_key }} --provider_id $provider_id \
+        --instance_type {{ instance_type_name }} --region_name {{ provider_region_name }} \
+        --zone_name {{ provider_region_zone_name }} --node_name {{ node_name }} \
+        --node_ip {{ node_external_fqdn }} --bind_ip {{ bind_ip }} --silent --skip_verify_cert $airgap_flag $fips_flag \
+        --install_path {{ yb_home_dir }} "${certificate_name_args[@]}"
+fi
+
+if [ $? -eq 0 ]; then
+    echo "Node agent service installation successful"
+else
+    echo "Error: Node agent service installation failed"
+    exit 1
+fi
+
+if test -f "{{ yba_payload_dir }}/add_node_to_provider.json"; then
     get_nodes_in_provider=$(_get_nodes_in_provider $yba_url $customer_uuid $provider_id)
     # Perform GET request to fetch all the nodes associated with provider
     response=$(curl -s -w "%{http_code}" -o response.txt -X GET \
@@ -240,6 +309,7 @@ if test -f "{{ tmp_directory }}/add_node_to_provider.json"; then
         done
     else
         echo "Error: GET request failed with HTTP status $http_status"
+        dump_response_contents
         exit 1
     fi
 
@@ -276,44 +346,46 @@ if test -f "{{ tmp_directory }}/add_node_to_provider.json"; then
             # Check if zone_uuid was found
             if [ -z "$zone_uuid" ]; then
                 echo "Zone with code {{ provider_region_zone_name }} not found"
+                dump_response_contents
                 exit 1
             fi
 
-            add_node_data=$(cat "{{ tmp_directory }}/add_node_to_provider.json")
+            add_node_data=$(cat "{{ yba_payload_dir }}/add_node_to_provider.json")
             add_node_url=$(_add_node_to_provider $yba_url $customer_uuid $zone_uuid)
             response=$(curl -s -w "%{http_code}" -o response.txt -X POST \
                 "${header_options[@]}" -d "$add_node_data" \
                 $tls_verify_option "$add_node_url")
             http_status="${response:(-3)}"
-
             if [ $http_status -ge 200 ] && [ $http_status -lt 300 ]; then
                 echo "Node added successfully"
             else
-                echo "Error: POST request failed with HTTP status $http_status"
+                echo "Error: POST request to add node failed with HTTP status $http_status"
+                dump_response_contents
                 exit 1
             fi
         else
-            echo "Error: POST request failed with HTTP status $http_status"
+            echo "Error: POST request to get provider failed with HTTP status $http_status"
+            dump_response_contents
             exit 1
         fi
     fi
 fi
 
 function cleanup() {
-    if test -f "{{ tmp_directory }}/create_provider.json"; then
-        rm "{{ tmp_directory }}/create_provider.json"
+    if test -f "{{ yba_payload_dir }}/create_provider.json"; then
+        rm "{{ yba_payload_dir }}/create_provider.json"
     fi
 
-    if test -f "{{ tmp_directory }}/update_provider.json"; then
-        rm "{{ tmp_directory }}/update_provider.json"
+    if test -f "{{ yba_payload_dir }}/update_provider.json"; then
+        rm "{{ yba_payload_dir }}/update_provider.json"
     fi
 
-    if test -f "{{ tmp_directory }}/create_instance.json"; then
-        rm "{{ tmp_directory }}/create_instance.json"
+    if test -f "{{ yba_payload_dir }}/create_instance.json"; then
+        rm "{{ yba_payload_dir }}/create_instance.json"
     fi
 
-    if test -f "{{ tmp_directory }}/add_node_to_provider.json"; then
-        rm "{{ tmp_directory }}/add_node_to_provider.json"
+    if test -f "{{ yba_payload_dir }}/add_node_to_provider.json"; then
+        rm "{{ yba_payload_dir }}/add_node_to_provider.json"
     fi
 
     rm -rf "{{ yb_home_dir }}/.install"

@@ -63,6 +63,8 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kBackendsCatalogVersion)
   (kBackendsCatalogVersionTs)
   (kBackfillDone)
+  (kOnlineSchemaChange)
+  (kTableBackfillChunk)
   (kBackfillTable)
   (kBackfillTabletChunk)
   (kChangeConfig)
@@ -70,12 +72,15 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kClonePgSchema)
   (kCloneTablet)
   (kCreateReplica)
+  (kDdlRequesterLiveness)
   (kDeleteReplica)
   (kEnableDbConns)
   (kFlushTablets)
+  (kGetCompatibleSchemaVersion)
   (kGetSafeTime)
   (kGetTabletSplitKey)
   (kGetActiveRbsInfo)
+  (kInsertPackedSchemaForXClusterTarget)
   (kPrepareDeleteTransactionTablet)
   (kRemoveServer)
   (kRemoveTableFromTablet)
@@ -88,6 +93,7 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kTruncateTablet)
   (kTryStepDown)
   (kUpdateTransactionTablesVersion)
+  (kApplyXClusterGuardedInfoIfNewer)
   (kAddTableToXClusterTarget)
   (kMarkTableAsRunning)
   (kAddTableToXClusterSource)
@@ -95,8 +101,11 @@ YB_DEFINE_ENUM(MonitoredTaskType,
   (kNamespaceVerification)
   (TableSchemaVerification)
   (kObjectLock)
+  (kXClusterHandleNewSchema)
   (kXClusterInboundReplicationGroupSetup)
-  (kXClusterTableSetup));
+  (kXClusterTableSetup)
+  (kXClusterFailover)
+  (kXClusterWalAnchorDeletion));
 
 class MonitoredTask : public std::enable_shared_from_this<MonitoredTask> {
  public:

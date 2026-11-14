@@ -18,12 +18,6 @@ type: docs
       CloudFormation
     </a>
   </li>
-  <li >
-    <a href="../terraform/" class="nav-link">
-      <i class="icon-shell"></i>
-      Terraform
-    </a>
-  </li>
   <li>
     <a href="../manual-deployment/" class="nav-link active">
       <i class="icon-shell"></i>
@@ -321,6 +315,7 @@ for ip in $ALL_NODES; do \
          https://software.yugabyte.com/releases/${YB_VERSION}/yugabyte-${YB_VERSION_BUILD}-linux-x86_64.tar.gz"; \
    ssh -i $PEM $ADMIN_USER@$ip \
       "cd ~/yb-software; \
+       echo \"\$(curl -L https://software.yugabyte.com/releases/\${YB_VERSION}/yugabyte-\${YB_VERSION_BUILD}-linux-x86_64-tar.gz.sha) *yugabyte-\${YB_VERSION}-linux.tar.gz\" | shasum --check && \
        tar xvfz yugabyte-${YB_VERSION}-linux.tar.gz"; \
    ssh -i $PEM $ADMIN_USER@$ip \
        "cd ~/yb-software/yugabyte-${YB_VERSION}; \
@@ -617,7 +612,7 @@ ssh -i $PEM $ADMIN_USER@$MASTER1 \
     aws.us-west.us-west-2c
 ```
 
-Looking again at the cluster configuration, you should see `affinitized_leaders` added:
+Looking again at the cluster configuration, you should see `multi_affinitized_leaders` added:
 
 ```json
 replication_info {
@@ -648,10 +643,12 @@ replication_info {
       min_num_replicas: 1
     }
   }
-  affinitized_leaders {
-    placement_cloud: "aws"
-    placement_region: "us-west"
-    placement_zone: "us-west-2c"
+  multi_affinitized_leaders {
+    zones {
+      placement_cloud: "aws"
+      placement_region: "us-west"
+      placement_zone: "us-west-2c"
+    }
   }
 }
 ```

@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1420
+aliases:
+  - /stable/api/cassandra/type_int
+  - /stable/api/ycql/type_int
 type: docs
 ---
 
@@ -108,4 +111,4 @@ example> SELECT * FROM item_counters;
 
 ## See also
 
-- [Data types](..#data-types)
+- [Data types](../#data-types)

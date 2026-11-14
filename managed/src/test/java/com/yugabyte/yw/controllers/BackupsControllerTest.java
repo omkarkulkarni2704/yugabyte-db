@@ -26,7 +26,6 @@ import static org.mockito.Mockito.when;
 import static play.mvc.Http.Status.BAD_REQUEST;
 import static play.mvc.Http.Status.FORBIDDEN;
 import static play.mvc.Http.Status.OK;
-import static play.mvc.Http.Status.PRECONDITION_FAILED;
 import static play.mvc.Http.Status.UNAUTHORIZED;
 import static play.test.Helpers.contentAsString;
 
@@ -53,12 +52,12 @@ import com.yugabyte.yw.forms.RestoreBackupParams.BackupStorageInfo;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.YbcThrottleParametersResponse;
+import com.yugabyte.yw.forms.backuprestore.BackupScheduleTaskParams;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Restore;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.TaskInfo.State;
@@ -298,6 +297,24 @@ public class BackupsControllerTest extends FakeDBApplication {
   }
 
   @Test
+  public void testCreateScheduledBackupAsyncTakesCustomerFromUrl() {
+    CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST23");
+    ObjectNode bodyJson = Json.newObject();
+    bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
+    bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
+    bodyJson.put("cronExpression", "0 */2 * * *");
+    bodyJson.put("scheduleName", "schedule-1");
+    bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
+    ArgumentCaptor<BackupScheduleTaskParams> taskParams =
+        ArgumentCaptor.forClass(BackupScheduleTaskParams.class);
+    Result r = createBackupScheduleAsync(bodyJson, null);
+    assertEquals(OK, r.status());
+    // The body has no customerUUID; the schedule must still be created for the URL's customer.
+    verify(mockCommissioner).submit(any(), taskParams.capture());
+    assertEquals(defaultCustomer.getUuid(), taskParams.getValue().getScheduleParams().customerUUID);
+  }
+
+  @Test
   public void testCreateScheduledBackupValidCron() {
     CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST22");
     ObjectNode bodyJson = Json.newObject();
@@ -340,7 +357,7 @@ public class BackupsControllerTest extends FakeDBApplication {
 
   @Test
   public void testPreflightApiOldRbac() {
-    RuntimeConfigEntry.upsertGlobal("yb.rbac.use_new_authz", "false");
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "false");
     Users user = ModelFactory.testUser(defaultCustomer, "test2@yugabyte.com");
     user.setRole(Users.Role.BackupAdmin);
     user.save();
@@ -362,7 +379,7 @@ public class BackupsControllerTest extends FakeDBApplication {
 
   @Test
   public void testAdvancedPreflightApiOldRbac() {
-    RuntimeConfigEntry.upsertGlobal("yb.rbac.use_new_authz", "false");
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "false");
     CustomerConfig customerConfig = ModelFactory.createS3StorageConfig(defaultCustomer, "TEST22");
     Users user = ModelFactory.testUser(defaultCustomer, "test2@yugabyte.com");
     user.setRole(Users.Role.BackupAdmin);
@@ -577,7 +594,6 @@ public class BackupsControllerTest extends FakeDBApplication {
     bodyJson.put("schedulingFrequency", 10000000000L);
     bodyJson.put("frequencyTimeUnit", "HOURS");
     bodyJson.remove("cronExpression");
-    System.out.println("***N Is: " + bodyJson);
     r = assertPlatformException(() -> createBackupSchedule(bodyJson, null));
     resultJson = Json.parse(contentAsString(r));
     assertValue(
@@ -620,19 +636,18 @@ public class BackupsControllerTest extends FakeDBApplication {
     CustomerConfigService mockCCS = mock(CustomerConfigService.class);
     when(mockCCS.getOrBadRequest(any(), any())).thenReturn(customerConfig);
     when(mockBackupHelper.createBackupTask(any(), any())).thenCallRealMethod();
-    doThrow(new PlatformServiceException(PRECONDITION_FAILED, "error"))
-        .when(mockBackupHelper)
-        .validateStorageConfig(any());
     ReflectionTestUtils.setField(mockBackupHelper, "customerConfigService", mockCCS);
+    ReflectionTestUtils.setField(mockBackupHelper, "commissioner", mockCommissioner);
+    ReflectionTestUtils.setField(mockBackupHelper, "confGetter", confGetter);
     ObjectNode bodyJson = Json.newObject();
     bodyJson.put("universeUUID", defaultUniverse.getUniverseUUID().toString());
     bodyJson.put("storageConfigUUID", customerConfig.getConfigUUID().toString());
     bodyJson.put("backupType", "PGSQL_TABLE_TYPE");
-    Result r = assertPlatformException(() -> createBackupYb(bodyJson, null));
+    Result r = createBackupYb(bodyJson, null);
     JsonNode resultJson = Json.parse(contentAsString(r));
-    assertValue(resultJson, "error", "error");
-    assertEquals(PRECONDITION_FAILED, r.status());
-    verify(mockCommissioner, times(0)).submit(any(), any());
+    assertValue(resultJson, "taskUUID", fakeTaskUUID.toString());
+    assertEquals(OK, r.status());
+    verify(mockCommissioner, times(1)).submit(any(), any());
   }
 
   @Test
@@ -1332,7 +1347,7 @@ public class BackupsControllerTest extends FakeDBApplication {
   public void testStopBackupWithPermissions()
       throws IOException, InterruptedException, ExecutionException {
 
-    RuntimeConfigEntry.upsertGlobal("yb.rbac.use_new_authz", "true");
+    mutableConfigFactory.globalRuntimeConf().setValue("yb.rbac.use_new_authz", "true");
     ResourceGroup rG = new ResourceGroup(new HashSet<>(Arrays.asList(rd1)));
     RoleBinding.create(defaultUser, RoleBindingType.Custom, role, rG);
 

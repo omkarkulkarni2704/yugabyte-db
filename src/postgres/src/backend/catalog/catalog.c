@@ -55,6 +55,7 @@
 #include "catalog/pg_yb_catalog_version.h"
 #include "catalog/pg_yb_invalidation_messages.h"
 #include "catalog/pg_yb_logical_client_version.h"
+#include "catalog/pg_yb_password_history.h"
 #include "catalog/pg_yb_profile.h"
 #include "catalog/pg_yb_role_profile.h"
 #include "catalog/pg_yb_tablegroup.h"
@@ -320,6 +321,7 @@ IsSharedRelation(Oid relationId)
 		relationId == TableSpaceRelationId ||
 		relationId == YBCatalogVersionRelationId ||
 		relationId == YbInvalidationMessagesRelationId ||
+		relationId == YbPasswordHistoryRelationId ||
 		relationId == YbProfileRelationId ||
 		relationId == YbRoleProfileRelationId ||
 		relationId == YBLogicalClientVersionRelationId)
@@ -346,6 +348,7 @@ IsSharedRelation(Oid relationId)
 		relationId == TablespaceOidIndexId ||
 		relationId == YBCatalogVersionDbOidIndexId ||
 		relationId == YbInvalidationMessagesIndexId ||
+		relationId == YbPasswordHistoryPwdhstrolePwdhstchangetimeIndexId ||
 		relationId == YbProfileOidIndexId ||
 		relationId == YbProfileRolnameIndexId ||
 		relationId == YbRoleProfileOidIndexId ||
@@ -464,6 +467,13 @@ IsPinnedObject(Oid classId, Oid objectId)
 	 * extension.
 	 */
 	if (objectId == BSONOID)
+		return false;
+
+	/*
+	 * YB: graphid type is not pinned so that it can be dropped by the age
+	 * extension.
+	 */
+	if (objectId == GRAPHIDOID)
 		return false;
 
 	/*

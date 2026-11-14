@@ -78,16 +78,18 @@ void RpcController::Swap(RpcController* other) {
 void RpcController::Reset() {
   std::lock_guard l(lock_);
   if (call_) {
-    CHECK(finished());
+    CHECK(FinishedUnlocked());
   }
   call_.reset();
 }
 
 bool RpcController::finished() const {
-  if (call_) {
-    return call_->IsFinished();
-  }
-  return false;
+  std::lock_guard l(lock_);
+  return FinishedUnlocked();
+}
+
+bool RpcController::FinishedUnlocked() const {
+  return call_ && call_->IsFinished();
 }
 
 Status RpcController::status() const {
@@ -177,6 +179,13 @@ void RpcController::MarkCallAsFailed() {
 
 CallResponsePtr RpcController::response() const {
   return CallResponsePtr(call_, &call_->call_response_);
+}
+
+RefCntBuffer RpcController::data_holder() const NO_THREAD_SAFETY_ANALYSIS {
+  if (!call_) {
+    return RefCntBuffer();
+  }
+  return call_->call_response_.data_holder();
 }
 
 Result<CallResponsePtr> RpcController::CheckedResponse() const {

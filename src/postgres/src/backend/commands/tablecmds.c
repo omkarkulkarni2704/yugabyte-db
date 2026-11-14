@@ -122,6 +122,7 @@
 
 /* YB includes */
 #include "catalog/binary_upgrade.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_policy.h"
@@ -137,7 +138,10 @@
 #include "commands/yb_cmds.h"
 #include "commands/yb_tablegroup.h"
 #include "executor/ybModifyTable.h"
+#include "nodes/bitmapset.h"
+#include "optimizer/cost.h"
 #include "parser/analyze.h"
+#include "pg_yb_utils.h"
 #include "statistics/statistics.h"
 #include "utils/plancache.h"
 #include "utils/regproc.h"
@@ -230,6 +234,8 @@ typedef struct AlteredTableInfo
 	List	   *changedConstraintDefs;	/* string definitions of same */
 	List	   *changedIndexOids;	/* OIDs of indexes to rebuild */
 	List	   *changedIndexDefs;	/* string definitions of same */
+	List	   *changedIndexNames; /* Names of indexs to rebuild */
+	List	   *changedIndexSplitOpts; /* Split option of same */
 	char	   *replicaIdentityIndex;	/* index to reset as REPLICA IDENTITY */
 	char	   *clusterOnIndex; /* index to use for CLUSTER */
 	List	   *changedStatisticsOids;	/* OIDs of statistics to rebuild */
@@ -237,6 +243,14 @@ typedef struct AlteredTableInfo
 	bool		yb_skip_copy_split_options; /* true if we need to skip copying
 											 * split options during table
 											 * rewrite */
+	bool		yb_index_rewrite_warning_logged; /* used to track whether we have
+												  * already logged an inconsistency
+												  * warning for index rewrites, so
+												  * that we don't log it again */
+	Bitmapset  *yb_altered_column_attnums;	/* YB: table attnums of columns whose
+											 * type was altered. used for ALTER
+											 * TYPE in-place index attribute type
+											 * update */
 } AlteredTableInfo;
 
 /* Struct describing one new constraint to check in Phase 3 scan */
@@ -446,7 +460,7 @@ static void ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 					  AlterTableUtilityContext *context);
 static void ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 							  AlterTableUtilityContext *context,
-							  List **rollbackHandles);
+							  List **yb_rollback_handles);
 static void ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 					  AlterTableCmd *cmd, LOCKMODE lockmode, int cur_pass,
 					  AlterTableUtilityContext *context);
@@ -599,7 +613,7 @@ static void GetForeignKeyCheckTriggers(Relation trigrel,
 									   Oid conoid, Oid confrelid, Oid conrelid,
 									   Oid *insertTriggerOid,
 									   Oid *updateTriggerOid);
-static void ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
+static void ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab, Relation *yb_mutable_rel,
 								 const char *constrName,
 								 DropBehavior behavior,
 								 bool recurse, bool recursing,
@@ -619,11 +633,12 @@ static void ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab,
 								   LOCKMODE lockmode);
 static void ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId,
 								 char *cmd, List **wqueue, LOCKMODE lockmode,
-								 bool rewrite);
+								 bool rewrite, bool *yb_reuse_index,
+								 bool yb_conislocal);
 static void RebuildConstraintComment(AlteredTableInfo *tab, int pass,
 									 Oid objid, Relation rel, List *domname,
 									 const char *conname);
-static void TryReuseIndex(Oid oldId, IndexStmt *stmt);
+static void TryReuseIndex(Oid oldId, IndexStmt *stmt, bool *yb_reuse_index);
 static void TryReuseForeignKey(Oid oldId, Constraint *con);
 static ObjectAddress ATExecAlterColumnGenericOptions(Relation rel, const char *colName,
 													 List *options, LOCKMODE lockmode);
@@ -718,6 +733,12 @@ static void YbATSetPKRewriteChildPartitions(List **yb_wqueue,
 static void YbATCopyIndexSplitOptions(Oid oldId, IndexStmt *stmt,
 									  AlteredTableInfo *tab);
 static bool YbIsTablePartOfPublication(Oid relOid);
+static ObjectAddress YbATExecAlterIndexAttributeType(AlteredTableInfo *tab,
+													 Relation rel,
+													 AlterTableCmd *cmd,
+													 LOCKMODE lockmode);
+static void YbCheckAlterTypeOfVectorIndexColumn(Oid indoid,
+												const char *colName);
 
 /* ----------------------------------------------------------------
  *		DefineRelation
@@ -744,7 +765,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 {
 	char		relname[NAMEDATALEN];
 	Oid			namespaceId;
-	Oid			relationId = InvalidOid;
+	Oid			relationId = InvalidOid;	/* YB: initialize */
 	Oid			tablespaceId;
 	Relation	rel;
 	TupleDesc	descriptor;
@@ -766,7 +787,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	/* YB variables. */
 	Oid			rowTypeId = InvalidOid;
 	bool		relisshared = false;
-	bool		use_initdb_acl = false;
+	bool		yb_use_initdb_acl = false;
 	ListCell   *opt_cell;
 
 	/*
@@ -981,10 +1002,10 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot use tablegroups in a colocated database")));
 
-	Oid			tablegroupId = (stmt->tablegroupname ?
-								get_tablegroup_oid(stmt->tablegroupname,
-												   false) :
-								InvalidOid);
+	Oid			ybTablegroupId = (stmt->tablegroupname ?
+								  get_tablegroup_oid(stmt->tablegroupname,
+													 false) :
+								  InvalidOid);
 
 	if (IsYugaByteEnabled())
 	{
@@ -999,7 +1020,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 			if (strcmp(def->defname, "colocated") == 0 ||
 				strcmp(def->defname, "colocation") == 0)
 			{
-				if (OidIsValid(tablegroupId))
+				if (OidIsValid(ybTablegroupId))
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("cannot use \'colocation=true/false\' with tablegroup")));
@@ -1012,14 +1033,16 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	 * tablegroup, a user must either be a superuser, the owner of the
 	 * tablegroup, or have create perms on it.
 	 */
-	if (OidIsValid(tablegroupId) && !pg_tablegroup_ownercheck(tablegroupId, GetUserId()))
+	if (OidIsValid(ybTablegroupId) &&
+		!pg_tablegroup_ownercheck(ybTablegroupId, GetUserId()))
 	{
 		AclResult	aclresult;
 
-		aclresult = pg_tablegroup_aclcheck(tablegroupId, GetUserId(), ACL_CREATE);
+		aclresult = pg_tablegroup_aclcheck(ybTablegroupId, GetUserId(),
+										   ACL_CREATE);
 		if (aclresult != ACLCHECK_OK)
 			aclcheck_error(aclresult, OBJECT_YBTABLEGROUP,
-						   get_tablegroup_name(tablegroupId));
+						   get_tablegroup_name(ybTablegroupId));
 	}
 
 
@@ -1032,6 +1055,14 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 					IsCatalogNamespace(namespaceId))
 				   ? BOOTSTRAP_SUPERUSERID :
 				   GetUserId());
+
+	/*
+	 * YB: Keep the SPLIT clause and the yb_presplit reloption in sync so that
+	 * the table is created with the right pre-split values and yb_presplit is
+	 * persisted for TRUNCATE, REFRESH, and dump/restore.
+	 */
+	if (IsYugaByteEnabled())
+		YbSyncSplitOptionsAndPresplit(&stmt->split_options, &stmt->options);
 
 	/*
 	 * Parse and validate reloptions, if any.
@@ -1182,13 +1213,13 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 
 		if (relkind == RELKIND_RELATION)
 		{
-			use_initdb_acl = IsYsqlUpgrade && IsCatalogNamespace(namespaceId);
+			yb_use_initdb_acl = IsYsqlUpgrade && IsCatalogNamespace(namespaceId);
 		}
 		else
 		{
 			/* Handles WITH (use_initdb_acl = x). */
-			use_initdb_acl = YbGetUseInitdbAclFromRelOptions(stmt->options);
-			if (use_initdb_acl && !(IsYsqlUpgrade && IsCatalogNamespace(namespaceId)))
+			yb_use_initdb_acl = YbGetUseInitdbAclFromRelOptions(stmt->options);
+			if (yb_use_initdb_acl && !(IsYsqlUpgrade && IsCatalogNamespace(namespaceId)))
 			{
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1210,7 +1241,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	relationId = heap_create_with_catalog(relname,
 										  namespaceId,
 										  tablespaceId,
-										  tablegroupId,
+										  ybTablegroupId,
 										  relationId,
 										  rowTypeId,
 										  ofTypeId,
@@ -1221,7 +1252,9 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 													  old_constraints),
 										  relkind,
 										  stmt->relation->relpersistence,
-										  relisshared,
+										  relisshared,	/* YB: allow shared
+														 * relation create for
+														 * upgrade */
 										  false,
 										  stmt->oncommit,
 										  reloptions,
@@ -1230,7 +1263,7 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 										  false,
 										  InvalidOid,
 										  typaddress,
-										  use_initdb_acl);
+										  yb_use_initdb_acl);
 
 	/*
 	 * We must bump the command counter to make the newly-created relation
@@ -1251,7 +1284,8 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 		CheckIsYBSupportedRelationByKind(relkind);
 		YBCCreateTable(stmt, relname, relkind, descriptor,
 					   relationId,
-					   namespaceId, tablegroupId, colocation_id, tablespaceId,
+					   namespaceId, ybTablegroupId, colocation_id,
+					   tablespaceId,
 					   YbGetRelfileNodeId(rel),
 					   InvalidOid /* oldRelfileNodeId */ ,
 					   false /* isTruncate */ );
@@ -1683,7 +1717,7 @@ RemoveRelations(DropStmt *drop)
 	/* Lock and validate each relation; build a list of object addresses */
 	objects = new_object_addresses();
 
-	bool		only_temp_tables = IsYugaByteEnabled() && relkind == RELKIND_RELATION;
+	bool		yb_only_temp_tables = IsYugaByteEnabled() && relkind == RELKIND_RELATION;
 
 	foreach(cell, drop->objects)
 	{
@@ -1764,8 +1798,8 @@ RemoveRelations(DropStmt *drop)
 									   state.heap_lockmode,
 									   NULL);
 
-		only_temp_tables = (only_temp_tables &&
-							get_rel_persistence(relOid) == RELPERSISTENCE_TEMP);
+		yb_only_temp_tables = (yb_only_temp_tables &&
+							   get_rel_persistence(relOid) == RELPERSISTENCE_TEMP);
 
 		/* OK, we're ready to delete this one */
 		obj.classId = RelationRelationId;
@@ -1775,7 +1809,7 @@ RemoveRelations(DropStmt *drop)
 		add_exact_object_address(&obj, objects);
 	}
 
-	if (only_temp_tables)
+	if (yb_only_temp_tables)
 		YBCRecordTempRelationDDL();
 
 	performMultipleDeletions(objects, drop->behavior, flags);
@@ -2370,7 +2404,8 @@ ExecuteTruncateGuts(List *explicit_rels,
 			 * deletion at commit.
 			 */
 			RelationSetNewRelfilenode(rel, rel->rd_rel->relpersistence,
-									  false /* yb_copy_split_options */ );
+									  false /* yb_copy_split_options */ ,
+									  NULL  /* preserved_index_split_options */ );
 
 			heap_relid = RelationGetRelid(rel);
 
@@ -2385,7 +2420,8 @@ ExecuteTruncateGuts(List *explicit_rels,
 
 				RelationSetNewRelfilenode(toastrel,
 										  toastrel->rd_rel->relpersistence,
-										  false /* yb_copy_split_options */ );
+										  false /* yb_copy_split_options */ ,
+										  NULL  /* preserved_index_split_options */ );
 				table_close(toastrel, NoLock);
 			}
 
@@ -2395,7 +2431,9 @@ ExecuteTruncateGuts(List *explicit_rels,
 			reindex_relation(heap_relid, REINDEX_REL_PROCESS_TOAST,
 							 &reindex_params,
 							 true /* is_yb_table_rewrite */ ,
-							 false /* yb_copy_split_options */ );
+							 false /* yb_copy_split_options */ ,
+							 NIL /* changedIndexNames */ ,
+							 NIL /* changedIndexSplitOpts */ );
 		}
 
 		pgstat_count_truncate(rel);
@@ -3728,8 +3766,6 @@ SetRelationTableSpace(Relation rel,
 	otid = tuple->t_self;
 	rd_rel = (Form_pg_class) GETSTRUCT(tuple);
 
-	Oid			yb_old_reltablespace = rd_rel->reltablespace;
-
 	/* Update the pg_class row. */
 	rd_rel->reltablespace = (newTableSpaceId == MyDatabaseTableSpace) ?
 		InvalidOid : newTableSpaceId;
@@ -3749,29 +3785,15 @@ SetRelationTableSpace(Relation rel,
 		changeDependencyOnTablespace(RelationRelationId, reloid,
 									 rd_rel->reltablespace);
 
-	if (IsYugaByteEnabled() && OidIsValid(MyDatabaseId))
-	{
-		/*
-		 * YB: Clear the old tablespace if needed.
-		 */
-		if (yb_old_reltablespace >= FirstNormalObjectId &&
-			rd_rel->reltablespace < FirstNormalObjectId)
-			YBCClearTablespaceOid(MyDatabaseId, reloid);
-
-		/*
-		 * YB: Record the new tablespace if needed.
-		 */
-		if (rd_rel->reltablespace >= FirstNormalObjectId)
-			YBCRecordTablespaceOid(MyDatabaseId, reloid, rd_rel->reltablespace);
-	}
-
 	heap_freetuple(tuple);
 	table_close(pg_class, RowExclusiveLock);
 
 	/*
-	 * YB: For YB relations, the PK index is the same as the base table.
-	 * Also update the primary key index's pg_class.reltablespace and
-	 * pg_shdepend entries.
+	 * YB: For YB relations, the PK index is the same as the base table, and a
+	 * copartitioned index (e.g. the ybhnsw vector index) is stored on the
+	 * table's own tablets.  Both kinds of index always follow the table's
+	 * placement, so keep their pg_class.reltablespace and pg_shdepend entries
+	 * in sync with the table's tablespace.
 	 */
 	if (IsYBRelation(rel) &&
 		(rel->rd_rel->relkind == RELKIND_RELATION ||
@@ -3779,7 +3801,7 @@ SetRelationTableSpace(Relation rel,
 	{
 		List	   *indexIds = RelationGetIndexList(rel);
 		ListCell   *lc;
-		Oid			newPrimaryKeyTableSpaceId = (newTableSpaceId == MyDatabaseTableSpace) ?
+		Oid			newIndexTableSpaceId = (newTableSpaceId == MyDatabaseTableSpace) ?
 			InvalidOid : newTableSpaceId;
 
 		foreach(lc, indexIds)
@@ -3789,35 +3811,36 @@ SetRelationTableSpace(Relation rel,
 			bool		isPrimaryIndex = (idxRel != NULL &&
 										  idxRel->rd_index &&
 										  idxRel->rd_index->indisprimary);
+			bool		isCopartitionedIndex = (idxRel != NULL &&
+												idxRel->rd_indam &&
+												idxRel->rd_indam->yb_amiscopartitioned);
 
 			RelationClose(idxRel);
 
-			if (!isPrimaryIndex)
+			/* Only PK and copartitioned indexes follow the table's tablespace. */
+			if (!isPrimaryIndex && !isCopartitionedIndex)
 				continue;
 
 			Relation	idx_pg_class = table_open(RelationRelationId,
 												  RowExclusiveLock);
-			HeapTuple	idx_tuple = SearchSysCacheCopy1(RELOID,
-														ObjectIdGetDatum(idxOid));
+			HeapTuple	idx_tuple = SearchSysCacheLockedCopy1(RELOID,
+															  ObjectIdGetDatum(idxOid));
 
 			if (!HeapTupleIsValid(idx_tuple))
 				elog(ERROR, "cache lookup failed for relation %u", idxOid);
 			Form_pg_class idx_rd_rel = (Form_pg_class) GETSTRUCT(idx_tuple);
 
-			/* Update PK's pg_class entry */
-			idx_rd_rel->reltablespace = newPrimaryKeyTableSpaceId;
+			/* Update the index's pg_class entry */
+			idx_rd_rel->reltablespace = newIndexTableSpaceId;
 			CatalogTupleUpdate(idx_pg_class, &idx_tuple->t_self, idx_tuple);
 			UnlockTuple(idx_pg_class, &idx_tuple->t_self, InplaceUpdateTupleLock);
 
-			/* Update PK's pg_shdepend entry */
+			/* Update the index's pg_shdepend entry */
 			changeDependencyOnTablespace(RelationRelationId, idxOid,
-										 newPrimaryKeyTableSpaceId);
+										 newIndexTableSpaceId);
 
 			heap_freetuple(idx_tuple);
 			table_close(idx_pg_class, RowExclusiveLock);
-
-			/* Only one primary key index per table */
-			break;
 		}
 
 		list_free(indexIds);
@@ -4182,7 +4205,7 @@ rename_constraint_internal(Oid myrelid,
 		&& (con->contype == CONSTRAINT_PRIMARY
 			|| con->contype == CONSTRAINT_UNIQUE
 			|| con->contype == CONSTRAINT_EXCLUSION))
-	{
+	{							/* YB */
 		/* rename the index; this renames the constraint as well */
 		RenameRelationInternal(con->conindid, newconname, false, true);
 		/* in YB, rename the DocDB table for the index */
@@ -4965,7 +4988,7 @@ ATController(AlterTableStmt *parsetree,
 	List	   *wqueue = NIL;
 	ListCell   *lcmd;
 
-	List	   *rollbackHandles = NIL;
+	List	   *yb_rollback_handles = NIL;
 
 	/* Phase 1: preliminary examination of commands, create work queue */
 	foreach(lcmd, cmds)
@@ -4984,10 +5007,10 @@ ATController(AlterTableStmt *parsetree,
 	{
 		/*
 		 * ATRewriteCatalogs also executes changes to DocDB.
-		 * If Phase 3 fails, rollbackHandle will specify how to rollback the
+		 * If Phase 3 fails, yb_rollback_handle will specify how to rollback the
 		 * changes done to DocDB.
 		 */
-		ATRewriteCatalogs(&wqueue, lockmode, context, &rollbackHandles);
+		ATRewriteCatalogs(&wqueue, lockmode, context, &yb_rollback_handles);
 	}
 	PG_CATCH();
 	{
@@ -5020,7 +5043,7 @@ ATController(AlterTableStmt *parsetree,
 			 */
 			ListCell   *lc = NULL;
 
-			foreach(lc, rollbackHandles)
+			foreach(lc, yb_rollback_handles)
 			{
 				YbcPgStatement handle = (YbcPgStatement) lfirst(lc);
 
@@ -5448,7 +5471,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 static void
 ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 				  AlterTableUtilityContext *context,
-				  List **rollbackHandles)
+				  List **yb_rollback_handles)
 {
 	int			pass;
 	ListCell   *ltab;
@@ -5464,21 +5487,25 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 	 */
 	AlteredTableInfo *info = (AlteredTableInfo *) linitial(*wqueue);
 	Oid			main_relid = info->relid;
-	YbcPgStatement rollbackHandle = NULL;
+	YbcPgStatement yb_rollback_handle = NULL;
 	List	   *handles = YBCPrepareAlterTable(info->subcmds,
 											   AT_NUM_PASSES,
 											   main_relid,
-											   &rollbackHandle,
-											   false /* isPartitionOfAlteredTable */ );
+											   &yb_rollback_handle,
+											   false /* isPartitionOfAlteredTable */ ,
+											   lockmode);
 
-	if (rollbackHandle)
-		*rollbackHandles = lappend(*rollbackHandles, rollbackHandle);
+	if (yb_rollback_handle)
+		*yb_rollback_handles = lappend(*yb_rollback_handles, yb_rollback_handle);
 
 	/*
-	 * If this is a partitioned table, prepare alter table handles for all
-	 * the partitions as well.
+	 * YB: If this is a partitioned table and a subcommand trickles down to
+	 * the partitions, prepare alter table handles for all the partitions as
+	 * well. Lock them before reading them.
 	 */
-	List	   *children = find_all_inheritors(main_relid, NoLock, NULL);
+	List	   *children = (YbATAltersPartitions(info->subcmds, AT_NUM_PASSES) ?
+							find_all_inheritors(main_relid, lockmode, NULL) :
+							NIL);
 	ListCell   *child;
 
 	foreach(child, children)
@@ -5491,12 +5518,13 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 		 */
 		if (childrelid == main_relid)
 			continue;
-		YbcPgStatement childRollbackHandle = NULL;
+		YbcPgStatement yb_child_rollback_handle = NULL;
 		List	   *child_handles = YBCPrepareAlterTable(info->subcmds,
 														 AT_NUM_PASSES,
 														 childrelid,
-														 &childRollbackHandle,
-														 true /* isPartitionOfAlteredTable */ );
+														 &yb_child_rollback_handle,
+														 true /* isPartitionOfAlteredTable */ ,
+														 lockmode);
 		ListCell   *listcell = NULL;
 
 		foreach(listcell, child_handles)
@@ -5505,8 +5533,8 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 
 			handles = lappend(handles, child);
 		}
-		if (childRollbackHandle)
-			*rollbackHandles = lappend(*rollbackHandles, childRollbackHandle);
+		if (yb_child_rollback_handle)
+			*yb_rollback_handles = lappend(*yb_rollback_handles, yb_child_rollback_handle);
 	}
 
 	bool		yb_table_cloned = false;
@@ -5518,11 +5546,11 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 	 * re-adding of the foreign key constraint to the other table).  Work can
 	 * only be propagated into later passes, however.
 	 */
-	ListCell   *lc = NULL;
-
 	for (pass = 0; pass < AT_NUM_PASSES; pass++)
 	{
 		Oid			relfilenode_id;
+
+		ListCell   *yb_lc = NULL;
 
 		/*
 		 * Execute the YB alter table (if needed).
@@ -5535,9 +5563,9 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 		 */
 		if (pass == AT_PASS_ADD_INDEX)
 		{
-			foreach(lc, handles)
+			foreach(yb_lc, handles)
 			{
-				YbcPgStatement handle = (YbcPgStatement) lfirst(lc);
+				YbcPgStatement handle = (YbcPgStatement) lfirst(yb_lc);
 
 				YBCExecAlterTable(handle, main_relid);
 			}
@@ -5561,7 +5589,7 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 			tab->rel = relation_open(tab->relid, NoLock);
 
 			foreach(lcmd, subcmds)
-			{
+			{					/* YB */
 				ATExecCmd(wqueue, tab,
 						  lfirst_node(AlterTableCmd, lcmd),
 						  lockmode, pass, context);
@@ -5610,9 +5638,9 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 		 */
 		if (yb_table_cloned)
 		{
-			foreach(lc, handles)
+			foreach(yb_lc, handles)
 			{
-				YbcPgStatement handle = (YbcPgStatement) lfirst(lc);
+				YbcPgStatement handle = (YbcPgStatement) lfirst(yb_lc);
 
 				YBCPgAlterTableSetTableId(handle,
 										  YBCGetDatabaseOidByRelid(main_relid),
@@ -5621,10 +5649,6 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 			yb_table_cloned = false;
 		}
 	}
-
-	/* YugaByte doesn't support toast tables. */
-	if (IsYugaByteEnabled())
-		return;
 
 	/* Check to see if a toast table must be added. */
 	foreach(ltab, *wqueue)
@@ -5635,6 +5659,8 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 		 * If the table is source table of ATTACH PARTITION command, we did
 		 * not modify anything about it that will change its toasting
 		 * requirement, so no need to check.
+		 * YB: AlterTableCreateToastTable knows to only work on temp tables,
+		 * so we can run through this always.
 		 */
 		if (((tab->relkind == RELKIND_RELATION ||
 			  tab->relkind == RELKIND_PARTITIONED_TABLE) &&
@@ -5656,7 +5682,7 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 {
 	ObjectAddress address = InvalidObjectAddress;
 	Relation	rel = tab->rel;
-	Relation   *mutable_rel = &tab->rel;
+	Relation   *yb_mutable_rel = &tab->rel;
 
 	switch (cmd->subtype)
 	{
@@ -5721,24 +5747,24 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 										   lockmode);
 			break;
 		case AT_DropColumn:		/* DROP COLUMN */
-			address = ATExecDropColumn(wqueue, tab, rel, cmd->name,
+			address = ATExecDropColumn(wqueue, tab /* yb_tab */ , rel, cmd->name,
 									   cmd->behavior, false, false,
 									   cmd->missing_ok, lockmode,
 									   NULL);
 			break;
 		case AT_DropColumnRecurse:	/* DROP COLUMN with recursion */
-			address = ATExecDropColumn(wqueue, tab, rel, cmd->name,
+			address = ATExecDropColumn(wqueue, tab /* yb_tab */ , rel, cmd->name,
 									   cmd->behavior, true, false,
 									   cmd->missing_ok, lockmode,
 									   NULL);
 			break;
 		case AT_AddIndex:		/* ADD INDEX */
-			address = ATExecAddIndex(wqueue, tab, mutable_rel,
+			address = ATExecAddIndex(wqueue, tab, yb_mutable_rel,
 									 (IndexStmt *) cmd->def, false,
 									 lockmode);
 			break;
 		case AT_ReAddIndex:		/* ADD INDEX */
-			address = ATExecAddIndex(wqueue, tab, mutable_rel, (IndexStmt *) cmd->def, true,
+			address = ATExecAddIndex(wqueue, tab, yb_mutable_rel, (IndexStmt *) cmd->def, true,
 									 lockmode);
 			break;
 		case AT_ReAddStatistics:	/* ADD STATISTICS */
@@ -5788,7 +5814,7 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 			break;
 		case AT_AddIndexConstraint: /* ADD CONSTRAINT USING INDEX */
 			address = ATExecAddIndexConstraint(tab, rel, (IndexStmt *) cmd->def,
-											   lockmode, wqueue);
+											   lockmode, wqueue /* yb_wqueue */ );
 			break;
 		case AT_AlterConstraint:	/* ALTER CONSTRAINT */
 			address = ATExecAlterConstraint(rel, cmd, false, false, lockmode);
@@ -5803,18 +5829,18 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 											   false, lockmode);
 			break;
 		case AT_DropConstraint: /* DROP CONSTRAINT */
-			ATExecDropConstraint(wqueue, tab, mutable_rel, cmd->name, cmd->behavior,
+			ATExecDropConstraint(wqueue, tab, yb_mutable_rel, cmd->name, cmd->behavior,
 								 false, false,
 								 cmd->missing_ok, lockmode);
 			break;
 		case AT_DropConstraintRecurse:	/* DROP CONSTRAINT with recursion */
-			ATExecDropConstraint(wqueue, tab, mutable_rel, cmd->name, cmd->behavior,
+			ATExecDropConstraint(wqueue, tab, yb_mutable_rel, cmd->name, cmd->behavior,
 								 true, false,
 								 cmd->missing_ok, lockmode);
 			break;
 		case AT_AlterColumnType:	/* ALTER COLUMN TYPE */
 			/* parse transformation was done earlier */
-			address = ATExecAlterColumnType(tab, mutable_rel, cmd, lockmode);
+			address = ATExecAlterColumnType(tab, yb_mutable_rel, cmd, lockmode);
 			break;
 		case AT_AlterColumnGenericOptions:	/* ALTER COLUMN OPTIONS */
 			address =
@@ -5978,6 +6004,9 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 			break;
 		case AT_DetachPartitionFinalize:
 			address = ATExecDetachPartitionFinalize(rel, ((PartitionCmd *) cmd->def)->name);
+			break;
+		case AT_YbAlterIndexAttributeType:
+			address = YbATExecAlterIndexAttributeType(tab, rel, cmd, lockmode);
 			break;
 		default:				/* oops */
 			elog(ERROR, "unrecognized alter table type: %d",
@@ -6188,7 +6217,7 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 				EventTriggerTableRewrite((Node *) parsetree, tab->relid,
 										 tab->rewrite);
 			continue;
-		}
+		}						/* YB */
 
 		/*
 		 * If we change column data types, the operation has to be propagated
@@ -6286,12 +6315,15 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			{
 				RelationSetNewRelfilenode(OldHeap,
 										  OldHeap->rd_rel->relpersistence,
-										  !tab->yb_skip_copy_split_options);
+										  !tab->yb_skip_copy_split_options,
+										  NULL  /* preserved_index_split_options */ );
 				ReindexParams reindex_params = {0};
 
 				reindex_relation(RelationGetRelid(OldHeap), 0, &reindex_params,
 								 true /* is_yb_table_rewrite */ ,
-								 !tab->yb_skip_copy_split_options);
+								 !tab->yb_skip_copy_split_options,
+								 tab->changedIndexNames,
+								 tab->changedIndexSplitOpts);
 				table_close(OldHeap, NoLock);
 				continue;
 			}
@@ -6389,7 +6421,9 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 							 RecentXmin,
 							 ReadNextMultiXactId(),
 							 persistence,
-							 true /* yb_copy_split_options */ );
+							 true /* yb_copy_split_options */ ,
+							 tab->changedIndexNames,
+							 tab->changedIndexSplitOpts);
 
 			InvokeObjectPostAlterHook(RelationRelationId, tab->relid, 0);
 		}
@@ -6539,6 +6573,16 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 	ExprState  *partqualstate = NULL;
 
 	/*
+	 * YB: For xCluster targets in automatic mode, we skip rewrites / constraint
+	 * checking, since this data will be replicated from / verified on the
+	 * source. This is especially important to avoid any expression evaluations
+	 * that could cause side effects (e.g. calling nextval() for identity
+	 * columns).
+	 */
+	if (yb_xcluster_automatic_mode_target_ddl)
+		return;
+
+	/*
 	 * Open the relation(s).  We have surely already locked the existing
 	 * table.
 	 */
@@ -6641,6 +6685,8 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 		ListCell   *lc;
 		Snapshot	snapshot;
 
+		bool		yb_oldrel_has_copied_tupdesc = false;
+
 		if (newrel)
 			ereport(DEBUG1,
 					(errmsg_internal("rewriting table \"%s\"",
@@ -6709,6 +6755,9 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 		/*
 		 * Scan through the rows, generating a new row if needed and then
 		 * checking all the constraints.
+		 *
+		 * YB: TODO(#29269): Integrate this new snapshot logic with the pggate
+		 * read time logic.
 		 */
 		snapshot = RegisterSnapshot(GetLatestSnapshot());
 		/*
@@ -6716,7 +6765,42 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 		 * set up the YB scan using the old tuple desc.
 		 */
 		if (IsYBRelation(oldrel) && tab->rewrite & AT_REWRITE_COLUMN_REWRITE)
-			oldrel->rd_att = oldTupDesc;
+		{
+			/*
+			 * If the oldTupDesc is not reference-counted, make a copy temporarily.
+			 * This is because tuple descriptors linked with the Relation object
+			 * are meant to be reference-counted. If we don't do that, then we get
+			 * a crash while invalidating relcache entries during the processing of
+			 * invalidation messages at the time of transaction abort in case of
+			 * failures in table rewrite below. The crash happens because of the
+			 * assumption that tupledesc stored in a Relation object are
+			 * reference-counted leading to a failed assert in
+			 * RelationDestroyRelation.
+			 */
+			if (oldTupDesc->tdrefcount == -1)
+			{
+				MemoryContext oldcxt;
+
+				/* Switch to the long-lived context where the Relcache lives */
+				oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+				/*
+				 * Create a copy of the descriptor for the relation to own.
+				 * This ensures that if the relcache entry is destroyed during an
+				 * error, it doesn't free the original descriptor.
+				 */
+				oldrel->rd_att = CreateTupleDescCopy(oldTupDesc);
+				oldrel->rd_att->tdrefcount = 1;
+
+				/* Switch back to the original context */
+				MemoryContextSwitchTo(oldcxt);
+
+				/* Mark that we need to manually free this copy */
+				yb_oldrel_has_copied_tupdesc = true;
+			}
+			else
+				oldrel->rd_att = oldTupDesc;
+		}
 		scan = table_beginscan(oldrel, snapshot, 0, NULL);
 
 		/*
@@ -6869,7 +6953,7 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 			}
 
 			/* Write the tuple out to the new relation */
-			if (newrel && !yb_xcluster_automatic_mode_target_ddl)
+			if (newrel)
 			{
 				if (IsYBRelation(newrel))
 					YBCExecuteInsert(newrel,
@@ -6878,7 +6962,7 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 				else
 					table_tuple_insert(newrel, insertslot, mycid,
 									   ti_options, bistate);
-			}
+			}					/* YB */
 
 			ResetExprContext(econtext);
 
@@ -6890,8 +6974,16 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap, LOCKMODE lockmode)
 		UnregisterSnapshot(snapshot);
 
 		if (IsYBRelation(oldrel) && tab->rewrite & AT_REWRITE_COLUMN_REWRITE)
+		{
+			if (yb_oldrel_has_copied_tupdesc)
+			{
+				oldrel->rd_att->tdrefcount = -1;
+				FreeTupleDesc(oldrel->rd_att);
+			}
+
 			/* Revert back to the new tuple desc */
 			oldrel->rd_att = newTupDesc;
+		}
 
 		ExecDropSingleTupleTableSlot(oldslot);
 		if (newslot)
@@ -6941,6 +7033,7 @@ ATGetQueueEntry(List **wqueue, Relation rel)
 	tab->newTableSpace = InvalidOid;
 	tab->newrelpersistence = RELPERSISTENCE_PERMANENT;
 	tab->chgPersistence = false;
+	tab->yb_index_rewrite_warning_logged = false;
 
 	*wqueue = lappend(*wqueue, tab);
 
@@ -7082,6 +7175,8 @@ alter_table_type_to_string(AlterTableType cmdtype)
 		case AT_DropIdentity:
 			return "ALTER COLUMN ... DROP IDENTITY";
 		case AT_ReAddStatistics:
+			return NULL;		/* not real grammar */
+		case AT_YbAlterIndexAttributeType:
 			return NULL;		/* not real grammar */
 	}
 
@@ -7765,7 +7860,7 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 
 	InsertPgAttributeTuples(attrdesc, tupdesc, myrelid, NULL, NULL,
 							(((Form_pg_class) GETSTRUCT(reltup))->relisshared &&
-							 !IsBootstrapProcessingMode()));
+							 !IsBootstrapProcessingMode()) /* yb_relisshared */ );
 
 
 	table_close(attrdesc, RowExclusiveLock);
@@ -9250,6 +9345,11 @@ ATExecSetStorage(Relation rel, const char *colName, Node *newValue, LOCKMODE loc
 				 errmsg("column data type %s can only have storage PLAIN",
 						format_type_be(attrtuple->atttypid))));
 
+
+	if (IsYBRelation(rel))
+		ereport(NOTICE,
+				(errmsg("ALTER action ALTER COLUMN ... SET STORAGE has no effect on YB tables")));
+
 	CatalogTupleUpdate(attrelation, &tuple->t_self, tuple);
 
 	InvokeObjectPostAlterHook(RelationRelationId,
@@ -9293,6 +9393,22 @@ ATPrepDropColumn(List **wqueue, Relation rel, bool recurse, bool recursing,
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("cannot drop column from typed table")));
+
+	/*
+	 * YB: ALTER TYPE ... DROP ATTRIBUTE is applied only to the PG catalog and is
+	 * not propagated to DocDB. Disallow it from cascading into a typed table
+	 * (the recursion that reaches the typed table here), whose DocDB schema would
+	 * otherwise silently diverge from the catalog. Skipped during binary
+	 * upgrade (IsBinaryUpgrade) and binary restore (yb_binary_restore), where
+	 * a type is always altered before its dependent tables are created.
+	 */
+	if (IsYugaByteEnabled() && !IsBinaryUpgrade && !yb_binary_restore &&
+		rel->rd_rel->reloftype && recursing)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("drop attribute on the type of a typed table is not supported yet"),
+				 errhint("See https://github.com/yugabyte/yugabyte-db/issues/"
+						 "30577. React with thumbs up to raise its priority")));
 
 	if (rel->rd_rel->relkind == RELKIND_COMPOSITE_TYPE)
 		ATTypedTableRecursion(wqueue, rel, cmd, lockmode, context);
@@ -9564,7 +9680,7 @@ ATExecDropColumn(List **wqueue, AlteredTableInfo *yb_tab, Relation rel,
  * YB NOTE: Will replace passed relation with another one in case it was re-created.
  */
 static ObjectAddress
-ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
+ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *yb_mutable_rel,
 			   IndexStmt *stmt, bool is_rebuild, LOCKMODE lockmode)
 {
 	bool		check_rights;
@@ -9592,7 +9708,7 @@ ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
 	 * all necessary checks - columns existence and types, absence of nulls,
 	 * etc.
 	 */
-	address = DefineIndex(RelationGetRelid(*mutable_rel),
+	address = DefineIndex(RelationGetRelid(*yb_mutable_rel),
 						  stmt,
 						  InvalidOid,	/* no predefined OID */
 						  InvalidOid,	/* no parent index */
@@ -9602,7 +9718,7 @@ ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
 						  false,	/* check_not_in_use - we did it already */
 						  skip_build,
 						  quiet);
-	if (IsYBRelation(*mutable_rel) && stmt->primary)
+	if (IsYBRelation(*yb_mutable_rel) && stmt->primary)
 	{
 		/*
 		 * Use old rewrite approach for ADD/DROP PRIMARY KEY if
@@ -9611,21 +9727,21 @@ ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
 		if (!skip_build && !yb_enable_alter_table_rewrite)
 		{
 			/* Table will be re-created, along with the dummy PK index. */
-			*mutable_rel =
-				YbATCloneRelationSetPrimaryKey(*mutable_rel, stmt, &address);
+			*yb_mutable_rel =
+				YbATCloneRelationSetPrimaryKey(*yb_mutable_rel, stmt, &address);
 			/*
 			 * Update the table relid so that further passes will operate on
 			 * the new table.
 			 */
-			tab->relid = (*mutable_rel)->rd_id;
+			tab->relid = (*yb_mutable_rel)->rd_id;
 		}
 		else
 		{
-			YbGetTableProperties(*mutable_rel);
+			YbGetTableProperties(*yb_mutable_rel);
 			/* Don't copy split options if we are creating a range key. */
 			bool		skip_copy_split_options = YbATIsRangePk(linitial_node(IndexElem, stmt->indexParams)->ordering,
-																(*mutable_rel)->yb_table_properties->is_colocated,
-																OidIsValid((*mutable_rel)->yb_table_properties->tablegroup_oid));
+																(*yb_mutable_rel)->yb_table_properties->is_colocated,
+																OidIsValid((*yb_mutable_rel)->yb_table_properties->tablegroup_oid));
 
 			if (!skip_build)
 			{
@@ -9634,7 +9750,7 @@ ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
 				 * rewrite. So if this is partitioned table, we need to add
 				 * its children to the work queue as well.
 				 */
-				if ((*mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+				if ((*yb_mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 					YbATSetPKRewriteChildPartitions(yb_wqueue, tab,
 													skip_copy_split_options);
 				tab->rewrite |= YB_AT_REWRITE_ALTER_PRIMARY_KEY;
@@ -9662,6 +9778,21 @@ ATExecAddIndex(List **yb_wqueue, AlteredTableInfo *tab, Relation *mutable_rel,
 		RelationPreserveStorage(irel->rd_node, true);
 		index_close(irel, NoLock);
 	}
+	else if (is_rebuild && !tab->rewrite
+			 && IsYBRelation(*yb_mutable_rel)
+			 && !tab->yb_index_rewrite_warning_logged
+			 && !YBSuppressUnsafeAlterNotice())
+	{
+		tab->yb_index_rewrite_warning_logged = true;
+		ereport(NOTICE,
+				(errmsg("index rewrite may lead to inconsistencies"),
+				 errdetail("Concurrent DMLs may not be reflected in the new"
+						   " index."),
+				 errhint("See https://github.com/yugabyte/yugabyte-db/issues/"
+						 "19860. Set 'ysql_suppress_unsafe_alter_notice'"
+						 " yb-tserver gflag to true to suppress this"
+						 " notice.")));
+	}
 
 	return address;
 }
@@ -9684,7 +9815,7 @@ ATExecAddStatistics(AlteredTableInfo *tab, Relation rel,
 	/* The CreateStatsStmt has already been through transformStatsStmt */
 	Assert(stmt->transformed);
 
-	address = CreateStatistics(stmt);
+	address = CreateStatistics(stmt, !is_rebuild);
 
 	return address;
 }
@@ -10317,7 +10448,7 @@ ATAddForeignKeyConstraint(List **wqueue, AlteredTableInfo *tab, Relation rel,
 		 * strategy number is equality.  (Is it reasonable to insist that
 		 * every such index AM use btree's number for equality?)
 		 */
-		if (amid != BTREE_AM_OID && amid != LSM_AM_OID)
+		if (amid != BTREE_AM_OID && amid != LSM_AM_OID) /* YB */
 			elog(ERROR, "only b-tree and lsm indexes are supported for foreign keys");
 		eqstrategy = BTEqualStrategyNumber;
 
@@ -12885,6 +13016,14 @@ validateForeignKeyConstraint(char *conname,
 	MemoryContext perTupCxt;
 	TupleTableSlot *ybSlot;
 
+	/*
+	 * YB: For xCluster targets in automatic mode, we skip validating existing
+	 * rows against the foreign key. The source universe has already validated
+	 * the constraint.
+	 */
+	if (yb_xcluster_automatic_mode_target_ddl)
+		return;
+
 	ereport(DEBUG1,
 			(errmsg_internal("validating foreign key constraint \"%s\"", conname)));
 
@@ -12906,10 +13045,19 @@ validateForeignKeyConstraint(char *conname,
 	/*
 	 * See if we can do it with a single LEFT JOIN query.  A false result
 	 * indicates we must proceed with the fire-the-trigger method.
-	 * Note: YB handles LEFT JOIN inefficiently. So skip this approach and
-	 * call trigger on each row instead. As triggers can buffer the FK check.
+	 *
+	 * YB: this query takes no row locks, so it is safe only if table locks
+	 * ensure that all new writes invisible to the scan apply FK triggers.
+	 * ADD FOREIGN KEY: its ShareRowExclusiveLock blocks writers during the
+	 * check. VALIDATE: the same lock, taken by ADD ... NOT VALID, waited
+	 * out every writer that started before the triggers existed. YB table
+	 * locks block writers only if object locking is enabled, i.e. the
+	 * non-legacy DDL mode. Without them, a DELETE could remove the parent
+	 * of a child row that the check passed and leave that child orphaned.
 	 */
-	if (!IsYBRelation(rel) && RI_Initial_Check(&trig, rel, pkrel))
+	if ((!IsYBRelation(rel) ||
+		 (!YBCIsLegacyModeForCatalogOps() && yb_enable_batchednl)) &&
+		RI_Initial_Check(&trig, rel, pkrel))
 		return;
 
 	/*
@@ -12932,16 +13080,16 @@ validateForeignKeyConstraint(char *conname,
 										  "validateForeignKeyConstraint",
 										  ALLOCSET_SMALL_SIZES);
 
-	YbFKTriggerScanDesc fk_scan = YbFKTriggerScanBegin(scan,
-													   ForwardScanDirection,
-													   &trig,
-													   rel,
-													   *YBCGetGFlags()->ysql_session_max_batch_size,
-													   perTupCxt);
+	YbFKTriggerScanDesc yb_fk_scan = YbFKTriggerScanBegin(scan,
+														  ForwardScanDirection,
+														  &trig,
+														  rel,
+														  *YBCGetGFlags()->ysql_session_max_batch_size,
+														  perTupCxt);
 
 	oldcxt = MemoryContextSwitchTo(perTupCxt);
 
-	while ((ybSlot = YbFKTriggerScanGetNext(fk_scan, slot)) != NULL)
+	while ((ybSlot = YbFKTriggerScanGetNext(yb_fk_scan, slot)) != NULL)
 	{
 		LOCAL_FCINFO(fcinfo, 0);
 		TriggerData trigdata = {0};
@@ -12964,7 +13112,7 @@ validateForeignKeyConstraint(char *conname,
 		trigdata.tg_trigtuple = ExecFetchSlotHeapTuple(ybSlot, false, NULL);
 		trigdata.tg_trigslot = ybSlot;
 		trigdata.tg_trigger = &trig;
-		trigdata.estate = fk_scan->estate;
+		trigdata.estate = yb_fk_scan->estate;
 
 		fcinfo->context = (Node *) &trigdata;
 
@@ -12979,7 +13127,7 @@ validateForeignKeyConstraint(char *conname,
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(perTupCxt);
 	table_endscan(scan);
-	YbFKTriggerScanEnd(fk_scan);
+	YbFKTriggerScanEnd(yb_fk_scan);
 	UnregisterSnapshot(snapshot);
 	if (!IsYBRelation(rel))
 		ExecDropSingleTupleTableSlot(slot);
@@ -13212,7 +13360,7 @@ createForeignKeyCheckTriggers(Oid myRelOid, Oid refRelOid,
  */
 static void
 ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
-					 Relation *mutable_rel,
+					 Relation *yb_mutable_rel,
 					 const char *constrName, DropBehavior behavior,
 					 bool recurse, bool recursing,
 					 bool missing_ok, LOCKMODE lockmode)
@@ -13233,7 +13381,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 
 	/* At top level, permission check was done in ATPrepCmd, else do it */
 	if (recursing)
-		ATSimplePermissions(AT_DropConstraint, *mutable_rel, ATT_TABLE | ATT_FOREIGN_TABLE);
+		ATSimplePermissions(AT_DropConstraint, *yb_mutable_rel, ATT_TABLE | ATT_FOREIGN_TABLE);
 
 	conrel = table_open(ConstraintRelationId, RowExclusiveLock);
 
@@ -13243,7 +13391,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 	ScanKeyInit(&skey[0],
 				Anum_pg_constraint_conrelid,
 				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(RelationGetRelid(*mutable_rel)));
+				ObjectIdGetDatum(RelationGetRelid(*yb_mutable_rel)));
 	ScanKeyInit(&skey[1],
 				Anum_pg_constraint_contypid,
 				BTEqualStrategyNumber, F_OIDEQ,
@@ -13267,7 +13415,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 					 errmsg("cannot drop inherited constraint \"%s\" of relation \"%s\"",
-							constrName, RelationGetRelationName(*mutable_rel))));
+							constrName, RelationGetRelationName(*yb_mutable_rel))));
 
 		is_no_inherit_constraint = con->connoinherit;
 		contype = con->contype;
@@ -13280,7 +13428,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 		 * self-referential case.
 		 */
 		if (contype == CONSTRAINT_FOREIGN &&
-			con->confrelid != RelationGetRelid(*mutable_rel))
+			con->confrelid != RelationGetRelid(*yb_mutable_rel))
 		{
 			Relation	frel;
 
@@ -13311,33 +13459,33 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_OBJECT),
 					 errmsg("constraint \"%s\" of relation \"%s\" does not exist",
-							constrName, RelationGetRelationName(*mutable_rel))));
+							constrName, RelationGetRelationName(*yb_mutable_rel))));
 		}
 		else
 		{
 			ereport(NOTICE,
 					(errmsg("constraint \"%s\" of relation \"%s\" does not exist, skipping",
-							constrName, RelationGetRelationName(*mutable_rel))));
+							constrName, RelationGetRelationName(*yb_mutable_rel))));
 			table_close(conrel, RowExclusiveLock);
 			return;
 		}
 	}
 
-	if (IsYBRelation(*mutable_rel) && contype == CONSTRAINT_PRIMARY)
+	if (IsYBRelation(*yb_mutable_rel) && contype == CONSTRAINT_PRIMARY)
 	{
 		if (!yb_enable_alter_table_rewrite)
 		{
 			/* Table will be re-created without a dummy PK index. */
-			*mutable_rel = YbATCloneRelationSetPrimaryKey(*mutable_rel,
-														  NULL /* stmt */ ,
-														  NULL /* result */ );
+			*yb_mutable_rel = YbATCloneRelationSetPrimaryKey(*yb_mutable_rel,
+															 NULL /* stmt */ ,
+															 NULL /* result */ );
 
 			/*
 			 * Update the table relid so that further passes will operate on
 			 * the new table.
 			 */
 			if (tab)
-				tab->relid = RelationGetRelid(*mutable_rel);
+				tab->relid = RelationGetRelid(*yb_mutable_rel);
 		}
 		else
 		{
@@ -13346,7 +13494,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 			 * rewrite. So if this is partitioned table, we need to add
 			 * its children to the work queue as well.
 			 */
-			if ((*mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+			if ((*yb_mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 				YbATSetPKRewriteChildPartitions(yb_wqueue,
 												tab, false /* skip_copy_split_options */ );
 			tab->rewrite |= YB_AT_REWRITE_ALTER_PRIMARY_KEY;
@@ -13358,7 +13506,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 	 * the dependency mechanism, so we're done here.
 	 */
 	if (contype != CONSTRAINT_CHECK &&
-		(*mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		(*yb_mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 	{
 		table_close(conrel, RowExclusiveLock);
 		return;
@@ -13370,7 +13518,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 	 * use find_all_inheritors to do it in one pass.
 	 */
 	if (!is_no_inherit_constraint)
-		children = find_inheritance_children(RelationGetRelid(*mutable_rel), lockmode);
+		children = find_inheritance_children(RelationGetRelid(*yb_mutable_rel), lockmode);
 	else
 		children = NIL;
 
@@ -13379,7 +13527,7 @@ ATExecDropConstraint(List **yb_wqueue, AlteredTableInfo *tab,
 	 * recurse, it's a user error.  It doesn't make sense to have a constraint
 	 * be defined only on the parent, especially if it's a partitioned table.
 	 */
-	if ((*mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
+	if ((*yb_mutable_rel)->rd_rel->relkind == RELKIND_PARTITIONED_TABLE &&
 		children != NIL && !recurse)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
@@ -13656,7 +13804,7 @@ ATPrepAlterColumnType(List **wqueue,
 
 		tab->newvals = lappend(tab->newvals, newval);
 		if (ATColumnChangeRequiresRewrite(transform, attnum))
-		{
+		{						/* YB */
 			tab->rewrite |= AT_REWRITE_COLUMN_REWRITE;
 			if (IsYBRelation(rel) && yb_enable_alter_table_rewrite)
 			{
@@ -13913,6 +14061,15 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 	attnum = attTup->attnum;
 	attOldTup = TupleDescAttr(tab->oldDesc, attnum - 1);
 
+	/* YB: Record altered column for in-place index attribute type update path */
+	if (IsYBRelation(tab->rel) && !tab->rewrite)
+	{
+		if (tab->yb_altered_column_attnums == NULL)
+			tab->yb_altered_column_attnums = bms_make_singleton(attnum);
+		else
+			tab->yb_altered_column_attnums = bms_add_member(tab->yb_altered_column_attnums, attnum);
+	}
+
 	/* Check for multiple ALTER TYPE on same column --- can't cope */
 	if (attTup->atttypid != attOldTup->atttypid ||
 		attTup->atttypmod != attOldTup->atttypmod)
@@ -14014,6 +14171,9 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 						relKind == RELKIND_PARTITIONED_INDEX)
 					{
 						Assert(foundObject.objectSubId == 0);
+						if (IsYBRelation(rel))
+							YbCheckAlterTypeOfVectorIndexColumn(foundObject.objectId,
+																colName);
 						RememberIndexForRebuilding(foundObject.objectId, tab);
 					}
 					else if (relKind == RELKIND_SEQUENCE)
@@ -14183,7 +14343,7 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 			case OCLASS_TSCONFIG:
 			case OCLASS_ROLE:
 			case OCLASS_DATABASE:
-			case OCLASS_TBLGROUP:
+			case OCLASS_YBTBLGROUP:
 			case OCLASS_TBLSPACE:
 			case OCLASS_FDW:
 			case OCLASS_FOREIGN_SERVER:
@@ -14256,7 +14416,7 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 			elog(ERROR, "found unexpected dependency for column: %s",
 				 getObjectDescription(&foundObject, false));
 
-		CatalogTupleDelete(depRel, depTup);
+		CatalogTupleDelete(depRel, depTup /* yb_tup */ );
 	}
 
 	systable_endscan(scan);
@@ -14368,7 +14528,7 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 		attTup->attalign = tform->typalign;
 		attTup->attstorage = tform->typstorage;
 		attTup->attcompression = InvalidCompressionMethod;
-	}
+	}							/* YB */
 
 	ReleaseSysCache(typeTuple);
 
@@ -14393,7 +14553,7 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation *yb_mutable_rel,
 		 * Drop any pg_statistic entry for the column, since it's now wrong type
 		 */
 		RemoveStatistics(RelationGetRelid(rel), attnum);
-	}
+	}							/* YB */
 
 	InvokeObjectPostAlterHook(RelationRelationId,
 							  RelationGetRelid(*yb_mutable_rel), attnum);
@@ -14558,6 +14718,26 @@ RememberIndexForRebuilding(Oid indoid, AlteredTableInfo *tab)
 			tab->changedIndexDefs = lappend(tab->changedIndexDefs,
 											defstring);
 
+			Relation	indexRel = index_open(indoid, AccessShareLock);
+			if (IsYBRelation(indexRel))
+			{
+				/*
+				 * Capture the index's existing split options:
+				 * During ALTER TYPE table rewrite on columns with dependent indexes, indexes are
+				 * rebuilt by dropping and recreating them. We skip DocDB index table creation during
+				 * rebuild phase and defer it to reindex phase. Since DocDB index don't exist during
+				 * reindex phase, split options must be retrieved beforehand and passed via these
+				 * parallel lists to restore correct split options.
+				 */
+				YbOptSplit *splitOpt = YbGetSplitOptions(indexRel);
+				if (splitOpt)
+					splitOpt->split_points = NIL;  /* Clear split points - incompatible with new type */
+				tab->changedIndexSplitOpts = lappend(tab->changedIndexSplitOpts, splitOpt);
+				tab->changedIndexNames = lappend(tab->changedIndexNames,
+												 pstrdup(RelationGetRelationName(indexRel)));
+			}
+			index_close(indexRel, AccessShareLock);
+
 			/*
 			 * Remember if this index is used for the table's replica identity
 			 * or if it is a clustered index, so that ATPostAlterTypeCleanup()
@@ -14630,6 +14810,43 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	 * constraint or index we're processing to figure out which relation to
 	 * operate on.
 	 */
+
+	/*
+	 * YB: Sort constraints so PRIMARY KEY constraints are processed first.
+	 * When a PRIMARY KEY is altered, it schedules a table rewrite which other
+	 * constraints can then detect and avoid docdb index creation during rebuild phase.
+	 */
+	List *pk_oids = NIL;
+	List *pk_defs = NIL;
+	List *other_oids = NIL;
+	List *other_defs = NIL;
+
+	forboth(oid_item, tab->changedConstraintOids,
+			def_item, tab->changedConstraintDefs)
+	{
+		Oid oldId = lfirst_oid(oid_item);
+		HeapTuple tup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(oldId));
+
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for constraint %u", oldId);
+
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+		bool is_primary = (con->contype == CONSTRAINT_PRIMARY);
+		ReleaseSysCache(tup);
+
+		if (is_primary)
+		{
+			pk_oids = lappend_oid(pk_oids, oldId);
+			pk_defs = lappend(pk_defs, lfirst(def_item));
+			continue;
+		}
+		other_oids = lappend_oid(other_oids, oldId);
+		other_defs = lappend(other_defs, lfirst(def_item));
+	}
+
+	tab->changedConstraintOids = list_concat(pk_oids, other_oids);
+	tab->changedConstraintDefs = list_concat(pk_defs, other_defs);
+
 	forboth(oid_item, tab->changedConstraintOids,
 			def_item, tab->changedConstraintDefs)
 	{
@@ -14640,6 +14857,7 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		Oid			confrelid;
 		char		contype;
 		bool		conislocal;
+		bool		yb_reuse_index = false;
 
 		tup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(oldId));
 		if (!HeapTupleIsValid(tup)) /* should not happen */
@@ -14660,7 +14878,14 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		ReleaseSysCache(tup);
 
 		ObjectAddressSet(obj, ConstraintRelationId, oldId);
-		add_exact_object_address(&obj, objects);
+		/*
+		 * YB: don't mark the constraint to be dropped just yet, if it has
+		 * an associated index, since we might reuse the index.
+		 * Wait for the decision to be made in ATPostAlterTypeParse below,
+		 * and then mark it to be dropped if needed.
+		 */
+		if (!(IsYBRelation(tab->rel) && OidIsValid(get_constraint_index(oldId))))
+			add_exact_object_address(&obj, objects);
 
 		/*
 		 * If the constraint is inherited (only), we don't want to inject a
@@ -14669,7 +14894,28 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		 * carry the info this far so that we can drop the constraint below.
 		 */
 		if (!conislocal)
+		{
+			/*
+			 * YB: For inherited index-backed constraints, diverge from PG to
+			 * try in-place index attribute update.  Call ATPostAlterTypeParse
+			 * as it evaluates the reusability of the index.
+			 * If the index is not compatible, we follow the same path as PG
+			 * -- add to drop list as we skipped it above.
+			 */
+			if (IsYBRelation(tab->rel) &&
+				OidIsValid(get_constraint_index(oldId)))
+			{
+				ATPostAlterTypeParse(oldId, relid, confrelid,
+									 (char *) lfirst(def_item),
+									 wqueue, lockmode, tab->rewrite,
+									 &yb_reuse_index,
+									 conislocal /* yb_conislocal */ );
+				if (yb_reuse_index)
+					continue;
+				add_exact_object_address(&obj, objects); /* YB */
+			}
 			continue;
+		}
 
 		/*
 		 * When rebuilding an FK constraint that references the table we're
@@ -14682,21 +14928,37 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 
 		ATPostAlterTypeParse(oldId, relid, confrelid,
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, tab->rewrite,
+							 &yb_reuse_index,
+							 conislocal /* yb_conislocal */ );
+
+		/*
+		 * YB: if we're not reusing the constraint's index in place, mark
+		 * it to be dropped now, as we skipped the code above.
+		 */
+		if (!(IsYBRelation(tab->rel) && yb_reuse_index))
+			add_exact_object_address(&obj, objects);
 	}
 	forboth(oid_item, tab->changedIndexOids,
 			def_item, tab->changedIndexDefs)
 	{
 		Oid			oldId = lfirst_oid(oid_item);
 		Oid			relid;
+		bool		yb_reuse_index = false;
 
 		relid = IndexGetRelation(oldId, false);
 		ATPostAlterTypeParse(oldId, relid, InvalidOid,
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, tab->rewrite,
+							 &yb_reuse_index,
+							 true /* yb_conislocal */ );
 
-		ObjectAddressSet(obj, RelationRelationId, oldId);
-		add_exact_object_address(&obj, objects);
+		/* YB: in-place indexes are not added to the drop list */
+		if (!(IsYBRelation(tab->rel) && yb_reuse_index))
+		{
+			ObjectAddressSet(obj, RelationRelationId, oldId);
+			add_exact_object_address(&obj, objects);
+		}
 	}
 
 	/* add dependencies for new statistics */
@@ -14709,7 +14971,9 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		relid = StatisticsGetRelation(oldId, false);
 		ATPostAlterTypeParse(oldId, relid, InvalidOid,
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, tab->rewrite,
+							 NULL /* yb_reuse_index */ ,
+							 true /* yb_conislocal */ );
 
 		ObjectAddressSet(obj, StatisticExtRelationId, oldId);
 		add_exact_object_address(&obj, objects);
@@ -14772,7 +15036,8 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
  */
 static void
 ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, char *cmd,
-					 List **wqueue, LOCKMODE lockmode, bool rewrite)
+					 List **wqueue, LOCKMODE lockmode, bool rewrite,
+					 bool *yb_reuse_index, bool yb_conislocal)
 {
 	List	   *raw_parsetree_list;
 	List	   *querytree_list;
@@ -14844,20 +15109,36 @@ ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, char *cmd,
 			AlterTableCmd *newcmd;
 
 			if (!rewrite)
-				TryReuseIndex(oldId, stmt);
+				TryReuseIndex(oldId, stmt, yb_reuse_index);
 
-			if (IsYugaByteEnabled())
-				YbATCopyIndexSplitOptions(oldId, stmt, tab);
+			if (IsYBRelation(tab->rel) && yb_reuse_index != NULL && *yb_reuse_index)
+			{
+				/*
+				 * YB: For YB relations, if the index is reusable, update
+				 * the index's attribute type metadata in-place.
+				 */
+				newcmd = makeNode(AlterTableCmd);
+				newcmd->subtype = AT_YbAlterIndexAttributeType;
+				newcmd->yb_old_index_oid = oldId;
+				newcmd->def = (Node *) stmt;
+				tab->subcmds[AT_PASS_OLD_INDEX] =
+					lappend(tab->subcmds[AT_PASS_OLD_INDEX], newcmd);
+			}
+			else
+			{
+				if (IsYugaByteEnabled())
+					YbATCopyIndexSplitOptions(oldId, stmt, tab);
 
-			stmt->reset_default_tblspc = true;
-			/* keep the index's comment */
-			stmt->idxcomment = GetComment(oldId, RelationRelationId, 0);
+				stmt->reset_default_tblspc = true;
+				/* keep the index's comment */
+				stmt->idxcomment = GetComment(oldId, RelationRelationId, 0);
 
-			newcmd = makeNode(AlterTableCmd);
-			newcmd->subtype = AT_ReAddIndex;
-			newcmd->def = (Node *) stmt;
-			tab->subcmds[AT_PASS_OLD_INDEX] =
-				lappend(tab->subcmds[AT_PASS_OLD_INDEX], newcmd);
+				newcmd = makeNode(AlterTableCmd);
+				newcmd->subtype = AT_ReAddIndex;
+				newcmd->def = (Node *) stmt;
+				tab->subcmds[AT_PASS_OLD_INDEX] =
+					lappend(tab->subcmds[AT_PASS_OLD_INDEX], newcmd);
+			}
 		}
 		else if (IsA(stm, AlterTableStmt))
 		{
@@ -14877,23 +15158,43 @@ ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, char *cmd,
 					indoid = get_constraint_index(oldId);
 
 					if (!rewrite)
-						TryReuseIndex(indoid, indstmt);
-					/* keep any comment on the index */
-					indstmt->idxcomment = GetComment(indoid,
-													 RelationRelationId, 0);
-					indstmt->reset_default_tblspc = true;
+						TryReuseIndex(indoid, indstmt, yb_reuse_index);
 
-					cmd->subtype = AT_ReAddIndex;
-					tab->subcmds[AT_PASS_OLD_INDEX] =
-						lappend(tab->subcmds[AT_PASS_OLD_INDEX], cmd);
+					if (IsYBRelation(tab->rel) && yb_reuse_index != NULL && *yb_reuse_index)
+					{
+						cmd->subtype = AT_YbAlterIndexAttributeType;
+						cmd->yb_old_index_oid = indoid;
+						tab->subcmds[AT_PASS_OLD_INDEX] =
+							lappend(tab->subcmds[AT_PASS_OLD_INDEX], cmd);
+					}
+					/*
+					 * YB: If the constraint is inherited, and the backing
+					 * index is NOT reusable, we follow PG. PG doesn't
+					 * queue AT_ReAddIndex entries for the children. Instead,
+					 * it relies on the parent's redefinition to recurse to
+					 * to the children. So, return here.
+					 */
+					else if (IsYBRelation(tab->rel) && !yb_conislocal)
+						continue;
+					else
+					{
+						/* keep any comment on the index */
+						indstmt->idxcomment = GetComment(indoid,
+														 RelationRelationId, 0);
+						indstmt->reset_default_tblspc = true;
 
-					/* recreate any comment on the constraint */
-					RebuildConstraintComment(tab,
-											 AT_PASS_OLD_INDEX,
-											 oldId,
-											 rel,
-											 NIL,
-											 indstmt->idxname);
+						cmd->subtype = AT_ReAddIndex;
+						tab->subcmds[AT_PASS_OLD_INDEX] =
+							lappend(tab->subcmds[AT_PASS_OLD_INDEX], cmd);
+
+						/* recreate any comment on the constraint */
+						RebuildConstraintComment(tab,
+												 AT_PASS_OLD_INDEX,
+												 oldId,
+												 rel,
+												 NIL,
+												 indstmt->idxname);
+					}
 				}
 				else if (cmd->subtype == AT_AddConstraint)
 				{
@@ -15033,15 +15334,21 @@ RebuildConstraintComment(AlteredTableInfo *tab, int pass, Oid objid,
 /*
  * Subroutine for ATPostAlterTypeParse().  Calls out to CheckIndexCompatible()
  * for the real analysis, then mutates the IndexStmt based on that verdict.
+ * YB: If CheckIndexCompatible returns true, set *yb_reuse_index to true
+ * (for YB in-place pg_attribute update path).
  */
 static void
-TryReuseIndex(Oid oldId, IndexStmt *stmt)
+TryReuseIndex(Oid oldId, IndexStmt *stmt, bool *yb_reuse_index)
 {
 	if (CheckIndexCompatible(oldId,
 							 stmt->accessMethod,
 							 stmt->indexParams,
-							 stmt->excludeOpNames))
+							 stmt->excludeOpNames,
+							 stmt->whereClause /* yb_where_clause */ ))
 	{
+		if (yb_reuse_index != NULL)
+			*yb_reuse_index = true;
+
 		Relation	irel = index_open(oldId, NoLock);
 
 		/* If it's a partitioned index, there is no storage to share. */
@@ -15051,6 +15358,23 @@ TryReuseIndex(Oid oldId, IndexStmt *stmt)
 			stmt->oldCreateSubid = irel->rd_createSubid;
 			stmt->oldFirstRelfilenodeSubid = irel->rd_firstRelfilenodeSubid;
 		}
+		index_close(irel, NoLock);
+	}
+	else if (IsYugaByteEnabled())
+	{
+		/*
+		 * YB: The index is not reusable, so its DocDB table will be dropped
+		 * and re-created.  Record the old relfilenode on the IndexStmt so
+		 * that the master can apply its table rewrite guardrails (e.g., for
+		 * non-automatic mode xCluster replication) to the new index's
+		 * CreateTable request.
+		 */
+		Relation	irel = index_open(oldId, NoLock);
+
+		/* Partitioned indexes have no DocDB table of their own. */
+		if (irel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX &&
+			IsYBRelation(irel))
+			stmt->yb_index_old_relfilenode = YbGetRelfileNodeId(irel);
 		index_close(irel, NoLock);
 	}
 }
@@ -15688,6 +16012,19 @@ ATPrepSetTableSpace(AlteredTableInfo *tab, Relation rel, const char *tablespacen
 				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
 				 errmsg("cannot set tablespace for primary key index")));
 
+	if (IsYugaByteEnabled() && tablespacename &&
+		rel->rd_index &&
+		rel->rd_indam && rel->rd_indam->yb_amiscopartitioned)
+		/*
+		 * YB: Disable setting a tablespace directly on a copartitioned index
+		 * (e.g. the ybhnsw vector index).  It is stored on the indexed table's
+		 * own tablets and always follows the indexed table's tablespace, so it
+		 * can only be moved by moving the indexed table.
+		 */
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("cannot set tablespace for a vector index")));
+
 	if (IsYugaByteEnabled() && !yb_cascade && MyDatabaseColocated &&
 		YbGetTableProperties(rel)->is_colocated)
 	{
@@ -15833,6 +16170,27 @@ ATExecSetRelOptions(Relation rel, List *defList, AlterTableType operation,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("WITH CHECK OPTION is supported only on automatically updatable views"),
 						 errhint("%s", _(view_updatable_error))));
+		}
+	}
+
+	/*
+	 * YB: ensure the new yb_presplit value (if any) is compatible with the
+	 * relation's hash/range partitioning.  Syntactic validation already ran
+	 * via the reloption validate_cb.
+	 */
+	if (IsYBRelation(rel) && newOptions != (Datum) 0)
+	{
+		ListCell   *lc;
+
+		foreach(lc, untransformRelOptions(newOptions))
+		{
+			DefElem    *def = (DefElem *) lfirst(lc);
+
+			if (strcmp(def->defname, "yb_presplit") == 0)
+			{
+				YbValidatePresplitForRelation(rel, defGetString(def));
+				break;
+			}
 		}
 	}
 
@@ -16052,35 +16410,8 @@ ATExecSetTableSpaceNoStorage(Relation rel, Oid newTableSpace)
 	}
 
 	if (IsYBRelation(rel))
-	{
-		Datum	   *options;
-		int			num_options;
-
-		yb_get_tablespace_options(&options, &num_options, newTableSpace);
-		/*
-		 * Validation should only happen on tablespaces that have a defined
-		 * replica placement
-		 */
-		for (int i = 0; i < num_options; i++)
-		{
-			char	   *option = text_to_cstring(DatumGetTextP(options[i]));
-			const char *placement_str = "replica_placement=";
-			int			placement_strlen = strlen(placement_str);
-
-			if (strncmp(option, placement_str, placement_strlen) == 0)
-			{
-				YBCValidatePlacement(option + placement_strlen,
-									 true); /* check_satisfiable */
-			}
-			else
-			{
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						 errmsg("expected replica_placement option. Got %s", option)));
-			}
-			pfree(option);
-		}
-	}
+		yb_validate_tablespace_placement_by_oid(newTableSpace,
+											true /* check_satisfiable */ );
 
 	/* Update can be done, so change reltablespace */
 	SetRelationTableSpace(rel, newTableSpace, InvalidOid);
@@ -16277,9 +16608,11 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 			continue;
 
 		/*
-		 * In YB, a primary key index is an intrinsic part of its base table.
-		 * For a primary key index, we only need to update the
-		 * new_tablespaceoid field in pg_class.
+		 * In YB, a primary key index is an intrinsic part of its base table,
+		 * and a copartitioned index (e.g. the ybhnsw vector index) is stored on
+		 * its base table's tablets.  Neither owns separate tablets, so we only
+		 * update their new_tablespaceoid field in pg_class rather than moving
+		 * them independently.
 		 */
 		if (relForm->relkind == RELKIND_INDEX ||
 			relForm->relkind == RELKIND_PARTITIONED_INDEX)
@@ -16287,15 +16620,19 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 			yb_index_rel = RelationIdGetRelation(relOid);
 			bool		isPrimaryIndex = (yb_index_rel != NULL &&
 										  yb_index_rel->rd_index->indisprimary);
+			bool		isCopartitionedIndex = (yb_index_rel != NULL &&
+												yb_index_rel->rd_indam &&
+												yb_index_rel->rd_indam->yb_amiscopartitioned);
 
 			RelationClose(yb_index_rel);
 
-			if (isPrimaryIndex)
+			if (isPrimaryIndex || isCopartitionedIndex)
 			{
 				/*
-				 * We move the primary key indexes along with the tables that
-				 * they are associated with when using the following commands
-				 * ALTER TABLE/INDEX/MATERIALIZED VIEW ... SET TABLESPACE ...
+				 * We move primary key and copartitioned indexes along with the
+				 * tables that they are associated with when using the following
+				 * commands ALTER TABLE/INDEX/MATERIALIZED VIEW ... SET
+				 * TABLESPACE ...
 				 */
 				if (yb_cascade || (!yb_cascade && stmt->objtype == OBJECT_TABLE))
 				{
@@ -16330,16 +16667,16 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 		/*
 		 * If CASCADE is not specified, only move the object type requested.
 		 */
-		if (!yb_cascade &&
-			((stmt->objtype == OBJECT_TABLE &&
-			  relForm->relkind != RELKIND_RELATION &&
-			  relForm->relkind != RELKIND_PARTITIONED_TABLE) ||
-			 (stmt->objtype == OBJECT_INDEX &&
-			  relForm->relkind != RELKIND_INDEX &&
-			  relForm->relkind != RELKIND_PARTITIONED_INDEX) ||
-			 (stmt->objtype == OBJECT_MATVIEW &&
-			  relForm->relkind != RELKIND_MATVIEW)))
-			continue;
+		if ((stmt->objtype == OBJECT_TABLE &&
+			 relForm->relkind != RELKIND_RELATION &&
+			 relForm->relkind != RELKIND_PARTITIONED_TABLE) ||
+			(stmt->objtype == OBJECT_INDEX &&
+			 relForm->relkind != RELKIND_INDEX &&
+			 relForm->relkind != RELKIND_PARTITIONED_INDEX) ||
+			(stmt->objtype == OBJECT_MATVIEW &&
+			 relForm->relkind != RELKIND_MATVIEW))
+			if (!yb_cascade)
+				continue;
 
 		/* Check if we are only moving objects owned by certain roles */
 		if (role_oids != NIL && !list_member_oid(role_oids, relForm->relowner))
@@ -16366,7 +16703,7 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 		else
 			LockRelationOid(relOid, AccessExclusiveLock);
 
-		/* Update the pg_shdepend tables */
+		/* YB: Update the pg_shdepend tables */
 		changeDependencyOnTablespace(RelationRelationId, relOid,
 									 new_tablespaceoid);
 
@@ -16378,7 +16715,7 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 	table_close(rel, AccessShareLock);
 
 	if (relations == NIL)
-	{
+	{							/* YB */
 		ereport(NOTICE,
 				(errcode(ERRCODE_NO_DATA_FOUND),
 				 errmsg("no matching relations in tablespace \"%s\" found",
@@ -17406,7 +17743,7 @@ drop_parent_dependency(Oid relid, Oid refclassid, Oid refobjid,
 			dep->refobjid == refobjid &&
 			dep->refobjsubid == 0 &&
 			dep->deptype == deptype)
-			CatalogTupleDelete(catalogRelation, depTuple);
+			CatalogTupleDelete(catalogRelation, depTuple /* yb_tup */ );
 	}
 
 	systable_endscan(scan);
@@ -19636,7 +19973,7 @@ ATExecAttachPartition(List **wqueue, Relation rel, PartitionCmd *cmd,
 	StorePartitionBound(attachrel, rel, cmd->bound);
 
 	/* Ensure there exists a correct set of indexes in the partition. */
-	AttachPartitionEnsureIndexes(rel, attachrel, wqueue);
+	AttachPartitionEnsureIndexes(rel, attachrel, wqueue /* yb_wqueue */ );
 
 	/* and triggers */
 	CloneRowTriggersToPartition(rel, attachrel);
@@ -20225,7 +20562,7 @@ ATExecDetachPartition(List **wqueue, AlteredTableInfo *tab, Relation rel,
 			CommitTransactionCommand();
 
 			StartTransactionCommand();
-		}
+		}						/* YB */
 
 		/*
 		 * Now wait.  This ensures that all queries that were planned
@@ -20643,9 +20980,6 @@ DetachAddConstraintIfNeeded(List **wqueue, Relation partRel)
 	constraintExpr = RelationGetPartitionQual(partRel);
 	constraintExpr = (List *) eval_const_expressions(NULL, (Node *) constraintExpr);
 
-	/* Drop any triggers that were cloned on creation/attach. */
-	DropClonedTriggersFromPartition(RelationGetRelid(partRel));
-
 	/*
 	 * Avoid adding a new constraint if the needed constraint is implied by an
 	 * existing constraint
@@ -20937,6 +21271,9 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 								   RelationGetRelationName(parentTbl),
 								   RelationGetRelationName(partIdx))));
 		}
+
+		/* YB: xCluster source cannot attach an invalid index. */
+		YbCheckAttachedIndexIsValid(partIdx);
 
 		/* All good -- do it */
 		IndexSetParentIndex(partIdx, RelationGetRelid(parentIdx));
@@ -21276,7 +21613,11 @@ YbATCopyStats(Oid old_relid, RangeVar *new_rel, Oid new_relid,
 		stmt = YbGenerateClonedExtStatsStmt(new_rel, old_relid,
 											stat_ext_form->oid, attmap);
 		stmt->defnames = stringToQualifiedNameList(orig_stats_name);
-		CreateStatistics(stmt);
+		/*
+		 * Re-creating statistics during a rewrite must not require CREATE on
+		 * the schema, matching the !is_rebuild case in ATExecAddStatistics.
+		 */
+		CreateStatistics(stmt, false /* check_rights */ );
 	}
 	systable_endscan(scan);
 	table_close(pg_statistic_ext, RowExclusiveLock);
@@ -21811,7 +22152,30 @@ YbATGetCloneTableStmt(const char *namespace_name, const char *table_name,
 	}
 
 	if (clone_split_options)
+	{
 		create_stmt->split_options = YbGetSplitOptions(rel);
+
+		/*
+		 * Filter out yb_presplit from cloned reloptions since we are
+		 * also setting split_options.  DefineRelation will re-derive
+		 * yb_presplit from split_options.  Without this, DefineRelation
+		 * would see both and raise a duplicate parameter error.
+		 */
+		if (create_stmt->options)
+		{
+			ListCell   *lc;
+			List	   *filtered_options = NIL;
+
+			foreach(lc, create_stmt->options)
+			{
+				DefElem    *def = (DefElem *) lfirst(lc);
+
+				if (strcmp(def->defname, "yb_presplit") != 0)
+					filtered_options = lappend(filtered_options, def);
+			}
+			create_stmt->options = filtered_options;
+		}
+	}
 
 	/*
 	 * Set attributes and their defaults.
@@ -22551,7 +22915,8 @@ YbATCopyTableRowsUnchecked(Relation old_rel, Relation new_rel,
 	 * checking all the constraints.
 	 */
 	snapshot = RegisterSnapshot(GetLatestSnapshot());
-	scan = heap_beginscan(old_rel, snapshot, 0, NULL, NULL, SO_TYPE_SEQSCAN);
+	scan = heap_beginscan(old_rel, snapshot, 0, NULL, NULL, SO_TYPE_SEQSCAN,
+						  NULL);	/* yb_options */
 
 	/*
 	 * Switch to per-tuple memory context and reset it for each tuple
@@ -23558,8 +23923,8 @@ YbATCopyIndexSplitOptions(Oid oldId, IndexStmt *stmt, AlteredTableInfo *tab)
 		}
 		if (yb_copy_split_options)
 			stmt->split_options = YbGetSplitOptions(idx_rel);
-		RelationClose(idx_rel);
 	}
+	RelationClose(idx_rel);
 }
 
 /*
@@ -23589,4 +23954,226 @@ YbIsTablePartOfPublication(Oid relOid)
 	table_close(pubrel, AccessShareLock);
 
 	return is_part_of_pub;
+}
+
+/*
+ * YB: Update an index's catalog entries in place for ALTER COLUMN TYPE (no new OID).
+ *
+ *  - pg_attribute: Index columns that map to altered table columns take the
+ *      table column's type fields. For an index with expressions or a predicate,
+ *      expression columns take the typmod of the reparsed expression.
+ *  - pg_index: For an index with expressions or a predicate, indexprs, indpred
+ *      are replaced by the reparsed trees in pg_index.
+ */
+static ObjectAddress
+YbATExecAlterIndexAttributeType(AlteredTableInfo *tab, Relation rel,
+								AlterTableCmd *cmd, LOCKMODE lockmode)
+{
+	Oid			index_oid = cmd->yb_old_index_oid;
+	IndexStmt  *stmt = castNode(IndexStmt, cmd->def);
+	Bitmapset  *yb_altered_attnums = tab->yb_altered_column_attnums;
+	Relation	indexRel;
+	Relation	pg_index;
+	Relation	pg_attribute;
+	HeapTuple	idxTup;
+	HeapTuple	attrTup;
+	Form_pg_index idxForm;
+	SysScanDesc scan;
+	ScanKeyData key[1];
+	TupleDesc	heapTupDesc;
+	bool		has_exprs;
+	bool		has_pred;
+	List	   *new_exprs = NIL;
+	ObjectAddress address = InvalidObjectAddress;
+
+	indexRel = index_open(index_oid, AccessShareLock);
+	heapTupDesc = RelationGetDescr(rel);
+
+	pg_index = table_open(IndexRelationId, RowExclusiveLock);
+	idxTup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
+	if (!HeapTupleIsValid(idxTup))
+		elog(ERROR, "cache lookup failed for index %u", index_oid);
+	idxForm = (Form_pg_index) GETSTRUCT(idxTup);
+
+	has_exprs = !heap_attisnull(idxTup, Anum_pg_index_indexprs, NULL);
+	has_pred = !heap_attisnull(idxTup, Anum_pg_index_indpred, NULL);
+	if (has_exprs)
+		new_exprs = YbComputeIndexExpressions(RelationGetRelid(rel), stmt);
+
+	pg_attribute = table_open(AttributeRelationId, RowExclusiveLock);
+	ScanKeyInit(&key[0],
+				Anum_pg_attribute_attrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(index_oid));
+	scan = systable_beginscan(pg_attribute, AttributeRelidNumIndexId,
+							  true, NULL, 1, key);
+
+	while (HeapTupleIsValid((attrTup = systable_getnext(scan))))
+	{
+		Form_pg_attribute att;
+		int			index_attnum;
+		int			keypos;
+		AttrNumber	table_attnum;
+		Datum		new_values[Natts_pg_attribute];
+		bool		new_nulls[Natts_pg_attribute];
+		bool		do_replace[Natts_pg_attribute];
+		Form_pg_attribute heap_att;
+		HeapTuple	newTuple;
+
+		att = (Form_pg_attribute) GETSTRUCT(attrTup);
+		index_attnum = att->attnum;
+		keypos = index_attnum - 1;
+
+		if (att->attisdropped)
+			continue;
+
+		table_attnum = idxForm->indkey.values[keypos];
+
+		memset(new_values, 0, sizeof(new_values));
+		memset(new_nulls, false, sizeof(new_nulls));
+		memset(do_replace, false, sizeof(do_replace));
+
+		if (table_attnum == 0)
+		{
+			Node	   *expr;
+			int			expr_pos = 0;
+			int			i;
+
+			/* The column's position among the index's expression columns. */
+			for (i = 0; i < keypos; i++)
+			{
+				if (idxForm->indkey.values[i] == 0)
+					expr_pos++;
+			}
+
+			Assert(expr_pos < list_length(new_exprs));
+			expr = (Node *) list_nth(new_exprs, expr_pos);
+
+			/*
+			 * An index column's type may differ from an expression's type when
+			 * the operator class declares a key type (such as ybgin's
+			 * tsvector_ops). The key type is the type that the operator class
+			 * actually stores in the index. The typmod of the index column does
+			 * not change in this case.
+			 */
+			if (exprType(expr) != att->atttypid)
+				continue;
+
+			do_replace[Anum_pg_attribute_atttypmod - 1] = true;
+			new_values[Anum_pg_attribute_atttypmod - 1] = Int32GetDatum(exprTypmod(expr));
+		}
+		else
+		{
+			/* Check if the column is one of the altered columns. */
+			if (!bms_is_member(table_attnum, yb_altered_attnums))
+				continue;
+
+			heap_att = TupleDescAttr(heapTupDesc, AttrNumberGetAttrOffset(table_attnum));
+
+			/*
+			 * Update attribute type-related fields, but not attcollation.
+			 * The index's collation can differ from the table's, so setting it
+			 * to the table's collation would be incorrect. Moreover, the index
+			 * collation does not change on reuse, so there is no need to update
+			 * it.
+			 */
+			do_replace[Anum_pg_attribute_atttypid - 1] = true;
+			new_values[Anum_pg_attribute_atttypid - 1] = ObjectIdGetDatum(heap_att->atttypid);
+			do_replace[Anum_pg_attribute_atttypmod - 1] = true;
+			new_values[Anum_pg_attribute_atttypmod - 1] = Int32GetDatum(heap_att->atttypmod);
+			do_replace[Anum_pg_attribute_attlen - 1] = true;
+			new_values[Anum_pg_attribute_attlen - 1] = Int16GetDatum(heap_att->attlen);
+			do_replace[Anum_pg_attribute_attbyval - 1] = true;
+			new_values[Anum_pg_attribute_attbyval - 1] = BoolGetDatum(heap_att->attbyval);
+			do_replace[Anum_pg_attribute_attalign - 1] = true;
+			new_values[Anum_pg_attribute_attalign - 1] = CharGetDatum(heap_att->attalign);
+			do_replace[Anum_pg_attribute_attstorage - 1] = true;
+			new_values[Anum_pg_attribute_attstorage - 1] = CharGetDatum(heap_att->attstorage);
+		}
+
+		newTuple = heap_modify_tuple(attrTup, RelationGetDescr(pg_attribute),
+									 new_values, new_nulls, do_replace);
+		CatalogTupleUpdate(pg_attribute, &newTuple->t_self, newTuple);
+		heap_freetuple(newTuple);
+	}
+
+	systable_endscan(scan);
+	table_close(pg_attribute, RowExclusiveLock);
+
+	/* Store the reparsed trees in pg_index. */
+	if (has_exprs || has_pred)
+	{
+		Datum		values[Natts_pg_index];
+		bool		nulls[Natts_pg_index];
+		bool		replaces[Natts_pg_index];
+		HeapTuple	newIdxTup;
+
+		memset(values, 0, sizeof(values));
+		memset(nulls, false, sizeof(nulls));
+		memset(replaces, false, sizeof(replaces));
+
+		if (has_exprs)
+		{
+			char	   *exprsString = nodeToString(new_exprs);
+
+			replaces[Anum_pg_index_indexprs - 1] = true;
+			values[Anum_pg_index_indexprs - 1] = CStringGetTextDatum(exprsString);
+			pfree(exprsString);
+		}
+		if (has_pred)
+		{
+			char	   *predString;
+
+			Assert(stmt->whereClause != NULL);
+			predString = nodeToString(stmt->whereClause);
+			replaces[Anum_pg_index_indpred - 1] = true;
+			values[Anum_pg_index_indpred - 1] = CStringGetTextDatum(predString);
+			pfree(predString);
+		}
+
+		newIdxTup = heap_modify_tuple(idxTup, RelationGetDescr(pg_index),
+									  values, nulls, replaces);
+		CatalogTupleUpdate(pg_index, &newIdxTup->t_self, newIdxTup);
+		heap_freetuple(newIdxTup);
+	}
+
+	ReleaseSysCache(idxTup);
+	table_close(pg_index, RowExclusiveLock);
+	index_close(indexRel, AccessShareLock);
+
+	ObjectAddressSet(address, RelationRelationId, index_oid);
+	return address;
+}
+
+/*
+ * Subroutine for ATExecAlterColumnType: reject the ALTER if the column is
+ * used by a vector index (e.g. ybhnsw).
+ *
+ * A vector index is built for a fixed number of dimensions, which DocDB keeps
+ * from CREATE INDEX.  Without a rewrite (e.g. vector(4) -> vector), the index
+ * would be kept while its column loses the dimensions.  Type changes that
+ * rewrite the table are refused too, to keep the rule simple: drop the index
+ * first.  See #36753.
+ */
+static void
+YbCheckAlterTypeOfVectorIndexColumn(Oid indoid, const char *colName)
+{
+	Relation	indexRel = index_open(indoid, AccessShareLock);
+	bool		is_vector_index = (indexRel->rd_indam &&
+								   indexRel->rd_indam->yb_amiscopartitioned);
+
+	index_close(indexRel, AccessShareLock);
+
+	if (is_vector_index)
+	{
+		ObjectAddress obj;
+
+		ObjectAddressSet(obj, RelationRelationId, indoid);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot alter type of a column used by a vector index"),
+				 errdetail("%s depends on column \"%s\"",
+						   getObjectDescription(&obj, false), colName),
+				 errhint("Drop the index first, or add a new column with the new type.")));
+	}
 }

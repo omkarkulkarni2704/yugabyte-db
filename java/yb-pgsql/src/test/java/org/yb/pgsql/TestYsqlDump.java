@@ -15,34 +15,37 @@ package org.yb.pgsql;
 
 import static org.yb.AssertionWrappers.*;
 
+import com.google.common.collect.Sets;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.sql.Statement;
-
 import org.apache.commons.io.FileUtils;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
+import org.yb.YBTestRunner;
+import org.yb.client.TestUtils;
 import org.yb.util.ProcessUtil;
 import org.yb.util.SideBySideDiff;
+import org.yb.util.SkipOnASAN;
+import org.yb.util.SkipOnTSAN;
 import org.yb.util.StringUtil;
-import org.yb.util.YBTestRunnerNonTsanAsan;
-
-import com.google.common.collect.Sets;
 
 /**
  * TestYsqlDump
@@ -59,7 +62,9 @@ import com.google.common.collect.Sets;
  *    which always fails on a new cluster.
  *
  */
-@RunWith(value=YBTestRunnerNonTsanAsan.class)
+@SkipOnTSAN
+@SkipOnASAN
+@RunWith(value=YBTestRunner.class)
 public class TestYsqlDump extends BasePgSQLTest {
   private static final Logger LOG = LoggerFactory.getLogger(TestYsqlDump.class);
 
@@ -96,6 +101,13 @@ public class TestYsqlDump extends BasePgSQLTest {
    * -- Dumped by ysql_dump version 11.2-YB-1.3.2.0-b0
    */
 
+  /**
+   * Fixed key for the psql restrict/unrestrict meta-commands that ysql_dump now emits
+   * around plain-text dumps. Without it a random key is generated per run and the dump
+   * can never match the expected file.
+   */
+  public static final String RESTRICT_KEY = "test";
+
   private static Pattern VERSION_NUMBER_PATTERN = Pattern.compile(
       " version [0-9]+[.][0-9]+-YB-([0-9]+[.]){3}[0-9]+-b[0-9]+");
 
@@ -130,8 +142,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dump.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dump.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
         NoTableSpaces.OFF);
@@ -144,8 +156,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       true /* importDump */,
       "import_db" /* verifyDbName */,
       "results/yb.orig.ysql_dump.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_describe.out" /* expectedDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.out" /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_describe.out" /* outputDescribeFileRelativePath */);
   }
 
@@ -156,8 +168,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dump_with_dump_role_checks.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dump.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_with_dump_role_checks.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
         NoTableSpaces.OFF,
@@ -171,8 +183,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       true /* importDump */,
       "import_db" /* verifyDbName */,
       "results/yb.orig.ysql_dump.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_describe.out" /* expectedDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.out" /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_describe.out" /* outputDescribeFileRelativePath */);
   }
 
@@ -193,8 +205,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dumpall" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dumpall.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
+        "yb_ysql_dumpall.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dumpall.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
         NoTableSpaces.OFF);
@@ -205,8 +217,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       false /* importDump*/,
       "" /* verifyDbName */,
       "results/yb.orig.ysql_dumpall.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dumpall_describe.out" /* outputDescribeFileRelativePath */
     );
   }
@@ -227,11 +239,12 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dumpall" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dumpall.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
+        "yb_ysql_dumpall_with_dump_role_checks.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dumpall.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
-        NoTableSpaces.OFF);
+        NoTableSpaces.OFF,
+        DumpRoleChecks.ON);
 
     // ysql_dumpall cannot be imported as it has DDL that cannot be repeated
     // like CREATE ROLE postgres
@@ -239,8 +252,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       false /* importDump*/,
       "" /* verifyDbName */,
       "results/yb.orig.ysql_dumpall.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dumpall_describe.out" /* outputDescribeFileRelativePath */
     );
   }
@@ -266,9 +279,9 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dumpall" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dumpall_profile_and_role_profiles.sql"
+        "yb.orig.ysql_dumpall_profile_and_role_profiles.sql"
         /* inputFileRelativePath */,
-        "data/yb_ysql_dumpall_profile_and_role_profiles.data.sql"
+        "yb_ysql_dumpall_profile_and_role_profiles.data.sql"
         /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dumpall_profile_and_role_profiles.out"
         /* outputFileRelativePath */,
@@ -282,9 +295,9 @@ public class TestYsqlDump extends BasePgSQLTest {
       "" /* verifyDbName */,
       "results/yb.orig.ysql_dumpall_profile_and_role_profiles.out"
       /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dumpall_describe_profile_and_role_profiles.sql"
+      "yb.orig.ysql_dumpall_describe_profile_and_role_profiles.sql"
       /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dumpall_describe_profile_and_role_profiles.out"
+      "yb.orig.ysql_dumpall_describe_profile_and_role_profiles.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dumpall_describe_profile_and_role_profiles.out"
       /* outputDescribeFileRelativePath */
@@ -312,9 +325,9 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dumpall" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dumpall_profile_and_role_profiles_scram.sql"
+        "yb.orig.ysql_dumpall_profile_and_role_profiles_scram.sql"
         /* inputFileRelativePath */,
-        "data/yb_ysql_dumpall_profile_and_role_profiles_scram.data.sql"
+        "yb_ysql_dumpall_profile_and_role_profiles_scram.data.sql"
         /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dumpall_profile_and_role_profiles_scram.out"
         /* outputFileRelativePath */,
@@ -328,9 +341,9 @@ public class TestYsqlDump extends BasePgSQLTest {
       "" /* verifyDbName */,
       "results/yb.orig.ysql_dumpall_profile_and_role_profiles_scram.out"
       /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dumpall_describe_profile_and_role_profiles.sql"
+      "yb.orig.ysql_dumpall_describe_profile_and_role_profiles.sql"
       /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dumpall_describe_profile_and_role_profiles.out"
+      "yb.orig.ysql_dumpall_describe_profile_and_role_profiles.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dumpall_describe_profile_and_role_profiles_scram.out"
       /* outputDescribeFileRelativePath */
@@ -343,8 +356,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump_without_ybmetadata.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dump_without_ybmetadata.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dump_without_ybmetadata.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_without_ybmetadata.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump_without_ybmetadata.out" /* outputFileRelativePath */,
         IncludeYbMetadata.OFF,
         NoTableSpaces.OFF);
@@ -359,8 +372,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       true /* importDump */,
       "import_db" /* verifyDbName */,
       "results/yb.orig.ysql_dump_without_ybmetadata.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_without_ybmetadata_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_without_ybmetadata_describe.out"
+      "yb.orig.ysql_dump_without_ybmetadata_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_without_ybmetadata_describe.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_without_ybmetadata_describe.out"
       /* outputDescribeFileRelativePath */);
@@ -382,8 +395,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dumpall" /* binaryName */,
         "" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dumpall_without_ybmetadata.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dumpall.sql" /* inputFileRelativePath */,
+        "yb_ysql_dumpall_without_ybmetadata.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dumpall_without_ybmetadata.out" /* outputFileRelativePath */,
         IncludeYbMetadata.OFF,
         NoTableSpaces.OFF);
@@ -394,10 +407,43 @@ public class TestYsqlDump extends BasePgSQLTest {
       false /*importDump*/,
       "" /* verifyDbName */,
       "results/yb.orig.ysql_dumpall_without_ybmetadata.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dumpall_describe.out" /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dumpall_without_ybmetadata_describe.out"
       /* outputDescribeFileRelativePath */);
+  }
+
+  @Test
+  public void ysqlDumpAllSkipsYbSystem() throws Exception {
+    // The master creates yb_system once LISTEN/NOTIFY is enabled. A dump that drops or recreates
+    // it would break LISTEN/NOTIFY on the restore target.
+    restartClusterWithClusterBuilder(cb -> {
+      cb.addCommonFlag("ysql_yb_enable_listen_notify", "true");
+    });
+    BasePgListenNotifyTest.waitForNotificationsTableReady(connection, getConnectionBuilder());
+    final String userDb = "dumpall_user_db";
+    try (Statement stmt = connection.createStatement()) {
+      stmt.execute("CREATE DATABASE " + userDb);
+    }
+
+    File ysqlDumpAllExec = new File(PgRegressBuilder.getPgBinDir(), "ysql_dumpall");
+    File actual = new File(TestUtils.getClassResourceDir(getClass()),
+        "results/yb.orig.ysql_dumpall_skips_yb_system.out");
+    actual.getParentFile().mkdirs();
+    ProcessUtil.executeSimple(Arrays.asList(
+        ysqlDumpAllExec.toString(),
+        "-h", getPgHost(0),
+        "-p", Integer.toString(getPgPort(0)),
+        "-U", DEFAULT_PG_USER,
+        "--clean",
+        "-f", actual.toString()
+    ), "ysql_dumpall");
+
+    String dump = FileUtils.readFileToString(actual, StandardCharsets.UTF_8);
+    assertFalse("ysql_dumpall output references yb_system", dump.contains("yb_system"));
+    // The skip must not hide user databases from dropDBs() or dumpDatabases().
+    assertTrue("missing DROP of " + userDb, dump.contains("DROP DATABASE " + userDb + ";"));
+    assertTrue("missing CREATE of " + userDb, dump.contains("CREATE DATABASE " + userDb + " "));
   }
 
   @Test
@@ -405,8 +451,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "colocated_db" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump_colocated_database.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dump_colocated_database.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dump_colocated_database.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_colocated_database.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump_colocated_database.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
         NoTableSpaces.OFF);
@@ -422,8 +468,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       true /*importDump*/,
       "colocated_db" /*verifyDbName*/,
       "results/yb.orig.ysql_dump_colocated_database.out" /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe_colocated_database.sql" /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_describe_colocated_database.out"
+      "yb.orig.ysql_dump_describe_colocated_database.sql" /* inputDescribeFileRelativePath */,
+      "yb.orig.ysql_dump_describe_colocated_database.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_describe_colocated_database.out"
       /* outputDescribeFileRelativePath */);
@@ -432,7 +478,6 @@ public class TestYsqlDump extends BasePgSQLTest {
   @Test
   public void ysqlDumpColocatedTablesWithTablespaces() throws Exception {
     restartClusterWithClusterBuilder(cb -> {
-      cb.addCommonFlag("ysql_enable_colocated_tables_with_tablespaces", "true");
       cb.addCommonTServerFlag("placement_cloud", "testCloud");
       cb.addCommonTServerFlag("placement_region", "testRegion");
       cb.perTServerFlags(Arrays.asList(
@@ -445,9 +490,9 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "colo_tables" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump_colocated_tables_with_tablespaces.sql"
+        "yb.orig.ysql_dump_colocated_tables_with_tablespaces.sql"
         /* inputFileRelativePath */,
-        "data/yb_ysql_dump_colocated_tables_with_tablespaces.data.sql"
+        "yb_ysql_dump_colocated_tables_with_tablespaces.data.sql"
         /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump_colocated_tables_with_tablespaces.out"
         /* outputFileRelativePath */,
@@ -461,13 +506,226 @@ public class TestYsqlDump extends BasePgSQLTest {
       "colo_tables" /* dumpedDatabaseName */,
       "results/yb.orig.ysql_dump_colocated_tables_with_tablespaces.out"
       /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe_colocated_tables_with_tablespaces.sql"
+      "yb.orig.ysql_dump_describe_colocated_tables_with_tablespaces.sql"
       /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_describe_colocated_tables_with_tablespaces.out"
+      "yb.orig.ysql_dump_describe_colocated_tables_with_tablespaces.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_describe_colocated_tables_with_tablespaces.out"
       /* outputDescribeFileRelativePath */
     );
+  }
+
+  @Test
+  public void ysqlDumpRespectsPGHOSTEnvVar() throws Exception {
+    File pgBinDir = PgRegressBuilder.getPgBinDir();
+    File ysqlDumpExec = new File(pgBinDir, "ysql_dump");
+
+    String invalidHost = "nosuchhost.invalid";
+
+    List<String> args = Arrays.asList(
+        ysqlDumpExec.toString(),
+        "-d", "testdb"
+    );
+
+    ProcessBuilder pb = new ProcessBuilder(args);
+    pb.environment().put("PGHOST", invalidHost);
+    pb.redirectErrorStream(true);
+
+    LOG.info("Running ysql_dump with PGHOST=" + invalidHost);
+    Process process = pb.start();
+
+    // Capture output (stdout + stderr merged)
+    BufferedReader reader = new BufferedReader(
+        new InputStreamReader(process.getInputStream()));
+    StringBuilder output = new StringBuilder();
+    String line;
+    while ((line = reader.readLine()) != null) {
+      output.append(line).append("\n");
+    }
+
+    process.waitFor(60, TimeUnit.SECONDS);
+
+    // The process should fail (non-zero exit code)
+    assertNotEquals("ysql_dump should fail when PGHOST points to invalid host",
+        0, process.exitValue());
+
+    // The error message should contain the invalid host name, proving PGHOST was respected
+    String outputStr = output.toString();
+    assertTrue("Error message should mention the invalid PGHOST value '" + invalidHost +
+        "', but got: " + outputStr,
+        outputStr.contains(invalidHost));
+
+    LOG.info("ysql_dump correctly respected PGHOST environment variable");
+  }
+
+  /**
+   * Test that the --host flag takes precedence over the PGHOST environment variable.
+   * When both are set, ysql_dump should use the --host value and succeed.
+   */
+  @Test
+  public void ysqlDumpHostFlagOverridesPGHOSTEnvVar() throws Exception {
+    int tserverIndex = 0;
+    File pgBinDir = PgRegressBuilder.getPgBinDir();
+    File ysqlDumpExec = new File(pgBinDir, "ysql_dump");
+
+    // Set PGHOST to an invalid host - if this were used, the dump would fail
+    String invalidEnvHost = "invalid-env-host.invalid";
+
+    List<String> args = Arrays.asList(
+        ysqlDumpExec.toString(),
+        "-h", getPgHost(tserverIndex),
+        "-p", Integer.toString(getPgPort(tserverIndex)),
+        "-U", DEFAULT_PG_USER,
+        "-d", DEFAULT_PG_DATABASE
+    );
+
+    ProcessBuilder pb = new ProcessBuilder(args);
+    pb.environment().put("PGHOST", invalidEnvHost);
+    pb.redirectErrorStream(true);
+
+    LOG.info("Running ysql_dump with PGHOST=" + invalidEnvHost +
+        " and -h " + getPgHost(tserverIndex));
+    Process process = pb.start();
+
+    // Capture output (stdout + stderr merged)
+    BufferedReader reader = new BufferedReader(
+        new InputStreamReader(process.getInputStream()));
+    StringBuilder output = new StringBuilder();
+    String line;
+    while ((line = reader.readLine()) != null) {
+      output.append(line).append("\n");
+    }
+
+    process.waitFor(60, TimeUnit.SECONDS);
+
+    // The process should succeed (exit code 0) because -h flag overrides PGHOST
+    assertEquals("ysql_dump should succeed when -h flag points to valid host, " +
+        "even with invalid PGHOST. Output: " + output.toString(),
+        0, process.exitValue());
+
+    LOG.info("ysql_dump correctly prioritized --host flag over PGHOST environment variable");
+  }
+
+  /**
+   * Verify that --rename-database substitutes the source database name at every
+   * emission site in the dump (CREATE DATABASE, ALTER DATABASE, the per-DB
+   * GRANT/REVOKE block, and the \connect meta-command).
+   */
+  @Test
+  public void ysqlDumpRenameDatabase() throws Exception {
+    ysqlDumpTester(
+        "ysql_dump" /* binaryName */,
+        "rename_db_src" /* dumpedDatabaseName */,
+        "yb.orig.ysql_dump_rename_database.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_rename_database.data.sql" /* expectedDumpRelativePath */,
+        "results/yb.orig.ysql_dump_rename_database.out" /* outputFileRelativePath */,
+        IncludeYbMetadata.ON,
+        NoTableSpaces.OFF,
+        DumpRoleChecks.OFF,
+        "rename_db_tgt" /* renameDatabase */,
+        "" /* renameOwner */);
+  }
+
+  /**
+   * Verify that --rename-owner rewrites only those OWNER TO clauses whose
+   * subject equals the source database's owner, leaves third-party owners
+   * untouched, and (with --dump-role-checks) rewrites the role-existence
+   * guard so the role being checked for is the new owner. The expected
+   * golden file captures all three behaviors.
+   */
+  @Test
+  public void ysqlDumpRenameOwner() throws Exception {
+    ysqlDumpTester(
+        "ysql_dump" /* binaryName */,
+        "rename_owner_src_db" /* dumpedDatabaseName */,
+        "yb.orig.ysql_dump_rename_owner.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_rename_owner.data.sql" /* expectedDumpRelativePath */,
+        "results/yb.orig.ysql_dump_rename_owner.out" /* outputFileRelativePath */,
+        IncludeYbMetadata.ON,
+        NoTableSpaces.OFF,
+        DumpRoleChecks.ON,
+        "" /* renameDatabase */,
+        "rename_owner_tgt_role" /* renameOwner */);
+  }
+
+  /**
+   * Both --rename-database and --rename-owner depend on dumpDatabase() running,
+   * which only happens under -C/--create. Without it, ysql_dump must abort with
+   * a clear error rather than silently emit an unrenamed dump.
+   */
+  @Test
+  public void ysqlDumpRenameRequiresCreate() throws Exception {
+    String dbStderr = runYsqlDumpExpectingFailure(Arrays.asList(
+        "--rename-database=any_name",
+        "-d", DEFAULT_PG_DATABASE));
+    assertTrue("Expected --rename-database to require -C/--create. Got: " + dbStderr,
+        dbStderr.contains("--rename-database requires option -C/--create"));
+
+    String ownerStderr = runYsqlDumpExpectingFailure(Arrays.asList(
+        "--rename-owner=any_role",
+        "-d", DEFAULT_PG_DATABASE));
+    assertTrue("Expected --rename-owner to require -C/--create. Got: " + ownerStderr,
+        ownerStderr.contains("--rename-owner requires option -C/--create"));
+  }
+
+  /**
+   * The guards emitted under --include-yb-metadata are psql meta-commands, and
+   * several are built into a TOC entry rather than written to the script. A
+   * non-plain archive would store those as text that pg_restore replays inside
+   * the restricted-mode region it brackets the script with, where psql rejects
+   * them -- so ysql_dump must refuse the combination.
+   */
+  @Test
+  public void ysqlDumpYbMetadataRequiresPlainFormat() throws Exception {
+    for (String format : Arrays.asList("c", "d", "t")) {
+      String metaStderr = runYsqlDumpExpectingFailure(Arrays.asList(
+          "--include-yb-metadata",
+          "-F", format,
+          "-d", DEFAULT_PG_DATABASE));
+      assertTrue("Expected --include-yb-metadata to require --format=plain for -F" + format
+                 + ". Got: " + metaStderr,
+          metaStderr.contains("--include-yb-metadata can only be used with --format=plain"));
+
+      // --dump-role-checks requires --include-yb-metadata, so the same check
+      // catches it; the message names --include-yb-metadata either way.
+      String rolesStderr = runYsqlDumpExpectingFailure(Arrays.asList(
+          "--include-yb-metadata",
+          "--dump-role-checks",
+          "-F", format,
+          "-d", DEFAULT_PG_DATABASE));
+      assertTrue("Expected --dump-role-checks to require --format=plain for -F" + format
+                 + ". Got: " + rolesStderr,
+          rolesStderr.contains("--include-yb-metadata can only be used with --format=plain"));
+    }
+  }
+
+  /** Run ysql_dump expecting failure; return merged stdout+stderr. */
+  private String runYsqlDumpExpectingFailure(List<String> extraArgs) throws Exception {
+    int tserverIndex = 0;
+    File ysqlDumpExec = new File(PgRegressBuilder.getPgBinDir(), "ysql_dump");
+    List<String> args = new ArrayList<>(Arrays.asList(
+        ysqlDumpExec.toString(),
+        "-h", getPgHost(tserverIndex),
+        "-p", Integer.toString(getPgPort(tserverIndex)),
+        "-U", DEFAULT_PG_USER));
+    args.addAll(extraArgs);
+
+    ProcessBuilder pb = new ProcessBuilder(args);
+    pb.redirectErrorStream(true);
+    Process process = pb.start();
+
+    StringBuilder output = new StringBuilder();
+    try (BufferedReader reader = new BufferedReader(
+             new InputStreamReader(process.getInputStream()))) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        output.append(line).append("\n");
+      }
+    }
+    process.waitFor(60, TimeUnit.SECONDS);
+    assertNotEquals("ysql_dump should have failed. Output: " + output,
+                    0, process.exitValue());
+    return output.toString();
   }
 
   @Test
@@ -480,8 +738,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     ysqlDumpTester(
         "ysql_dump" /* binaryName */,
         "colocated_db" /* dumpedDatabaseName */,
-        "sql/yb.orig.ysql_dump_colocated_database.sql" /* inputFileRelativePath */,
-        "data/yb_ysql_dump_legacy_colocated_database.data.sql" /* expectedDumpRelativePath */,
+        "yb.orig.ysql_dump_colocated_database.sql" /* inputFileRelativePath */,
+        "yb_ysql_dump_legacy_colocated_database.data.sql" /* expectedDumpRelativePath */,
         "results/yb.orig.ysql_dump_legacy_colocated_database.out" /* outputFileRelativePath */,
         IncludeYbMetadata.ON,
         NoTableSpaces.OFF);
@@ -501,9 +759,9 @@ public class TestYsqlDump extends BasePgSQLTest {
       "colocated_db" /* dumpedDatabaseName */,
       "results/yb.orig.ysql_dump_legacy_colocated_database.out"
       /* outputFileRelativePath */,
-      "sql/yb.orig.ysql_dump_describe_colocated_database.sql"
+      "yb.orig.ysql_dump_describe_colocated_database.sql"
       /* inputDescribeFileRelativePath */,
-      "expected/yb.orig.ysql_dump_describe_legacy_colocated_database.out"
+      "yb.orig.ysql_dump_describe_legacy_colocated_database.out"
       /* expectedDescribeFileRelativePath */,
       "results/yb.orig.ysql_dump_describe_legacy_colocated_database.out"
       /* outputDescribeFileRelativePath */
@@ -530,13 +788,28 @@ public class TestYsqlDump extends BasePgSQLTest {
                       final IncludeYbMetadata includeYbMetadata,
                       final NoTableSpaces noTableSpaces,
                       final DumpRoleChecks dumpRoleChecks) throws Exception {
-    // Location of Postgres regression tests
-    File pgRegressDir = PgRegressBuilder.PG_REGRESS_DIR;
+    ysqlDumpTester(
+        binaryName, dumpedDatabaseName, inputFileRelativePath, expectedDumpRelativePath,
+        outputFileRelativePath, includeYbMetadata, noTableSpaces, dumpRoleChecks,
+        "" /* renameDatabase */, "" /* renameOwner */);
+  }
+
+  void ysqlDumpTester(final String binaryName,
+                      final String dumpedDatabaseName,
+                      final String inputFileRelativePath,
+                      final String expectedDumpRelativePath,
+                      final String outputFileRelativePath,
+                      final IncludeYbMetadata includeYbMetadata,
+                      final NoTableSpaces noTableSpaces,
+                      final DumpRoleChecks dumpRoleChecks,
+                      final String renameDatabase,
+                      final String renameOwner) throws Exception {
+    File testDir = TestUtils.getClassResourceDir(getClass());
 
     // Create the data
     int tserverIndex = 0;
     File ysqlshExec = new File(pgBinDir, "ysqlsh");
-    File inputFile  = new File(pgRegressDir, inputFileRelativePath);
+    File inputFile  = new File(testDir, inputFileRelativePath);
     ProcessUtil.executeSimple(Arrays.asList(
       ysqlshExec.toString(),
       "-h", getPgHost(tserverIndex),
@@ -549,8 +822,8 @@ public class TestYsqlDump extends BasePgSQLTest {
     File pgBinDir     = PgRegressBuilder.getPgBinDir();
     File ysqlDumpExec = new File(pgBinDir, binaryName);
 
-    File expected = new File(pgRegressDir, expectedDumpRelativePath);
-    File actual   = new File(pgRegressDir, outputFileRelativePath);
+    File expected = new File(testDir, expectedDumpRelativePath);
+    File actual   = new File(testDir, outputFileRelativePath);
     actual.getParentFile().mkdirs();
 
     List<String> args = new ArrayList<>(Arrays.asList(
@@ -558,7 +831,8 @@ public class TestYsqlDump extends BasePgSQLTest {
       "-h", getPgHost(tserverIndex),
       "-p", Integer.toString(getPgPort(tserverIndex)),
       "-U", DEFAULT_PG_USER,
-      "-f", actual.toString()
+      "-f", actual.toString(),
+      "--restrict-key=" + RESTRICT_KEY
     ));
     if (includeYbMetadata == IncludeYbMetadata.ON) {
       args.add("--include-yb-metadata");
@@ -569,6 +843,18 @@ public class TestYsqlDump extends BasePgSQLTest {
     if (dumpRoleChecks == DumpRoleChecks.ON) {
       args.add("--dump-role-checks");
     }
+    // YB: --rename-database and --rename-owner both require -C/--create (they
+    // hook into dumpDatabase, which only runs under --create). Add the flag
+    // automatically here so callers don't have to remember the dependency.
+    if (!renameDatabase.isEmpty() || !renameOwner.isEmpty()) {
+      args.add("--create");
+    }
+    if (!renameDatabase.isEmpty()) {
+      args.add("--rename-database=" + renameDatabase);
+    }
+    if (!renameOwner.isEmpty()) {
+      args.add("--rename-owner=" + renameOwner);
+    }
 
     if (!dumpedDatabaseName.isEmpty()) {
       Collections.addAll(args, "-d", dumpedDatabaseName);
@@ -577,7 +863,6 @@ public class TestYsqlDump extends BasePgSQLTest {
 
     // Verify the dump matches what is expected
     assertOutputFile(expected, actual);
-
   }
 
   /** Compare the expected output and the actual output. */
@@ -615,15 +900,13 @@ public class TestYsqlDump extends BasePgSQLTest {
     final String inputDescribeFileRelativePath,
     final String expectedDescribeFileRelativePath,
     final String outputDescribeFileRelativePath) throws Exception {
-
-    // Location of Postgres regression tests
-    File pgRegressDir = PgRegressBuilder.PG_REGRESS_DIR;
+    File testDir = TestUtils.getClassResourceDir(getClass());
     int tserverIndex = 0;
     File ysqlshExec = new File(pgBinDir, "ysqlsh");
-    File actual   = new File(pgRegressDir, outputFileRelativePath);
-    File inputDesc    = new File(pgRegressDir, inputDescribeFileRelativePath);
-    File expectedDesc = new File(pgRegressDir, expectedDescribeFileRelativePath);
-    File actualDesc   = new File(pgRegressDir, outputDescribeFileRelativePath);
+    File actual   = new File(testDir, outputFileRelativePath);
+    File inputDesc    = new File(testDir, inputDescribeFileRelativePath);
+    File expectedDesc = new File(testDir, expectedDescribeFileRelativePath);
+    File actualDesc   = new File(testDir, outputDescribeFileRelativePath);
     actualDesc.getParentFile().mkdirs();
 
     if (importDump) {

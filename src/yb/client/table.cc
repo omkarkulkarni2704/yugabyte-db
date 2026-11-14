@@ -18,6 +18,10 @@
 #include "yb/client/table_info.h"
 #include "yb/client/yb_op.h"
 
+#include "yb/dockv/key_bytes.h"
+#include "yb/dockv/partition.h"
+#include "yb/dockv/value_type.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/master/master_client.pb.h"
@@ -34,12 +38,10 @@
 
 using std::string;
 
-DEFINE_UNKNOWN_int32(
-    max_num_tablets_for_table, 5000,
+DEFINE_UNKNOWN_int32(max_num_tablets_for_table, 5000,
     "Max number of tablets that can be specified in a CREATE TABLE statement");
 
-namespace yb {
-namespace client {
+namespace yb::client {
 
 Result<YBTableType> PBToClientTableType(TableType table_type_from_pb) {
   switch (table_type_from_pb) {
@@ -188,28 +190,30 @@ PartitionListVersion YBTable::GetPartitionListVersion() const {
 
 //--------------------------------------------------------------------------------------------------
 
-std::unique_ptr<YBqlWriteOp> YBTable::NewQLWrite() {
-  return std::unique_ptr<YBqlWriteOp>(new YBqlWriteOp(shared_from_this()));
+std::unique_ptr<YBqlWriteOp> YBTable::NewQLWrite(
+    ThreadSafeArenaPtr arena, LWQLWriteRequestPB* request) {
+  return std::unique_ptr<YBqlWriteOp>(new YBqlWriteOp(shared_from_this(), arena, request));
 }
 
-std::unique_ptr<YBqlWriteOp> YBTable::NewQLInsert() {
-  return YBqlWriteOp::NewInsert(shared_from_this());
+std::unique_ptr<YBqlWriteOp> YBTable::NewQLInsert(ThreadSafeArenaPtr arena) {
+  return YBqlWriteOp::NewInsert(shared_from_this(), std::move(arena));
 }
 
-std::unique_ptr<YBqlWriteOp> YBTable::NewQLUpdate() {
-  return YBqlWriteOp::NewUpdate(shared_from_this());
+std::unique_ptr<YBqlWriteOp> YBTable::NewQLUpdate(ThreadSafeArenaPtr arena) {
+  return YBqlWriteOp::NewUpdate(shared_from_this(), std::move(arena));
 }
 
-std::unique_ptr<YBqlWriteOp> YBTable::NewQLDelete() {
-  return YBqlWriteOp::NewDelete(shared_from_this());
+std::unique_ptr<YBqlWriteOp> YBTable::NewQLDelete(ThreadSafeArenaPtr arena) {
+  return YBqlWriteOp::NewDelete(shared_from_this(), std::move(arena));
 }
 
-std::unique_ptr<YBqlReadOp> YBTable::NewQLSelect() {
-  return YBqlReadOp::NewSelect(shared_from_this());
+std::unique_ptr<YBqlReadOp> YBTable::NewQLSelect(ThreadSafeArenaPtr arena) {
+  return YBqlReadOp::NewSelect(shared_from_this(), std::move(arena));
 }
 
-std::unique_ptr<YBqlReadOp> YBTable::NewQLRead() {
-  return std::unique_ptr<YBqlReadOp>(new YBqlReadOp(shared_from_this()));
+std::unique_ptr<YBqlReadOp> YBTable::NewQLRead(
+    ThreadSafeArenaPtr arena, LWQLReadRequestPB* request) {
+  return std::unique_ptr<YBqlReadOp>(new YBqlReadOp(shared_from_this(), std::move(arena), request));
 }
 
 size_t YBTable::FindPartitionStartIndex(const PartitionKey& partition_key, size_t group_by) const {
@@ -270,6 +274,7 @@ void YBTable::RefreshPartitions(YBClient* client, StdStatusCallback callback) {
       }
       partitions_ = partitions;
       partitions_are_stale_ = false;
+      VLOG_WITH_FUNC(1) << Format("Table $0 partitions updated: $1", info_->table_id, partitions_);
     }
     InvokeRefreshPartitionsCallbacks(Status::OK());
   });
@@ -288,6 +293,7 @@ void YBTable::FetchPartitions(
   // TODO: fetch the schema from the master here once catalog is available.
   // TODO(tsplit): consider optimizing this to not wait for all tablets to be running in case
   // of some tablet has been split and post-split tablets are not yet running.
+  VLOG_WITH_FUNC(1) << "Table: " << table_id;
   client->GetTableLocations(
       table_id, /* max_tablets = */ std::numeric_limits<int32_t>::max(),
       RequireTabletsRunning::kTrue, PartitionsOnly::kTrue,
@@ -354,6 +360,27 @@ PartitionKeyPtr FindPartitionStart(
   return PartitionKeyPtr(versioned_partitions, &versioned_partitions->keys[idx]);
 }
 
+Status SelectPartitionsForPartitionKeyPrefix(
+    const TablePartitionList& partitions, Slice prefix, boost::dynamic_bitset<>& selected) {
+  DCHECK_EQ(selected.size(), partitions.size());
+  SCHECK(!prefix.empty(), InvalidArgument, "Empty partition key prefix");
+  // Hash partition keys are exactly two bytes, and in a DocKey encoding the byte after a column
+  // value is never kMaxByte, so [prefix, prefix + kMaxByte) holds every partition key that starts
+  // with the prefix. Partitions are sorted, so the ones overlapping that range are consecutive,
+  // starting with the one holding the prefix.
+  const dockv::KeyBytes prefix_end(prefix, dockv::KeyEntryTypeAsChar::kMaxByte);
+  for (auto idx = FindPartitionStartIndex(partitions, prefix.AsStringView());
+       idx < partitions.size(); ++idx) {
+    const auto partition_end = idx + 1 < partitions.size() ? Slice(partitions[idx + 1]) : Slice();
+    if (!dockv::PartitionSchema::HasOverlap(
+            partitions[idx], partition_end, prefix, prefix_end.AsSlice())) {
+      break;
+    }
+    selected.set(idx);
+  }
+  return Status::OK();
+}
+
 std::string VersionedTablePartitionList::ToString() const {
   auto key_transform = [](const Slice& key) {
     return key.ToDebugHexString();
@@ -361,5 +388,4 @@ std::string VersionedTablePartitionList::ToString() const {
   return Format("{ version: $0 keys: $1 }", version, CollectionToString(keys, key_transform));
 }
 
-} // namespace client
-} // namespace yb
+} // namespace yb::client

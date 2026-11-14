@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: savepoint_release
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/savepoint_release/
 type: docs
 ---
 
@@ -64,5 +66,5 @@ ERROR:  savepoint "test" does not exist
 
 ## See also
 
-- [`SAVEPOINT`](../savepoint_create)
-- [`ROLLBACK TO`](../savepoint_rollback)
+- [SAVEPOINT](../savepoint_create)
+- [ROLLBACK TO](../savepoint_rollback)

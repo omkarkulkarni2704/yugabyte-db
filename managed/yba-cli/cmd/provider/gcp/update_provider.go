@@ -66,9 +66,7 @@ var updateGCPProviderCmd = &cobra.Command{
 
 		r, response, err := providerListRequest.Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err,
-				"Provider: GCP", "Update - Fetch Providers")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Provider: GCP", "Update - Fetch Providers")
 		}
 
 		if len(r) < 1 {
@@ -87,7 +85,7 @@ var updateGCPProviderCmd = &cobra.Command{
 			}
 		}
 
-		if len(strings.TrimSpace(provider.GetName())) == 0 {
+		if util.IsEmptyString(provider.GetName()) {
 			errMessage := fmt.Sprintf(
 				"No provider %s in cloud type %s.\n",
 				providerName,
@@ -315,8 +313,7 @@ var updateGCPProviderCmd = &cobra.Command{
 		rTask, response, err := authAPI.EditProvider(provider.GetUuid()).
 			EditProviderRequest(provider).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err, "Provider: GCP", "Update")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Provider: GCP", "Update")
 		}
 
 		providerutil.WaitForUpdateProviderTask(
@@ -373,6 +370,7 @@ func init() {
 			formatter.Colorize("Region name is a required key-value pair.",
 				formatter.GreenColor)+
 			" Shared subnet and Instance Template are optional. "+
+			"Pass an empty value (instance-template=) to clear the instance template. "+
 			"Each region needs to be modified using a separate --edit-region flag.")
 	updateGCPProviderCmd.Flags().StringArray("remove-region", []string{},
 		"[Optional] Region name to be removed from the provider. "+
@@ -388,6 +386,8 @@ func init() {
 				"Image bundle name, machine image and SSH user are required key-value pairs.",
 				formatter.GreenColor)+
 			" The default SSH Port is 22. Default marks the image bundle as default for the provider. "+
+			"If default is not specified, the bundle will automatically be set as default "+
+			"if no other default bundle exists for the same architecture. "+
 			"Each image bundle can be added using separate --add-image-bundle flag.")
 
 	updateGCPProviderCmd.Flags().StringArray("edit-image-bundle", []string{},
@@ -442,7 +442,8 @@ func editGCPRegions(
 		regionName := r.GetCode()
 		if len(editRegions) != 0 {
 			for _, regionString := range editRegions {
-				region := providerutil.BuildRegionMapFromString(regionString, "edit")
+				region := providerutil.BuildRegionMapFromStringAllowingClearInstanceTemplate(
+					regionString, "edit")
 
 				if strings.Compare(region["name"], regionName) == 0 {
 					details := r.GetDetails()
@@ -456,8 +457,8 @@ func editGCPRegions(
 						}
 						r.SetZones(zones)
 					}
-					if len(region["instance-template"]) != 0 {
-						gcp.SetInstanceTemplate(region["instance-template"])
+					if template, ok := region["instance-template"]; ok {
+						gcp.SetInstanceTemplate(template)
 					}
 					cloudInfo.SetGcp(gcp)
 					details.SetCloudInfo(cloudInfo)
@@ -600,7 +601,6 @@ func addGCPImageBundles(
 	if len(imageBundles) == 0 {
 		return providerImageBundles
 	}
-	imageBundleLen := len(imageBundles)
 	for _, i := range imageBundles {
 		bundle := providerutil.BuildImageBundleMapFromString(i, "add")
 		bundle = providerutil.DefaultImageBundleValues(bundle)
@@ -637,8 +637,22 @@ func addGCPImageBundles(
 			)
 			defaultBundle = false
 		}
-		if imageBundleLen == 1 && !defaultBundle {
-			defaultBundle = true
+
+		// If default not explicitly set, check if there's already a default bundle
+		// for this architecture. If not, set this bundle as default.
+		if !defaultBundle {
+			arch := strings.ToLower(bundle["arch"])
+			hasDefaultForArch := false
+			for _, existingBundle := range providerImageBundles {
+				existingArch := strings.ToLower(existingBundle.Details.GetArch())
+				if existingArch == arch && existingBundle.GetUseAsDefault() {
+					hasDefaultForArch = true
+					break
+				}
+			}
+			if !hasDefaultForArch {
+				defaultBundle = true
+			}
 		}
 
 		imageBundle := ybaclient.ImageBundle{

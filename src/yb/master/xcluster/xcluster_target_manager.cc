@@ -14,6 +14,7 @@
 #include "yb/master/xcluster/xcluster_target_manager.h"
 
 #include <algorithm>
+#include <map>
 
 #include "yb/client/client.h"
 #include "yb/client/xcluster_client.h"
@@ -22,6 +23,7 @@
 #include "yb/common/constants.h"
 #include "yb/common/xcluster_util.h"
 
+#include "yb/gutil/algorithm.h"
 #include "yb/gutil/strings/util.h"
 
 #include "yb/master/async_rpc_tasks.h"
@@ -30,24 +32,30 @@
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
 #include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_error.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/master_replication.pb.h"
 #include "yb/master/xcluster/add_index_to_bidirectional_xcluster_target_task.h"
 #include "yb/master/xcluster/add_table_to_xcluster_target_task.h"
+#include "yb/master/xcluster_consumer_registry_service.h"
+#include "yb/master/xcluster/handle_new_schema_for_automatic_xcluster_target_task.h"
 #include "yb/master/xcluster/master_xcluster_util.h"
 #include "yb/master/xcluster/xcluster_bootstrap_helper.h"
+#include "yb/master/xcluster/xcluster_failover_task.h"
 #include "yb/master/xcluster/xcluster_replication_group.h"
 #include "yb/master/xcluster/xcluster_safe_time_service.h"
 #include "yb/master/xcluster/xcluster_status.h"
 #include "yb/master/xcluster/xcluster_universe_replication_alter_helper.h"
 #include "yb/master/xcluster/xcluster_universe_replication_setup_helper.h"
-#include "yb/master/xcluster_consumer_registry_service.h"
+#include "yb/master/xcluster/xcluster_wal_anchor_deletion_task.h"
 
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/is_operation_done_result.h"
 #include "yb/util/jsonwriter.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 
 using namespace std::placeholders;
 
@@ -57,6 +65,9 @@ DEFINE_RUNTIME_uint32(add_new_index_to_bidirectional_xcluster_timeout_secs, 10 *
     "Time in seconds within which index must be created on other universe when the indexed table "
     "is part of bidirectional xCluster replication. Applies only when "
     "--ysql_auto_add_new_index_to_bidirectional_xcluster is set.");
+
+DEFINE_test_flag(bool, xcluster_pause_wal_anchor_deletion, false,
+    "If set, skip send request for deleting the source WAL_ANCHOR streams.");
 
 DECLARE_bool(ysql_auto_add_new_index_to_bidirectional_xcluster);
 DECLARE_uint32(ysql_oid_cache_prefetch_size);
@@ -109,6 +120,11 @@ void XClusterTargetManager::Clear() {
     std::lock_guard l(table_stream_ids_map_mutex_);
     table_stream_ids_map_.clear();
   }
+
+  {
+    std::lock_guard l(wal_anchor_deletion_mutex_);
+    pending_wal_anchor_deletion_tables_.clear();
+  }
 }
 
 Status XClusterTargetManager::RunLoaders() {
@@ -120,14 +136,23 @@ void XClusterTargetManager::SysCatalogLoaded() {
   // Refresh the Consumer registry.
   auto cluster_config = catalog_manager_.ClusterConfig();
   if (cluster_config) {
-    auto l = cluster_config->LockForRead();
-    if (l->pb.has_consumer_registry()) {
-      auto& producer_map = l->pb.consumer_registry().producer_map();
+    auto cluster_config_lock = cluster_config->LockForRead();
+    if (cluster_config_lock->pb.has_consumer_registry()) {
+      auto& producer_map = cluster_config_lock->pb.consumer_registry().producer_map();
       for (const auto& [replication_group_id, _] : producer_map) {
         SyncReplicationStatusMap(xcluster::ReplicationGroupId(replication_group_id), producer_map);
       }
     }
   }
+
+  for (const auto& universe : catalog_manager_.GetAllUniverseReplications()) {
+    auto repl_info_lock = universe->LockForRead();
+    if (repl_info_lock->pb.failover_in_progress()) {
+      stale_failover_replication_groups_.push_back(universe->ReplicationGroupId());
+    }
+  }
+
+  RebuildPendingWalAnchorDeletionTables();
 
   safe_time_service_->ScheduleTaskIfNeeded();
 }
@@ -152,10 +177,82 @@ void XClusterTargetManager::CreateXClusterSafeTimeTableAndStartService() {
   safe_time_service_->ScheduleTaskIfNeeded();
 }
 
+Status XClusterTargetManager::XClusterFailover(
+    const xcluster::ReplicationGroupId& replication_group_id,
+    const LeaderEpoch& epoch,
+    ThreadPool* background_tasks_thread_pool) {
+  auto replication_info = catalog_manager_.GetUniverseReplication(replication_group_id);
+  SCHECK(
+      replication_info, NotFound,
+      Format("Replication group $0 not found", replication_group_id.ToString()));
+
+  SCHECK(
+      replication_info->IsAutomaticDdlMode(),
+      InvalidArgument,
+      Format("Replication group $0 is not an xCluster target in automatic mode",
+             replication_group_id));
+
+  SCHECK(
+      background_tasks_thread_pool, IllegalState, "Background task pool unavailable");
+
+  auto* xcluster_manager = catalog_manager_.GetXClusterManagerImpl();
+  SCHECK(
+      xcluster_manager, IllegalState,
+      "XClusterManager unavailable while scheduling failover snapshot cleanup");
+
+  std::vector<NamespaceId> replication_group_namespaces;
+  {
+    auto repl_info_lock = replication_info->LockForWrite();
+
+    SCHECK_EC_FORMAT(
+        !repl_info_lock->pb.failover_in_progress(),
+        AlreadyPresent,
+        MasterError(MasterErrorPB::OBJECT_ALREADY_PRESENT),
+        "A failover operation is already in progress for replication group $0",
+        replication_group_id);
+
+    for (const auto& namespace_info :
+         repl_info_lock->pb.db_scoped_info().namespace_infos()) {
+      SCHECK(
+          !namespace_info.consumer_namespace_id().empty(), IllegalState,
+          Format("Replication group $0 contains a namespace entry without a consumer namespace id",
+                 replication_group_id));
+      replication_group_namespaces.push_back(namespace_info.consumer_namespace_id());
+    }
+
+    SCHECK(
+        !replication_group_namespaces.empty(), IllegalState,
+        Format("Replication group $0 has no namespaces to snapshot", replication_group_id));
+
+    repl_info_lock.mutable_data()->pb.set_failover_in_progress(true);
+    repl_info_lock.mutable_data()->pb.clear_last_failover_completion_status();
+    RETURN_NOT_OK_PREPEND(
+        sys_catalog_.Upsert(epoch, replication_info.get()),
+        "Persisting failover in-progress state");
+    repl_info_lock.Commit();
+  }
+
+  auto completion_callback = [replication_group_id](const Status& status) {
+    if (!status.ok()) {
+      LOG(WARNING) << "xCluster failover task for replication group " << replication_group_id
+                   << " failed: " << status;
+    }
+  };
+
+  auto failover_task = std::make_shared<XClusterFailoverTask>(
+      &master_, *background_tasks_thread_pool, *master_.messenger(),
+      *xcluster_manager, *this, replication_group_id, std::move(replication_group_namespaces),
+      epoch, completion_callback);
+
+  failover_task->Start();
+
+  return Status::OK();
+}
+
 Status XClusterTargetManager::GetXClusterSafeTime(
     GetXClusterSafeTimeResponsePB* resp, const LeaderEpoch& epoch) {
   RETURN_NOT_OK_SET_CODE(
-      safe_time_service_->GetXClusterSafeTimeInfoFromMap(epoch, resp),
+      safe_time_service_->ComputeAndGetXClusterSafeTimeInfo(epoch, *resp),
       MasterError(MasterErrorPB::INTERNAL_ERROR));
 
   // Also fill out the namespace_name for each entry.
@@ -199,16 +296,14 @@ Status XClusterTargetManager::GetXClusterSafeTimeForNamespace(
 
   RETURN_NOT_OK(safe_time_service_->ComputeSafeTime(epoch.leader_term));
   auto safe_time_ht =
-      VERIFY_RESULT(GetXClusterSafeTimeForNamespace(epoch, req->namespace_id(), req->filter()));
+      VERIFY_RESULT(GetXClusterSafeTimeForNamespace(req->namespace_id(), req->filter()));
   resp->set_safe_time_ht(safe_time_ht.ToUint64());
   return Status::OK();
 }
 
 Result<HybridTime> XClusterTargetManager::GetXClusterSafeTimeForNamespace(
-    const LeaderEpoch& epoch, const NamespaceId& namespace_id,
-    const XClusterSafeTimeFilter& filter) {
-  return safe_time_service_->GetXClusterSafeTimeForNamespace(
-      epoch.leader_term, namespace_id, filter);
+    const NamespaceId& namespace_id, const XClusterSafeTimeFilter& filter) const {
+  return safe_time_service_->GetXClusterSafeTimeForNamespace(namespace_id, filter);
 }
 
 Status XClusterTargetManager::RefreshXClusterSafeTimeMap(const LeaderEpoch& epoch) {
@@ -347,6 +442,14 @@ void XClusterTargetManager::RunBgTasks(const LeaderEpoch& epoch) {
       "Failed to remove dropped tables from consumer replication groups");
 
   WARN_NOT_OK(RefreshLocalAutoFlagConfig(epoch), "Failed refreshing local AutoFlags config");
+
+  WARN_NOT_OK(
+      CleanupStaleFailovers(epoch),
+      "Failed to clean up stale in-progress failovers");
+
+  WARN_NOT_OK(
+      DeletePendingWalAnchorStreams(epoch),
+      "Failed to delete pending xCluster WAL_ANCHOR streams on source");
 }
 
 Status XClusterTargetManager::RemoveDroppedTablesFromReplication(const LeaderEpoch& epoch) {
@@ -370,6 +473,35 @@ Status XClusterTargetManager::RemoveDroppedTablesFromReplication(const LeaderEpo
   RETURN_NOT_OK(RemoveDroppedTablesOnConsumer(tables_to_remove, epoch));
 
   removed_deleted_tables_from_replication_ = true;
+  return Status::OK();
+}
+
+Status XClusterTargetManager::CleanupStaleFailovers(const LeaderEpoch& epoch) {
+  if (stale_failover_replication_groups_.empty()) {
+    return Status::OK();
+  }
+
+  for (const auto& replication_group_id : stale_failover_replication_groups_) {
+    auto universe = catalog_manager_.GetUniverseReplication(replication_group_id);
+    if (!universe) {
+      continue;
+    }
+    auto repl_info_lock = universe->LockForWrite();
+    if (!repl_info_lock->pb.failover_in_progress()) {
+      continue;
+    }
+    LOG(WARNING) << "Detected stale in-progress failover for replication group "
+                 << replication_group_id
+                 << " after master leader change; marking as failed.";
+    repl_info_lock.mutable_data()->pb.set_failover_in_progress(false);
+    StatusToPB(
+        STATUS(Aborted, "Master leader changed during failover operation"),
+        repl_info_lock.mutable_data()->pb.mutable_last_failover_completion_status());
+    RETURN_NOT_OK(sys_catalog_.Upsert(epoch, universe.get()));
+    repl_info_lock.Commit();
+  }
+
+  stale_failover_replication_groups_.clear();
   return Status::OK();
 }
 
@@ -429,9 +561,11 @@ XClusterTargetManager::GetXClusterStatus() const {
   const auto cluster_config_pb = VERIFY_RESULT(catalog_manager_.GetClusterConfig());
   const auto replication_infos = catalog_manager_.GetAllXClusterUniverseReplicationInfos();
 
+  const auto namespace_safe_time = GetXClusterNamespaceToSafeTimeMap();
+
   for (const auto& replication_info : replication_infos) {
-    auto replication_group_status =
-        VERIFY_RESULT(GetUniverseReplicationInfo(replication_info, cluster_config_pb));
+    auto replication_group_status = VERIFY_RESULT(
+        GetUniverseReplicationInfo(replication_info, cluster_config_pb, namespace_safe_time));
 
     for (auto& [_, tables] : replication_group_status.table_statuses_by_namespace) {
       for (auto& table : tables) {
@@ -454,7 +588,8 @@ XClusterTargetManager::GetXClusterStatus() const {
 
 Result<XClusterInboundReplicationGroupStatus> XClusterTargetManager::GetUniverseReplicationInfo(
     const SysUniverseReplicationEntryPB& replication_info_pb,
-    const SysClusterConfigEntryPB& cluster_config_pb) const {
+    const SysClusterConfigEntryPB& cluster_config_pb,
+    const XClusterNamespaceToSafeTimeMap& namespace_safe_time) const {
   XClusterInboundReplicationGroupStatus result;
   result.replication_group_id =
       xcluster::ReplicationGroupId(replication_info_pb.replication_group_id());
@@ -475,10 +610,18 @@ Result<XClusterInboundReplicationGroupStatus> XClusterTargetManager::GetUniverse
     for (const auto& namespace_info : replication_info_pb.db_scoped_info().namespace_infos()) {
       result.db_scope_namespace_id_map[namespace_info.consumer_namespace_id()] =
           namespace_info.producer_namespace_id();
+
       result.db_scoped_info += Format(
           "\n  namespace: $0\n    consumer_namespace_id: $1\n    producer_namespace_id: $2",
           catalog_manager_.GetNamespaceName(namespace_info.consumer_namespace_id()),
           namespace_info.consumer_namespace_id(), namespace_info.producer_namespace_id());
+
+      auto safe_time_info = FindOrNull(namespace_safe_time, namespace_info.consumer_namespace_id());
+      if (safe_time_info) {
+        result.db_scoped_info += Format(
+            "\n    safe_time: $0",
+            Timestamp(safe_time_info->GetPhysicalValueMicros()).ToHumanReadableTime());
+      }
     }
   }
 
@@ -487,6 +630,7 @@ Result<XClusterInboundReplicationGroupStatus> XClusterTargetManager::GetUniverse
       replication_info_pb.replication_group_id());
   if (producer_map) {
     result.master_addrs = PBListAsString(producer_map->master_addrs());
+    result.source_master_addrs.CopyFrom(producer_map->master_addrs());
     result.disable_stream = producer_map->disable_stream();
     result.compatible_auto_flag_config_version =
         producer_map->compatible_auto_flag_config_version();
@@ -566,6 +710,23 @@ Status XClusterTargetManager::PopulateXClusterStatusJson(JsonWriter& jw) const {
   }
   jw.EndArray();
 
+  const auto safe_time_map = GetXClusterNamespaceToSafeTimeMap();
+  if (!safe_time_map.empty()) {
+    jw.String("safe_time_map");
+    jw.StartArray();
+    for (const auto& [namespace_id, safe_time] : safe_time_map) {
+      jw.StartObject();
+      jw.String("consumer_namespace_id");
+      jw.String(namespace_id);
+
+      jw.String("safe_time");
+      jw.String(safe_time.ToString());
+
+      jw.EndObject();
+    }
+    jw.EndArray();
+  }
+
   jw.String("consumer_registry");
   jw.Protobuf(cluster_config.consumer_registry());
 
@@ -602,10 +763,12 @@ Result<XClusterInboundReplicationGroupStatus> XClusterTargetManager::GetUniverse
   auto replication_info = catalog_manager_.GetUniverseReplication(replication_group_id);
   SCHECK_FORMAT(replication_info, NotFound, "Replication group $0 not found", replication_group_id);
 
+  static const XClusterNamespaceToSafeTimeMap empty_namespace_safe_time;
+
   const auto cluster_config = VERIFY_RESULT(catalog_manager_.GetClusterConfig());
   // Make pb copy to avoid potential deadlock while calling GetUniverseReplicationInfo.
   auto pb = replication_info->LockForRead()->pb;
-  return GetUniverseReplicationInfo(pb, cluster_config);
+  return GetUniverseReplicationInfo(pb, cluster_config, empty_namespace_safe_time);
 }
 
 Status XClusterTargetManager::ClearXClusterFieldsAfterYsqlDDL(
@@ -632,6 +795,8 @@ Status XClusterTargetManager::ClearXClusterFieldsAfterYsqlDDL(
                          << ") in namespace " << table_info->namespace_id();
   }
 
+  const auto source_table_id = table_pb.xcluster_table_info().xcluster_source_table_id();
+
   // Clear xcluster_table_info if present.  Exception: leave just xcluster_backfill_hybrid_time if
   // present: we will clear that when the backfill succeeds.  (We need it to start the backfill,
   // which begins after this DDL finishes.)
@@ -645,6 +810,137 @@ Status XClusterTargetManager::ClearXClusterFieldsAfterYsqlDDL(
     }
   }
 
+  // Written in the same catalog upsert as the DDL commit. Our caller calls
+  // MarkWalAnchorDeletionPending once that write commits. Colocated tables share their parent's
+  // stream, so they are not anchored.
+  if (!source_table_id.empty() && IsXClusterWalAnchorStreamEnabled() &&
+      !table_info->IsSecondaryTable()) {
+    table_pb.set_xcluster_pending_wal_anchor_deletion_source_table_id(source_table_id);
+  }
+
+  return Status::OK();
+}
+
+void XClusterTargetManager::MarkWalAnchorDeletionPending(const TableId& table_id) {
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  pending_wal_anchor_deletion_tables_.insert(table_id);
+}
+
+Status XClusterTargetManager::DeletePendingWalAnchorStreams(const LeaderEpoch& epoch) {
+  if (FLAGS_TEST_xcluster_pause_wal_anchor_deletion) {
+    return Status::OK();
+  }
+
+  {
+    std::lock_guard guard(wal_anchor_deletion_mutex_);
+    // Nothing to delete, or the previous task is still working on it.
+    if (pending_wal_anchor_deletion_tables_.empty() || wal_anchor_deletion_task_.lock()) {
+      return Status::OK();
+    }
+  }
+
+  auto task = std::make_shared<XClusterWalAnchorDeletionTask>(
+      catalog_manager_, *master_.messenger(), *this, epoch);
+  task->Start();
+  return Status::OK();
+}
+
+Status XClusterTargetManager::RegisterWalAnchorDeletionTask(server::MonitoredTaskPtr task) {
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  SCHECK(
+      !wal_anchor_deletion_task_.lock(), AlreadyPresent,
+      "xCluster WAL_ANCHOR stream deletion is already in progress");
+  wal_anchor_deletion_task_ = task;
+  return Status::OK();
+}
+
+void XClusterTargetManager::UnRegisterWalAnchorDeletionTask(server::MonitoredTaskPtr task) {
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  if (wal_anchor_deletion_task_.lock() == task) {
+    wal_anchor_deletion_task_.reset();
+  }
+}
+
+std::vector<TableId> XClusterTargetManager::GetPendingWalAnchorDeletionTables() const {
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  return {pending_wal_anchor_deletion_tables_.begin(), pending_wal_anchor_deletion_tables_.end()};
+}
+
+void XClusterTargetManager::RemovePendingWalAnchorDeletionsFromSet(
+    const std::vector<TableId>& consumer_table_ids) {
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  for (const auto& consumer_table_id : consumer_table_ids) {
+    pending_wal_anchor_deletion_tables_.erase(consumer_table_id);
+  }
+}
+
+void XClusterTargetManager::RebuildPendingWalAnchorDeletionTables() {
+  std::vector<TableId> consumer_table_ids;
+  {
+    SharedLock table_stream_l(table_stream_ids_map_mutex_);
+    consumer_table_ids.reserve(table_stream_ids_map_.size());
+    for (const auto& [table_id, _] : table_stream_ids_map_) {
+      consumer_table_ids.push_back(xcluster::StripSequencesDataAliasIfPresent(table_id));
+    }
+  }
+
+  std::set<TableId> tables_with_marker;
+  for (const auto& consumer_table_id : consumer_table_ids) {
+    auto table_info = catalog_manager_.GetTableInfo(consumer_table_id);
+    if (!table_info) {
+      continue;
+    }
+    if (!table_info->LockForRead()
+             ->pb.xcluster_pending_wal_anchor_deletion_source_table_id()
+             .empty()) {
+      tables_with_marker.insert(consumer_table_id);
+    }
+  }
+
+  LOG_IF(INFO, !tables_with_marker.empty())
+      << "Found " << tables_with_marker.size()
+      << " table(s) with a pending xCluster WAL_ANCHOR stream deletion marker: "
+      << yb::ToString(tables_with_marker);
+
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  pending_wal_anchor_deletion_tables_.insert(tables_with_marker.begin(), tables_with_marker.end());
+}
+
+Status XClusterTargetManager::ClearWalAnchorDeletionMarkers(
+    const std::vector<TableId>& consumer_table_ids, const LeaderEpoch& epoch) {
+  const std::set<TableId> sorted_table_ids(consumer_table_ids.begin(), consumer_table_ids.end());
+
+  std::vector<std::pair<TableInfoPtr, TableInfo::WriteLock>> tables_and_locks;
+  for (const auto& consumer_table_id : sorted_table_ids) {
+    auto table_info = catalog_manager_.GetTableInfo(consumer_table_id);
+    if (!table_info) {
+      continue;
+    }
+    auto l = table_info->LockForWrite();
+    l.mutable_data()->pb.clear_xcluster_pending_wal_anchor_deletion_source_table_id();
+    tables_and_locks.emplace_back(std::move(table_info), std::move(l));
+  }
+
+  if (tables_and_locks.empty()) {
+    return Status::OK();
+  }
+
+  std::vector<TableInfo*> tables_to_upsert;
+  tables_to_upsert.reserve(tables_and_locks.size());
+  for (const auto& [table_info, l] : tables_and_locks) {
+    tables_to_upsert.push_back(table_info.get());
+  }
+  RETURN_NOT_OK(sys_catalog_.Upsert(epoch, tables_to_upsert));
+  for (auto& [table_info, l] : tables_and_locks) {
+    l.Commit();
+  }
+
+  // The markers these tables were tracked for are gone, so stop carrying them. The table locks are
+  // committed above, so this does not take wal_anchor_deletion_mutex_ while holding one.
+  std::lock_guard guard(wal_anchor_deletion_mutex_);
+  for (const auto& [table_info, l] : tables_and_locks) {
+    pending_wal_anchor_deletion_tables_.erase(table_info->id());
+  }
   return Status::OK();
 }
 
@@ -820,6 +1116,7 @@ void XClusterTargetManager::StoreReplicationStatus(
             stream_tablet_status.error(), ReplicationErrorPb::REPLICATION_ERROR_UNINITIALIZED);
         tablet_status_map->consumer_term = stream_tablet_status.consumer_term();
         tablet_status_map->error = stream_tablet_status.error();
+        tablet_status_map->error_detail = stream_tablet_status.error_detail();
         VLOG_WITH_FUNC(2) << "Storing error for replication group: " << replication_group_id
                           << ", consumer table: " << consumer_table_id
                           << ", tablet: " << producer_tablet_id
@@ -906,8 +1203,13 @@ Status XClusterTargetManager::PopulateReplicationGroupErrors(
 
     // Map from error to list of producer tablet IDs/Pollers reporting them.
     std::unordered_map<ReplicationErrorPb, std::vector<TabletId>> errors;
+    // First non-empty detail reported for each error.
+    std::unordered_map<ReplicationErrorPb, std::string> error_details;
     for (const auto& [tablet_id, error_info] : tablet_error_map) {
       errors[error_info.error].push_back(tablet_id);
+      if (!error_info.error_detail.empty()) {
+        error_details.try_emplace(error_info.error, error_info.error_detail);
+      }
     }
 
     if (errors.empty()) {
@@ -932,8 +1234,12 @@ Status XClusterTargetManager::PopulateReplicationGroupErrors(
       } else {
         // Only include the first 20 tablet IDs to limit response size.
         // VLOG(4) will write all tablet to the log.
-        resp_error->set_error_detail(
-            Format("Producer Tablet IDs: $0", JoinStringsLimitCount(tablet_ids, ",", 20)));
+        auto detail =
+            Format("Producer Tablet IDs: $0", JoinStringsLimitCount(tablet_ids, ",", 20));
+        if (auto* reported_detail = FindOrNull(error_details, error_pb)) {
+          detail += Format(". $0", *reported_detail);
+        }
+        resp_error->set_error_detail(detail);
       }
 
       if (VLOG_IS_ON(4)) {
@@ -1008,6 +1314,57 @@ XClusterTargetManager::GetStreamIdsForTable(const TableId& table_id) const {
 
 bool XClusterTargetManager::IsTableReplicated(const TableId& table_id) const {
   return !GetStreamIdsForTable(table_id).empty();
+}
+
+Result<bool> XClusterTargetManager::IsTableUsingTargetAppliedFilter(
+    const TableId& consumer_table_id) const {
+  // Currently N:1 replication is not supported, so there should be only one stream_id for the
+  // table. If support is added in the future, a mixed config conservatively returns false so the
+  // target falls back to running a local backfill, which can cause duplicate applies but is safer
+  // than having missed writes.
+  const auto stream_ids = GetStreamIdsForTable(consumer_table_id);
+  if (stream_ids.empty()) {
+    return false;
+  }
+  auto cluster_config = catalog_manager_.ClusterConfig();
+  SCHECK(cluster_config, IllegalState, "ClusterConfig is not available");
+
+  const auto& consumer_registry = cluster_config->LockForRead()->pb.consumer_registry();
+  const auto& producer_map = consumer_registry.producer_map();
+  for (const auto& [replication_group_id, stream_id] : stream_ids) {
+    const auto* producer_entry = FindOrNull(producer_map, replication_group_id.ToString());
+    SCHECK_FORMAT(
+        producer_entry, IllegalState,
+        "Producer entry for replication group $0 not found in consumer registry while checking "
+        "table $1",
+        replication_group_id, consumer_table_id);
+    const auto* stream_entry = FindOrNull(producer_entry->stream_map(), stream_id.ToString());
+    SCHECK_FORMAT(
+        stream_entry, IllegalState,
+        "Stream entry $0 not found in consumer registry under replication group $1 while checking "
+        "table $2",
+        stream_id, replication_group_id, consumer_table_id);
+    if (!stream_entry->xcluster_use_target_applied_filter()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Result<bool> XClusterTargetManager::ShouldTargetSkipLocalIndexBackfill(
+    const std::vector<TableId>& index_table_ids) const {
+  for (const auto& index_table_id : index_table_ids) {
+    auto index_info = VERIFY_RESULT(catalog_manager_.GetTableById(index_table_id));
+    auto table_id = index_table_id;
+    if (index_info->colocated()) {
+      // Colocated indexes don't have their own stream, they use the colocation parent's stream.
+      table_id = index_info->LockForRead()->pb.parent_table_id();
+    }
+    if (!VERIFY_RESULT(IsTableUsingTargetAppliedFilter(table_id))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Result<TableId> XClusterTargetManager::GetTableIdForStreamId(
@@ -1129,9 +1486,17 @@ Status XClusterTargetManager::SetupUniverseReplication(
 
   {
     std::lock_guard l(replication_setup_tasks_mutex_);
-    SCHECK(
-        !replication_setup_tasks_.contains(setup_replication_task->Id()), AlreadyPresent,
-        "Setup already running for xCluster ReplicationGroup $0", setup_replication_task->Id());
+    if (setup_replication_task->IsAlterReplication()) {
+      // For alter replication groups, we can retry so return TryAgain.
+      SCHECK_FORMAT(
+          !replication_setup_tasks_.contains(setup_replication_task->Id()), TryAgain,
+          "Alter replication group already running for xCluster ReplicationGroup $0",
+          setup_replication_task->Id());
+    } else {
+      SCHECK_FORMAT(
+          !replication_setup_tasks_.contains(setup_replication_task->Id()), AlreadyPresent,
+          "Setup already running for xCluster ReplicationGroup $0", setup_replication_task->Id());
+    }
     replication_setup_tasks_[setup_replication_task->Id()] = setup_replication_task;
   }
 
@@ -1304,7 +1669,7 @@ Status XClusterTargetManager::AddTableToReplicationGroup(
       master_, catalog_manager_, data, epoch);
 }
 
-Result<std::optional<HybridTime>> XClusterTargetManager::TryGetXClusterSafeTimeForBackfill(
+Result<XClusterBackfillDecision> XClusterTargetManager::TryGetXClusterInfoForIndexBackfill(
     const std::vector<TableId>& index_table_ids, const TableInfoPtr& indexed_table,
     const LeaderEpoch& epoch) const {
   auto& xcluster_manager = *master_.xcluster_manager();
@@ -1324,7 +1689,7 @@ Result<std::optional<HybridTime>> XClusterTargetManager::TryGetXClusterSafeTimeF
         "Failed while preparing index for xCluster");
 
     LOG(INFO) << "Using " << backfill_ht << " as the backfill read time";
-    return backfill_ht;
+    return XClusterBackfillDecision::RunLocalAtHybridTime(backfill_ht);
   }
 
   if (IsNamespaceInAutomaticDDLMode(indexed_table->namespace_id())) {
@@ -1346,23 +1711,30 @@ Result<std::optional<HybridTime>> XClusterTargetManager::TryGetXClusterSafeTimeF
       RETURN_NOT_OK(ht.FromUint64(xcluster_table_info.xcluster_backfill_hybrid_time()));
       if (!ht.is_special()) {
         SCHECK(
-            !xcluster_backfill_hybrid_time || ht != xcluster_backfill_hybrid_time, InvalidArgument,
+            !xcluster_backfill_hybrid_time || ht == xcluster_backfill_hybrid_time, InvalidArgument,
             "Indexes have different xCluster backfill hybrid times");
         xcluster_backfill_hybrid_time = ht;
       }
     }
 
-      if (xcluster_backfill_hybrid_time) {
-        LOG(INFO) << "Using provided xcluster_backfill_hybrid_time "
-                  << xcluster_backfill_hybrid_time << " as the backfill read time";
-        return xcluster_backfill_hybrid_time;
+    if (xcluster_backfill_hybrid_time) {
+      // When the target-applied filter is enabled, the source now replicates backfill writes.
+      // At this point, the target should've received the backfill writes, so skip local backfill.
+      if (VERIFY_RESULT(ShouldTargetSkipLocalIndexBackfill(index_table_ids))) {
+        LOG(INFO) << "Skipping local index backfill for indexed_table " << indexed_table->id();
+        return XClusterBackfillDecision::DeferToReplicatedBackfill(xcluster_backfill_hybrid_time);
       }
 
-      // Possible to get here for manually created indexes.  Fallback to DB-scoped flow.
-      // (We allow this because we want to be able to create an index manually via backdoors that
-      // don't have this time set.)
-      LOG(WARNING) << "No xCluster backfill hybrid time set for indexes in automatic mode, "
-                   << "falling back to non-automatic mode flow.";
+      LOG(INFO) << "Using provided xcluster_backfill_hybrid_time "
+                << xcluster_backfill_hybrid_time << " as the backfill read time";
+      return XClusterBackfillDecision::RunLocalAtHybridTime(xcluster_backfill_hybrid_time);
+    }
+
+    // Possible to get here for manually created indexes.  Fallback to DB-scoped flow.
+    // (We allow this because we want to be able to create an index manually via backdoors that
+    // don't have this time set.)
+    LOG(WARNING) << "No xCluster backfill hybrid time set for indexes in automatic mode, "
+                 << "falling back to non-automatic mode flow.";
   }
 
   if (is_colocated) {
@@ -1374,7 +1746,7 @@ Result<std::optional<HybridTime>> XClusterTargetManager::TryGetXClusterSafeTimeF
     // entries use the same external HT field.  To ensure transactional correctness we just need to
     // pick a time higher than the time that was picked on the source side.  Since the table is
     // created on the source universe before the target this is always guaranteed to be true.
-    return std::nullopt;
+    return XClusterBackfillDecision::RunLocalWithTabletSafeTime();
   }
 
   if (xcluster_manager.IsTableReplicationConsumer(indexed_table_id)) {
@@ -1385,20 +1757,20 @@ Result<std::optional<HybridTime>> XClusterTargetManager::TryGetXClusterSafeTimeF
           "Invalid xCluster safe time for namespace ", indexed_table->namespace_id());
 
       LOG(INFO) << "Using xCluster safe time " << *safe_time_result << " as the backfill read time";
-      return *safe_time_result;
+      return XClusterBackfillDecision::RunLocalAtHybridTime(*safe_time_result);
     }
 
     if (safe_time_result.status().IsNotFound()) {
       VLOG(1) << "Table " << indexed_table->id()
               << "does not belong to transactional replication, continue with "
                  "GetSafeTimeForTablet";
-      return std::nullopt;
+      return XClusterBackfillDecision::RunLocalWithTabletSafeTime();
     }
 
     return safe_time_result.status();
   }
 
-  return std::nullopt;
+  return XClusterBackfillDecision::RunLocalWithTabletSafeTime();
 }
 
 Result<HybridTime> XClusterTargetManager::PrepareAndGetBackfillTimeForBiDirectionalIndex(
@@ -1490,7 +1862,8 @@ Result<HybridTime> XClusterTargetManager::PrepareAndGetBackfillTimeForBiDirectio
 
 Status XClusterTargetManager::InsertPackedSchemaForXClusterTarget(
     const TableId& table_id, const SchemaPB& packed_schema_to_insert,
-    uint32_t current_schema_version, const LeaderEpoch& epoch) {
+    uint32_t current_schema_version, const LeaderEpoch& epoch,
+    bool error_on_incorrect_schema_version) {
   // Lookup the table and verify if it exists.
   scoped_refptr<TableInfo> table = VERIFY_RESULT(catalog_manager_.FindTableById(table_id));
   {
@@ -1504,6 +1877,10 @@ Status XClusterTargetManager::InsertPackedSchemaForXClusterTarget(
           << __func__ << ": Table " << table->ToString() << " has schema version "
           << table_pb.version() << " but request has version " << current_schema_version
           << ". Skipping update of packed schema.";
+      SCHECK(
+          !error_on_incorrect_schema_version, InvalidArgument,
+          "Table $0 has schema version $1 but request has version $2.", table->ToString(),
+          table_pb.version(), current_schema_version);
       return Status::OK();
     }
 
@@ -1574,6 +1951,14 @@ Status XClusterTargetManager::ProcessCreateTableReq(
   if (colocation_id == kColocationIdNotSet) {
     return Status::OK();
   }
+
+  // Vector index: skip UpdateColocatedTableWithHistoricalSchemaPackings. Colocated tables need
+  // old heap packings when rows replicate in before CREATE lands on the consumer. The index is
+  // filled by backfill, not that path.
+  if (req.has_index_info() && req.index_info().has_vector_idx_options()) {
+    return Status::OK();
+  }
+
   SCHECK(
       !IsColocationParentTableId(req.table_id()), InvalidArgument,
       "Received unexpected parent colocation table id: $0", req.table_id());
@@ -1628,6 +2013,162 @@ Status XClusterTargetManager::SetReplicationGroupEnabled(
   CreateXClusterSafeTimeTableAndStartService();
 
   return Status::OK();
+}
+
+namespace {
+Result<ColocationId> ExtractColocationId(const TableId& table_id, const SchemaPB& table_schema) {
+  if (!IsColocationParentTableId(table_id)) {
+    return kColocationIdNotSet;
+  }
+  SCHECK(
+      table_schema.has_colocated_table_id() &&
+          table_schema.colocated_table_id().has_colocation_id(),
+      InvalidArgument, "Missing colocation id for given colocated table $0", table_id);
+  return table_schema.colocated_table_id().colocation_id();
+}
+
+Result<cdc::StreamEntryPB> GetStreamEntry(
+    CatalogManager& catalog_manager, const xcluster::ReplicationGroupId& replication_group_id,
+    const xrepl::StreamId& stream_id) {
+  auto cluster_config = catalog_manager.ClusterConfig();
+  auto cluster_config_lock = cluster_config->LockForRead();
+  auto replication_group_map = cluster_config_lock->pb.consumer_registry().producer_map();
+  auto producer_entry = FindOrNull(replication_group_map, replication_group_id.ToString());
+  SCHECK(producer_entry, NotFound, Format("Replication group $0 not found", replication_group_id));
+  auto stream_entry = FindOrNull(producer_entry->stream_map(), stream_id.ToString());
+  SCHECK(
+      stream_entry, NotFound,
+      Format("Stream $0 not found in replication group $1", stream_id, replication_group_id));
+  return *stream_entry;
+}
+
+const cdc::SchemaVersionsPB* FindSchemaVersionsMapping(
+    const cdc::StreamEntryPB& stream_entry, ColocationId colocation_id) {
+  if (colocation_id == kColocationIdNotSet) {
+    return &stream_entry.schema_versions();
+  }
+  const auto& colocated_schema_versions = stream_entry.colocated_schema_versions();
+  // Null is ok, just means that this is a new colocated table.
+  return FindOrNull(colocated_schema_versions, colocation_id);
+}
+
+bool MappingHasProducerSchemaVersion(
+    const cdc::SchemaVersionsPB* schema_versions_mapping, uint32_t producer_schema_version) {
+  if (!schema_versions_mapping) {
+    return false;  // New colocated table.
+  }
+  if (schema_versions_mapping->current_producer_schema_version() == producer_schema_version) {
+    return true;
+  }
+  const auto& old_schema_versions = schema_versions_mapping->old_producer_schema_versions();
+  return ::util::gtl::contains(
+      old_schema_versions.begin(), old_schema_versions.end(), producer_schema_version);
+}
+}  // namespace
+
+Status XClusterTargetManager::HandleNewSchemaForAutomaticXClusterTarget(
+    const HandleNewSchemaForAutomaticXClusterTargetRequestPB* req,
+    HandleNewSchemaForAutomaticXClusterTargetResponsePB* resp, const LeaderEpoch& epoch) {
+  SCHECK_PB_FIELDS_NOT_EMPTY(
+      *req, table_id, replication_group_id, stream_id, producer_schema_version, schema);
+
+  auto table_id = TableId(req->table_id());
+  const auto replication_group_id = xcluster::ReplicationGroupId(req->replication_group_id());
+  const auto stream_id = VERIFY_RESULT(xrepl::StreamId::FromString(req->stream_id()));
+
+  const auto stream_entry =
+      VERIFY_RESULT(GetStreamEntry(catalog_manager_, replication_group_id, stream_id));
+  const auto colocation_id = VERIFY_RESULT(ExtractColocationId(table_id, req->schema()));
+
+  // Check if this producer schema version already exists in the mapping.
+  const auto* schema_versions_mapping = FindSchemaVersionsMapping(stream_entry, colocation_id);
+  if (MappingHasProducerSchemaVersion(schema_versions_mapping, req->producer_schema_version())) {
+    // Pollers will get the updated schema version mapping from a heartbeat response.
+    return Status::OK();
+  }
+
+  if (IsColocationParentTableId(table_id)) {
+    auto tablegroup_id = GetTablegroupIdFromParentTableId(table_id);
+    if (!VERIFY_RESULT(catalog_manager_.HasTableWithColocationId(tablegroup_id, colocation_id))) {
+      // Handle the case where a colocated table doesn't exist yet.
+      return HandleNewTableSchemaForUpcomingColocatedTable(
+          table_id, replication_group_id, stream_id, colocation_id, req->producer_schema_version(),
+          req->schema(), epoch);
+    }
+    table_id = VERIFY_RESULT(catalog_manager_.GetColocatedTableId(tablegroup_id, colocation_id));
+  }
+  const auto table = VERIFY_RESULT(catalog_manager_.FindTableById(table_id));
+
+  // Optimistic check to avoid creating duplicate tasks (task creation/deletion can be noisy).
+  if (table->HasTasks(server::MonitoredTaskType::kXClusterHandleNewSchema)) {
+    // Pollers will retry if they still don't have the updated schema version mapping.
+    return Status::OK();
+  }
+
+  auto create_async_insert_packed_schema_tasks_fn = [this, epoch](
+                                                        const TableId& table_id,
+                                                        const SchemaPB& schema,
+                                                        uint32_t current_schema_version) -> Status {
+    return InsertPackedSchemaForXClusterTarget(
+        table_id, schema, current_schema_version, epoch,
+        /*error_on_incorrect_schema_version=*/true);
+  };
+  // Create and start the multi-step task to handle the new schema.
+  // The poller will be blocked until this task adds an entry in the schema version mapping.
+  auto task = std::make_shared<HandleNewSchemaForAutomaticXClusterTargetTask>(
+      catalog_manager_, *catalog_manager_.AsyncTaskPool(), *master_.messenger(), table, epoch,
+      master_, replication_group_id, stream_id, req->producer_schema_version(), req->schema(),
+      std::move(create_async_insert_packed_schema_tasks_fn));
+  if (!table->AddTaskIfNotPresent(task)) {
+    VLOG(1) << "HandleNewSchemaForAutomaticXClusterTargetTask already running for table "
+            << table->ToString();
+    // Pollers will retry if they still don't have the updated schema version mapping.
+    return Status::OK();
+  }
+  task->Start();
+
+  LOG(INFO) << Format(
+      "Scheduled HandleNewSchemaForAutomaticXClusterTargetTask for table $0, "
+      "producer_schema_version $1, replication_group_id $2, stream_id $3",
+      table->ToString(), req->producer_schema_version(), replication_group_id.ToString(),
+      stream_id.ToString());
+
+  return Status::OK();
+}
+
+Status XClusterTargetManager::HandleNewTableSchemaForUpcomingColocatedTable(
+    const TableId& table_id, const xcluster::ReplicationGroupId& replication_group_id,
+    const xrepl::StreamId& stream_id, ColocationId colocation_id, uint32_t producer_schema_version,
+    const SchemaPB& schema, const LeaderEpoch& epoch) {
+  // Store the upcoming schema packings in the replication group.
+  InsertHistoricalColocatedSchemaPackingRequestPB insert_req;
+  InsertHistoricalColocatedSchemaPackingResponsePB insert_resp;
+  insert_req.set_replication_group_id(replication_group_id.ToString());
+  insert_req.set_target_parent_table_id(table_id);
+  insert_req.set_colocation_id(colocation_id);
+  insert_req.set_source_schema_version(producer_schema_version);
+  insert_req.mutable_schema()->CopyFrom(schema);
+
+  LOG(INFO) << Format(
+      "Inserting historical schema packing for table $0, colocation_id $1, schema $2", table_id,
+      colocation_id, schema);
+  RETURN_NOT_OK(master_.xcluster_manager()->InsertHistoricalColocatedSchemaPacking(
+      &insert_req, &insert_resp, /*rpc_context=*/nullptr, epoch));
+  SCHECK(
+      insert_resp.has_last_compatible_consumer_schema_version(), InvalidArgument,
+      "Missing last compatible consumer schema version in response");
+
+  // Also need to update the schema version mapping (this will then unblock the pollers).
+  UpdateConsumerOnProducerMetadataRequestPB update_req;
+  UpdateConsumerOnProducerMetadataResponsePB update_resp;
+  update_req.set_replication_group_id(replication_group_id.ToString());
+  update_req.set_stream_id(stream_id.ToString());
+  update_req.set_producer_schema_version(producer_schema_version);
+  update_req.set_consumer_schema_version(insert_resp.last_compatible_consumer_schema_version());
+  update_req.set_colocation_id(colocation_id);
+
+  return catalog_manager_.UpdateConsumerOnProducerMetadata(
+      &update_req, &update_resp, /*rpc_context=*/nullptr);
 }
 
 }  // namespace yb::master

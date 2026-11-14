@@ -13,13 +13,11 @@ import os
 import re
 import stat
 import socket
-import ssl
 import tempfile
 import time
 
 import yaml
 from enum import Enum
-from ybops.cloud.common.ansible import AnsibleProcess
 from ybops.cloud.common.base import AbstractCommandParser
 from ybops.utils import (YB_HOME_DIR, YBOpsRuntimeError, get_datafile_path,
                          get_internal_datafile_path)
@@ -29,6 +27,74 @@ from ybops.common.exceptions import YBOpsRecoverableError
 from ybops.utils import remote_exec_command
 from cryptography import x509
 from cryptography.x509.oid import (NameOID, ExtensionOID)
+
+
+def _dnsname_match(dn, hostname):
+    """RFC 6125 section 6.4.3 compliant DNS name matching.
+
+    Only a single wildcard in the left-most label is supported (e.g. *.example.com).
+    Partial wildcards (www*), multiple wildcards, sole wildcards (*), and wildcards
+    in any label other than the left-most are all rejected.
+    """
+    if not dn:
+        return False
+    if dn.count('*') == 0:
+        return dn.lower() == hostname.lower()
+    if dn.count('*') > 1:
+        return False
+    dn_leftmost, sep, dn_remainder = dn.partition('.')
+    if not sep or dn_leftmost != '*' or '*' in dn_remainder:
+        return False
+    hostname_leftmost, sep, hostname_remainder = hostname.partition('.')
+    if not hostname_leftmost or not sep:
+        return False
+    return dn_remainder.lower() == hostname_remainder.lower()
+
+
+def _match_hostname(cert, hostname):
+    """Replacement for ssl.match_hostname, removed in Python 3.12.
+
+    Accepts a cert dict in the same format ssl.match_hostname expected:
+      {'subjectAltName': (('DNS', '*.example.com'), ('IP Address', '1.2.3.4'), ...)}
+      {'subject': ((('commonName', 'example.com'),),)}
+    DNS wildcard matching follows RFC 6125 section 6.4.3 via _dnsname_match.
+    IP address matching uses socket.inet_pton for exact binary comparison.
+    Returns True if matched, False otherwise.
+    """
+    try:
+        host_ip = socket.inet_pton(socket.AF_INET, hostname)
+    except OSError:
+        try:
+            host_ip = socket.inet_pton(socket.AF_INET6, hostname)
+        except (OSError, AttributeError):
+            host_ip = None
+
+    dnsnames = []
+    for key, value in cert.get('subjectAltName', ()):
+        if key == 'DNS':
+            if host_ip is None and _dnsname_match(value, hostname):
+                return True
+            dnsnames.append(value)
+        elif key == 'IP Address':
+            if host_ip is not None:
+                try:
+                    if socket.inet_pton(socket.AF_INET, value.rstrip()) == host_ip:
+                        return True
+                except OSError:
+                    try:
+                        if socket.inet_pton(socket.AF_INET6, value.rstrip()) == host_ip:
+                            return True
+                    except (OSError, AttributeError):
+                        pass
+            dnsnames.append(value)
+    if not dnsnames:
+        for rdn in cert.get('subject', ()):
+            for key, value in rdn:
+                if key == 'commonName':
+                    if _dnsname_match(value, hostname):
+                        return True
+                    dnsnames.append(value)
+    return False
 
 
 class InstanceState(str, Enum):
@@ -45,10 +111,8 @@ class AbstractCloud(AbstractCommandParser):
     """Class that encapsulates the first layer of abstraction of commands, at the cloud level.
 
     This should be responsible for keeping high level data and options, as well as holding
-    instances to cloud-specific structures or APIs. This class is also responsible for providing
-    ways of calling out to Ansible.
+    instances to cloud-specific structures or APIs.
     """
-    VARS_DIR_SUFFIX = "vars/cloud"
     BASE_IMAGE_VERSION_KEY = "base_image_version"
     KEY_SIZE = 2048
     PUBLIC_EXPONENT = 65537
@@ -68,16 +132,9 @@ class AbstractCloud(AbstractCommandParser):
 
     def __init__(self, name):
         super(AbstractCloud, self).__init__(name)
+        self._wait_for_startup_script_command = None
 
     def init(self, args=None):
-        devops_home = os.environ.get("yb_devops_home")
-        vars_file = os.path.join(devops_home,
-                                 AbstractCloud.VARS_DIR_SUFFIX,
-                                 "{}.yml".format(self.name))
-        self.ansible_vars = yaml.load(open(vars_file), yaml.SafeLoader)
-        with open(vars_file, 'r') as f:
-            self.ansible_vars = yaml.load(f, yaml.SafeLoader) or {}
-
         # The metadata file name is the same internally and externally.
         metadata_filename = "{}-metadata.yml".format(self.name)
         self.metadata = {}
@@ -99,6 +156,12 @@ class AbstractCloud(AbstractCommandParser):
             value = metadata_override.get(key)
             if value:
                 self.metadata[key] = value
+
+    def format_sdk_error(self, e):
+        """Returns a short user-facing message for an exception raised by this cloud's SDK, or
+        None to show the exception's own text.
+        """
+        return None
 
     def validate_credentials(self):
         potential_env_vars = self.metadata.get('credential_vars')
@@ -138,31 +201,10 @@ class AbstractCloud(AbstractCommandParser):
         """
         pass
 
-    def get_default_base_image_version(self):
-        return self.ansible_vars.get(self.BASE_IMAGE_VERSION_KEY)
-
     def get_image_by_version(self, region, version=None):
         """Override to get image using cloud-specific APIs and clients.
         """
         pass
-
-    def setup_ansible(self, args):
-        """Prepare and return a base AnsibleProcess class as well as setup some initial arguments,
-        such as the cloud_type, for the respective playbooks.
-        Args:
-            args: the parsed command-line arguments, as setup by the relevant ArgParse instance.
-        """
-        ansible = AnsibleProcess()
-        ansible.playbook_args["cloud_type"] = self.name
-        if args.region:
-            ansible.playbook_args["cloud_region"] = args.region
-        if args.zone:
-            ansible.playbook_args["cloud_zone"] = args.zone
-        if hasattr(args, "custom_ssh_port") and args.custom_ssh_port:
-            ansible.playbook_args["custom_ssh_port"] = args.custom_ssh_port
-        if args.ansible_keep_remote_files:
-            ansible.keep_remote_files = True
-        return ansible
 
     def add_extra_args(self):
         """Override to setup cloud-specific command line flags.
@@ -170,10 +212,6 @@ class AbstractCloud(AbstractCommandParser):
         self.parser.add_argument("--region", required=False)
         self.parser.add_argument("--zone", required=False)
         self.parser.add_argument("--network", required=False)
-        self.parser.add_argument("--systemd_debug", action="store_true", default=False,
-                                 required=False)
-        self.parser.add_argument("--ansible_keep_remote_files", action="store_true", default=False,
-                                 required=False)
 
     def add_subcommand(self, command):
         """Subclass override to set a reference to the cloud into the subcommands we add.
@@ -186,42 +224,38 @@ class AbstractCloud(AbstractCommandParser):
             "process": process,
             "command": command,
             "ssh2_enabled": args.ssh2_enabled,
-            "systemd_debug": args.systemd_debug,
         }
         if args.systemd_services:
             updated_vars.update({"systemd_services": args.systemd_services})
         updated_vars.update(extra_vars)
 
         if args.num_volumes:
-            volume_cnt = RemoteShell(updated_vars).run_command(
+            volume_cnt = RemoteShell(updated_vars).check_exec_command(
                 "df | awk '{{print $6}}' | egrep '^{}[0-9]+' | wc -l".format(
                     AbstractCloud.MOUNT_PATH_PREFIX
                 )
             )
-            if int(volume_cnt.stdout) < int(args.num_volumes):
+            if int(volume_cnt) < int(args.num_volumes):
                 raise YBOpsRuntimeError(
                     "Not all data volumes attached: needed {} found {}".format(
-                        args.num_volumes, volume_cnt.stdout
+                        args.num_volumes, volume_cnt
                     )
                 )
 
         if process == "thirdparty" or process == "platform-services":
-            self.setup_ansible(args).run("yb-server-ctl.yml", updated_vars, host_info)
             return
 
         if os.environ.get("YB_USE_FABRIC", False):
             file_path = os.path.join(YB_HOME_DIR, "bin/yb-server-ctl.sh")
-            RemoteShell(updated_vars).run_command(
+            RemoteShell(updated_vars).check_exec_command(
                 "{} {} {}".format(file_path, process, command)
             )
-        else:
-            self.setup_ansible(args).run("yb-server-ctl.yml", updated_vars, host_info)
 
     def initYSQL(self, master_addresses, connect_options, args):
         # TODO Looks like this is not used.
         remote_shell = RemoteShell(connect_options)
         init_db_path = os.path.join(YB_HOME_DIR, "tserver/postgres/bin/initdb")
-        remote_shell.run_command(
+        remote_shell.check_exec_command(
             "bash -c \"YB_ENABLED_IN_POSTGRES=1 FLAGS_pggate_master_addresses={} "
             "{} -D {}/yb_pg_initdb_tmp_data_dir "
             "-U postgres\"".format(master_addresses, init_db_path, args.remote_tmp_dir)
@@ -307,8 +341,8 @@ class AbstractCloud(AbstractCommandParser):
         serials = []
         # This command returns 'SHA1 Fingerprint=<value>' separated by new lines.
         cmd = "bash -c \"while openssl x509 -fingerprint -noout 2>/dev/null;do :;done < '{}'\""
-        output = remote_shell.run_command(cmd.format(remote_cert_path))
-        for line in output.stdout.splitlines():
+        output = remote_shell.check_exec_command(cmd.format(remote_cert_path))
+        for line in output.splitlines():
             tokens = line.split('=')
             if len(tokens) == 2:
                 logging.info("[app] Found fingerprint {} for {}"
@@ -322,13 +356,13 @@ class AbstractCloud(AbstractCommandParser):
         yb_root_cert_path = os.path.join(certs_dir, self.ROOT_CERT_NAME)
         yb_root_cert_new_path = os.path.join(certs_dir, self.ROOT_CERT_NEW_NAME)
         # Give write permissions to cert directory
-        remote_shell.run_command('chmod -f 666 {}/* || true'.format(certs_dir))
+        remote_shell.check_exec_command('chmod -f 666 {}/* || true'.format(certs_dir))
         # Delete the new destination cert file if it exists.
-        remote_shell.run_command("rm -f '{}'".format(yb_root_cert_new_path))
+        remote_shell.check_exec_command("rm -f '{}'".format(yb_root_cert_new_path))
         # Copy the new root cert to ca_new.crt
         if certs_location == self.CERT_LOCATION_NODE:
-            remote_shell.run_command("cp '{}' '{}'".format(root_cert_path,
-                                                           yb_root_cert_new_path))
+            remote_shell.check_exec_command("cp '{}' '{}'".format(root_cert_path,
+                                                                  yb_root_cert_new_path))
         if certs_location == self.CERT_LOCATION_PLATFORM:
             remote_shell.put_file(root_cert_path, yb_root_cert_new_path)
         # Get the fingerprints of the certs.
@@ -336,12 +370,12 @@ class AbstractCloud(AbstractCommandParser):
         current_fingerprints = self.get_cert_fingerprints(remote_shell, yb_root_cert_path)
         if not new_fingerprints.issubset(current_fingerprints):
             # Append new cert content to ca.crt.
-            remote_shell.run_command(
+            remote_shell.check_exec_command(
                 "cat '{}' >> '{}'".format(yb_root_cert_new_path, yb_root_cert_path))
         else:
             logging.info("Multi cert is already created")
         # Reset the write permissions
-        remote_shell.run_command('chmod 400 {}/*'.format(certs_dir))
+        remote_shell.check_exec_command('chmod 400 {}/*'.format(certs_dir))
 
     def remove_old_root_cert(self, connect_options, certs_dir):
         remote_shell = RemoteShell(connect_options)
@@ -354,22 +388,23 @@ class AbstractCloud(AbstractCommandParser):
         # No action needed if ca_new.crt is not present
         if not file_verify.exited:
             # Give write permissions to cert directory
-            remote_shell.run_command(
+            remote_shell.check_exec_command(
                 'chmod -f 666 {}/* || true'.format(certs_dir))
             # Remove ca.crt and rename ca_new.crt to ca.crt
-            remote_shell.run_command("mv '{}' '{}'".format(
+            remote_shell.check_exec_command("mv '{}' '{}'".format(
                 yb_root_cert_new_path, yb_root_cert_path))
             # Reset the write permissions
-            remote_shell.run_command('chmod 400 {}/*'.format(certs_dir))
+            remote_shell.check_exec_command('chmod 400 {}/*'.format(certs_dir))
 
-    def __verify_certs_hostname(self, node_crt_path, connect_options):
+    def __verify_certs_hostname(self, node_crt_path, connect_options,
+                                require_san_match=False):
         host_port_user = get_host_port_user(connect_options)
         host = host_port_user["host"]
         remote_shell = RemoteShell(connect_options)
         logging.info("Verifying Subject for certs {}".format(node_crt_path))
 
         # Get readable text version of cert
-        cert_text = remote_shell.run_command("cat {}".format(node_crt_path)).stdout.encode('utf-8')
+        cert_text = remote_shell.check_exec_command("cat {}".format(node_crt_path)).encode('utf-8')
         # Extract commonName and subjectAltName from the cert text output
         cert = x509.load_pem_x509_certificate(cert_text)
         # Extract commonName (CN) and Subject Alternative Name (SAN) from the certificate
@@ -395,19 +430,13 @@ class AbstractCloud(AbstractCommandParser):
         cert_san = {'subjectAltName': tuple(san_entry)}
 
         # Check if the provided hostname matches with either CN or SAN
-        cn_matched = False
-        san_matched = False
-        try:
-            ssl.match_hostname(cert_cn, host)
-            cn_matched = True
-        except ssl.CertificateError:
-            pass
-        try:
-            ssl.match_hostname(cert_san, host)
-            san_matched = True
-        except ssl.CertificateError:
-            pass
+        cn_matched = _match_hostname(cert_cn, host)
+        san_matched = _match_hostname(cert_san, host)
 
+        if require_san_match and not san_matched:
+            raise YBOpsRuntimeError(
+                "'{}' does not match with any SAN entry of the node cert: {}, cert_san: {}. A"
+                " matching SAN is required.".format(host, node_crt_path, cert_san))
         if not cn_matched and not san_matched:
             raise YBOpsRuntimeError(
                 "'{}' does not match with any entry in CN or SAN of the node cert: {}, "
@@ -417,7 +446,7 @@ class AbstractCloud(AbstractCommandParser):
         try:
             remote_shell = RemoteShell(connect_options)
             cmd = "openssl x509 -in {} -fingerprint -noout -sha256".format(root_crt_path)
-            out = remote_shell.run_command(cmd).stdout
+            out = remote_shell.check_exec_command(cmd)
             # Extract the fingerprint from the output
             match = re.search(r'Fingerprint=([A-F0-9:]+)', out)
             if not match:
@@ -430,7 +459,8 @@ class AbstractCloud(AbstractCommandParser):
                     root_crt_path, e))
 
     def verify_certs(self, root_crt_path, server_crt_path, server_key_path, connect_options,
-                     verify_hostname=False, perform_extended_validation=False):
+                     verify_hostname=False, perform_extended_validation=False,
+                     require_san_match=False):
         remote_shell = RemoteShell(connect_options)
 
         # Verify that the root cert, server certs and keys are not empty strings or None
@@ -457,7 +487,7 @@ class AbstractCloud(AbstractCommandParser):
 
         # Verify OpenSSL is installed
         try:
-            remote_shell.run_command('which openssl')
+            remote_shell.check_exec_command('which openssl')
         except YBOpsRuntimeError:
             logging.debug("Openssl not found, skipping certificate verification.")
             return
@@ -511,19 +541,29 @@ class AbstractCloud(AbstractCommandParser):
                 raise YBOpsRuntimeError(
                     f"RSA key size in server cert at {server_key_path} is less than 2048 bits.")
 
-            # Verify key signs the certificate
-            cert_md5 = remote_shell.run_command_raw(
-                "openssl x509 -noout -modulus -in {} | openssl md5".format(server_crt_path)).stdout
-            key_md5 = remote_shell.run_command_raw(
-                "openssl rsa -noout -modulus -in {} | openssl md5".format(
-                    server_key_path)
-                ).stdout
-            if cert_md5 != key_md5:
+            # Verify key signs the certificate. This only compares the two moduli, so the digest
+            # is interchangeable - it is sha256 rather than md5 because a node in FIPS mode has no
+            # md5 in its OpenSSL and the command would fail outright.
+            cert_result = remote_shell.run_command_raw(
+                "openssl x509 -noout -modulus -in {} | openssl sha256".format(
+                    server_crt_path))
+            key_result = remote_shell.run_command_raw(
+                "openssl rsa -noout -modulus -in {} | openssl sha256".format(
+                    server_key_path))
+            # Checked before comparing: run_command_raw does not raise, and a failed command
+            # leaves stdout empty on both sides, so an unchecked comparison would read as a match
+            # and pass a cert/key pair nothing had actually verified.
+            for path, result in ((server_crt_path, cert_result), (server_key_path, key_result)):
+                if result.exited != 0:
+                    raise YBOpsRuntimeError(
+                        "Could not read the modulus of {}: {}".format(path, result.stderr))
+            if not cert_result.stdout.strip() or cert_result.stdout != key_result.stdout:
                 raise YBOpsRuntimeError(
                     "Server certificate and server key do not match.")
 
         if verify_hostname:
-            self.__verify_certs_hostname(server_crt_path, connect_options)
+            self.__verify_certs_hostname(server_crt_path, connect_options,
+                                         require_san_match)
 
     def copy_server_certs(
             self,
@@ -553,8 +593,8 @@ class AbstractCloud(AbstractCommandParser):
                 root_cert = root_cert_command.stdout
                 root_cert_new = None
                 if certs_location == self.CERT_LOCATION_NODE:
-                    root_cert_new = remote_shell.run_command(
-                        "cat '{}'".format(root_cert_path)).stdout
+                    root_cert_new = remote_shell.check_exec_command(
+                        "cat '{}'".format(root_cert_path))
                 if certs_location == self.CERT_LOCATION_PLATFORM:
                     with open(root_cert_path) as file:
                         root_cert_new = file.read()
@@ -571,9 +611,9 @@ class AbstractCloud(AbstractCommandParser):
         logging.info("Moving server certs located at {}, {}, {}.".format(
             root_cert_path, server_cert_path, server_key_path))
 
-        remote_shell.run_command('mkdir -p ' + certs_dir)
+        remote_shell.check_exec_command('mkdir -p ' + certs_dir)
         # Give write permissions. If the command fails, ignore.
-        remote_shell.run_command('chmod -f 666 {}/* || true'.format(certs_dir))
+        remote_shell.check_exec_command('chmod -f 666 {}/* || true'.format(certs_dir))
 
         if certs_location == self.CERT_LOCATION_NODE:
             if skip_cert_validation == 'ALL':
@@ -585,14 +625,15 @@ class AbstractCloud(AbstractCommandParser):
                         "Skipping host name validation for certs for node {}".format(node_ip))
                     verify_hostname = False
                 self.verify_certs(root_cert_path, server_cert_path, server_key_path,
-                                  connect_options, verify_hostname)
+                                  connect_options, verify_hostname,
+                                  require_san_match=skip_cert_validation == 'REQUIRE_SAN')
             if copy_root:
-                remote_shell.run_command("cp '{}' '{}'".format(root_cert_path,
-                                                               yb_root_cert_path))
-            remote_shell.run_command("cp '{}' '{}'".format(server_cert_path,
-                                                           yb_server_cert_path))
-            remote_shell.run_command("cp '{}' '{}'".format(server_key_path,
-                                                           yb_server_key_path))
+                remote_shell.check_exec_command("cp '{}' '{}'".format(root_cert_path,
+                                                                      yb_root_cert_path))
+            remote_shell.check_exec_command("cp '{}' '{}'".format(server_cert_path,
+                                                                  yb_server_cert_path))
+            remote_shell.check_exec_command("cp '{}' '{}'".format(server_key_path,
+                                                                  yb_server_key_path))
         if certs_location == self.CERT_LOCATION_PLATFORM:
             if copy_root:
                 remote_shell.put_file(root_cert_path, yb_root_cert_path)
@@ -600,7 +641,7 @@ class AbstractCloud(AbstractCommandParser):
             remote_shell.put_file(server_key_path, yb_server_key_path)
 
         # Reset the write permission as a sanity check.
-        remote_shell.run_command('chmod 400 {}/*'.format(certs_dir))
+        remote_shell.check_exec_command('chmod 400 {}/*'.format(certs_dir))
 
     def copy_xcluster_root_cert(
             self,
@@ -616,13 +657,14 @@ class AbstractCloud(AbstractCommandParser):
         logging.info("Moving server cert located at {} to {}:{}.".format(
             root_cert_path, node_ip, xcluster_root_cert_dir_path))
 
-        remote_shell.run_command('mkdir -p ' + xcluster_root_cert_dir_path)
+        remote_shell.check_exec_command('mkdir -p ' + xcluster_root_cert_dir_path)
         # Give write permissions. If the command fails, ignore.
-        remote_shell.run_command('chmod -f 666 {}/* || true'.format(xcluster_root_cert_dir_path))
+        remote_shell.check_exec_command('chmod -f 666 {}/* || true'.format(
+            xcluster_root_cert_dir_path))
         remote_shell.put_file(root_cert_path, xcluster_root_cert_path)
 
         # Reset the write permission as a sanity check.
-        remote_shell.run_command('chmod 400 {}/*'.format(xcluster_root_cert_dir_path))
+        remote_shell.check_exec_command('chmod 400 {}/*'.format(xcluster_root_cert_dir_path))
 
     def remove_xcluster_root_cert(
             self,
@@ -644,7 +686,8 @@ class AbstractCloud(AbstractCommandParser):
         logging.info("Removing server cert located at {} from server {}.".format(
             xcluster_root_cert_dir_path, node_ip))
 
-        remote_shell.run_command('chmod -f 666 {}/* || true'.format(xcluster_root_cert_dir_path))
+        remote_shell.check_exec_command('chmod -f 666 {}/* || true'.format(
+            xcluster_root_cert_dir_path))
         result = remote_shell.run_command_raw('rm ' + xcluster_root_cert_path)
         check_rm_result(result)
         # Remove the directory only if it is empty.
@@ -652,44 +695,6 @@ class AbstractCloud(AbstractCommandParser):
         check_rm_result(result)
         # No need to check the result of this command.
         remote_shell.run_command_raw('rm -d ' + xcluster_dest_certs_dir)
-
-    def copy_client_certs(
-            self,
-            connect_options,
-            root_cert_path,
-            client_cert_path,
-            client_key_path,
-            certs_location):
-        remote_shell = RemoteShell(connect_options)
-        yb_root_cert_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_ROOT_NAME)
-        yb_client_cert_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_CERT_NAME)
-        yb_client_key_path = os.path.join(
-            self.YSQLSH_CERT_DIR, self.CLIENT_KEY_NAME)
-
-        logging.info("Moving client certs located at {}, {}, {}.".format(
-            root_cert_path, client_cert_path, client_key_path))
-
-        remote_shell.run_command('mkdir -p ' + self.YSQLSH_CERT_DIR)
-        # Give write permissions. If the command fails, ignore.
-        remote_shell.run_command(
-            'chmod -f 666 {}/* || true'.format(self.YSQLSH_CERT_DIR))
-
-        if certs_location == self.CERT_LOCATION_NODE:
-            remote_shell.run_command("cp '{}' '{}'".format(root_cert_path,
-                                                           yb_root_cert_path))
-            remote_shell.run_command("cp '{}' '{}'".format(client_cert_path,
-                                                           yb_client_cert_path))
-            remote_shell.run_command("cp '{}' '{}'".format(client_key_path,
-                                                           yb_client_key_path))
-        if certs_location == self.CERT_LOCATION_PLATFORM:
-            remote_shell.put_file(root_cert_path, yb_root_cert_path)
-            remote_shell.put_file(client_cert_path, yb_client_cert_path)
-            remote_shell.put_file(client_key_path, yb_client_key_path)
-
-        # Reset the write permission as a sanity check.
-        remote_shell.run_command('chmod 400 {}/*'.format(self.YSQLSH_CERT_DIR))
 
     def cleanup_client_certs(self, connect_options):
         remote_shell = RemoteShell(connect_options)
@@ -704,14 +709,14 @@ class AbstractCloud(AbstractCommandParser):
             yb_root_cert_path, yb_client_cert_path, yb_client_key_path))
 
         # Give write permissions. If the command fails, ignore.
-        remote_shell.run_command(
+        remote_shell.check_exec_command(
             'chmod -f 666 {}/* || true'.format(self.YSQLSH_CERT_DIR))
         # Remove client certs
-        remote_shell.run_command(
+        remote_shell.check_exec_command(
             "rm '{}' '{}' '{}' || true".format(
                 yb_root_cert_path, yb_client_cert_path, yb_client_key_path))
         # Reset the write permission as a sanity check.
-        remote_shell.run_command(
+        remote_shell.check_exec_command(
             'chmod 400 {}/* || true'.format(self.YSQLSH_CERT_DIR))
 
     def create_encryption_at_rest_file(self, extra_vars, connect_options):
@@ -726,7 +731,7 @@ class AbstractCloud(AbstractCommandParser):
                 key_out.write(encryption_key)
             # Copy files over to node
             remote_shell = RemoteShell(connect_options)
-            remote_shell.run_command('mkdir -p ' + key_node_dir)
+            remote_shell.check_exec_command('mkdir -p ' + key_node_dir)
             remote_shell.put_file(os.path.join(common_path, key_file),
                                   os.path.join(key_node_dir, key_file))
 
@@ -757,7 +762,7 @@ class AbstractCloud(AbstractCommandParser):
         mount_points = self.get_mount_points_csv(args).split(',')
         for mount_point in mount_points:
             logging.info("Expanding file system with mount point: {}".format(mount_point))
-            remote_shell.run_command('sudo xfs_growfs {}'.format(mount_point))
+            remote_shell.check_exec_command('sudo xfs_growfs {}'.format(mount_point))
 
     def wait_for_server_ports(self, private_ip, instance_name, server_ports):
         sock = None
@@ -817,11 +822,10 @@ class AbstractCloud(AbstractCommandParser):
             raise YBOpsRecoverableError(
                 'Failed to read /etc/yb-boot-script-complete {}\nSTDOUT: {}\nSTDERR: {}\n'.format(
                     args.search_pattern, stdout, stderr))
-        if len(stdout) > 0:
-            if stdout[0].rstrip(os.linesep) != args.boot_script_token:
-                raise YBOpsRuntimeError(
-                    '/etc/yb-boot-script-complete on {} has incorrect token {}'.format(
-                        args.search_pattern, stdout))
+        if stdout and stdout.strip(os.linesep) != args.boot_script_token:
+            raise YBOpsRuntimeError(
+                '/etc/yb-boot-script-complete on {} has incorrect token {}'.format(
+                    args.search_pattern, stdout))
 
     def get_console_output(self, args):
         return ''

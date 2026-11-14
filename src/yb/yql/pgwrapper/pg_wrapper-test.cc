@@ -10,9 +10,13 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <functional>
+#include <regex>
+
 #include <boost/algorithm/string.hpp>
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/master/master_admin.proxy.h"
@@ -23,17 +27,23 @@
 #include "yb/server/server_base.proxy.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/env.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/path_util.h"
 #include "yb/util/pg_util.h"
 #include "yb/util/result.h"
+#include "yb/util/status_format.h"
+#include "yb/util/test_util.h"
 #include "yb/util/to_stream.h"
 #include "yb/util/tsan_util.h"
 
 #include "yb/client/client.h"
 #include "yb/client/table_info.h"
 
+#include "yb/gutil/sysinfo.h"
+
+#include "yb/yql/pgwrapper/pg_wrapper.h"
 #include "yb/yql/pgwrapper/pg_wrapper_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
@@ -58,6 +68,8 @@ namespace yb {
 namespace pgwrapper {
 namespace {
 
+constexpr std::string_view kPgFlagPrefix = "ysql_";
+
 template<bool Auth, bool Encrypted>
 struct ConnectionStrategy {
   static const bool UseAuth = Auth;
@@ -72,6 +84,39 @@ class PgWrapperTestHelper: public PgCommandTestBase {
 
 } // namespace
 
+TEST(FormatPgGFlagValueTest, QuotingBehavior) {
+  // Pre-quoted string values should pass through unchanged.
+  ASSERT_EQ(FormatPgGFlagValue("'read committed'", "string"), "'read committed'");
+  ASSERT_EQ(FormatPgGFlagValue("'serializable'", "string"), "'serializable'");
+
+  // Unquoted string values should be wrapped in single quotes.
+  // ysql_default_transaction_isolation: spaces cause PG config parse failure without quotes.
+  ASSERT_EQ(FormatPgGFlagValue("read committed", "string"), "'read committed'");
+  ASSERT_EQ(FormatPgGFlagValue("repeatable read", "string"), "'repeatable read'");
+  // ysql_datestyle: comma+space causes PG config parse failure without quotes.
+  ASSERT_EQ(FormatPgGFlagValue("ISO, MDY", "string"), "'ISO, MDY'");
+  // ysql_timezone: no spaces, quoting is harmless.
+  ASSERT_EQ(FormatPgGFlagValue("America/New_York", "string"), "'America/New_York'");
+  ASSERT_EQ(FormatPgGFlagValue("GMT+5", "string"), "'GMT+5'");
+  ASSERT_EQ(FormatPgGFlagValue("none", "string"), "'none'");
+
+  // Internal single quotes should be escaped by doubling.
+  ASSERT_EQ(FormatPgGFlagValue("foo'bar", "string"), "'foo''bar'");
+  ASSERT_EQ(FormatPgGFlagValue("foo'''bar", "string"), "'foo''''''bar'");
+
+  // Non-string types should pass through unchanged without quoting.
+  ASSERT_EQ(FormatPgGFlagValue("42", "int32"), "42");
+  ASSERT_EQ(FormatPgGFlagValue("true", "bool"), "true");
+}
+
+TEST(PgWrapperPathTest, PostgresExecutablePath) {
+  const auto install_root = GetPostgresInstallRoot();
+  const auto executable_path = PgWrapper::GetPostgresExecutablePath();
+
+  ASSERT_EQ(executable_path, JoinPathSegments(install_root, "bin", "postgres"));
+  ASSERT_EQ(DirName(executable_path), JoinPathSegments(install_root, "bin"));
+  ASSERT_EQ(BaseName(executable_path), "postgres");
+}
 
 YB_DEFINE_ENUM(FlushOrCompaction, (kFlush)(kFlushRegularOnly)(kCompaction));
 
@@ -166,6 +211,47 @@ class PgWrapperTest : public PgWrapperTestHelper<ConnectionStrategy<false, false
         "Compaction"
     ));
     LOG(INFO) << "Table " << table_id << " " << flush_or_compaction << " finished";
+  }
+
+  // Verifier signature: (hba_content, guc_content, ident_content,
+  //                      hba_error_expected, guc_error_expected, ident_error_expected)
+  // Empty content means "skip this config type". Empty error means "expect success".
+  using ConfVerifier = std::function<void(
+      const string&, const string&, const string&, const string&, const string&, const string&)>;
+
+  void RunConfValidationCases(ConfVerifier verify) {
+    // GUC validation
+    verify("", "enable_seqscan=on", "", "", "", "");
+    verify("", "enable_seqscan=onn", "", "", "enable_seqscan.*requires a boolean value", "");
+    verify("", "work_mem='not_a_number'", "", "", "invalid value.*work_mem", "");
+    verify("", "= bad_syntax", "", "", "syntax error", "");
+    verify("", "nonexistent_param=42", "", "", "nonexistent_param", "");
+    verify(
+        "", "log_min_messages='foo'", "", "",
+        "invalid value.*log_min_messages.*"
+        "Available values:.* "
+        "info, notice, warning, error, log, fatal, panic",
+        "");
+
+    // HBA validation
+    verify("host all all 0.0.0.0/0 trust", "", "", "", "", "");
+    verify(
+        "host all all 0.0.0.0/0 bogus_method", "", "",
+        "invalid authentication method \"bogus_method\"", "", "");
+    verify(
+        "host all all 999.999.999.999/32 trust", "", "",
+        "specifying both host name and CIDR mask is invalid", "", "");
+    verify("host all all 0.0.0.0/0", "", "", "end-of-line before authentication method", "", "");
+
+    // Ident validation
+    verify("", "", "mymap system_user pg_user", "", "", "");
+    verify("", "", "only_one_field", "", "", "missing entry");
+    verify("", "", "mymap /[invalid pg_user", "", "", "invalid regular expression");
+
+    // Multiple errors in one request
+    verify(
+        "host all all 0.0.0.0/0 bad_auth", "work_mem='not_a_number'", "",
+        "invalid authentication method", "work_mem", "");
   }
 };
 
@@ -363,7 +449,7 @@ class PgWrapperOneNodeClusterTest : public PgWrapperTest {
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgCommandTestBase::UpdateMiniClusterOptions(options);
-    options->extra_master_flags.push_back("--replication_factor=1");
+    options->replication_factor = 1;
   }
 
   Status WaitForPostgresToStart(MonoDelta timeout) {
@@ -553,11 +639,10 @@ TEST_F(PgWrapperSingleNodeLongTxnTest, RestartMidApply) {
 class PgWrapperFlagsTest : public PgWrapperTest {
   void ValidateGucValue(
       const string& gflag_name, const string& expected_value, bool check_default_value) {
-    const string pg_flag_prefix = "ysql_";
-    ASSERT_TRUE(gflag_name.starts_with(pg_flag_prefix))
-        << "Flag " << gflag_name << " does not start with prefix " << pg_flag_prefix;
+    ASSERT_TRUE(gflag_name.starts_with(kPgFlagPrefix))
+        << "Flag " << gflag_name << " does not start with prefix " << kPgFlagPrefix;
 
-    auto guc_name = gflag_name.substr(pg_flag_prefix.length());
+    auto guc_name = gflag_name.substr(kPgFlagPrefix.size());
     boost::to_lower(guc_name);
 
     string normalized_expected_value = expected_value;
@@ -581,6 +666,15 @@ class PgWrapperFlagsTest : public PgWrapperTest {
 
   void ValidateCurrentGucValue(const string& gflag_name, const string& expected_value) {
     ValidateGucValue(gflag_name, expected_value, false /* check_default_value */);
+  }
+
+  // Returns the lowercased names of all GUCs visible in pg_settings. Hidden GUCs
+  // (those tagged GUC_NO_SHOW_ALL) are excluded from this view.
+  Result<std::unordered_set<string>> GetVisibleGucNames() {
+    auto conn = VERIFY_RESULT(ConnectToDB(/* dbname= */ ""));
+    auto rows = VERIFY_RESULT(
+        conn.FetchRows<std::string>("SELECT LOWER(name) FROM pg_settings"));
+    return std::unordered_set<string>(rows.begin(), rows.end());
   }
 
   void ValidateGucIsRuntime(const string& guc_name, const bool runtime_expected) {
@@ -617,6 +711,65 @@ class PgWrapperFlagsTest : public PgWrapperTest {
     }
     return Status::OK();
   }
+
+  Result<server::ValidateFlagValueResponsePB> ValidateFlagOnTServer(
+      size_t ts_idx, const std::map<string, string>& flags) {
+    auto proxy = cluster_->GetTServerProxy<server::GenericServiceProxy>(ts_idx);
+
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromSeconds(30));
+    server::ValidateFlagValueRequestPB req;
+    server::ValidateFlagValueResponsePB resp;
+    for (const auto& [name, value] : flags) {
+      auto* flag_pb = req.add_flags();
+      flag_pb->set_name(name);
+      flag_pb->set_value(value);
+    }
+    RETURN_NOT_OK_PREPEND(proxy.ValidateFlagValue(req, &resp, &controller), "rpc failed");
+    return resp;
+  }
+
+  Result<server::ValidateFlagValueResponsePB> ValidateFlagsOnTServer(
+      size_t ts_idx, const std::vector<std::pair<string, string>>& flags) {
+    auto proxy = cluster_->GetTServerProxy<server::GenericServiceProxy>(ts_idx);
+
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromSeconds(30));
+    server::ValidateFlagValueRequestPB req;
+    server::ValidateFlagValueResponsePB resp;
+    for (const auto& [name, value] : flags) {
+      auto* flag_pb = req.add_flags();
+      flag_pb->set_name(name);
+      flag_pb->set_value(value);
+    }
+    RETURN_NOT_OK_PREPEND(proxy.ValidateFlagValue(req, &resp, &controller), "rpc failed");
+    return resp;
+  }
+
+  // Legacy single-flag validation via the flag_name/flag_value fields.
+  // Invalid values should return an RPC-level failure (not errors in the response map).
+  Status ValidateFlagLegacyOnTServer(
+      size_t ts_idx, const string& flag_name, const string& flag_value) {
+    auto proxy = cluster_->GetTServerProxy<server::GenericServiceProxy>(ts_idx);
+
+    rpc::RpcController controller;
+    controller.set_timeout(MonoDelta::FromSeconds(30));
+    server::ValidateFlagValueRequestPB req;
+    server::ValidateFlagValueResponsePB resp;
+    req.set_flag_name(flag_name);
+    req.set_flag_value(flag_value);
+    return proxy.ValidateFlagValue(req, &resp, &controller);
+  }
+};
+
+class PgWrapperConfValidationTest : public PgWrapperFlagsTest {};
+
+class PgWrapperConfValidationOverrideTest : public PgWrapperConfValidationTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperConfValidationTest::UpdateMiniClusterOptions(options);
+    options->extra_tserver_flags.emplace_back("--ysql_max_connections=150");
+  }
 };
 
 // Verify the gFlag defaults match the guc defaults for PG gFlags.
@@ -624,10 +777,24 @@ TEST_F(PgWrapperFlagsTest, VerifyGFlagDefaults) {
   vector<CommandLineFlagInfo> flags;
   GetAllFlags(&flags);
 
+  // Cache pg_settings names so we can verify hidden flags are not discoverable
+  // without spawning a psql process per flag.
+  const auto visible_guc_names = ASSERT_RESULT(GetVisibleGucNames());
+
   for (const CommandLineFlagInfo& flag : flags) {
     std::unordered_set<FlagTag> tags;
     GetFlagTags(flag.name, &tags);
     if (!tags.contains(FlagTag::kPg)) {
+      continue;
+    }
+    // Hidden gFlags use GUC_NO_SHOW_ALL on the corresponding GUC, which excludes them from
+    // pg_settings. Verify each hidden flag is not discoverable, then skip the boot_val
+    // comparison since boot_val cannot be read for GUCs with GUC_NO_SHOW_ALL.
+    if (tags.contains(FlagTag::kHidden)) {
+      const auto guc_name = flag.name.substr(kPgFlagPrefix.size());
+      EXPECT_FALSE(visible_guc_names.contains(guc_name))
+          << "Hidden flag " << flag.name << " has a discoverable GUC '" << guc_name
+          << "' in pg_settings; the GUC definition is missing GUC_NO_SHOW_ALL.";
       continue;
     }
 
@@ -654,18 +821,22 @@ TEST_F(PgWrapperFlagsTest, YB_DISABLE_TEST_IN_TSAN(VerifyGFlagRuntimeTag)) {
   vector<CommandLineFlagInfo> flags;
   GetAllFlags(&flags);
 
-  const string pg_flag_prefix = "ysql_";
   for (const CommandLineFlagInfo& flag : flags) {
     std::unordered_set<FlagTag> tags;
     GetFlagTags(flag.name, &tags);
     if (!tags.contains(FlagTag::kPg)) {
       continue;
     }
+    // Hidden gFlags use GUC_NO_SHOW_ALL on the corresponding GUC, which excludes them from
+    // pg_settings, so ValidateGucIsRuntime cannot read context.
+    if (tags.contains(FlagTag::kHidden)) {
+      continue;
+    }
 
-    ASSERT_TRUE(flag.name.starts_with(pg_flag_prefix))
-        << "Flag " << flag.name << " does not start with prefix " << pg_flag_prefix;
+    ASSERT_TRUE(flag.name.starts_with(kPgFlagPrefix))
+        << "Flag " << flag.name << " does not start with prefix " << kPgFlagPrefix;
 
-    auto guc_name = flag.name.substr(pg_flag_prefix.length());
+    auto guc_name = flag.name.substr(kPgFlagPrefix.size());
     boost::to_lower(guc_name);
 
     ValidateGucIsRuntime(guc_name, tags.contains(FlagTag::kRuntime));
@@ -705,6 +876,7 @@ TEST_F(PgWrapperFlagsTest, YB_DISABLE_TEST_IN_TSAN(VerifyGFlagRuntimeTag)) {
 
   // Verify changing non-runtime flag fails
   ASSERT_NOK(SetFlagOnAllTServers("max_connections", "47"));
+  ASSERT_NOK(SetFlagOnAllTServers("ysql_conn_mgr_sequence_support_mode", "session"));
 }
 
 class PgWrapperOverrideFlagsTest : public PgWrapperFlagsTest {
@@ -714,7 +886,6 @@ class PgWrapperOverrideFlagsTest : public PgWrapperFlagsTest {
     options->extra_tserver_flags.emplace_back("--ysql_max_connections=42");
     options->extra_tserver_flags.emplace_back("--ysql_log_min_duration_statement=13");
     options->extra_tserver_flags.emplace_back("--ysql_yb_enable_expression_pushdown=false");
-    options->extra_tserver_flags.emplace_back("--ysql_yb_bypass_cond_recheck=false");
     options->extra_tserver_flags.emplace_back("--ysql_yb_enable_pg_locks=false");
     options->extra_tserver_flags.emplace_back("--ysql_yb_locks_min_txn_age=100");
     options->extra_tserver_flags.emplace_back("--ysql_yb_locks_max_transactions=3");
@@ -722,6 +893,9 @@ class PgWrapperOverrideFlagsTest : public PgWrapperFlagsTest {
     options->extra_tserver_flags.emplace_back("--ysql_yb_enable_replication_commands=true");
     options->extra_tserver_flags.emplace_back("--ysql_yb_enable_replica_identity=true");
     options->extra_tserver_flags.emplace_back("--ysql_yb_enable_docdb_vector_type=false");
+    options->extra_tserver_flags.emplace_back(
+        "--ysql_default_transaction_isolation=read committed");
+    options->extra_tserver_flags.emplace_back("--ysql_datestyle=ISO, YMD");
   }
 };
 
@@ -730,7 +904,6 @@ TEST_F_EX(
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_max_connections", "42"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_log_min_duration_statement", "13"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_expression_pushdown", "false"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_bypass_cond_recheck", "false"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_pg_locks", "false"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_locks_min_txn_age", "100"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_locks_max_transactions", "3"));
@@ -738,6 +911,28 @@ TEST_F_EX(
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_replication_commands", "true"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_replica_identity", "true"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_docdb_vector_type", "false"));
+  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_datestyle", "ISO, YMD"));
+  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_default_transaction_isolation", "read committed"));
+}
+
+// Special test for max_connections to test the case where we have
+// (a) initdb set value
+// (b) NO ysql_max_connections overriding it
+// (c) User gflag setting it via ysql_pg_conf_csv
+TEST_F_EX(PgWrapperFlagsTest, ValidateMaxConnectionsFromInitdb, PgWrapperConfValidationTest) {
+  auto conn = ASSERT_RESULT(ConnectToDB("yugabyte"));
+  auto running = ASSERT_RESULT(
+      conn.FetchRow<int32_t>("SELECT current_setting('max_connections')::int"));
+
+  // Changing an unrelated gflag regenerates the file and must validate.
+  auto resp = ASSERT_RESULT(
+      ValidateFlagOnTServer(0, {{"ysql_pg_conf_csv", "log_min_messages=warning"}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+
+  // Changing max_connections is accepted: the file is checked as a restart would apply it.
+  resp = ASSERT_RESULT(ValidateFlagOnTServer(
+      0, {{"ysql_pg_conf_csv", Format("max_connections=$0", running + 1)}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
 }
 
 class PgWrapperAutoFlagsTest : public PgWrapperFlagsTest {
@@ -766,9 +961,6 @@ TEST_F_EX(
     PgWrapperFlagsTest, TestAutoFlagOnNewCluster, PgWrapperAutoFlagsTest) {
   // New clusters should start with Target value
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_expression_pushdown", "true"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_bypass_cond_recheck", "true"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_pushdown_strict_inequality", "true"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_pushdown_is_not_null", "true"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_pg_locks", "true"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_docdb_vector_type", "true"));
 
@@ -788,9 +980,6 @@ TEST_F_EX(
     PgWrapperAutoFlagsDisabledTest) {
   // Old clusters that have upgraded to new version should have Initial value
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_expression_pushdown", "false"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_bypass_cond_recheck", "false"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_pushdown_strict_inequality", "false"));
-  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_pushdown_is_not_null", "false"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_pg_locks", "false"));
   ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_yb_enable_docdb_vector_type", "false"));
 
@@ -852,6 +1041,330 @@ TEST_F_EX(PgWrapperFlagsTest, ValidateYsqlPgConfCsv, ValidateYsqlPgConfCsvTest) 
   ASSERT_NOK(SET_FLAG(ysql_pg_conf_csv, R"(1,two "2")"));
   ASSERT_NOK(SET_FLAG(ysql_pg_conf_csv, R"(1,"tw"o")"));
   ASSERT_NOK(SET_FLAG(ysql_pg_conf_csv, "a=1,b='String with a \n char'"));
+}
+
+TEST_F_EX(PgWrapperTest, ValidateConfViaSql, PgWrapperConfValidationOverrideTest) {
+  auto conn = ASSERT_RESULT(ConnectToDB("yugabyte"));
+  auto tmp_dir = GetTestDataDirectory();
+  using OptStr = std::optional<std::string>;
+
+  // A GUC file is checked the way a reload would check it, so it has to be a complete
+  // configuration rather than a fragment: anything the server currently takes from its config
+  // file would otherwise look like it had been removed. Pull those in with an include.
+  auto running_conf = ASSERT_RESULT(conn.FetchRow<std::string>("SHOW config_file"));
+
+  int file_counter = 0;
+  auto write_tmp_file = [&](const string& content) {
+    auto path = JoinPathSegments(tmp_dir, Format("test_conf_$0.conf", file_counter++));
+    CHECK_OK(WriteStringToFile(Env::Default(), content + "\n", path));
+    return path;
+  };
+  auto write_tmp_guc_file = [&](const string& content) {
+    return write_tmp_file(Format("include '$0'\n$1", running_conf, content));
+  };
+
+  auto check_error = [](const OptStr& actual, const string& expected, const string& label,
+                        const string& content) {
+    if (expected.empty()) {
+      ASSERT_FALSE(actual.has_value()) << label << " expected success but got: " << *actual;
+    } else {
+      ASSERT_TRUE(actual.has_value()) << label << " expected error matching: " << expected;
+      LOG(INFO) << label << " got error [" << *actual << "] for content [" << content << "]";
+      ASSERT_TRUE(std::regex_search(*actual, std::regex(expected, std::regex::icase)))
+          << label << " error [" << *actual << "] did not match pattern [" << expected << "]";
+    }
+  };
+
+  auto verify = [&](const string& hba, const string& guc, const string& ident,
+                    const string& hba_err_expected, const string& guc_err_expected,
+                    const string& ident_err_expected) {
+    auto hba_arg = hba.empty() ? "NULL" : Format("'$0'", write_tmp_file(hba));
+    auto guc_arg = guc.empty() ? "NULL" : Format("'$0'", write_tmp_guc_file(guc));
+    auto ident_arg = ident.empty() ? "NULL" : Format("'$0'", write_tmp_file(ident));
+
+    auto start = MonoTime::Now();
+    auto [hba_err, guc_err, ident_err] =
+        ASSERT_RESULT((conn.FetchRow<OptStr, OptStr, OptStr>(Format(
+            "SELECT * FROM yb_pg_validate_conf_file($0, $1, $2)", hba_arg, guc_arg, ident_arg))));
+    LOG(INFO) << "SQL validation took " << (MonoTime::Now() - start).ToMicroseconds() << " us";
+
+    check_error(hba_err, hba_err_expected, "HBA", hba);
+    check_error(guc_err, guc_err_expected, "GUC", guc);
+    check_error(ident_err, ident_err_expected, "Ident", ident);
+  };
+
+  RunConfValidationCases(verify);
+
+  // File-only test: comma in address is parsed differently when CSV-delimited.
+  verify(
+      "host all all 1.2.3.4,5.6.7.8 trust", "", "",
+      "multiple values specified for host address.*specify one address", "", "");
+
+  verify("", "= bad_syntax\n= also_bad", "", "", "syntax error[\\s\\S]*syntax error", "");
+
+  // conf includes a non existent file
+  verify("", "include '/nonexistent/nowhere.conf'", "", "", "could not open file", "");
+
+  // A parameter listed more than once takes its last value, so only that entry is validated.
+  // ysql_pg.conf is generated this way: gflag-derived settings are appended after everything
+  // initdb wrote, and supersede them.
+  verify("", "work_mem = '4MB'\nwork_mem = 'not_a_number'", "", "", "invalid value.*work_mem", "");
+}
+
+TEST_F_EX(
+    PgWrapperFlagsTest, ValidateConfViaGflagValidation,
+    PgWrapperConfValidationOverrideTest) {
+  auto conn = ASSERT_RESULT(ConnectToDB("yugabyte"));
+
+  auto check_flag_error = [](const server::ValidateFlagValueResponsePB& resp,
+                             const string& flag_name, const string& content,
+                             const string& expected_error) {
+    if (expected_error.empty()) {
+      ASSERT_FALSE(resp.errors().count(flag_name))
+          << flag_name << " expected success but got: " << resp.errors().at(flag_name);
+    } else {
+      ASSERT_TRUE(resp.errors().count(flag_name))
+          << "Expected error for " << flag_name << " matching: " << expected_error;
+      const auto& actual = resp.errors().at(flag_name);
+      LOG(INFO) << flag_name << " got error [" << actual << "] for content [" << content << "]";
+      ASSERT_TRUE(std::regex_search(actual, std::regex(expected_error, std::regex::icase)))
+          << flag_name << " error [" << actual << "] did not match pattern [" << expected_error
+          << "]";
+    }
+  };
+
+  auto verify = [&](const string& hba, const string& guc, const string& ident,
+                    const string& hba_err, const string& guc_err, const string& ident_err) {
+    std::map<string, string> flags;
+    if (!hba.empty()) flags["ysql_hba_conf_csv"] = hba;
+    if (!guc.empty()) flags["ysql_pg_conf_csv"] = guc;
+    if (!ident.empty()) flags["ysql_ident_conf_csv"] = ident;
+    ASSERT_FALSE(flags.empty());
+
+    auto start = MonoTime::Now();
+    auto resp = ASSERT_RESULT(ValidateFlagOnTServer(0, flags));
+    LOG(INFO) << "Gflag validation took " << (MonoTime::Now() - start).ToMilliseconds() << " ms";
+
+    if (!hba.empty()) check_flag_error(resp, "ysql_hba_conf_csv", hba, hba_err);
+    if (!guc.empty()) check_flag_error(resp, "ysql_pg_conf_csv", guc, guc_err);
+    if (!ident.empty()) check_flag_error(resp, "ysql_ident_conf_csv", ident, ident_err);
+  };
+
+  RunConfValidationCases(verify);
+
+  ASSERT_NO_FATALS(ValidateCurrentGucValue("ysql_max_connections", "150"));
+  auto resp = ASSERT_RESULT(
+      ValidateFlagOnTServer(0, {{"ysql_pg_conf_csv", "log_min_messages=warning"}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+
+  // Writing max_connections changes nothing, because the gflag entry is appended after it
+  // but let's test it anyway.
+  resp = ASSERT_RESULT(ValidateFlagOnTServer(0, {{"ysql_pg_conf_csv", "max_connections=151"}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+
+  // shared_buffers is written by initdb and only takes effect at startup, like max_connections,
+  // but has no gflag, so a value written through ysql_pg_conf_csv is the one that survives and is
+  // really being changed. It validates because the file is checked as a restart would apply it.
+  auto blocks = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      "SELECT setting::bigint FROM pg_settings WHERE name = 'shared_buffers'"));
+  resp = ASSERT_RESULT(ValidateFlagOnTServer(
+      0, {{"ysql_pg_conf_csv", Format("shared_buffers=$0", blocks * 2)}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+
+  // superuser_reserved_connections also only takes effect at startup, but nothing writes it to
+  // the conf file, so the file introduces it instead of superseding an earlier entry.
+  auto reserved = ASSERT_RESULT(
+      conn.FetchRow<int32_t>("SELECT current_setting('superuser_reserved_connections')::int"));
+  resp = ASSERT_RESULT(ValidateFlagOnTServer(
+      0, {{"ysql_pg_conf_csv", Format("superuser_reserved_connections=$0", reserved + 1)}}));
+  ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+
+  // Legacy single-flag path: invalid value should produce an RPC-level failure,
+  // not an entry in the response errors map (backward compatibility with YBA).
+  ASSERT_OK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo=1"));
+  ASSERT_NOK(ValidateFlagLegacyOnTServer(0, "vmodule", "foo="));
+}
+
+// The DDL mode flags depend on each other both ways, so no single-flag write can move them out of
+// their starting state: SetFlag's force only bypasses the non-runtime-safe check, not the
+// cross-flag validators. Start the cluster in the legacy mode instead, so the test sees the same
+// all-false starting point in every build type.
+class PgWrapperCoDependentFlagsTest : public PgWrapperFlagsTest {
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgWrapperFlagsTest::UpdateMiniClusterOptions(options);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+  }
+};
+
+TEST_F(PgWrapperCoDependentFlagsTest, ValidateCoDependentFlags) {
+  auto ts = cluster_->tablet_server(0);
+  auto expect_ok = [&](const std::vector<std::pair<string, string>>& flags) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags));
+    ASSERT_EQ(resp.errors_size(), 0) << resp.ShortDebugString();
+  };
+  auto expect_err = [&](const std::vector<std::pair<string, string>>& flags,
+                        const string& flag_name) {
+    auto resp = ASSERT_RESULT(ValidateFlagsOnTServer(0, flags));
+    ASSERT_TRUE(resp.errors().count(flag_name))
+        << "Expected error for " << flag_name << ": " << resp.ShortDebugString();
+  };
+
+  // FLAG_REQUIRES_FLAG_VALIDATOR / FLAG_REQUIRED_BY_FLAG_VALIDATOR.
+  ASSERT_NO_FATALS(expect_err(
+      {{"enable_object_locking_for_table_locks", "true"}},
+      "enable_object_locking_for_table_locks"));
+  // Object locking requires both transactional DDL and concurrent DDL, so all three have to move
+  // together, in any order.
+  ASSERT_NO_FATALS(expect_ok({
+      {"enable_object_locking_for_table_locks", "true"},
+      {"ysql_yb_ddl_transaction_block_enabled", "true"},
+      {"ysql_enable_concurrent_ddl", "true"},
+  }));
+  ASSERT_NO_FATALS(expect_ok({
+      {"ysql_yb_ddl_transaction_block_enabled", "true"},
+      {"ysql_enable_concurrent_ddl", "true"},
+      {"enable_object_locking_for_table_locks", "true"},
+  }));
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("enable_object_locking_for_table_locks")), "false");
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("ysql_yb_ddl_transaction_block_enabled")), "false");
+
+  // FLAG_REQUIRES_NONZERO_FLAG_VALIDATOR / FLAG_REQUIRED_NONZERO_BY_FLAG_VALIDATOR
+  ASSERT_OK(cluster_->SetFlag(ts, "refresh_waiter_timeout_ms", "0"));
+  ASSERT_NO_FATALS(expect_err(
+      {{"enable_object_locking_for_table_locks", "true"},
+       {"ysql_yb_ddl_transaction_block_enabled", "true"},
+       {"ysql_enable_concurrent_ddl", "true"}},
+      "enable_object_locking_for_table_locks"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"enable_object_locking_for_table_locks", "true"},
+      {"ysql_yb_ddl_transaction_block_enabled", "true"},
+      {"ysql_enable_concurrent_ddl", "true"},
+      {"refresh_waiter_timeout_ms", "30000"},
+  }));
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("refresh_waiter_timeout_ms")), "0");
+  ASSERT_OK(cluster_->SetFlag(ts, "refresh_waiter_timeout_ms", "30000"));
+
+  // FLAG_LT_FLAG_VALIDATOR / FLAG_GT_FLAG_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"pg_cron_leadership_refresh_sec", "70"}},
+                              "pg_cron_leadership_refresh_sec"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"pg_cron_leadership_refresh_sec", "70"},
+      {"pg_cron_leader_lease_sec", "80"},
+  }));
+  ASSERT_NO_FATALS(expect_ok({
+      {"pg_cron_leader_lease_sec", "80"},
+      {"pg_cron_leadership_refresh_sec", "70"},
+  }));
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("pg_cron_leadership_refresh_sec")), "10");
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("pg_cron_leader_lease_sec")), "60");
+
+  // FLAG_GE_FLAG_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"otel_ysql_batch_max_queue_size", "256"}},
+                              "otel_ysql_batch_max_queue_size"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"otel_ysql_batch_max_queue_size", "256"},
+      {"otel_batch_max_export_batch_size", "128"},
+  }));
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("otel_ysql_batch_max_queue_size")), "2048");
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("otel_batch_max_export_batch_size")), "512");
+
+  // FLAG_DELAYED_COND_VALIDATOR (raft lease vs heartbeat)
+  ASSERT_NO_FATALS(expect_err({{"leader_lease_duration_ms", "400"}},
+                              "leader_lease_duration_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"leader_lease_duration_ms", "400"},
+      {"raft_heartbeat_interval_ms", "100"},
+  }));
+
+  // FLAG_DELAYED_COND_VALIDATOR (cdc retention)
+  const string nine_hour_ms = std::to_string(9ULL * 3600 * 1000);
+  ASSERT_NO_FATALS(expect_err({{"cdc_intent_retention_ms", nine_hour_ms}},
+                              "cdc_intent_retention_ms"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"cdc_intent_retention_ms", nine_hour_ms},
+      {"cdc_wal_retention_time_secs", std::to_string(9 * 3600)},
+  }));
+
+  // FLAG_DELAYED_COND_VALIDATOR (follower unavailability vs heartbeat)
+  ASSERT_NO_FATALS(expect_err({{"follower_unavailable_considered_failed_sec", "1"}},
+                              "follower_unavailable_considered_failed_sec"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"follower_unavailable_considered_failed_sec", "1"},
+      {"raft_heartbeat_interval_ms", "100"},
+  }));
+
+  // Custom validators that read a sibling FLAGS_* (rpc vs consensus batch)
+  const string consensus_300mb = std::to_string(300ULL * 1024 * 1024);
+  const string rpc_400mb = std::to_string(400ULL * 1024 * 1024);
+  ASSERT_NO_FATALS(expect_err({{"consensus_max_batch_size_bytes", consensus_300mb}},
+                              "consensus_max_batch_size_bytes"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"consensus_max_batch_size_bytes", consensus_300mb},
+      {"rpc_max_message_size", rpc_400mb},
+  }));
+
+  // Custom validator that reads sibling flags (cdc staleness vs log retention)
+  ASSERT_NO_FATALS(expect_err({{"xcluster_checkpoint_max_staleness_secs", "1000"}},
+                              "xcluster_checkpoint_max_staleness_secs"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"xcluster_checkpoint_max_staleness_secs", "1000"},
+      {"log_min_seconds_to_retain", "2000"},
+  }));
+
+  // A proposed sibling value can also make an otherwise valid value invalid.
+  const auto pg_port = std::to_string(ts->pgsql_rpc_port());
+  ASSERT_NO_FATALS(expect_ok({{"ysql_conn_mgr_port", pg_port}}));
+  ASSERT_NO_FATALS(expect_err({{"ysql_conn_mgr_port", pg_port},
+                               {"enable_ysql_conn_mgr", "true"}},
+                              "ysql_conn_mgr_port"));
+
+  // FLAG_IN_SET_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"otel_internal_log_level", "nope"}}, "otel_internal_log_level"));
+  ASSERT_NO_FATALS(expect_ok({{"otel_internal_log_level", "warning"}}));
+  ASSERT_NO_FATALS(expect_err(
+      {{"ysql_conn_mgr_sequence_support_mode", "pooled"}}, "ysql_conn_mgr_sequence_support_mode"));
+  ASSERT_NO_FATALS(expect_ok({{"ysql_conn_mgr_sequence_support_mode", "session"}}));
+  ASSERT_NO_FATALS(expect_ok(
+      {{"ysql_conn_mgr_sequence_support_mode", "pooled_with_currval_lastval"}}));
+
+  // FLAG_GT_VALUE_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"pg_client_heartbeat_interval_ms", "500"}},
+                              "pg_client_heartbeat_interval_ms"));
+  ASSERT_NO_FATALS(expect_ok({{"pg_client_heartbeat_interval_ms", "2000"}}));
+
+  // FLAG_COND_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"rpc_throttle_threshold_bytes", "8"}},
+                              "rpc_throttle_threshold_bytes"));
+
+#ifdef __linux__
+  // FLAG_RANGE_VALIDATOR
+  ASSERT_NO_FATALS(expect_err({{"qos_evaluation_window_us", "999"}}, "qos_evaluation_window_us"));
+
+  // FLAG_DELAYED_OK_VALIDATOR (cgroup CPU quota vs period). Linux rejects a quota under 1ms, so a
+  // low period is invalid against a low live cpu percent but valid if both are raised together.
+  const auto ncpu = base::NumCPUs();
+  const auto tight_cpu = std::to_string(50.0 / ncpu);
+  const auto raised_cpu = std::to_string(100.0 / ncpu);
+  ASSERT_OK(cluster_->SetFlag(ts, "qos_evaluation_window_us", "2000"));
+  ASSERT_OK(cluster_->SetFlag(ts, "qos_max_db_cpu_percent", tight_cpu));
+  const auto live_cpu = ASSERT_RESULT(ts->GetFlag("qos_max_db_cpu_percent"));
+  ASSERT_NO_FATALS(expect_err({{"qos_evaluation_window_us", "1000"}}, "qos_evaluation_window_us"));
+  ASSERT_NO_FATALS(expect_ok({
+      {"qos_evaluation_window_us", "1000"},
+      {"qos_max_db_cpu_percent", raised_cpu},
+  }));
+  ASSERT_NO_FATALS(expect_ok({
+      {"qos_max_db_cpu_percent", raised_cpu},
+      {"qos_evaluation_window_us", "1000"},
+  }));
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("qos_evaluation_window_us")), "2000");
+  ASSERT_EQ(ASSERT_RESULT(ts->GetFlag("qos_max_db_cpu_percent")), live_cpu);
+
+  ASSERT_NO_FATALS(expect_ok({{"postmaster_cgroup", "/yb_test"}}));
+  ASSERT_NO_FATALS(expect_err({{"postmaster_cgroup", "/yb_test"}, {"enable_qos", "true"}},
+                              "postmaster_cgroup"));
+#endif
 }
 
 TEST_F(PgWrapperTest, GetPgSocketDir) {

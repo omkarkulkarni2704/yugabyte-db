@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1330
+aliases:
+  - /stable/api/cassandra/dml_truncate
+  - /stable/api/ycql/dml_truncate
 type: docs
 ---
 
@@ -86,8 +89,8 @@ ycqlsh:example> SELECT * FROM employees;
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
-- [`INSERT`](../dml_insert)
-- [`SELECT`](../dml_select/)
-- [`UPDATE`](../dml_update/)
-- [`DELETE`](../dml_delete/)
+- [CREATE TABLE](../ddl_create_table)
+- [INSERT](../dml_insert)
+- [SELECT](../dml_select/)
+- [UPDATE](../dml_update/)
+- [DELETE](../dml_delete/)

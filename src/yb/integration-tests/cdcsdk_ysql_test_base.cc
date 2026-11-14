@@ -11,9 +11,11 @@
 // under the License.
 
 #include "yb/integration-tests/cdcsdk_ysql_test_base.h"
+
 #include <cstddef>
 #include <map>
 #include <vector>
+
 #include <gtest/gtest.h>
 
 #include "yb/cdc/xrepl_types.h"
@@ -25,18 +27,28 @@
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_cluster.proxy.h"
+#include "yb/master/sys_catalog_constants.h"
 #include "yb/rocksdb/db.h"
 #include "yb/rpc/rpc_controller.h"
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 #include "yb/util/test_thread_holder.h"
 
 DECLARE_bool(cdc_write_post_apply_metadata);
 
 namespace yb {
 namespace cdc {
+
+namespace {
+
+const auto kGetAllPendingChangesTimeout = MonoDelta::FromSeconds(300);
+const auto kGetAllPendingChangesRetryInterval = MonoDelta::FromMilliseconds(100);
+
+}  // namespace
+
 Result<string> CDCSDKYsqlTest::GetUniverseId(PostgresMiniCluster* cluster) {
   yb::master::GetMasterClusterConfigRequestPB req;
   yb::master::GetMasterClusterConfigResponsePB resp;
@@ -76,7 +88,7 @@ void CDCSDKYsqlTest::VerifyCdcStateMatches(
 Status CDCSDKYsqlTest::WriteRowsToTwoTables(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, bool flag,
     const char* const first_table_name, const char* const second_table_name, uint32_t num_cols) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -190,7 +202,7 @@ Status CDCSDKYsqlTest::DropDB(PostgresMiniCluster* cluster) {
   const std::string db_name = "testdatabase";
   RETURN_NOT_OK(CreateDatabase(&test_cluster_, db_name, true));
   auto conn = VERIFY_RESULT(cluster->ConnectToDB(db_name));
-  RETURN_NOT_OK(conn.ExecuteFormat("DROP DATABASE $0", kNamespaceName));
+  RETURN_NOT_OK(conn.ExecuteFormat("DROP DATABASE $0", test_namespace_name));
   return Status::OK();
 }
 
@@ -205,7 +217,7 @@ Status CDCSDKYsqlTest::WriteRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster,
     const vector<string>& optional_cols_name, pgwrapper::PGConn* conn) {
   if (conn == nullptr) {
-    auto conn_obj = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+    auto conn_obj = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
     return WriteRowsWithConn(start, end, cluster, &conn_obj, optional_cols_name);
   } else {
     return WriteRowsWithConn(start, end, cluster, conn, optional_cols_name);
@@ -258,7 +270,7 @@ Status CDCSDKYsqlTest::WriteRowsWithConn(
 Status CDCSDKYsqlTest::WriteRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, uint32_t num_cols,
     std::string table_name) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s)";
 
   for (uint32_t i = start; i < end; ++i) {
@@ -277,7 +289,7 @@ Status CDCSDKYsqlTest::WriteRows(
 }
 
 void CDCSDKYsqlTest::DropTable(PostgresMiniCluster* cluster, const char* table_name) {
-  auto conn = EXPECT_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = EXPECT_RESULT(cluster->ConnectToDB(test_namespace_name));
   ASSERT_OK(conn.ExecuteFormat("DROP TABLE $0", table_name));
 }
 
@@ -286,7 +298,7 @@ Status CDCSDKYsqlTest::WriteRowsHelper(
     const char* const table_name, const vector<string>& optional_cols_name,
     const bool transaction_enabled, pgwrapper::PGConn* conn) {
   if (conn == nullptr) {
-    auto conn_obj = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+    auto conn_obj = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
     return WriteRowsHelperWithConn(
         start, end, cluster, flag, &conn_obj, num_cols, table_name, optional_cols_name,
         transaction_enabled);
@@ -347,7 +359,7 @@ Status CDCSDKYsqlTest::WriteRowsHelperWithConn(
 }
 
 Status CDCSDKYsqlTest::CreateTableWithoutPK(PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE test1_no_pk(id1 int, id2 int)"));
   return Status::OK();
 }
@@ -355,7 +367,7 @@ Status CDCSDKYsqlTest::CreateTableWithoutPK(PostgresMiniCluster* cluster) {
 Status CDCSDKYsqlTest::WriteAndUpdateRowsHelper(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, bool flag,
     const std::multimap<uint32_t, uint32_t>& col_val_map, const std::string& table_id) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   for (uint32_t i = start; i < end; ++i) {
@@ -388,7 +400,7 @@ Status CDCSDKYsqlTest::WriteAndUpdateRowsHelper(
 }
 
 Status CDCSDKYsqlTest::CreateColocatedObjects(PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLEGROUP tg1"));
   RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE test1(id1 int primary key) TABLEGROUP tg1;"));
   RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE test2(id2 text primary key) TABLEGROUP tg1;"));
@@ -398,7 +410,7 @@ Status CDCSDKYsqlTest::CreateColocatedObjects(PostgresMiniCluster* cluster) {
 Status CDCSDKYsqlTest::AddColocatedTable(
     PostgresMiniCluster* cluster, const TableName& table_name,
     const std::string& table_group_name) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   RETURN_NOT_OK(conn.ExecuteFormat(
       "CREATE TABLE $0(id2 text primary key) TABLEGROUP $1;", table_name, table_group_name));
   return Status::OK();
@@ -406,7 +418,7 @@ Status CDCSDKYsqlTest::AddColocatedTable(
 
 Status CDCSDKYsqlTest::PopulateColocatedData(
     PostgresMiniCluster* cluster, int insert_count, bool transaction) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   if (transaction) {
     RETURN_NOT_OK(conn.Execute("BEGIN"));
   }
@@ -423,8 +435,8 @@ Status CDCSDKYsqlTest::PopulateColocatedData(
 
 Status CDCSDKYsqlTest::WriteEnumsRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, const string& enum_suffix,
-    string database_name, string table_name, string schema_name) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(database_name));
+    string table_name, string schema_name) {
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -440,7 +452,7 @@ Status CDCSDKYsqlTest::WriteEnumsRows(
 
 Result<YBTableName> CDCSDKYsqlTest::CreateCompositeTable(
     PostgresMiniCluster* cluster, const uint32_t num_tablets, const std::string& type_suffix) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
 
   RETURN_NOT_OK(conn.ExecuteFormat(
       "CREATE TYPE composite_name$0 AS (first text, last text);", type_suffix));
@@ -449,12 +461,12 @@ Result<YBTableName> CDCSDKYsqlTest::CreateCompositeTable(
       "CREATE TABLE emp(id int primary key, name composite_name) "
       "SPLIT INTO $0 TABLETS",
       num_tablets));
-  return GetTable(cluster, kNamespaceName, "emp");
+  return GetTable(cluster, test_namespace_name, "emp");
 }
 
 Status CDCSDKYsqlTest::WriteCompositeRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -468,7 +480,7 @@ Status CDCSDKYsqlTest::WriteCompositeRows(
 
 Result<YBTableName> CDCSDKYsqlTest::CreateNestedCompositeTable(
     PostgresMiniCluster* cluster, const uint32_t num_tablets, const std::string& type_suffix) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
 
   RETURN_NOT_OK(
       conn.ExecuteFormat("CREATE TYPE part_name$0 AS (first text, middle text);", type_suffix));
@@ -480,12 +492,12 @@ Result<YBTableName> CDCSDKYsqlTest::CreateNestedCompositeTable(
       "CREATE TABLE emp_nested(id int primary key, name full_name$0) "
       "SPLIT INTO $1 TABLETS",
       type_suffix, num_tablets));
-  return GetTable(cluster, kNamespaceName, "emp_nested");
+  return GetTable(cluster, test_namespace_name, "emp_nested");
 }
 
 Status CDCSDKYsqlTest::WriteNestedCompositeRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -499,7 +511,7 @@ Status CDCSDKYsqlTest::WriteNestedCompositeRows(
 
 Result<YBTableName> CDCSDKYsqlTest::CreateArrayCompositeTable(
     PostgresMiniCluster* cluster, const uint32_t num_tablets, const std::string& type_suffix) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
 
   RETURN_NOT_OK(
       conn.ExecuteFormat("CREATE TYPE emp_data$0 AS (name text[], phone int[]);", type_suffix));
@@ -508,12 +520,12 @@ Result<YBTableName> CDCSDKYsqlTest::CreateArrayCompositeTable(
       "CREATE TABLE emp_array(id int primary key, data emp_data$0) "
       "SPLIT INTO $1 TABLETS",
       type_suffix, num_tablets));
-  return GetTable(cluster, kNamespaceName, "emp_array");
+  return GetTable(cluster, test_namespace_name, "emp_array");
 }
 
 Status CDCSDKYsqlTest::WriteArrayCompositeRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -529,7 +541,7 @@ Status CDCSDKYsqlTest::WriteArrayCompositeRows(
 
 Result<YBTableName> CDCSDKYsqlTest::CreateRangeCompositeTable(
     PostgresMiniCluster* cluster, const uint32_t num_tablets, const std::string& type_suffix) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
 
   RETURN_NOT_OK(conn.ExecuteFormat(
       "CREATE type range_composite$0 AS (r1 numrange, r2 int4range);", type_suffix));
@@ -538,12 +550,12 @@ Result<YBTableName> CDCSDKYsqlTest::CreateRangeCompositeTable(
       "CREATE TABLE range_composite_table(id int primary key, data range_composite$0) "
       "SPLIT INTO $1 TABLETS",
       type_suffix, num_tablets));
-  return GetTable(cluster, kNamespaceName, "range_composite_table");
+  return GetTable(cluster, test_namespace_name, "range_composite_table");
 }
 
 Status CDCSDKYsqlTest::WriteRangeCompositeRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -558,7 +570,7 @@ Status CDCSDKYsqlTest::WriteRangeCompositeRows(
 
 Result<YBTableName> CDCSDKYsqlTest::CreateRangeArrayCompositeTable(
     PostgresMiniCluster* cluster, const uint32_t num_tablets, const std::string& type_suffix) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
 
   RETURN_NOT_OK(conn.ExecuteFormat(
       "CREATE type range_array_composite$0 AS (r1 numrange[], r2 int4range[]);", type_suffix));
@@ -568,12 +580,12 @@ Result<YBTableName> CDCSDKYsqlTest::CreateRangeArrayCompositeTable(
       "range_array_composite$0) "
       "SPLIT INTO $1 TABLETS",
       type_suffix, num_tablets));
-  return GetTable(cluster, kNamespaceName, "range_array_composite_table");
+  return GetTable(cluster, test_namespace_name, "range_array_composite_table");
 }
 
 Status CDCSDKYsqlTest::WriteRangeArrayCompositeRows(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
   RETURN_NOT_OK(conn.Execute("BEGIN"));
@@ -589,7 +601,7 @@ Status CDCSDKYsqlTest::WriteRangeArrayCompositeRows(
 
 Status CDCSDKYsqlTest::UpdateRows(
     uint32_t key, uint32_t value, PostgresMiniCluster* cluster, std::string table_name) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Updating row for key " << key << " with value " << value;
   RETURN_NOT_OK(conn.ExecuteFormat(
       "UPDATE $0 SET $1 = $2 WHERE $3 = $4", table_name, kValueColumnName, value, kKeyColumnName,
@@ -599,7 +611,7 @@ Status CDCSDKYsqlTest::UpdateRows(
 
 Status CDCSDKYsqlTest::UpdatePrimaryKey(
     uint32_t key, uint32_t value, PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Updating primary key " << key << " with value " << value;
   RETURN_NOT_OK(conn.ExecuteFormat(
       "UPDATE $0 SET $1 = $2 WHERE $3 = $4", kTableName, kKeyColumnName, value, kKeyColumnName,
@@ -610,7 +622,7 @@ Status CDCSDKYsqlTest::UpdatePrimaryKey(
 Status CDCSDKYsqlTest::UpdateRows(
     uint32_t key, const std::map<std::string, uint32_t>& col_val_map,
     PostgresMiniCluster* cluster) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   std::stringstream log_buff;
   log_buff << "Updating row for key " << key << " with";
   for (auto& col_value_pair : col_val_map) {
@@ -636,7 +648,7 @@ Status CDCSDKYsqlTest::UpdateRowsHelper(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, bool flag, uint32_t key,
     const std::map<std::string, uint32_t>& col_val_map1,
     const std::map<std::string, uint32_t>& col_val_map2, uint32_t num_cols) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   std::stringstream log_buff1, log_buff2;
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
@@ -700,7 +712,7 @@ Status CDCSDKYsqlTest::UpdateRowsHelper(
 Status CDCSDKYsqlTest::UpdateDeleteRowsHelper(
     uint32_t start, uint32_t end, PostgresMiniCluster* cluster, bool flag, uint32_t key,
     const std::map<std::string, uint32_t>& col_val_map, uint32_t num_cols) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   std::stringstream log_buff1, log_buff2;
   LOG(INFO) << "Writing " << end - start << " row(s) within transaction";
 
@@ -760,7 +772,7 @@ Status CDCSDKYsqlTest::UpdateDeleteRowsHelper(
 
 Status CDCSDKYsqlTest::DeleteRows(
     uint32_t key, PostgresMiniCluster* cluster, std::string table_name) {
-  auto conn = VERIFY_RESULT(cluster->ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(cluster->ConnectToDB(test_namespace_name));
   LOG(INFO) << "Deleting row for key " << key;
   RETURN_NOT_OK(
       conn.ExecuteFormat("DELETE FROM $0 WHERE $1 = $2", table_name, kKeyColumnName, key));
@@ -770,12 +782,13 @@ Status CDCSDKYsqlTest::DeleteRows(
 Status CDCSDKYsqlTest::SplitTablet(const TabletId& tablet_id, PostgresMiniCluster* cluster) {
   yb::master::SplitTabletRequestPB req;
   req.set_tablet_id(tablet_id);
+  req.set_split_factor(cluster->mini_cluster_->GetSplitFactor());
   yb::master::SplitTabletResponsePB resp;
   rpc::RpcController rpc;
   rpc.set_timeout(MonoDelta::FromSeconds(30.0) * kTimeMultiplier);
   auto& cm = cluster->mini_cluster_->mini_master()->catalog_manager();
   RETURN_NOT_OK(cm.SplitTablet(
-      tablet_id, master::ManualSplit::kTrue,
+      tablet_id, master::ManualSplit::kTrue, cluster->mini_cluster_->GetSplitFactor(),
       cm.GetLeaderEpochInternal()));
 
   if (resp.has_error()) {
@@ -785,10 +798,10 @@ Status CDCSDKYsqlTest::SplitTablet(const TabletId& tablet_id, PostgresMiniCluste
 }
 
 Result<google::protobuf::RepeatedPtrField<master::TabletLocationsPB>>
-  CDCSDKYsqlTest::SetUpCluster() {
+CDCSDKYsqlTest::SetUpCluster() {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_single_record_update) = false;
   RETURN_NOT_OK(SetUpWithParams(3, 1, false));
-  auto table = EXPECT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName));
+  auto table = EXPECT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   RETURN_NOT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
   return tablets;
@@ -799,7 +812,7 @@ CDCSDKYsqlTest::SetUpClusterMultiColumnUsecase(uint32_t num_cols) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_single_record_update) = true;
   RETURN_NOT_OK(SetUpWithParams(3, 1, false));
   auto table = EXPECT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, 1, true, false, 0, false, "", "public",
+      &test_cluster_, test_namespace_name, kTableName, 1, true, false, 0, false, "", "public",
       num_cols));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   RETURN_NOT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
@@ -1471,20 +1484,72 @@ void CDCSDKYsqlTest::CheckRecord(
   }
 }
 
+void CDCSDKYsqlTest::CheckRecordTuples(
+    const CDCSDKProtoRecordPB& record, const std::vector<std::string>& expected_new_tuples_cols,
+    const std::vector<std::string>& expected_old_tuples_cols) {
+  // If 1st old tuple is empty, then all old tuples should be empty. This is because, in
+  // CDCSDKProtoRecordPB either all old tuples are populated empty or all of them are non-empty.
+  bool all_old_tuples_empty = !record.row_message().old_tuple(0).has_column_name();
+  // If all old tuples are empty, then expected_old_tuples_cols should also be empty, else their
+  // sizes should match.
+  if (all_old_tuples_empty) {
+    ASSERT_TRUE(expected_old_tuples_cols.empty());
+  } else {
+    ASSERT_EQ(record.row_message().old_tuple_size(), expected_old_tuples_cols.size());
+  }
+
+  for (int i = 0; i < record.row_message().old_tuple_size(); ++i) {
+    if (all_old_tuples_empty) {
+      ASSERT_FALSE(record.row_message().old_tuple(i).has_column_name());
+      continue;
+    }
+    ASSERT_EQ(record.row_message().old_tuple(i).column_name(), expected_old_tuples_cols[i]);
+  }
+
+  // If 1st new tuple is empty, then all new tuples should be empty. This is because, in
+  // CDCSDKProtoRecordPB either all new tuples are populated empty or all of them are non-empty.
+  bool all_new_tuples_empty = !record.row_message().new_tuple(0).has_column_name();
+  // If all new tuples are empty, then expected_new_tuples_cols should also be empty, else their
+  // sizes should match.
+  if (all_new_tuples_empty) {
+    ASSERT_TRUE(expected_new_tuples_cols.empty());
+  } else {
+    ASSERT_EQ(record.row_message().new_tuple_size(), expected_new_tuples_cols.size());
+  }
+
+  for (int i = 0; i < record.row_message().new_tuple_size(); ++i) {
+    if (all_new_tuples_empty) {
+      ASSERT_FALSE(record.row_message().new_tuple(i).has_column_name());
+      continue;
+    }
+    ASSERT_EQ(record.row_message().new_tuple(i).column_name(), expected_new_tuples_cols[i]);
+  }
+}
+
 Status CDCSDKYsqlTest::InitVirtualWAL(
     const xrepl::StreamId& stream_id, const std::vector<TableId> table_ids,
-    const uint64_t session_id, const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range) {
+    const uint64_t session_id, const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range,
+    bool include_oid_to_relfilenode, int timeout,
+    const std::vector<uint32_t>& publication_oids, bool pub_all_tables) {
   InitVirtualWALForCDCRequestPB init_req;
   init_req.set_stream_id(stream_id.ToString());
   init_req.set_session_id(session_id);
   for (const auto& table_id : table_ids) {
     init_req.add_table_id(table_id);
   }
+  for (const auto& publication_oid : publication_oids) {
+    init_req.add_publication_oid(publication_oid);
+  }
+  init_req.set_pub_all_tables(pub_all_tables);
 
   if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range && slot_hash_range) {
     auto slot_hash_range_req = init_req.mutable_slot_hash_range();
     slot_hash_range_req->set_start_range(slot_hash_range->start_range);
     slot_hash_range_req->set_end_range(slot_hash_range->end_range);
+  }
+
+  if (include_oid_to_relfilenode) {
+    RETURN_NOT_OK(PopulateOidToRelfileNode(table_ids, init_req.mutable_oid_to_relfilenode()));
   }
 
   RETURN_NOT_OK(WaitFor(
@@ -1506,7 +1571,7 @@ Status CDCSDKYsqlTest::InitVirtualWAL(
 
         return false;
       },
-      MonoDelta::FromSeconds(kRpcTimeout), "InitVirtualWal failed due to RPC timeout"));
+      MonoDelta::FromSeconds(timeout), "InitVirtualWal failed due to RPC timeout"));
 
   return Status::OK();
 }
@@ -1572,7 +1637,7 @@ Result<GetConsistentChangesResponsePB> CDCSDKYsqlTest::GetConsistentChangesFromC
 
 Status CDCSDKYsqlTest::UpdatePublicationTableList(
     const xrepl::StreamId& stream_id, const std::vector<TableId> table_ids,
-    uint64_t session_id) {
+    uint64_t session_id, bool include_oid_to_relfilenode, int timeout) {
   UpdatePublicationTableListRequestPB req;
   UpdatePublicationTableListResponsePB resp;
 
@@ -1581,6 +1646,10 @@ Status CDCSDKYsqlTest::UpdatePublicationTableList(
     req.add_table_id(table_id);
   }
   req.set_session_id(session_id);
+
+  if (include_oid_to_relfilenode) {
+    RETURN_NOT_OK(PopulateOidToRelfileNode(table_ids, req.mutable_oid_to_relfilenode()));
+  }
 
   RETURN_NOT_OK(WaitFor(
       [&]() -> Result<bool> {
@@ -1600,9 +1669,22 @@ Status CDCSDKYsqlTest::UpdatePublicationTableList(
 
         return false;
       },
-      MonoDelta::FromSeconds(kRpcTimeout),
+      MonoDelta::FromSeconds(timeout),
       "UpdatePublicationTableList failed due to RPC timeout"));
 
+  return Status::OK();
+}
+
+Status CDCSDKYsqlTest::PopulateOidToRelfileNode(
+    const std::vector<TableId>& table_ids,
+    google::protobuf::Map<uint32_t, uint32_t>* oid_to_relfilenode_map) {
+  for (const auto& table_id : table_ids) {
+    auto& cm = test_cluster_.mini_cluster_->mini_master()->catalog_manager();
+    auto table_info = VERIFY_RESULT(cm.FindTableById(table_id));
+    auto relfilenode = VERIFY_RESULT(table_info->GetPgRelfilenodeOid());
+    auto oid = VERIFY_RESULT(table_info->GetPgTableOid());
+    oid_to_relfilenode_map->emplace(oid, relfilenode);
+  }
   return Status::OK();
 }
 
@@ -1755,7 +1837,7 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
     const xrepl::StreamId& stream_id,
     const YBTableName& table,
     const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& tablets,
-    std::map<TabletId, CDCSDKCheckpointPB> tablet_to_checkpoint,
+    std::map<TabletId, CDCSDKCheckpointPB>& tablet_to_checkpoint,
     const int64 expected_total_records,
     bool explicit_checkpointing_enabled,
     std::map<TabletId, std::vector<CDCSDKProtoRecordPB>> records) {
@@ -1785,6 +1867,8 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
       } else {
         PrepareChangeRequest(&change_req, stream_id, tablet_ids[i], cp->second, i);
       }
+      // cdc_proxy_ is pinned to one tserver; let it forward to the leader if leadership moved.
+      change_req.set_serve_as_proxy(true);
 
       // If the stream is configured for explicit checkpointing, then we will populate the
       // explicit_cdc_sdk_checkpoint field as well.
@@ -1860,6 +1944,11 @@ Result<int64> CDCSDKYsqlTest::GetChangeRecordCount(
 
           tablet_ids.erase(find(tablet_ids.begin(), tablet_ids.end(), tablet_ids[i]));
 
+          break;
+        } else if (status.IsNotFound() &&
+                   change_resp.error().code() == CDCErrorPB::TABLET_NOT_FOUND) {
+          // "Not leader" (e.g. leader moved mid-read) or tablet not yet on the leader.
+          LOG(INFO) << "Retrying GetChanges on " << tablet_ids[i] << ": " << status;
           break;
         } else {
           RETURN_NOT_OK(status);
@@ -1977,7 +2066,8 @@ Result<CDCSDKYsqlTest::GetAllPendingChangesResponse>
 CDCSDKYsqlTest::GetAllPendingTxnsFromVirtualWAL(
     const xrepl::StreamId& stream_id, std::vector<TableId> table_ids, int expected_dml_records,
     bool init_virtual_wal, const uint64_t session_id, bool allow_sending_feedback,
-    const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range) {
+    const std::unique_ptr<ReplicationSlotHashRange>& slot_hash_range,
+    std::vector<TableId> new_table_ids) {
   // We will keep on consuming changes until we get the entire txn i.e COMMIT record of the
   // last txn. This indicates that even though we might have received the expecpted DML
   // records, we might still continue calling GetConsistentChanges until we receive the
@@ -2016,6 +2106,11 @@ CDCSDKYsqlTest::GetAllPendingTxnsFromVirtualWAL(
         change_resp.has_publication_refresh_time() &&
         change_resp.publication_refresh_time() > 0) {
           resp.has_publication_refresh_indicator = true;
+          if (!new_table_ids.empty()) {
+            RETURN_NOT_OK(UpdatePublicationTableList(
+                stream_id, new_table_ids, kVWALSessionId1,
+                true /* include_oid_to_relfilenode */));
+          }
         }
 
         for (int i = 0; i < change_resp.cdc_sdk_proto_records_size(); i++) {
@@ -2078,17 +2173,18 @@ CDCSDKYsqlTest::GetAllPendingChangesResponse CDCSDKYsqlTest::GetAllPendingChange
     const CDCSDKCheckpointPB* cp,
     int tablet_idx,
     int64 safe_hybrid_time,
-    int wal_segment_index) {
+    int wal_segment_index,
+    int expected_records_count) {
   GetAllPendingChangesResponse resp;
 
-  int prev_records = 0;
   CDCSDKCheckpointPB prev_checkpoint;
   int64 prev_safetime = safe_hybrid_time;
   int prev_index = wal_segment_index;
   const CDCSDKCheckpointPB* prev_checkpoint_ptr = cp;
   int count[8] = {};
+  const auto deadline = CoarseMonoClock::now() + kGetAllPendingChangesTimeout;
 
-  do {
+  for (;;) {
     GetChangesResponsePB change_resp;
     auto get_changes_result = GetChangesFromCDC(
         stream_id, tablets, prev_checkpoint_ptr, tablet_idx, prev_safetime, prev_index);
@@ -2111,8 +2207,16 @@ CDCSDKYsqlTest::GetAllPendingChangesResponse CDCSDKYsqlTest::GetAllPendingChange
     prev_checkpoint_ptr = &prev_checkpoint;
     prev_safetime = change_resp.has_safe_hybrid_time() ? change_resp.safe_hybrid_time() : -1;
     prev_index = change_resp.wal_segment_index();
-    prev_records = change_resp.cdc_sdk_proto_records_size();
-  } while (prev_records != 0);
+
+    if (change_resp.cdc_sdk_proto_records_size() != 0) {
+      continue;
+    }
+    if (std::cmp_greater_equal(resp.records.size(), expected_records_count) ||
+        CoarseMonoClock::now() >= deadline) {
+      break;
+    }
+    SleepFor(kGetAllPendingChangesRetryInterval);
+  }
 
 
   resp.checkpoint = prev_checkpoint;
@@ -2164,6 +2268,57 @@ Result<GetChangesResponsePB> CDCSDKYsqlTest::GetChangesFromCDCWithExplictCheckpo
   return change_resp;
 }
 
+Status CDCSDKYsqlTest::PollTillRestartTimeExceedsTableHideTime(
+    const xrepl::StreamId& stream_id, const YBTableName& old_table, const YBTableName& new_table) {
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> old_tablets;
+  RETURN_NOT_OK(test_client()->GetTabletsFromTableId(old_table.table_id(), 0, &old_tablets));
+  if (old_tablets.empty()) {
+    return STATUS_FORMAT(NotFound, "No tablets found for table $0", old_table.table_name());
+  }
+
+  // Get the hide time of the old_table's tablet using CatalogManager::GetTabletHideTime().
+  auto& catalog_mgr = test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl();
+  HybridTime hide_time = VERIFY_RESULT(catalog_mgr.GetTabletHideTime(old_tablets[0].tablet_id()));
+
+  return WaitFor(
+      [&]() -> Result<bool> {
+        auto change_resp = VERIFY_RESULT(GetConsistentChangesFromCDC(stream_id));
+
+        if (change_resp.cdc_sdk_proto_records_size() > 0) {
+          bool found_commit = false;
+          uint64_t commit_lsn;
+          for (const auto& record : change_resp.cdc_sdk_proto_records()) {
+            if (record.row_message().op() == RowMessage_Op_COMMIT) {
+              found_commit = true;
+              commit_lsn = record.row_message().pg_lsn();
+            }
+          }
+
+          if (found_commit) {
+            RETURN_NOT_OK(UpdateAndPersistLSN(stream_id, commit_lsn, commit_lsn));
+          }
+        }
+
+        if (change_resp.has_needs_publication_table_list_refresh() &&
+            change_resp.needs_publication_table_list_refresh() &&
+            change_resp.has_publication_refresh_time() &&
+            change_resp.publication_refresh_time() > 0) {
+          if (!new_table.empty()) {
+            RETURN_NOT_OK(UpdatePublicationTableList(
+                stream_id, {new_table.table_id()}, kVWALSessionId1,
+                true /* include_oid_to_relfilenode */));
+          }
+        }
+
+        auto slot_row = VERIFY_RESULT(ReadSlotEntryFromStateTable(stream_id));
+        return slot_row->record_id_commit_time > hide_time;
+      },
+      MonoDelta::FromSeconds(60),
+      Format(
+          "Timed out waiting for restart time to exceed the hide time $0 of hidden table $1",
+          hide_time, old_table.table_name()));
+}
+
 bool CDCSDKYsqlTest::DeleteCDCStream(const xrepl::StreamId& db_stream_id) {
   RpcController delete_rpc;
   delete_rpc.set_timeout(MonoDelta::FromMilliseconds(FLAGS_cdc_write_rpc_timeout_ms));
@@ -2202,18 +2357,18 @@ void CDCSDKYsqlTest::TestGetChanges(
     std::string tables_wo_pk[] = {"table_wo_pk_1", "table_wo_pk_2", "table_wo_pk_3"};
     for (const auto& table_name : tables_wo_pk) {
       auto temp = ASSERT_RESULT(
-          CreateTable(&test_cluster_, kNamespaceName, table_name, 1 /* num_tablets */, false));
+          CreateTable(&test_cluster_, test_namespace_name, table_name, 1 /* num_tablets */, false));
     }
   }
 
-  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(
       table, 0, &tablets,
       /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), 1);
 
-  std::string table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  std::string table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStreamWithReplicationSlot());
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
@@ -2250,16 +2405,17 @@ void CDCSDKYsqlTest::TestIntentGarbageCollectionFlag(
   }
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_update_local_peer_min_index) = false;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_min_replicated_index_considered_stale_secs) = 3;
 
   ASSERT_OK(SetUpWithParams(num_tservers, 1, false));
 
-  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(
       test_client()->GetTablets(table, 0, &tablets, /* partition_list_version = */ nullptr));
 
-  TabletId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TabletId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(checkpoint_type));
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
@@ -2346,12 +2502,12 @@ void CDCSDKYsqlTest::TestIntentGarbageCollectionFlag(
 
 void CDCSDKYsqlTest::TestSetCDCCheckpoint(CDCCheckpointType checkpoint_type) {
   ASSERT_OK(SetUpWithParams(1, 1, false));
-  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName));
+  auto table = ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(
       test_client()->GetTablets(table, 0, &tablets, /* partition_list_version = */ nullptr));
 
-  TabletId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TabletId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   auto stream_id = ASSERT_RESULT(CreateDBStreamBasedOnCheckpointType(checkpoint_type));
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
@@ -2460,7 +2616,8 @@ Result<GetCDCDBStreamInfoResponsePB> CDCSDKYsqlTest::GetDBStreamInfo(
 void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
     const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
     const std::string& timeout_msg,
-    const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids) {
+    const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids,
+    bool include_catalog_tables) {
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         auto get_resp = GetDBStreamInfo(stream_id);
@@ -2469,13 +2626,21 @@ void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
           bool unqualified_tables_matched =
               expected_unqualified_table_ids.has_value() ? false : true;
 
+          auto all_expected_table_ids = expected_table_ids;
+          if (include_catalog_tables) {
+            auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+            const auto pg_database_oid = VERIFY_RESULT(conn.FetchRow<pgwrapper::PGOid>(
+                Format("SELECT oid FROM pg_database WHERE datname = '$0'", test_namespace_name)));
+            AddCatalogTableIdsPolledByCDC(pg_database_oid, &all_expected_table_ids);
+          }
           const uint64_t table_info_size = get_resp->table_info_size();
-          if (table_info_size == expected_table_ids.size()) {
+
+          if (table_info_size == all_expected_table_ids.size()) {
             std::unordered_set<std::string> table_ids;
             for (auto entry : get_resp->table_info()) {
               table_ids.insert(entry.table_id());
             }
-            if (expected_table_ids == table_ids) {
+            if (all_expected_table_ids == table_ids) {
               qualified_tables_matched = true;
             }
           }
@@ -2499,6 +2664,124 @@ void CDCSDKYsqlTest::VerifyTablesInStreamMetadata(
           }
         }
         return false;
+      },
+      MonoDelta::FromSeconds(60), timeout_msg));
+}
+
+void CDCSDKYsqlTest::VerifyTablesAndStateInStreamMetadata(
+    const xrepl::StreamId& stream_id, const std::unordered_set<std::string>& expected_table_ids,
+    const std::optional<std::unordered_set<std::string>>& expected_unqualified_table_ids,
+    const std::optional<std::unordered_set<std::string>>& expected_dropped_table_ids,
+    const master::SysCDCStreamEntryPB::State& expected_state, bool include_catalog_tables,
+    const std::string& timeout_msg) {
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        SleepFor(MonoDelta::FromSeconds(1));
+
+        auto& cm = test_cluster_.mini_cluster_->mini_master()->catalog_manager_impl();
+        auto stream_info = VERIFY_RESULT(cm.GetXReplStreamInfo(stream_id));
+        auto stream_lock = stream_info->LockForRead();
+
+        auto all_expected_table_ids = expected_table_ids;
+        if (include_catalog_tables) {
+          auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+          const auto pg_database_oid = VERIFY_RESULT(conn.FetchRow<pgwrapper::PGOid>(
+              Format("SELECT oid FROM pg_database WHERE datname = '$0'", test_namespace_name)));
+          AddCatalogTableIdsPolledByCDC(pg_database_oid, &all_expected_table_ids);
+        }
+
+        if (static_cast<size_t>(stream_lock->pb.table_id_size()) != all_expected_table_ids.size()) {
+          return false;
+        }
+        std::unordered_set<std::string> table_ids(
+            stream_lock->pb.table_id().begin(), stream_lock->pb.table_id().end());
+        if (table_ids != all_expected_table_ids) {
+          return false;
+        }
+
+        if (expected_unqualified_table_ids.has_value()) {
+          if (static_cast<size_t>(stream_lock->pb.unqualified_table_id_size()) !=
+              expected_unqualified_table_ids->size()) {
+            return false;
+          }
+          std::unordered_set<std::string> unqualified_table_ids(
+              stream_lock->pb.unqualified_table_id().begin(),
+              stream_lock->pb.unqualified_table_id().end());
+          if (unqualified_table_ids != *expected_unqualified_table_ids) {
+            return false;
+          }
+        }
+
+        if (expected_dropped_table_ids.has_value()) {
+          if (static_cast<size_t>(stream_lock->pb.dropped_table_id_size()) !=
+              expected_dropped_table_ids->size()) {
+            return false;
+          }
+          std::unordered_set<std::string> dropped_table_ids(
+              stream_lock->pb.dropped_table_id().begin(), stream_lock->pb.dropped_table_id().end());
+          if (dropped_table_ids != *expected_dropped_table_ids) {
+            return false;
+          }
+        }
+
+        if (stream_lock->pb.state() != expected_state) {
+          return false;
+        }
+
+        return true;
+      },
+      MonoDelta::FromSeconds(30), timeout_msg));
+}
+
+Status CDCSDKYsqlTest::VerifyOriginIdOnAllRecords(
+    const GetChangesResponsePB& resp, uint32_t expected_origin_id) {
+  for (const auto& record : resp.cdc_sdk_proto_records()) {
+    auto op = record.row_message().op();
+    if (op != RowMessage::BEGIN && op != RowMessage::INSERT && op != RowMessage::UPDATE &&
+        op != RowMessage::DELETE && op != RowMessage::COMMIT) {
+      continue;
+    }
+    if (expected_origin_id != 0) {
+      SCHECK(
+          record.row_message().has_xrepl_origin_id(), IllegalState,
+          Format("Missing xrepl_origin_id on op=$0", RowMessage::Op_Name(op)));
+      SCHECK_EQ(
+          record.row_message().xrepl_origin_id(), expected_origin_id, IllegalState,
+          Format("Wrong xrepl_origin_id on op=$0", RowMessage::Op_Name(op)));
+    } else {
+      SCHECK(
+          !record.row_message().has_xrepl_origin_id(), IllegalState,
+          Format("Expected no xrepl_origin_id on op=$0", RowMessage::Op_Name(op)));
+    }
+  }
+  return Status::OK();
+}
+
+void CDCSDKYsqlTest::VerifyTabletIdsInCdcStateForStream(
+    const xrepl::StreamId& stream_id,
+    const std::unordered_set<TabletId>& expected_tablet_ids,
+    const std::string& timeout_msg) {
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  Status s;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        std::unordered_set<TabletId> seen_tablet_ids;
+        auto table_range = VERIFY_RESULT(
+            cdc_state_table.GetTableRange(
+                CDCStateTableEntrySelector().IncludeCheckpoint(), &s));
+        for (auto row_result : table_range) {
+          RETURN_NOT_OK(row_result);
+          auto& row = *row_result;
+          if (row.key.stream_id != stream_id || !row.key.colocated_table_id.empty()) {
+            continue;
+          }
+          if (*row.checkpoint == OpId::Max()) {
+            continue;
+          }
+          seen_tablet_ids.insert(row.key.tablet_id);
+        }
+        RETURN_NOT_OK(s);
+        return seen_tablet_ids == expected_tablet_ids;
       },
       MonoDelta::FromSeconds(60), timeout_msg));
 }
@@ -2613,7 +2896,7 @@ Status CDCSDKYsqlTest::FlushTable(const TableId& table_id) {
 }
 
 Status CDCSDKYsqlTest::WaitForPostApplyMetadataWritten(size_t expected_num_transactions) {
-  if (!GetAtomicFlag(&FLAGS_cdc_write_post_apply_metadata)) {
+  if (!FLAGS_cdc_write_post_apply_metadata) {
     return Status::OK();
   }
   size_t num_intents = 0;
@@ -2774,12 +3057,27 @@ void CDCSDKYsqlTest::ValidateInsertCounts(const GetChangesResponsePB& resp,
   ASSERT_EQ(insert_count, excepted_insert_counts);
 }
 
+void CDCSDKYsqlTest::WaitUntilPeerLeaderState(
+    const tablet::TabletPeerPtr& peer, bool is_leader_and_ready, const std::string& description) {
+  ASSERT_OK(WaitFor(
+      [&] { return peer->IsLeaderAndReady() == is_leader_and_ready; },
+      MonoDelta::FromSeconds(30) * kTimeMultiplier, description));
+}
+
 void CDCSDKYsqlTest::WaitUntilSplitIsSuccesful(
     const TabletId& tablet_id, const yb::client::YBTableName& table,
     const int expected_num_tablets) {
   ASSERT_OK(WaitFor(
       [this, tablet_id, &table, &expected_num_tablets]() -> Result<bool> {
-        auto status = SplitTablet(tablet_id, &test_cluster_);
+        // Split needs an SST in the regular DB. Transactional writes are applied to it
+        // asynchronously, so an earlier flush may have left the rows in the memtable.
+        auto status = WaitForFlushTables(
+            {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
+            /* is_compaction = */ false);
+        if (!status.ok()) {
+          return false;
+        }
+        status = SplitTablet(tablet_id, &test_cluster_);
         if (!status.ok()) {
           return false;
         }
@@ -2796,16 +3094,69 @@ void CDCSDKYsqlTest::WaitUntilSplitIsSuccesful(
       MonoDelta::FromSeconds(120), "Tablet Split not succesful"));
 }
 
+void CDCSDKYsqlTest::PollUntilTabletSplit(
+    const xrepl::StreamId& stream_id,
+    const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& tablets,
+    GetChangesResponsePB* change_resp,
+    int tablet_idx) {
+  GetChangesResponsePB local_resp;
+  if (change_resp == nullptr) {
+    int idx = (tablet_idx >= 0) ? tablet_idx : 0;
+    local_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets, nullptr, idx));
+    change_resp = &local_resp;
+  }
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        auto result = (tablet_idx >= 0)
+            ? GetChangesFromCDCWithExplictCheckpoint(
+                  stream_id, tablets, &change_resp->cdc_sdk_checkpoint(),
+                  &change_resp->cdc_sdk_checkpoint(), "", tablet_idx)
+            : GetChangesFromCDC(
+                  stream_id, tablets, &change_resp->cdc_sdk_checkpoint());
+        if (!result.ok()) return true;
+        if (result->has_error()) {
+          SCHECK_EQ(
+              result->error().code(), CDCErrorPB::TABLET_SPLIT,
+              IllegalState, "Expected TABLET_SPLIT error");
+          return true;
+        }
+        *change_resp = *result;
+        return false;
+      },
+      MonoDelta::FromSeconds(90), "Waiting for TABLET_SPLIT error"));
+}
+
+void CDCSDKYsqlTest::VerifyTabletList(
+    const xrepl::StreamId& stream_id,
+    const TableId& table_id,
+    const std::set<TabletId>& expected,
+    const std::string& context_msg) {
+  auto resp = ASSERT_RESULT(GetTabletListToPollForCDC(stream_id, table_id));
+  std::set<TabletId> returned;
+  for (const auto& pair : resp.tablet_checkpoint_pairs()) {
+    returned.insert(pair.tablet_locations().tablet_id());
+  }
+  ASSERT_EQ(returned, expected) << context_msg;
+}
+
 void CDCSDKYsqlTest::CheckTabletsInCDCStateTable(
-    const std::unordered_set<TabletId> expected_tablet_ids, client::YBClient* client,
-    const xrepl::StreamId& stream_id, const std::string timeout_msg) {
+    const std::unordered_set<TabletId>& expected_tablet_ids, client::YBClient* client,
+    const xrepl::StreamId& stream_id,
+    const std::unordered_set<TabletId>& expected_colocated_table_ids, const std::string timeout_msg,
+    bool include_catalog_tables) {
   auto cdc_state_table = MakeCDCStateTable(test_client());
   Status s;
   auto table_range = ASSERT_RESULT(cdc_state_table.GetTableRange({}, &s));
 
+  auto all_expected_tablet_ids = expected_tablet_ids;
+  if (include_catalog_tables) {
+    all_expected_tablet_ids.insert(master::kSysCatalogTabletId);
+  }
+
   ASSERT_OK(WaitFor(
       [&]() -> Result<bool> {
         std::unordered_set<TabletId> seen_tablet_ids;
+        std::unordered_set<TableId> seen_colocated_table_ids;
         uint32_t seen_rows = 0;
         for (auto row_result : table_range) {
           RETURN_NOT_OK(row_result);
@@ -2819,12 +3170,17 @@ void CDCSDKYsqlTest::CheckTabletsInCDCStateTable(
           }
 
           seen_tablet_ids.insert(row.key.tablet_id);
+          if (!row.key.colocated_table_id.empty()) {
+            seen_colocated_table_ids.insert(row.key.colocated_table_id);
+          }
           seen_rows += 1;
         }
         RETURN_NOT_OK(s);
 
         return (
-            expected_tablet_ids == seen_tablet_ids && seen_rows == expected_tablet_ids.size());
+            all_expected_tablet_ids == seen_tablet_ids &&
+            seen_colocated_table_ids == expected_colocated_table_ids &&
+            seen_rows == all_expected_tablet_ids.size() + expected_colocated_table_ids.size());
       },
       MonoDelta::FromSeconds(60), timeout_msg));
 }
@@ -2847,6 +3203,26 @@ Result<int> CDCSDKYsqlTest::GetStateTableRowCount() {
   }
 
   return num;
+}
+
+Result<OpId> CDCSDKYsqlTest::GetCheckpointFromStateTable(
+    const xrepl::StreamId& stream_id, const TabletId& tablet_id) {
+  auto cdc_state_table = MakeCDCStateTable(test_client());
+  Status s;
+  auto table_range = VERIFY_RESULT(
+      cdc_state_table.GetTableRange(CDCStateTableEntrySelector().IncludeCheckpoint(), &s));
+
+  for (auto row_result : table_range) {
+    RETURN_NOT_OK(row_result);
+    auto row = *row_result;
+    if (row.key.tablet_id == tablet_id && row.key.stream_id == stream_id) {
+      return *row.checkpoint;
+    }
+  }
+
+  return STATUS_FORMAT(
+      NotFound, "Checkpoint not found for tablet $0 stream $1 in state table", tablet_id,
+      stream_id);
 }
 
 Status CDCSDKYsqlTest::VerifyStateTableAndStreamMetadataEntriesCount(
@@ -2913,14 +3289,14 @@ void CDCSDKYsqlTest::CDCSDKAddColumnsWithImplictTransaction(bool packed_row) {
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 4, {kValue2ColumnName, kValue3ColumnName}));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
@@ -2929,7 +3305,7 @@ void CDCSDKYsqlTest::CDCSDKAddColumnsWithImplictTransaction(bool packed_row) {
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(
       1 /* start */, 10 /* end */, &test_cluster_, {kValue2ColumnName, kValue3ColumnName}));
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, {kValue4ColumnName}, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, {kValue4ColumnName}, &conn));
   GetChangesResponsePB change_resp;
   change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
@@ -2979,19 +3355,19 @@ void CDCSDKYsqlTest::CDCSDKAddColumnsWithExplictTransaction(bool packed_row) {
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 4, {kValue2ColumnName, kValue3ColumnName}));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRowsHelper(
@@ -3001,7 +3377,7 @@ void CDCSDKYsqlTest::CDCSDKAddColumnsWithExplictTransaction(bool packed_row) {
       {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
       /* is_compaction = */ false));
 
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue4ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue4ColumnName, &conn));
 
   GetChangesResponsePB change_resp;
   change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
@@ -3053,18 +3429,18 @@ void CDCSDKYsqlTest::CDCSDKDropColumnsWithRestartTServer(bool packed_row) {
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 3, {kValue2ColumnName}));
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(1 /* start */, 10 /* end */, &test_cluster_, {kValue2ColumnName}));
 
-  ASSERT_OK(DropColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(DropColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRows(11 /* start */, 20 /* end */, &test_cluster_));
 
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
@@ -3104,24 +3480,24 @@ void CDCSDKYsqlTest::CDCSDKDropColumnsWithImplictTransaction(bool packed_row) {
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 4, {kValue2ColumnName, kValue3ColumnName}));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(
       1 /* start */, 11 /* end */, &test_cluster_, {kValue2ColumnName, kValue3ColumnName}));
-  ASSERT_OK(DropColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(DropColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
 
   GetChangesResponsePB change_resp;
   change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
@@ -3170,19 +3546,19 @@ void CDCSDKYsqlTest::CDCSDKDropColumnsWithExplictTransaction(bool packed_row) {
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 4, {kValue2ColumnName, kValue3ColumnName}));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRowsHelper(
@@ -3191,7 +3567,7 @@ void CDCSDKYsqlTest::CDCSDKDropColumnsWithExplictTransaction(bool packed_row) {
   ASSERT_OK(WaitForFlushTables(
       {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
       /* is_compaction = */ false));
-  ASSERT_OK(DropColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(DropColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   GetChangesResponsePB change_resp;
   change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
@@ -3216,8 +3592,10 @@ void CDCSDKYsqlTest::CDCSDKDropColumnsWithExplictTransaction(bool packed_row) {
   ASSERT_OK(WaitForFlushTables(
       {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
       /* is_compaction = */ false));
-  change_resp =
-      ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets, &change_resp.cdc_sdk_checkpoint()));
+  // The txn is streamed only after its APPLY is replicated, which may lag behind commit.
+  const auto checkpoint = change_resp.cdc_sdk_checkpoint();
+  ASSERT_OK(WaitForGetChangesToFetchRecords(
+      &change_resp, stream_id, tablets, 10, /* is_explicit_checkpoint = */ true, &checkpoint));
   record_size = change_resp.cdc_sdk_proto_records_size();
   for (uint32_t idx = 0; idx < record_size; idx++) {
     const CDCSDKProtoRecordPB record = change_resp.cdc_sdk_proto_records(idx);
@@ -3243,16 +3621,16 @@ void CDCSDKYsqlTest::CDCSDKRenameColumnsWithImplictTransaction(bool packed_row) 
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 3, {kValue2ColumnName}));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
@@ -3261,7 +3639,8 @@ void CDCSDKYsqlTest::CDCSDKRenameColumnsWithImplictTransaction(bool packed_row) 
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(1 /* start */, 10 /* end */, &test_cluster_, {kValue2ColumnName}));
   ASSERT_OK(RenameColumn(
-      &test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, kValue3ColumnName, &conn));
+      &test_cluster_, test_namespace_name, kTableName,
+      kValue2ColumnName, kValue3ColumnName, &conn));
   GetChangesResponsePB change_resp;
   change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
@@ -3309,19 +3688,19 @@ void CDCSDKYsqlTest::CDCSDKRenameColumnsWithExplictTransaction(bool packed_row) 
 
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 3, {kValue2ColumnName}));
 
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
 
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
 
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRowsHelper(
@@ -3330,10 +3709,13 @@ void CDCSDKYsqlTest::CDCSDKRenameColumnsWithExplictTransaction(bool packed_row) 
       {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
       /* is_compaction = */ false));
   ASSERT_OK(RenameColumn(
-      &test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, kValue3ColumnName, &conn));
+      &test_cluster_, test_namespace_name, kTableName,
+      kValue2ColumnName, kValue3ColumnName, &conn));
 
   GetChangesResponsePB change_resp;
-  change_resp = ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets));
+  // The txn is streamed only after its APPLY is replicated, which may lag behind commit.
+  ASSERT_OK(WaitForGetChangesToFetchRecords(
+      &change_resp, stream_id, tablets, 9, /* is_explicit_checkpoint = */ true));
   uint32_t record_size = change_resp.cdc_sdk_proto_records_size();
   // Number of columns for the above insert records should be 3.
   for (uint32_t idx = 0; idx < record_size; idx++) {
@@ -3355,8 +3737,9 @@ void CDCSDKYsqlTest::CDCSDKRenameColumnsWithExplictTransaction(bool packed_row) 
   ASSERT_OK(WaitForFlushTables(
       {table.table_id()}, /* add_indexes = */ false, /* timeout_secs = */ 30,
       /* is_compaction = */ false));
-  change_resp =
-      ASSERT_RESULT(GetChangesFromCDC(stream_id, tablets, &change_resp.cdc_sdk_checkpoint()));
+  const auto checkpoint = change_resp.cdc_sdk_checkpoint();
+  ASSERT_OK(WaitForGetChangesToFetchRecords(
+      &change_resp, stream_id, tablets, 10, /* is_explicit_checkpoint = */ true, &checkpoint));
   record_size = change_resp.cdc_sdk_proto_records_size();
   for (uint32_t idx = 0; idx < record_size; idx++) {
     const CDCSDKProtoRecordPB record = change_resp.cdc_sdk_proto_records(idx);
@@ -3391,30 +3774,30 @@ void CDCSDKYsqlTest::CDCSDKMultipleAlterWithRestartTServer(bool packed_row) {
   // insert some records
   const uint32_t num_tablets = 1;
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 3, {kValue2ColumnName}));
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(1 /* start */, 6 /* end */, &test_cluster_, {kValue2ColumnName}));
 
   // Add a column
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue3ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue3ColumnName, &conn));
   ASSERT_OK(WriteRows(
       6 /* start */, 11 /* end */, &test_cluster_, {kValue2ColumnName, kValue3ColumnName}));
 
   // Drop one column
-  ASSERT_OK(DropColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(DropColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRows(11 /* start */, 16 /* end */, &test_cluster_, {kValue3ColumnName}));
 
   // Add the 2 columns
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue4ColumnName, &conn));
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue4ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRows(
       16 /* start */, 21 /* end */, &test_cluster_,
       {kValue2ColumnName, kValue3ColumnName, kValue4ColumnName}));
@@ -3474,8 +3857,8 @@ void CDCSDKYsqlTest::CDCSDKMultipleAlterWithTabletLeaderSwitch(bool packed_row) 
   ASSERT_OK(SetUpWithParams(num_tservers, 1, false));
   const uint32_t num_tablets = 1;
   auto table =
-      ASSERT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName, num_tablets));
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+      ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, num_tablets));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
@@ -3485,7 +3868,7 @@ void CDCSDKYsqlTest::CDCSDKMultipleAlterWithTabletLeaderSwitch(bool packed_row) 
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
   auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
   ASSERT_FALSE(resp.has_error());
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   ASSERT_OK(WriteRowsHelper(1 /* start */, 11 /* end */, &test_cluster_, true));
   // Call Getchanges
@@ -3518,7 +3901,7 @@ void CDCSDKYsqlTest::CDCSDKMultipleAlterWithTabletLeaderSwitch(bool packed_row) 
   ValidateColumnCounts(change_resp, 2);
   ValidateInsertCounts(change_resp, 10);
 
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRowsHelper(
       21 /* start */, 31 /* end */, &test_cluster_, true, 3, kTableName, {kValue2ColumnName}));
   ASSERT_OK(WaitForFlushTables(
@@ -3533,7 +3916,7 @@ void CDCSDKYsqlTest::CDCSDKMultipleAlterWithTabletLeaderSwitch(bool packed_row) 
   // Add a new column and insert few more records.
   // Do LEADERship change.
   // Call Getchanges in the new leader.
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue3ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue3ColumnName, &conn));
   ASSERT_OK(WriteRows(31, 41, &test_cluster_, {kValue2ColumnName, kValue3ColumnName}));
   GetTabletLeaderAndAnyFollowerIndex(tablets, &first_leader_index, &first_follower_index);
   if (first_leader_index == 0) {
@@ -3557,41 +3940,42 @@ void CDCSDKYsqlTest::CDCSDKAlterWithSysCatalogCompaction(bool packed_row) {
   const uint32_t num_tablets = 1;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = 0;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_enable_dynamic_schema_changes) = false;
 
   auto table = ASSERT_RESULT(CreateTable(
-      &test_cluster_, kNamespaceName, kTableName, num_tablets, true, false, 0, false, "",
+      &test_cluster_, test_namespace_name, kTableName, num_tablets, true, false, 0, false, "",
       "public", 3, {kValue2ColumnName}));
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
+
+  xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
+  auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
+  ASSERT_FALSE(resp.has_error());
 
   // Insert some records in transaction.
   ASSERT_OK(WriteRows(1 /* start */, 101 /* end */, &test_cluster_, {kValue2ColumnName}));
 
   // Add a column
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue3ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue3ColumnName, &conn));
   ASSERT_OK(WriteRows(
       101 /* start */, 201 /* end */, &test_cluster_, {kValue2ColumnName, kValue3ColumnName}));
 
   // Drop one column
-  ASSERT_OK(DropColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(DropColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRows(201 /* start */, 301 /* end */, &test_cluster_, {kValue3ColumnName}));
 
   // Add the 2 columns
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue4ColumnName, &conn));
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue4ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRows(
       301 /* start */, 401 /* end */, &test_cluster_,
       {kValue2ColumnName, kValue3ColumnName, kValue4ColumnName}));
 
   CHECK_OK(ASSERT_RESULT(test_cluster()->mini_master(0)->tablet_peer()->shared_tablet())
                 ->ForceManualRocksDBCompact());
-
-  xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
-  auto resp = ASSERT_RESULT(SetCDCCheckpoint(stream_id, tablets));
-  ASSERT_FALSE(resp.has_error());
 
   GetChangesResponsePB change_resp;
   auto result = GetChangesFromCDC(stream_id, tablets);
@@ -3637,12 +4021,12 @@ void CDCSDKYsqlTest::CDCSDKIntentsBatchReadWithAlterAndTabletLeaderSwitch(bool p
   ASSERT_OK(SetUpWithParams(num_tservers, 1, false));
   const uint32_t num_tablets = 1;
   auto table =
-      ASSERT_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName, num_tablets));
-  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, kNamespaceName, kTableName));
+      ASSERT_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName, num_tablets));
+  TableId table_id = ASSERT_RESULT(GetTableId(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   ASSERT_OK(test_client()->GetTablets(table, 0, &tablets, /* partition_list_version =*/nullptr));
   ASSERT_EQ(tablets.size(), num_tablets);
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
 
   // Create CDC stream.
   xrepl::StreamId stream_id = ASSERT_RESULT(CreateDBStream(IMPLICIT));
@@ -3658,7 +4042,7 @@ void CDCSDKYsqlTest::CDCSDKIntentsBatchReadWithAlterAndTabletLeaderSwitch(bool p
   // Validate the columns and insert counts.
   ValidateColumnCounts(change_resp, 2);
 
-  ASSERT_OK(AddColumn(&test_cluster_, kNamespaceName, kTableName, kValue2ColumnName, &conn));
+  ASSERT_OK(AddColumn(&test_cluster_, test_namespace_name, kTableName, kValue2ColumnName, &conn));
   ASSERT_OK(WriteRowsHelper(
       101 /* start */, 201 /* end */, &test_cluster_, true, 3, kTableName, {kValue2ColumnName}));
   ASSERT_OK(WaitForFlushTables(
@@ -4087,7 +4471,14 @@ void CDCSDKYsqlTest::CheckRecordsConsistencyFromVWAL(
       prev_primary_key = record.row_message().primary_key();
     }
 
-    if (record.row_message().op() == RowMessage::DDL) {
+    if (record.row_message().op() == RowMessage::DDL &&
+        FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl && in_transaction) {
+      ASSERT_EQ(record.row_message().commit_time(), prev_commit_time);
+      ASSERT_EQ(record.row_message().pg_transaction_id(), prev_txn_id);
+      ASSERT_TRUE(record.row_message().has_pg_lsn());
+      ASSERT_GT(record.row_message().pg_lsn(), prev_lsn);
+      prev_lsn = record.row_message().pg_lsn();
+    } else if (record.row_message().op() == RowMessage::DDL) {
       if (prev_op == RowMessage::DDL) {
         // There can be two DDLs received back to back with the same commit_time.
         ASSERT_GE(record.row_message().commit_time(), prev_commit_time);
@@ -4227,7 +4618,7 @@ std::vector<int> CDCSDKYsqlTest::PerformSingleAndMultiShardInsertsInSeparateThre
 void CDCSDKYsqlTest::PerformSingleAndMultiShardInserts(
     const int& num_batches, const int& inserts_per_batch, int apply_update_latency,
     const int& start_index) {
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   for (int i = 0; i < num_batches; i++) {
     int multi_shard_inserts = inserts_per_batch / 2;
     int curr_start_id = start_index + i * inserts_per_batch;
@@ -4249,7 +4640,7 @@ void CDCSDKYsqlTest::PerformSingleAndMultiShardInserts(
 void CDCSDKYsqlTest::PerformSingleAndMultiShardQueries(
     const int& num_batches, const int& queries_per_batch, const string& query,
     int apply_update_latency, const int& start_index) {
-  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = ASSERT_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   for (int i = 0; i < num_batches; i++) {
     int multi_shard_queries = queries_per_batch / 2;
     int curr_start_id = start_index + i * queries_per_batch;
@@ -4393,8 +4784,8 @@ namespace {
 
 template <typename Functor>
 concept StatusFunctor =
-    std::invocable<Functor> &&
-    std::convertible_to<std::invoke_result_t<Functor>, Status>;
+std::invocable<Functor> &&
+std::convertible_to<std::invoke_result_t<Functor>, Status>;
 
 template <StatusFunctor Functor>
 Status RetryOnInternalError(Functor&& functor, MonoDelta timeout, const std::string& wait_message) {
@@ -4414,7 +4805,7 @@ Status RetryOnInternalError(Functor&& functor, MonoDelta timeout, const std::str
   return Status::OK();
 }
 
-} // namespace
+}  // namespace
 
 Status CDCSDKYsqlTest::WaitForFlushTables(
     const std::vector<TableId>& table_ids, bool add_indexes, int timeout_secs, bool is_compaction) {
@@ -4672,19 +5063,23 @@ std::string CDCSDKYsqlTest::GetPubRefreshTimesString(vector<uint64_t> pub_refres
 
 Status CDCSDKYsqlTest::ExecuteYBAdminCommand(
     const std::string& command_name, const std::vector<string>& command_args) {
-  string tool_path = GetToolPath("../bin", "yb-admin");
-  vector<string> argv;
-  argv.push_back(tool_path);
-  argv.push_back("--master_addresses");
-  argv.push_back(AsString(test_cluster_.mini_cluster_->GetMasterAddresses()));
-  argv.push_back(command_name);
-  for (const auto& command_arg : command_args) {
-    argv.push_back(command_arg);
-  }
-
-  RETURN_NOT_OK(Subprocess::Call(argv));
-
+  RETURN_NOT_OK(ExecuteYBAdminCommand(
+      test_cluster_.mini_cluster_->GetMasterAddresses(), command_name, command_args));
   return Status::OK();
+}
+
+Result<std::string> CDCSDKYsqlTest::ExecuteYBAdminCommand(
+    const std::string& master_addresses, const std::string& command_name,
+    const std::vector<string>& command_args) {
+  vector<string> argv{
+      GetToolPath("../bin", "yb-admin"), "--master_addresses", master_addresses, command_name};
+  argv.insert(argv.end(), command_args.begin(), command_args.end());
+  std::string output, error;
+  auto status = Subprocess::Call(argv, &output, &error);
+  if (!status.ok()) {
+    return status.CloneAndAppend(error);
+  }
+  return output;
 }
 
 Status CDCSDKYsqlTest::DisableDynamicTableAdditionOnCDCSDKStream(
@@ -4707,6 +5102,16 @@ Status CDCSDKYsqlTest::RemoveUserTableFromCDCSDKStream(
   return Status::OK();
 }
 
+Result<std::string> CDCSDKYsqlTest::PrepareReplicationSlotsForTransactionalDDL(
+    const std::string& master_addresses, const std::string& slot_name) {
+  vector<string> command_args;
+  if (!slot_name.empty()) {
+    command_args.push_back(slot_name);
+  }
+  return ExecuteYBAdminCommand(
+      master_addresses, "prepare_replication_slots_for_transactional_ddl", command_args);
+}
+
 Status CDCSDKYsqlTest::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
     const xrepl::StreamId& stream_id) {
   std::string yb_admin_command =
@@ -4718,6 +5123,22 @@ Status CDCSDKYsqlTest::ValidateAndSyncCDCStateEntriesForCDCSDKStream(
   return Status::OK();
 }
 
+Result<std::string> CDCSDKYsqlTest::CleanupStaleCDCStreams(bool dry_run) {
+  string tool_path = GetToolPath("../bin", "yb-admin");
+  vector<string> argv;
+  argv.push_back(tool_path);
+  argv.push_back("--master_addresses");
+  argv.push_back(AsString(test_cluster_.mini_cluster_->GetMasterAddresses()));
+  argv.push_back("cleanup_stale_cdc_streams");
+  if (dry_run) {
+    argv.push_back("dry_run");
+  }
+
+  std::string output;
+  RETURN_NOT_OK(Subprocess::Call(argv, &output));
+  return output;
+}
+
 Status CDCSDKYsqlTest::CreateTables(
     const size_t num_tables, std::vector<YBTableName>* tables,
     vector<google::protobuf::RepeatedPtrField<master::TabletLocationsPB>>* tablets,
@@ -4725,7 +5146,8 @@ Status CDCSDKYsqlTest::CreateTables(
     std::optional<std::unordered_set<TabletId>*> expected_tablets) {
   for (size_t i = 0; i < num_tables; i++) {
     (*tables)[i] = VERIFY_RESULT(CreateTable(
-        &test_cluster_, kNamespaceName, kTableName, 1, true, false, 0, true, Format("_$0", i)));
+        &test_cluster_, test_namespace_name, kTableName, 1, true, false, 0, true, Format(
+            "_$0", i)));
     if (expected_tables.has_value()) {
       (*expected_tables)->insert((*tables)[i].table_id());
     }
@@ -4739,8 +5161,7 @@ Status CDCSDKYsqlTest::CreateTables(
     }
 
     RETURN_NOT_OK(WriteEnumsRows(
-        0 /* start */, 100 /* end */, &test_cluster_, Format("_$0", i), kNamespaceName,
-        kTableName));
+        0 /* start */, 100 /* end */, &test_cluster_, Format("_$0", i), kTableName));
   }
 
   return Status::OK();
@@ -4784,5 +5205,26 @@ Status CDCSDKYsqlTest::GetIntentEntriesAndSSTFileCountForTablet(
   return Status::OK();
 }
 
-} // namespace cdc
-} // namespace yb
+Status CDCSDKYsqlTest::CdcReleaseBarriersOnTablet(const TabletId& tablet_id) {
+  UpdateCdcReplicatedIndexRequestPB req;
+  UpdateCdcReplicatedIndexResponsePB resp;
+  rpc::RpcController rpc;
+  rpc.set_timeout(MonoDelta::FromSeconds(kRpcTimeout));
+
+  req.add_tablet_ids(tablet_id);
+  req.add_replicated_indices(std::numeric_limits<int64_t>::max());
+  req.add_replicated_terms(std::numeric_limits<int64_t>::max());
+  OpId::Max().ToPB(req.add_cdc_sdk_consumed_ops());
+  req.add_cdc_sdk_ops_expiration_ms(0);
+  req.add_cdc_sdk_safe_times(HybridTime::kInvalid.ToUint64());
+  req.set_initial_retention_barrier(false);
+
+  RETURN_NOT_OK(cdc_proxy_->UpdateCdcReplicatedIndex(req, &resp, &rpc));
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+  return Status::OK();
+}
+
+}  // namespace cdc
+}  // namespace yb

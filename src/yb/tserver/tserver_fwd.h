@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "yb/tserver/backup.fwd.h"
+#include "yb/tserver/pg_client.fwd.h"
 #include "yb/tserver/tserver.fwd.h"
 #include "yb/tserver/tserver_service.fwd.h"
 
@@ -26,8 +27,11 @@
 
 namespace yb {
 
+YB_STRONGLY_TYPED_BOOL(UserTabletsOnly);
+
 namespace client {
 
+class TransactionManager;
 class TransactionPool;
 class YBPgsqlOp;
 
@@ -49,9 +53,11 @@ class PgSharedMemoryPool;
 class SharedExchange;
 class SharedMemoryManager;
 class SharedMemorySegmentHandle;
+class TServerCgroupManager;
 class TSLocalLockManager;
 class TSTabletManager;
 class TableMutationCountSender;
+class TierMigrationReconciler;
 class TabletPeerLookupIf;
 class TabletServer;
 class TabletServerAdminServiceProxy;
@@ -62,6 +68,7 @@ class TabletServerServiceProxy;
 class TabletServiceImpl;
 class TabletServerPathHandlers;
 class TserverXClusterContextIf;
+class YSQLLeaseManager;
 class YsqlAdvisoryLocksTable;
 
 enum class TabletServerServiceRpcMethodIndexes;
@@ -69,6 +76,7 @@ enum class TabletServerServiceRpcMethodIndexes;
 YB_STRONGLY_TYPED_BOOL(AllowSplitTablet);
 
 using TSLocalLockManagerPtr = std::shared_ptr<TSLocalLockManager>;
+using TransactionManagerProvider = std::function<client::TransactionManager&()>;
 using TransactionPoolProvider = std::function<client::TransactionPool&()>;
 
 template <typename, typename = std::void_t<>>
@@ -89,6 +97,32 @@ struct HasRaftConfigOpidIndex<
 
 struct PgTxnSnapshot;
 YB_STRONGLY_TYPED_UUID_DECL(PgTxnSnapshotLocalId);
+
+// Temporary typedef for lightweight protobuf migration
+using TabletConsensusInfoMsg = LWTabletConsensusInfoPB;
+using ReadRequestMsg = LWReadRequestPB;
+using ReadResponseMsg = LWReadResponsePB;
+using WriteRequestMsg = LWWriteRequestPB;
+using WriteResponseMsg = LWWriteResponsePB;
+using PgPerformRequestMsg = LWPgPerformRequestPB;
+using PgPerformResponseMsg = LWPgPerformResponsePB;
+using PgAcquireObjectLockRequestMsg = LWPgAcquireObjectLockRequestPB;
+using PgAcquireObjectLockResponseMsg = LWPgAcquireObjectLockResponsePB;
+using PgInsertSequenceTupleRequestMsg = LWPgInsertSequenceTupleRequestPB;
+using PgInsertSequenceTupleResponseMsg = LWPgInsertSequenceTupleResponsePB;
+using PgUpdateSequenceTupleRequestMsg = LWPgUpdateSequenceTupleRequestPB;
+using PgUpdateSequenceTupleResponseMsg = LWPgUpdateSequenceTupleResponsePB;
+using PgFetchSequenceTupleRequestMsg = LWPgFetchSequenceTupleRequestPB;
+using PgFetchSequenceTupleResponseMsg = LWPgFetchSequenceTupleResponsePB;
+using PgReadSequenceTupleRequestMsg = LWPgReadSequenceTupleRequestPB;
+using PgReadSequenceTupleResponseMsg = LWPgReadSequenceTupleResponsePB;
+using PgDeleteSequenceTupleRequestMsg = LWPgDeleteSequenceTupleRequestPB;
+using PgDeleteSequenceTupleResponseMsg = LWPgDeleteSequenceTupleResponsePB;
+using PgDeleteDBSequencesRequestMsg = LWPgDeleteDBSequencesRequestPB;
+using PgDeleteDBSequencesResponseMsg = LWPgDeleteDBSequencesResponsePB;
+using PgGetTableKeyRangesRequestMsg = LWPgGetTableKeyRangesRequestPB;
+using PgGetTableKeyRangesResponseMsg = LWPgGetTableKeyRangesResponsePB;
+using TabletServerErrorMsg = LWTabletServerErrorPB;
 
 } // namespace tserver
 } // namespace yb

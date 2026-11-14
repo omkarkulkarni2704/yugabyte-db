@@ -4,11 +4,13 @@ headerTitle: Architecture
 linkTitle: Architecture
 description: Learn about the YugabyteDB architecture, including query, transactions, sharding, replication, and storage layers.
 headcontent: Internals of query, transactions, sharding, replication, and storage layers
+aliases:
+  - /architecture/layerered-architecture/
 menu:
   stable:
     identifier: architecture
     parent: reference
-    weight: 1050
+    weight: 100
 type: indexpage
 ---
 
@@ -16,8 +18,8 @@ YugabyteDB is a distributed database that seamlessly combines the principles of 
 
 Unlike traditional centralized databases, YugabyteDB is designed to manage and process data across multiple nodes or servers, ensuring resiliency, consistency, high availability, scalability, fault tolerance, and other [design goals](design-goals/).
 
-{{<lead link="./concepts">}}
-Check out YugabyteDB [key concepts](./key-concepts) for your quick reference.
+{{<lead link="./key-concepts/">}}
+Check out YugabyteDB [key concepts](./key-concepts/) for your quick reference.
 {{</lead>}}
 
 ## Layered architecture
@@ -68,7 +70,7 @@ To understand how transactions work in YugabyteDB, see [Transactions](transactio
 
 ## Master server
 
-The master service acts a catalog manager and cluster orchestrator, and manages many background tasks.
+The master service acts as a catalog manager and cluster orchestrator, and manages many background tasks.
 
 {{<lead link="./yb-master">}}
 For more details, see [YB-Master](./yb-master).

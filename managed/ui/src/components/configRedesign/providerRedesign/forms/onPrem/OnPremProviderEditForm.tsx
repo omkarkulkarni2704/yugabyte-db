@@ -31,6 +31,7 @@ import { RegionOperation } from '../configureRegion/constants';
 import { YBButton } from '../../../../common/forms/fields';
 import { YBInput, YBInputField, YBToggleField } from '../../../../../redesign/components';
 import {
+  useIsProviderValidationEnabled,
   addItem,
   constructAccessKeysEditPayload,
   deleteItem,
@@ -57,6 +58,12 @@ import { api, runtimeConfigQueryKey } from '../../../../../redesign/helpers/api'
 import { YBErrorIndicator, YBLoading } from '../../../../common/indicators';
 import { RuntimeConfigKey } from '../../../../../redesign/helpers/constants';
 import { SshPrivateKeyFormField } from '../../components/SshPrivateKeyField';
+import {
+  buildFederationPayload,
+  federationFormValuesFromProvider,
+  CrossCloudFederatedIamFields,
+  FEDERATED_IAM_VALIDATION
+} from '../components/CrossCloudFederatedIamFields';
 
 import {
   OnPremAvailabilityZone,
@@ -71,6 +78,7 @@ import {
   RbacValidator
 } from '../../../../../redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../../../redesign/features/rbac/ApiAndUserPermMapping';
+import { CloudType } from '../../../../../redesign/helpers/dtos';
 
 interface OnPremProviderEditFormProps {
   editProvider: EditProvider;
@@ -98,9 +106,18 @@ export interface OnPremProviderEditFormFieldValues {
   nodeExporterPort?: number | null;
   nodeExporterUser?: string;
   ybHomeDir?: string;
+
+  // See CrossCloudFederatedIamFields: one opt-in per storage cloud, never a "direction".
+  federationGcsCredentialFile?: File;
+  federationGcsEnabled?: boolean;
+  federationGcsAudience?: string;
+  federationS3Enabled?: boolean;
+  federationS3RoleArn?: string;
+  federationS3Audience?: string;
 }
 
 const VALIDATION_SCHEMA = object().shape({
+  ...FEDERATED_IAM_VALIDATION,
   providerName: string()
     .required('Provider Name is required.')
     .matches(
@@ -168,8 +185,15 @@ export const OnPremProviderEditForm = ({
     runtimeConfigQueryKey.customerScope(customerUUID),
     () => api.fetchRuntimeConfigs(customerUUID, true)
   );
+  const { isRuntimeConfigLoading, isValidationEnabled } = useIsProviderValidationEnabled(
+    CloudType.onprem
+  );
 
-  if (customerRuntimeConfigQuery.isLoading || customerRuntimeConfigQuery.isIdle) {
+  if (
+    customerRuntimeConfigQuery.isLoading ||
+    customerRuntimeConfigQuery.isIdle ||
+    isRuntimeConfigLoading
+  ) {
     return <YBLoading />;
   }
   if (customerRuntimeConfigQuery.isError) {
@@ -180,7 +204,11 @@ export const OnPremProviderEditForm = ({
     );
   }
 
-  const onFormSubmit: SubmitHandler<OnPremProviderEditFormFieldValues> = async (formValues) => {
+  const onFormSubmit = async (
+    formValues: OnPremProviderEditFormFieldValues,
+    shouldValidate: boolean,
+    ignoreValidationErrors = false
+  ) => {
     if (formValues.ntpSetupType === NTPSetupType.SPECIFIED && !formValues.ntpServers.length) {
       formMethods.setError('ntpServers', {
         type: 'min',
@@ -192,7 +220,10 @@ export const OnPremProviderEditForm = ({
     try {
       const providerPayload = await constructProviderPayload(formValues, providerConfig);
       try {
-        await editProvider(providerPayload);
+        await editProvider(providerPayload, {
+          shouldValidate: shouldValidate,
+          ignoreValidationErrors: ignoreValidationErrors
+        });
       } catch (_) {
         // Handled with `mutateOptions.onError`
       }
@@ -200,6 +231,10 @@ export const OnPremProviderEditForm = ({
       toast.error(error.message ?? error);
     }
   };
+
+  const onFormValidateAndSubmit: SubmitHandler<OnPremProviderEditFormFieldValues> = async (
+    formValues
+  ) => await onFormSubmit(formValues, isValidationEnabled);
 
   const onFormReset = () => {
     formMethods.reset(defaultValues);
@@ -260,7 +295,10 @@ export const OnPremProviderEditForm = ({
   return (
     <Box display="flex" justifyContent="center">
       <FormProvider {...formMethods}>
-        <FormContainer name="OnPremProviderForm" onSubmit={formMethods.handleSubmit(onFormSubmit)}>
+        <FormContainer
+          name="OnPremProviderForm"
+          onSubmit={formMethods.handleSubmit(onFormValidateAndSubmit)}
+        >
           {currentProviderVersion < providerConfig.version && (
             <VersionWarningBanner onReset={onFormReset} dataTestIdPrefix={FORM_NAME} />
           )}
@@ -513,6 +551,10 @@ export const OnPremProviderEditForm = ({
                 />
               </FormField>
             </FieldGroup>
+            <CrossCloudFederatedIamFields
+              control={formMethods.control}
+              isFormDisabled={isFormDisabled}
+            />
             {(formMethods.formState.isValidating || formMethods.formState.isSubmitting) && (
               <Box display="flex" gridGap="5px" marginLeft="auto">
                 <CircularProgress size={16} color="primary" thickness={5} />
@@ -526,7 +568,7 @@ export const OnPremProviderEditForm = ({
               overrideStyle={{ float: 'right' }}
             >
               <YBButton
-                btnText="Apply Changes"
+                btnText={isValidationEnabled ? 'Validate and Apply Changes' : 'Apply Changes'}
                 btnClass="btn btn-default save-btn"
                 btnType="submit"
                 disabled={isFormDisabled || formMethods.formState.isValidating}
@@ -597,7 +639,8 @@ const constructDefaultFormValues = (
   sshPort: providerConfig.details.sshPort ?? null,
   sshUser: providerConfig.details.sshUser ?? '',
   version: providerConfig.version,
-  ybHomeDir: providerConfig.details.cloudInfo.onprem.ybHomeDir ?? ''
+  ybHomeDir: providerConfig.details.cloudInfo.onprem.ybHomeDir ?? '',
+  ...federationFormValuesFromProvider(providerConfig.details.cloudInfo.onprem)
 });
 
 const constructProviderPayload = async (
@@ -637,7 +680,16 @@ const constructProviderPayload = async (
     sshUser,
     ...unexposedProviderDetailFields
   } = providerConfig.details;
-  const { ybHomeDir, ...unexposedProviderCloudInfoFields } = cloudInfo.onprem;
+  // Federation fields are pulled out of the passthrough because the form owns them now. The
+  // deprecated flat federatedIamAudience is dropped here and re-emitted as a gcp target by
+  // buildFederationTargets, which migrates a pre-existing provider on its first edit.
+  const {
+    ybHomeDir,
+    enableFederatedIam,
+    crossCloudFederationTargets,
+    federatedIamAudience,
+    ...unexposedProviderCloudInfoFields
+  } = cloudInfo.onprem as any;
   return {
     code: ProviderCode.ON_PREM,
     name: formValues.providerName,
@@ -648,7 +700,8 @@ const constructProviderPayload = async (
       cloudInfo: {
         [ProviderCode.ON_PREM]: {
           ...unexposedProviderCloudInfoFields,
-          ...(formValues.ybHomeDir && { ybHomeDir: formValues.ybHomeDir })
+          ...(formValues.ybHomeDir && { ybHomeDir: formValues.ybHomeDir }),
+          ...buildFederationPayload(formValues)
         }
       },
       installNodeExporter: formValues.installNodeExporter,

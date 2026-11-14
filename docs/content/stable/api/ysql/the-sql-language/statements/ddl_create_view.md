@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_create_view
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_create_view/
 type: docs
 ---
 
@@ -76,4 +78,4 @@ yugabyte=# SELECT * FROM sample_view;
 
 ## See also
 
-- [`SELECT`](../dml_select/)
+- [SELECT](../dml_select/)

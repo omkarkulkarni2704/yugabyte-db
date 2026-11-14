@@ -238,7 +238,7 @@ container_cpu_usage:
       type: "date"
     yaxis:
       alias:
-        "container_cpu_usage": "cpu_usage"
+        "container_cpu_usage": "Usage"
       ticksuffix: "&nbsp;%"
 
 container_memory_usage:
@@ -257,7 +257,7 @@ container_memory_usage:
     yaxis:
       ticksuffix: "&nbsp;GB"
       alias:
-        "container_memory_working_set_bytes": "memory_usage"
+        "container_memory_working_set_bytes": "Usage"
 
 container_volume_stats:
   metric: "kubelet_volume_stats_used_bytes"
@@ -273,7 +273,7 @@ container_volume_stats:
     yaxis:
       ticksuffix: "&nbsp;GB"
       alias:
-        "kubelet_volume_stats_used_bytes": "used"
+        "kubelet_volume_stats_used_bytes": "Used"
 
 container_volume_max_usage:
   metric: "kubelet_volume_stats_capacity_bytes"
@@ -289,7 +289,7 @@ container_volume_max_usage:
     yaxis:
       ticksuffix: "&nbsp;GB"
       alias:
-        "kubelet_volume_stats_capacity_bytes": "used"
+        "kubelet_volume_stats_capacity_bytes": "Used"
 
 container_volume_usage_percent:
   metric: "container_volume_stats/container_volume_max_usage"
@@ -302,7 +302,173 @@ container_volume_usage_percent:
       type: "date"
     yaxis:
       alias:
-        "container_volume_stats/container_volume_max_usage": "Container Usage"
+        "container_volume_stats/container_volume_max_usage": "Used"
+      ticksuffix: "&nbsp;%"
+
+k8s_cpu_usage:
+  metric: "k8s_cpu_usage_cores/k8s_cpu_request_cores"
+  join_on: ["pod_name", "namespace"]
+  panel_group: "Node Metrics"
+  layout:
+    title: "CPU Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "k8s_cpu_usage_cores/k8s_cpu_request_cores": "Total"
+      ticksuffix: "&nbsp;%"
+
+k8s_cpu_usage_cores:
+  metric: "container_cpu_usage_seconds_total"
+  function: "irate|avg"
+  range: true
+  filters:
+    container_name: "yb-master|yb-tserver"
+  layout:
+    title: "CPU Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "container_cpu_usage_seconds_total": "Usage"
+
+k8s_cpu_request_cores:
+  metric: "ybp_container_resource_requests_cpu_cores"
+  function: "avg"
+  filters:
+    container_name: "yb-master|yb-tserver"
+  layout:
+    title: "CPU Request"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "ybp_container_resource_requests_cpu_cores": "Request"
+
+k8s_memory_usage:
+  metric: ""
+  function: "avg_over_time|avg"
+  range: true
+  operator: "/ 1073741824"
+  filters:
+    saved_name: "container_memory_working_set_bytes|container_spec_memory_limit_bytes|\
+      container_memory_cache"
+    container_name: "yb-master|yb-tserver"
+  group_by: "saved_name"
+  panel_group: "Node Metrics"
+  layout:
+    title: "Memory Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "container_memory_working_set_bytes": "Usage"
+        "container_spec_memory_limit_bytes": "Limit"
+        "container_memory_cache": "Cached"
+      ticksuffix: "&nbsp;GB"
+
+k8s_node_exporter_memory_usage:
+  metric: "container_memory_working_set_bytes"
+  function: "avg_over_time|avg"
+  range: true
+  operator: "/ 1048576"
+  filters:
+    container_name: "yb-node-exporter"
+  panel_group: "Node Metrics"
+  layout:
+    title: "Node Exporter Memory Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;MB"
+      alias:
+        "container_memory_working_set_bytes": "Usage"
+
+k8s_volume_disk_used_size_total:
+  metric: "kubelet_volume_stats_used_bytes"
+  function: "sum"
+  operator: "/ 1073741824"
+  filters:
+    persistentvolumeclaim: "(.*)datadir[0-9]+-(.*)yb-(.*)"
+  layout:
+    title: "Data Disks Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "kubelet_volume_stats_used_bytes": "Disk Usage"
+      ticksuffix: "&nbsp;GB"
+
+k8s_volume_disk_capacity_size_total:
+  metric: "kubelet_volume_stats_capacity_bytes"
+  function: "sum"
+  operator: "/ 1073741824"
+  filters:
+    persistentvolumeclaim: "(.*)datadir[0-9]+-(.*)yb-(.*)"
+  layout:
+    title: "Data Disks Capacity"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "kubelet_volume_stats_capacity_bytes": "Disk Capacity"
+      ticksuffix: "&nbsp;GB"
+
+k8s_volume_disk_usage_percent:
+  metric: "k8s_volume_disk_used_size_total/k8s_volume_disk_capacity_size_total"
+  panel_group: "Node Metrics"
+  layout:
+    title: "Data Disks Usage Percent"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "k8s_volume_disk_used_size_total/k8s_volume_disk_capacity_size_total": "Disk Usage"
+      ticksuffix: "&nbsp;%"
+
+k8s_volume_disk_volume_used:
+  metric: "kubelet_volume_stats_used_bytes"
+  function: "sum"
+  operator: "/ 1073741824"
+  filters:
+    persistentvolumeclaim: "(.*)datadir[0-9]+-(.*)yb-(.*)"
+  group_by: "namespace,persistentvolumeclaim"
+  layout:
+    title: "Disk Volume Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "kubelet_volume_stats_used_bytes": "Disk Usage"
+      ticksuffix: "&nbsp;GB"
+
+k8s_volume_disk_volume_capacity:
+  metric: "kubelet_volume_stats_capacity_bytes"
+  function: "sum"
+  operator: "/ 1073741824"
+  filters:
+    persistentvolumeclaim: "(.*)datadir[0-9]+-(.*)yb-(.*)"
+  group_by: "namespace,persistentvolumeclaim"
+  layout:
+    title: "Disk Volume Capacity"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "kubelet_volume_stats_capacity_bytes": "Disk Capacity"
+      ticksuffix: "&nbsp;GB"
+
+k8s_volume_disk_volume_usage_percent:
+  metric: "k8s_volume_disk_volume_used/k8s_volume_disk_volume_capacity"
+  panel_group: "Node Metrics"
+  group_by: "namespace,persistentvolumeclaim"
+  layout:
+    title: "Disk Volume Usage Percent"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "k8s_volume_disk_volume_used/k8s_volume_disk_volume_capacity": "Disk Usage"
       ticksuffix: "&nbsp;%"
 
 network_bytes:
@@ -412,6 +578,22 @@ network_errors:
       alias:
         "node_network_receive_errs_irate": "RX"
         "node_network_transmit_errs_irate": "TX"
+
+network_tcp_retransmits:
+  metric: ""
+  function: "avg_over_time|avg"
+  range: true
+  filters:
+    saved_name: "node_netstat_Tcp_RetransSegs_irate"
+  group_by: "saved_name"
+  panel_group: "Node Metrics"
+  layout:
+    title: "TCP Retransmits / Sec / Node"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "node_netstat_Tcp_RetransSegs_irate": "Retransmits"
 
 system_load_over_time:
   metric: ""
@@ -1115,6 +1297,25 @@ tserver_ops_latency:
       # ticksuffix: "&nbsp;ms"
       ticksuffix: "&nbsp;\u00B5s"
 
+tserver_ops_latency_p99:
+  metric: "rpc_latency"
+  function: "quantile_over_time.99|max"
+  range: true
+  filters:
+    export_type: "tserver_export"
+    server_type: "yb_tserver"
+    service_type: "TabletServerService"
+    service_method: "Read|Write|Scan"
+  group_by: "service_method"
+  panel_group: "Tablet Server"
+  layout:
+    title: "Tserver Latency (P99)"
+    xaxis:
+      type: "date"
+    yaxis:
+      # ticksuffix: "&nbsp;ms"
+      ticksuffix: "&nbsp;\u00B5s"
+
 tserver_handler_latency:
   metric: "rpc_incoming_queue_time.avg|handler_latency_outbound_call_queue_time.avg|handler_latency_outbound_transfer.avg"
   function: "rate|avg"
@@ -1573,6 +1774,20 @@ node_up:
   group_by: "instance"
   panel_group: "Node Metrics"
 
+node_exporter_check:
+  metric: "yb_node_exporter_check"
+  function: "max_over_time|max"
+  range: true
+  group_by: "exported_instance,check,target,reason"
+  panel_group: "Node Metrics"
+
+node_exporter_collector_success:
+  metric: "node_scrape_collector_success"
+  function: "min_over_time|min"
+  range: true
+  group_by: "exported_instance,collector"
+  panel_group: "Node Metrics"
+
 lsm_rocksdb_seek_next_prev:
   metric: ""
   function: "rate|sum by (exported_instance, saved_name)|avg"
@@ -1703,7 +1918,26 @@ lsm_rocksdb_latencies_seek:
   metric: "rocksdb_db_seek_micros.avg"
   function: "rate|sum by (exported_instance)|avg"
   range: true
+  filters:
+    export_type: "tserver_export"
   panel_group: "RocksDB"
+  layout:
+    title: "LSM-DB Seek Latencies"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_db_seek_micros.avg": "Seek"
+      ticksuffix: "&nbsp;\u00B5s"
+
+table_rocksdb_latencies_seek:
+  metric: "rocksdb_db_seek_micros.avg"
+  function: "rate|avg"
+  range: true
+  panel_group: "RocksDB"
+  filters:
+    export_type: "tserver_export"
+    table_name: ".+"
   layout:
     title: "LSM-DB Seek Latencies"
     xaxis:
@@ -1803,6 +2037,23 @@ lsm_rocksdb_stalls:
         "rocksdb_stall_micros": "Stalls"
       ticksuffix: "&nbsp;\u00B5s"
 
+table_rocksdb_stalls:
+  metric: "rocksdb_stall_micros"
+  function: "rate|avg"
+  range: true
+  filters:
+    export_type: "tserver_export"
+    table_name: ".+"
+  panel_group: "RocksDB"
+  layout:
+    title: "Stalls"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_stall_micros": "Stalls"
+      ticksuffix: "&nbsp;\u00B5s"
+
 lsm_rocksdb_write_rejections:
   metric: "majority_sst_files_rejections"
   function: "rate|sum by (exported_instance)|avg"
@@ -1824,7 +2075,7 @@ lsm_rocksdb_memory_rejections:
   range: true
   filters:
     export_type: "tserver_export"
-    saved_name: "leader_memory_pressure_rejections|follower_memory_pressure_rejections|operation_memory_pressure_rejections"
+    saved_name: "leader_memory_pressure_rejections|follower_memory_pressure_rejections|operation_memory_pressure_rejections|rpc_inbound_calls_rejected_because_memory_pressure"
   group_by: "saved_name"
   panel_group: "RocksDB"
   layout:
@@ -1836,6 +2087,7 @@ lsm_rocksdb_memory_rejections:
         "leader_memory_pressure_rejections": "Leader"
         "follower_memory_pressure_rejections": "Follower"
         "operation_memory_pressure_rejections": "Operations"
+        "rpc_inbound_calls_rejected_because_memory_pressure": "RPCs"
 
 lsm_rocksdb_flush_size:
   metric: "rocksdb_flush_write_bytes"
@@ -1844,6 +2096,24 @@ lsm_rocksdb_flush_size:
   operator: "/ 1048576"
   filters:
     export_type: "tserver_export"
+  panel_group: "RocksDB"
+  layout:
+    title: "Flush write"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_flush_write_bytes": "Flush"
+      ticksuffix: "&nbsp;MB"
+
+table_rocksdb_flush_size:
+  metric: "rocksdb_flush_write_bytes"
+  function: "rate|avg"
+  range: true
+  operator: "/ 1048576"
+  filters:
+    export_type: "tserver_export"
+    table_name: ".+"
   panel_group: "RocksDB"
   layout:
     title: "Flush write"
@@ -1902,6 +2172,22 @@ lsm_rocksdb_compaction_numfiles:
       alias:
         "rocksdb_numfiles_in_singlecompaction.avg": "Avg"
 
+table_rocksdb_compaction_numfiles:
+  metric: "rocksdb_numfiles_in_singlecompaction.avg"
+  function: "rate|avg"
+  range: true
+  filters:
+    export_type: "tserver_export"
+    table_name: ".+"
+  panel_group: "RocksDB"
+  layout:
+    title: "Compaction num files"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_numfiles_in_singlecompaction.avg": "Avg"
+
 lsm_rocksdb_compaction_time:
   metric: "rocksdb_compaction_times_micros.avg"
   function: "rate|sum by (exported_instance)|avg"
@@ -1909,6 +2195,24 @@ lsm_rocksdb_compaction_time:
   #operator: "/ 1000000"
   filters:
     export_type: "tserver_export"
+  panel_group: "RocksDB"
+  layout:
+    title: "Compaction time"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_compaction_times_micros.avg": "Avg"
+      ticksuffix: "&nbsp;\u00B5s"
+
+table_rocksdb_compaction_time:
+  metric: "rocksdb_compaction_times_micros.avg"
+  function: "rate|avg"
+  range: true
+  #operator: "/ 1000000"
+  filters:
+    export_type: "tserver_export"
+    table_name: ".+"
   panel_group: "RocksDB"
   layout:
     title: "Compaction time"
@@ -1952,6 +2256,61 @@ docdb_transaction:
       alias:
         "transaction_conflicts": "Conflicts"
         "expired_transactions": "Expired"
+
+table_docdb_transaction:
+  metric: ""
+  function: "rate|avg"
+  range: true
+  filters:
+    saved_name: "transaction_conflicts|expired_transactions"
+    export_type: "tserver_export"
+    table_name: ".+"
+  group_by: "saved_name"
+  panel_group: "Tablet Server"
+  layout:
+    title: "Transaction"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "transaction_conflicts": "Conflicts"
+        "expired_transactions": "Expired"
+docdb_keys_found:
+  metric: ""
+  function: "rate|sum by (exported_instance, saved_name)|avg"
+  range: true
+  filters:
+    saved_name: "docdb_keys_found|docdb_obsolete_keys_found_past_cutoff"
+    export_type: "tserver_export"
+  group_by: "saved_name"
+  panel_group: "Tablet Server"
+  layout:
+    title: "DocDB Keys Found"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "docdb_keys_found": "Keys Found"
+        "docdb_obsolete_keys_found_past_cutoff": "Obsolete Keys Found"
+
+table_docdb_keys_found:
+  metric: ""
+  function: "rate|avg"
+  range: true
+  filters:
+    saved_name: "docdb_keys_found|docdb_obsolete_keys_found_past_cutoff"
+    export_type: "tserver_export"
+    table_name: ".+"
+  group_by: "saved_name"
+  panel_group: "Tablet Server"
+  layout:
+    title: "DocDB Keys Found"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "docdb_keys_found": "Keys Found"
+        "docdb_obsolete_keys_found_past_cutoff": "Obsolete Keys Found"
 
 #Ysql Metrics
 ysql_server_rpc_per_second:
@@ -2087,7 +2446,9 @@ ysql_conn_mgr_active_connections:
   function: "avg_over_time|sum"
   range: true
   filters:
-    saved_name: "ysql_conn_mgr_active_clients|ysql_conn_mgr_queued_clients|ysql_conn_mgr_waiting_clients|ysql_conn_mgr_clients_total"
+    saved_name: "ysql_conn_mgr_active_clients|ysql_conn_mgr_queued_clients|\
+      ysql_conn_mgr_waiting_clients|ysql_conn_mgr_clients_total|\
+      ysql_conn_mgr_sticky_connections"
   group_by: "saved_name"
   panel_group: "YSQL Ops & Latency"
   layout:
@@ -2100,6 +2461,7 @@ ysql_conn_mgr_active_connections:
         "ysql_conn_mgr_queued_clients": "Queued"
         "ysql_conn_mgr_waiting_clients": "Idle/Pending"
         "ysql_conn_mgr_clients_total": "Total"
+        "ysql_conn_mgr_sticky_connections": "Sticky"
 
 #Cassandra Metrics
 cql_server_rpc_per_second:
@@ -2487,6 +2849,7 @@ cdcsdk_change_event_count:
     xaxis:
       type: "date"
     yaxis:
+      ticksuffix: "&nbsp;ops/s"
       alias:
         "cdcsdk_change_event_count": "Messages Emitted"
 
@@ -2501,7 +2864,7 @@ cdcsdk_traffic_sent:
     xaxis:
       type: "date"
     yaxis:
-      ticksuffix: "&nbsp;MB"
+      ticksuffix: "&nbsp;MB/s"
       alias:
         "cdcsdk_traffic_sent": "Messages Emitted size"
 
@@ -3358,6 +3721,41 @@ table_log_latency:
         "log_group_commit_latency.avg": "Commit"
       ticksuffix: "&nbsp;\u00B5s"
 
+wal_size:
+  metric: "log_wal_size"
+  function: "sum by (exported_instance)|avg"
+  operator: "/ 1048576"
+  filters:
+    export_type: "tserver_export"
+  panel_group: "Tablet Server"
+  layout:
+    title: "WAL size / Node"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "log_wal_size": "Size"
+      ticksuffix: "&nbsp;MB"
+      tickformat: ".2f"
+
+table_wal_size:
+  metric: "log_wal_size"
+  function: "avg"
+  operator: "/ 1048576"
+  filters:
+    export_type: "tserver_export"
+    table_id: ".+"
+  panel_group: "Tablet Server"
+  layout:
+    title: "WAL size"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "log_wal_size": "Size"
+      ticksuffix: "&nbsp;MB"
+      tickformat: ".2f"
+
 table_log_ops_second:
   metric: ""
   function: "rate|sum by (saved_name, namespace_name, table_id, table_name)|sum"
@@ -3450,7 +3848,7 @@ table_memory_rejections:
   range: true
   filters:
     export_type: "tserver_export"
-    saved_name: "leader_memory_pressure_rejections|follower_memory_pressure_rejections|operation_memory_pressure_rejections"
+    saved_name: "leader_memory_pressure_rejections|follower_memory_pressure_rejections|operation_memory_pressure_rejections|rpc_inbound_calls_rejected_because_memory_pressure"
     table_id: ".+"
   group_by: "saved_name"
   layout:
@@ -3462,6 +3860,7 @@ table_memory_rejections:
         "leader_memory_pressure_rejections": "Leader"
         "follower_memory_pressure_rejections": "Follower"
         "operation_memory_pressure_rejections": "Operations"
+        "rpc_inbound_calls_rejected_because_memory_pressure": "RPCs"
 
 table_compaction:
   metric: ""
@@ -3519,6 +3918,23 @@ table_rocksdb_blooms_checked_and_useful:
         "rocksdb_bloom_filter_checked": "Blooms Checked"
         "rocksdb_bloom_filter_useful": "Blooms Useful"
 
+table_rocksdb_total_sst_per_node:
+  metric: "rocksdb_current_version_sst_files_size"
+  function: "sum by (saved_name, namespace_name, table_id, table_name)|avg"
+  operator: "/ 1073741824"
+  filters:
+    export_type: "tserver_export"
+  panel_group: "RocksDB"
+  layout:
+    title: "SSTable size / Node"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "rocksdb_current_version_sst_files_size": "Size"
+      ticksuffix: "&nbsp;GB"
+      tickformat: ".2f"
+
 tablet_splitting_stats:
   metric: ""
   function: "rate|sum"
@@ -3554,7 +3970,9 @@ automatic_split_manager_time:
 
 raft_leader:
   metric: "is_raft_leader"
-  function: "sum"
+  function: "sum by (saved_name, exported_instance)|sum"
+  filters:
+    export_type: "tserver_export"
   panel_group: "Tablet Server"
   layout:
     "title": "Raft Leader"
@@ -3567,6 +3985,9 @@ raft_leader:
 tserver_live_tablet_peers:
   metric: "ts_live_tablet_peers"
   function: "avg_over_time|sum"
+  range: true
+  filters:
+    export_type: "tserver_export"
   panel_group: "Tablet Server"
   layout:
     "title": "Live Tablet Peers"
@@ -3667,7 +4088,7 @@ process_user_cpu_seconds:
   range: true
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
   group_by: "process"
   panel_group: "Per-process Metrics"
   layout:
@@ -3683,7 +4104,7 @@ process_user_cpu_seconds:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;%"
 
 process_system_cpu_seconds:
@@ -3693,7 +4114,7 @@ process_system_cpu_seconds:
   range: true
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
   group_by: "process"
   panel_group: "Per-process Metrics"
   layout:
@@ -3709,7 +4130,7 @@ process_system_cpu_seconds:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;%"
 
 process_virtual_memory:
@@ -3719,7 +4140,7 @@ process_virtual_memory:
   operator: "/ 1024"
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
     type: "virtual"
   group_by: "process"
   panel_group: "Per-process Metrics"
@@ -3736,7 +4157,7 @@ process_virtual_memory:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;MB"
 
 process_resident_memory:
@@ -3746,7 +4167,7 @@ process_resident_memory:
   operator: "/ 1024"
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
     type: "resident"
   group_by: "process"
   panel_group: "Per-process Metrics"
@@ -3763,7 +4184,7 @@ process_resident_memory:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;MB"
 
 process_proportional_memory:
@@ -3773,7 +4194,7 @@ process_proportional_memory:
   operator: "/ 1024"
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
     type: "proportional"
   group_by: "process"
   panel_group: "Per-process Metrics"
@@ -3790,7 +4211,33 @@ process_proportional_memory:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
+      ticksuffix: "&nbsp;MB"
+
+postgres_worker_pss_max:
+  metric: "yb_postgres_worker_pss_max_kb"
+  function: "max_over_time|max"
+  range: true
+  operator: "/ 1024"
+  panel_group: "Per-process Metrics"
+  layout:
+    title: "Postgres Worker PSS (Max)"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;MB"
+
+postgres_worker_pss_p95:
+  metric: "yb_postgres_worker_pss_p95_kb"
+  function: "max_over_time|max"
+  range: true
+  operator: "/ 1024"
+  panel_group: "Per-process Metrics"
+  layout:
+    title: "Postgres Worker PSS (P95)"
+    xaxis:
+      type: "date"
+    yaxis:
       ticksuffix: "&nbsp;MB"
 
 process_io_read:
@@ -3799,7 +4246,7 @@ process_io_read:
   range: true
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
   group_by: "process"
   panel_group: "Per-process Metrics"
   layout:
@@ -3815,7 +4262,7 @@ process_io_read:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;KB"
 
 process_io_write:
@@ -3824,7 +4271,7 @@ process_io_write:
   range: true
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
   group_by: "process"
   panel_group: "Per-process Metrics"
   layout:
@@ -3840,7 +4287,7 @@ process_io_write:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
       ticksuffix: "&nbsp;KB"
 
 process_open_files:
@@ -3849,7 +4296,7 @@ process_open_files:
   range: true
   filters:
     process: "yb-master|yb-tserver|yb-postmaster|otelcol-contrib|\
-      yb-controller-server|node_exporter|odyssey|total"
+      yb-controller-server|node_exporter|odyssey|total_count"
   group_by: "process"
   panel_group: "Per-process Metrics"
   layout:
@@ -3865,17 +4312,16 @@ process_open_files:
         "yb-controller-server": "YB-Controller"
         "node_exporter": "Node Exporter"
         "odyssey": "Connection Pooling Manager"
-        "total": "Total"
+        "total_count": "Total"
 
 ysql_catalog_cache_misses:
-  metric: "rpc_latency_count"
+  metric: "rpc_latency_count|yb_ysqlserver_CatalogCacheMisses_count"
   function: "rate|sum"
   range: true
   filters:
     export_type: "ysql_export"
-    server_type: "yb_ysqlserver"
-    service_type: "SQLProcessor"
-    service_method: "CatalogCacheTableMisses"
+    saved_name: "handler_latency_yb_ysqlserver_SQLProcessor_CatalogCacheTableMisses_count|\
+      yb_ysqlserver_CatalogCacheMisses_count"
     table_name: "..*"
   panel_group: "YSQL"
   layout:
@@ -3885,3 +4331,177 @@ ysql_catalog_cache_misses:
     yaxis:
       alias:
         rpc_latency_count: "Catalog Cache Miss Count"
+        yb_ysqlserver_CatalogCacheMisses_count: "Catalog Cache Miss Count"
+
+# ---------------------------------------------------------------------------
+# YBA-platform host metrics (VM install).
+# Filtered by job="yba-node-exporter" so they only reflect the YBA host itself.
+# ---------------------------------------------------------------------------
+yba_node_cpu_usage:
+  metric: "node_cpu_usage_avg"
+  function: "avg_over_time|avg"
+  range: true
+  operator: "* 100"
+  filters:
+    job: "yba-node-exporter"
+    mode: "user|system|total"
+  group_by: "mode"
+  panel_group: "YBA Node Metrics"
+  layout:
+    title: "YBA Node CPU Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "user": "User"
+        "system": "System"
+        "total": "Total"
+      ticksuffix: "&nbsp;%"
+
+yba_node_memory_usage:
+  metric: ""
+  function: "avg_over_time|avg"
+  range: true
+  operator: "/ 1073741824"
+  filters:
+    job: "yba-node-exporter"
+    saved_name: "node_memory_Cached_bytes|node_memory_Buffers_bytes|node_memory_MemFree_bytes|\
+      node_memory_MemTotal_bytes"
+  group_by: "saved_name"
+  panel_group: "YBA Node Metrics"
+  layout:
+    title: "YBA Node Memory Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      alias:
+        "node_memory_Cached_bytes": "Cached"
+        "node_memory_Buffers_bytes": "Buffered"
+        "node_memory_MemFree_bytes": "Free"
+        "node_memory_MemTotal_bytes": "Total"
+      ticksuffix: "&nbsp;GB"
+
+# Per-mountpoint free/size pair used by yba_node_disk_usage_percent below.
+yba_node_disk_free:
+  metric: "node_filesystem_free_bytes"
+  function: "sum"
+  filters:
+    job: "yba-node-exporter"
+  exclude_filters:
+    fstype: "rootfs"
+    mountpoint: "/boot.*"
+  group_by: "mountpoint"
+  layout:
+    title: "YBA Node Disk Free"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;bytes"
+
+yba_node_disk_size:
+  metric: "node_filesystem_size_bytes"
+  function: "sum"
+  filters:
+    job: "yba-node-exporter"
+  exclude_filters:
+    fstype: "rootfs"
+    mountpoint: "/boot.*"
+  group_by: "mountpoint"
+  layout:
+    title: "YBA Node Disk Size"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;bytes"
+
+yba_node_disk_usage_percent:
+  metric: "yba_node_disk_free/yba_node_disk_size"
+  panel_group: "YBA Node Metrics"
+  layout:
+    title: "YBA Node Disk Usage Percent"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;%"
+
+# ---------------------------------------------------------------------------
+# YBA-platform container metrics (K8s install).
+# Filtered by pod_name=$POD_NAME, namespace=$POD_NAMESPACE so we only see the
+# containers in the YBA pod. CPU and disk graphs are grouped by container so
+# the user can tell yugaware / prometheus / postgres apart.
+# ---------------------------------------------------------------------------
+yba_container_cpu_usage:
+  metric: "container_cpu_usage_seconds_total"
+  function: "rate|avg"
+  range: true
+  filters:
+    saved_name: "container_cpu_usage_seconds_total"
+    container_name: "yugaware|prometheus|postgres"
+    pod_name: "__ybaPodName__"
+    namespace: "__ybaNamespace__"
+  group_by: "container_name"
+  panel_group: "YBA Container Metrics"
+  layout:
+    title: "YBA Container CPU Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;cores"
+
+yba_container_memory_usage:
+  metric: "container_memory_working_set_bytes"
+  function: "avg_over_time|avg"
+  range: true
+  operator: "/ 1048576"
+  filters:
+    saved_name: "container_memory_working_set_bytes"
+    container_name: "yugaware|prometheus|postgres"
+    pod_name: "__ybaPodName__"
+    namespace: "__ybaNamespace__"
+  group_by: "container_name"
+  panel_group: "YBA Container Metrics"
+  layout:
+    title: "YBA Container Memory Usage"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;MB"
+
+# Per-PVC used/capacity pair used by yba_container_disk_usage_percent below.
+yba_container_disk_used:
+  metric: "kubelet_volume_stats_used_bytes"
+  function: "sum"
+  filters:
+    persistentvolumeclaim: "__ybaPvcName__"
+    namespace: "__ybaNamespace__"
+  group_by: "persistentvolumeclaim"
+  layout:
+    title: "YBA Container Disk Used"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;bytes"
+
+yba_container_disk_capacity:
+  metric: "kubelet_volume_stats_capacity_bytes"
+  function: "sum"
+  filters:
+    persistentvolumeclaim: "__ybaPvcName__"
+    namespace: "__ybaNamespace__"
+  group_by: "persistentvolumeclaim"
+  layout:
+    title: "YBA Container Disk Capacity"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;bytes"
+
+yba_container_disk_usage_percent:
+  metric: "yba_container_disk_used/yba_container_disk_capacity"
+  panel_group: "YBA Container Metrics"
+  layout:
+    title: "YBA Container Disk Usage Percent"
+    xaxis:
+      type: "date"
+    yaxis:
+      ticksuffix: "&nbsp;%"

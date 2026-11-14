@@ -27,14 +27,16 @@
 #include "yb/client/yb_op.h"
 
 #include "yb/common/common.pb.h"
-#include "yb/dockv/partial_row.h"
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_value.h"
 
+#include "yb/dockv/partial_row.h"
+
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/util/atomic.h"
 #include "yb/util/debug/leakcheck_disabler.h"
+#include "yb/util/format.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/result.h"
 #include "yb/util/status_log.h"
@@ -47,7 +49,6 @@ using namespace std::literals;
 using std::atomic;
 using std::unique_ptr;
 
-using strings::Substitute;
 
 using std::shared_ptr;
 using std::string;
@@ -80,7 +81,7 @@ DEFINE_NON_RUNTIME_int32(load_gen_wait_time_increment_step_ms,
 namespace {
 
 string FormatWithSize(const string& s) {
-  return strings::Substitute("'$0' ($1 bytes)", s, s.size());
+  return yb::Format("'$0' ($1 bytes)", s, s.size());
 }
 
 }  // namespace
@@ -211,8 +212,8 @@ MultiThreadedAction::MultiThreadedAction(
 MultiThreadedAction::~MultiThreadedAction() {}
 
 string MultiThreadedAction::GetKeyByIndex(int64_t key_index) {
-  string key_index_str(Substitute("key$0", key_index));
-  return Substitute(
+  string key_index_str(Format("key$0", key_index));
+  return Format(
       "$0_$1_$2", FormatHexForLoadTestKey(std::hash<string>()(key_index_str)), key_index_str,
       client_id_);
 }
@@ -385,7 +386,7 @@ void YBSingleThreadedWriter::ConfigureSession() {
 
 bool YBSingleThreadedWriter::Write(
     int64_t key_index, const string& key_str, const string& value_str) {
-  auto insert = table_->NewInsertOp();
+  auto insert = table_->NewInsertOp(session_->arena());
   // Generate a Put for key_str, value_str
   QLAddStringHashValue(insert->mutable_request(), key_str);
   table_->AddStringColumnValue(insert->mutable_request(), "v", value_str);
@@ -569,7 +570,7 @@ ReadStatus YBSingleThreadedReader::PerformRead(
   uint64_t read_ts = client_->GetLatestObservedHybridTime();
 
   for (int i = 1;; ++i) {
-    auto read_op = table_->NewReadOp();
+    auto read_op = table_->NewReadOp(session_->arena());
     QLAddStringHashValue(read_op->mutable_request(), key_str);
     table_->AddColumns({"k", "v"}, read_op->mutable_request());
     auto status = session_->TEST_ApplyAndFlush(read_op);

@@ -15,6 +15,7 @@
 // Treenode definitions for expressions.
 //--------------------------------------------------------------------------------------------------
 
+#include "yb/util/format.h"
 #include "yb/yql/cql/ql/ptree/pt_expr.h"
 
 #include "yb/bfql/tserver_opcodes.h"
@@ -121,7 +122,7 @@ bool PTExpr::has_valid_internal_type() {
          internal_type_ != InternalType::VALUE_NOT_SET;
 }
 
-void PTExpr::rscol_type_PB(QLTypePB *pb_type ) const {
+void PTExpr::rscol_type_PB(QLTypeMsg *pb_type ) const {
   ql_type_->ToQLTypePB(pb_type);
 }
 
@@ -385,30 +386,41 @@ Status PTLiteralString::ToDecimal(util::Decimal *value, bool negate) const {
   }
 }
 
-Status PTLiteralString::ToDecimal(string *value, bool negate) const {
-  util::Decimal d;
+template <class T>
+Result<T> PTLiteralString::FromString(bool negate) const {
+  T t;
   if (negate) {
-    RETURN_NOT_OK(d.FromString(string("-") + value_->c_str()));
+    RETURN_NOT_OK(t.FromString(std::string("-") + value_->c_str()));
   } else {
-    RETURN_NOT_OK(d.FromString(value_->c_str()));
+    RETURN_NOT_OK(t.FromString(value_->c_str()));
   }
-  *value = d.EncodeToComparable();
+  return t;
+}
+
+Status PTLiteralString::ToDecimal(string *value, bool negate) const {
+  *value = VERIFY_RESULT(FromString<util::Decimal>(negate)).EncodeToComparable();
   return Status::OK();
 }
 
+Result<Slice> PTLiteralString::ToDecimal(ThreadSafeArena& arena, bool negate) const {
+  return arena.DupSlice(VERIFY_RESULT(FromString<util::Decimal>(negate)).EncodeToComparable());
+}
+
 Status PTLiteralString::ToVarInt(string *value, bool negate) const {
-  VarInt v;
-  if (negate) {
-    RETURN_NOT_OK(v.FromString(string("-") + value_->c_str()));
-  } else {
-    RETURN_NOT_OK(v.FromString(value_->c_str()));
-  }
-  *value = v.EncodeToComparable();
+  *value = VERIFY_RESULT(FromString<VarInt>(negate)).EncodeToComparable();
   return Status::OK();
+}
+
+Result<Slice> PTLiteralString::ToVarInt(ThreadSafeArena& arena, bool negate) const {
+  return arena.DupSlice(VERIFY_RESULT(FromString<VarInt>(negate)).EncodeToComparable());
 }
 
 std::string PTLiteralString::ToString() const {
   return string(value_->c_str());
+}
+
+Slice PTLiteralString::ToString(ThreadSafeArena& arena) const {
+  return arena.DupSlice(Slice(*value_));
 }
 
 Status PTLiteralString::ToString(string *value) const {
@@ -1777,27 +1789,27 @@ void PTBindVar::PrintSemanticAnalysisResult(SemContext *sem_context) {
 }
 
 std::string PTBindVar::bcall_arg_bindvar_name(const std::string& bcall_name, size_t arg_position) {
-  return strings::Substitute("arg$0(system.$1)", arg_position, bcall_name);
+  return Format("arg$0(system.$1)", arg_position, bcall_name);
 }
 
 // The name Cassandra uses for binding the collection element keys.
 std::string PTBindVar::coll_map_key_bindvar_name(const std::string& col_name) {
-  return strings::Substitute("key($0)", col_name);
+  return Format("key($0)", col_name);
 }
 
 // The name Cassandra uses for binding the list element indexes.
 std::string PTBindVar::coll_list_index_bindvar_name(const std::string& col_name) {
-  return strings::Substitute("idx($0)", col_name);
+  return Format("idx($0)", col_name);
 }
 
 // The name Cassandra uses for binding the collection element values.
 std::string PTBindVar::coll_value_bindvar_name(const std::string& col_name) {
-  return strings::Substitute("value($0)", col_name);
+  return Format("value($0)", col_name);
 }
 
 // The name for binding the JSON attributes.
 std::string PTBindVar::json_bindvar_name(const std::string& col_name) {
-  return strings::Substitute("json_attr($0)", col_name);
+  return Format("json_attr($0)", col_name);
 }
 
 }  // namespace ql

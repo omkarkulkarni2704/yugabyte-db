@@ -37,6 +37,7 @@
 #include <limits>
 #include <set>
 
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 
 #include "yb/common/common.pb.h"
@@ -49,11 +50,14 @@
 #include "yb/common/schema.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/key_entry_value.h"
+#include "yb/dockv/value_type.h"
+
+#include "yb/yql/pggate/util/ybc_guc.h"
 
 #include "yb/gutil/hash/hash.h"
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/strings/join.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/util/status_format.h"
 
@@ -67,7 +71,6 @@ using std::vector;
 using std::max;
 
 using google::protobuf::RepeatedPtrField;
-using strings::Substitute;
 
 // The encoded size of a hash bucket in a partition key.
 static const size_t kEncodedBucketSize = sizeof(uint32_t);
@@ -110,6 +113,15 @@ void Partition::FromPB(const PartitionPB& pb, Partition* partition) {
 
   partition->partition_key_start_ = pb.partition_key_start();
   partition->partition_key_end_ = pb.partition_key_end();
+}
+
+uint16_t Partition::GetKeyStartAsHashCode() const {
+  DCHECK(PartitionSchema::IsValidHashPartitionKeyBound(partition_key_start_));
+  return PartitionSchema::DecodePartitionKeyStartAsHashLeftBoundInclusive(partition_key_start_);
+}
+
+Result<std::pair<uint16_t, uint16_t>> Partition::GetKeysAsHashBoundsInclusive() const {
+  return PartitionSchema::DecodePartitionAsHashBoundsInclusive(*this);
 }
 
 std::string Partition::ToString() const {
@@ -357,6 +369,16 @@ Status PartitionSchema::EncodeRedisKey(const Slice& slice, string* buf) const {
 
 Status PartitionSchema::EncodeKey(const RepeatedPtrField<QLExpressionPB>& hash_col_values,
                                   string* buf) const {
+  return DoEncodeKey(hash_col_values, buf);
+}
+
+Status PartitionSchema::EncodeKey(const ArenaList<LWQLExpressionPB>& hash_col_values,
+                                  string* buf) const {
+  return DoEncodeKey(hash_col_values, buf);
+}
+
+template <class Col>
+Status PartitionSchema::DoEncodeKey(const Col& hash_col_values, string* buf) const {
   if (!hash_schema_) {
     return Status::OK();
   }
@@ -442,19 +464,75 @@ uint16_t PartitionSchema::DecodeMultiColumnHashValue(Slice partition_key) {
   return BigEndian::Load16(partition_key.data());
 }
 
-uint16_t PartitionSchema::DecodeMultiColumnHashLeftBound(Slice partition_key) {
+uint16_t PartitionSchema::DecodePartitionKeyStartAsHashLeftBoundInclusive(Slice partition_key) {
   return partition_key.empty()
              ? std::numeric_limits<uint16_t>::min()
              : DecodeMultiColumnHashValue(partition_key);
 }
 
-uint16_t PartitionSchema::DecodeMultiColumnHashRightBound(Slice partition_key) {
+Result<uint16_t> PartitionSchema::DecodePartitionKeyEndAsHashRightBoundInclusive(
+    Slice partition_key) {
   if (partition_key.empty()) {
     return std::numeric_limits<uint16_t>::max();
   }
-  uint16_t value = DecodeMultiColumnHashValue(partition_key);
-  DCHECK_GT(value, 0);
+  const auto value = DecodeMultiColumnHashValue(partition_key);
+  SCHECK_FORMAT(
+      value > 0, InvalidArgument,
+      "Invalid hash right bound: $0", partition_key.ToDebugHexString());
   return value - 1;
+}
+
+Result<std::pair<uint16_t, uint16_t>> PartitionSchema::DecodePartitionKeysAsHashBoundsInclusive(
+    Slice partition_key_start, Slice partition_key_end) {
+  RETURN_NOT_OK_PREPEND(CheckHashPartitionKeyBound(partition_key_start), "Key start");
+  RETURN_NOT_OK_PREPEND(CheckHashPartitionKeyBound(partition_key_end), "Key end");
+
+  const auto left_bound =
+      PartitionSchema::DecodePartitionKeyStartAsHashLeftBoundInclusive(partition_key_start);
+  const auto right_bound = VERIFY_RESULT_PREPEND_FUNC(
+      PartitionSchema::DecodePartitionKeyEndAsHashRightBoundInclusive(partition_key_end));
+  if (left_bound > right_bound) {
+    return STATUS_FORMAT(
+        InvalidArgument,
+        "partition_key_start: \"$0\" must be less than or equal to partition_key_end: \"$1\"",
+        partition_key_start.ToDebugHexString(),
+        partition_key_end.ToDebugHexString());
+  }
+  return std::make_pair(left_bound, right_bound);
+}
+
+Result<std::pair<uint16_t, uint16_t>> PartitionSchema::DecodePartitionAsHashBoundsInclusive(
+    const Partition& partition) {
+  return DecodePartitionKeysAsHashBoundsInclusive(
+      partition.partition_key_start(), partition.partition_key_end());
+}
+
+std::optional<uint16_t> PartitionSchema::DecodeEncodedHashPartitionKeyBound(Slice bound) {
+  DocKeyDecoder decoder(bound);
+  uint16_t hash_code;
+  auto result = decoder.DecodeHashCode(&hash_code);
+  if (!result.ok() || !*result) {
+    return std::nullopt;
+  }
+  // The entry type is kInvalid if the left input is empty.
+  const auto next_key_entry_type = DecodeKeyEntryType(decoder.left_input());
+  if (next_key_entry_type == KeyEntryType::kInvalid ||
+      next_key_entry_type == KeyEntryType::kLowest) {
+    return hash_code;
+  }
+  if (hash_code < UINT16_MAX && next_key_entry_type == KeyEntryType::kHighest) {
+    return hash_code + 1;
+  }
+  return std::nullopt;
+}
+
+KeyBytes PartitionSchema::HashCodeToDocKeyBound(
+    const Schema& schema, uint16_t hash_code, bool is_lower) {
+  static const KeyEntryValues kLowest{KeyEntryValue{KeyEntryType::kLowest}};
+  static const KeyEntryValues kHighest{KeyEntryValue{KeyEntryType::kHighest}};
+
+  const auto& hash_range_components = is_lower ? kLowest : kHighest;
+  return DocKey(schema, hash_code, hash_range_components, hash_range_components).Encode();
 }
 
 namespace {
@@ -495,24 +573,31 @@ Result<std::string> PartitionSchema::GetEncodedPartitionKey(
   return GetEncodedHashPartitionKey(partition_key);
 }
 
-Status PartitionSchema::IsValidHashPartitionRange(const Slice partition_key_start,
-                                                  const Slice partition_key_end) {
-  if (!IsValidHashPartitionKeyBound(partition_key_start) ||
-      !IsValidHashPartitionKeyBound(partition_key_end)) {
-    return STATUS(InvalidArgument, "Passed in partition keys are not hash partitions.");
+Status PartitionSchema::CheckPartitionBounds(
+    Slice partition_key_start, Slice partition_key_end) const {
+  if (IsHashPartitioning()) {
+    return CheckHashPartitionBounds(partition_key_start, partition_key_end);
   }
-  if (PartitionSchema::DecodeMultiColumnHashLeftBound(partition_key_start) >
-      PartitionSchema::DecodeMultiColumnHashRightBound(partition_key_end)) {
-    return STATUS(InvalidArgument,
-                  Format("Invalid arguments for partition_key_start: $0 and partition_key_end: $1",
-                  Slice(partition_key_start).ToDebugHexString(),
-                  Slice(partition_key_end).ToDebugHexString()));
-  }
+
+  // TODO: implement CheckRangePartitionBounds()
   return Status::OK();
 }
 
-bool PartitionSchema::IsValidHashPartitionKeyBound(const Slice partition_key) {
+Status PartitionSchema::CheckHashPartitionBounds(
+    Slice partition_key_start, Slice partition_key_end) {
+  return ResultToStatus(
+      DecodePartitionKeysAsHashBoundsInclusive(partition_key_start, partition_key_end));
+}
+
+bool PartitionSchema::IsValidHashPartitionKeyBound(Slice partition_key) {
   return partition_key.empty() || partition_key.size() == kPartitionKeySize;
+}
+
+Status PartitionSchema::CheckHashPartitionKeyBound(Slice partition_key) {
+  SCHECK_FORMAT(
+      IsValidHashPartitionKeyBound(partition_key), InvalidArgument,
+      "Invalid partition key \"$0\"", partition_key.ToDebugHexString());
+  return Status::OK();
 }
 
 Result<std::string> PartitionSchema::GetLexicographicMiddleKey(
@@ -581,22 +666,9 @@ Result<std::string> PartitionSchema::GetLexicographicMiddleKey(
 }
 
 bool PartitionSchema::HasOverlap(
-    const std::string& key_start,
-    const std::string& key_end,
-    const std::string& other_key_start,
-    const std::string& other_key_end) {
+    Slice key_start, Slice key_end, Slice other_key_start, Slice other_key_end) {
   return (other_key_end.empty() || key_start < other_key_end) &&
          (key_end.empty() || other_key_start < key_end);
-}
-
-std::pair<uint16_t, uint16_t> PartitionSchema::GetHashPartitionBounds(const Partition& partition) {
-  const auto start_hash_code = partition.partition_key_start().empty()
-      ? 0
-      : DecodeMultiColumnHashValue(partition.partition_key_start());
-  const auto end_hash_code = partition.partition_key_end().empty()
-      ? kMaxPartitionKey
-      : DecodeMultiColumnHashValue(partition.partition_key_end()) - 1;
-  return std::make_pair(start_hash_code, end_hash_code);
 }
 
 Status PartitionSchema::CreateRangePartitions(std::vector<Partition>* partitions) const {
@@ -622,9 +694,16 @@ Status PartitionSchema::CreateRangePartitions(std::vector<Partition>* partitions
 
 std::optional<std::pair<Partition, Partition>> PartitionSchema::SplitHashPartitionForStatusTablet(
     const Partition& partition) {
-  auto start = DecodeMultiColumnHashLeftBound(partition.partition_key_start_);
-  auto end = DecodeMultiColumnHashRightBound(partition.partition_key_end_);
-  if (start >= end) {
+  auto hash_bounds_result = partition.GetKeysAsHashBoundsInclusive();
+  if (!hash_bounds_result.ok()) {
+    LOG(DFATAL) << hash_bounds_result.status();
+    return std::nullopt;
+  }
+
+  const auto start = hash_bounds_result->first;
+  const auto end  = hash_bounds_result->second;
+  if (start == end) {
+    // The partition has the min range already.
     return std::nullopt;
   }
 
@@ -642,46 +721,70 @@ std::optional<std::pair<Partition, Partition>> PartitionSchema::SplitHashPartiti
   return std::make_pair(left, right);
 }
 
+Result<std::vector<std::string>> PartitionSchema::CreateHashSplitKeys(
+    int32_t num_tablets, uint16_t min_partition_key, uint16_t max_partition_key) {
+  DCHECK_LE(max_partition_key, kMaxPartitionKey);
+  DCHECK_LT(min_partition_key, max_partition_key);
+
+  SCHECK_FORMAT(
+      min_partition_key < max_partition_key,
+      InvalidArgument,
+      "min_partition_key $0 should be in [$1, $2).",
+      min_partition_key, 0, max_partition_key);
+
+  SCHECK_FORMAT(
+      min_partition_key < max_partition_key && max_partition_key <= kMaxPartitionKey,
+      InvalidArgument,
+      "max_partition_key $0 should be in ($1, $2].",
+      max_partition_key, min_partition_key, kMaxPartitionKey);
+
+  // Note: This error message was preserved from CreateHashPartitions() for consistency.
+  SCHECK_GT(
+      num_tablets, 0, InvalidArgument,
+      "num_tablets should be greater than 0. "
+      "Client would need to wait for master leader get heartbeats from tserver.");
+
+  const auto parent_interval = max_partition_key + 1 - min_partition_key;
+  // TODO(tsplit): Can we allow num_tablets to be equal to parent_interval?
+  SCHECK_FORMAT(
+      num_tablets < parent_interval,
+      InvalidArgument, "Too many tablets requested: $0, expected fewer than $1 tablets.",
+      num_tablets, parent_interval);
+
+  std::vector<std::string> split_points;
+  split_points.reserve(num_tablets - 1);
+  for (int32_t partition_index = 1; partition_index < num_tablets; partition_index++) {
+    // We don't cache parent_interval / num_tablets into additional variable, because
+    // we want to avoid uneven distribution due to floating number truncation and still use integer
+    // calculations.
+    uint16_t pend = min_partition_key + partition_index * parent_interval / num_tablets;
+    split_points.push_back(EncodeMultiColumnHashValue(pend));
+  }
+
+  DCHECK_EQ(split_points.size(), num_tablets - 1);
+  return split_points;
+}
+
 Status PartitionSchema::CreateHashPartitions(int32_t num_tablets,
                                              vector<Partition> *partitions,
                                              uint16_t max_partition_key) const {
-  DCHECK_GT(max_partition_key, 0);
-  DCHECK_LE(max_partition_key, kMaxPartitionKey);
-
-  if (max_partition_key <= 0 || max_partition_key > kMaxPartitionKey) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "max_partition_key $0 should be in ($1, $2].",
-                             0, kMaxPartitionKey);
-  }
-
+  // May be also add an upper bound to num_tablets? TODO.
   VLOG(1) << "Creating partitions with num_tablets: " << num_tablets;
-
-  // May be also add an upper bound? TODO.
-  if (num_tablets <= 0) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "num_tablets should be greater than 0. Client "
-                             "would need to wait for master leader get heartbeats from tserver.");
-  }
-  if (num_tablets > 0xffff) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "Too many tablets requested: $0", num_tablets);
-  }
 
   // Allocate the partitions.
   partitions->resize(num_tablets);
 
-  uint16_t pend = 0;
+  constexpr auto min_partition_key = 0;
+  auto pends =
+      VERIFY_RESULT(CreateHashSplitKeys(num_tablets, min_partition_key, max_partition_key));
   for (int32_t partition_index = 0; partition_index < num_tablets; partition_index++) {
-    const auto pstart = pend;
-    // We don't cache (max_partition_key + 1) / num_tablets into additional variable, because
-    // we want to avoid uneven distribution due to floating number truncation and still use integer
-    // calculations.
-    pend = (partition_index + 1) * (max_partition_key + 1) / num_tablets;
-
     // For the first tablet, start key is open-ended:
     if (partition_index != 0) {
-      (*partitions)[partition_index].partition_key_start_ = EncodeMultiColumnHashValue(pstart);
+      (*partitions)[partition_index].partition_key_start_ = std::move(pends[partition_index - 1]);
     }
 
     if (partition_index < num_tablets - 1) {
-      (*partitions)[partition_index].partition_key_end_ = EncodeMultiColumnHashValue(pend);
+      (*partitions)[partition_index].partition_key_end_ = pends[partition_index];
     }
   }
 
@@ -932,8 +1035,8 @@ Status PartitionSchema::DecodeRangeKey(Slice* encoded_key,
                                              is_last,
                                              arena,
                                              cont_row.mutable_cell_ptr(column_idx)),
-                          Substitute("Error decoding partition key range component '$0'",
-                                     column.name()));
+                          Format("Error decoding partition key range component '$0'",
+                                 column.name()));
     // Mark the column as set.
     BitmapSet(row->isset_bitmap_, column_idx);
   }
@@ -950,8 +1053,8 @@ Status PartitionSchema::DecodeHashBuckets(Slice* encoded_key,
   size_t hash_components_size = kEncodedBucketSize * hash_bucket_schemas_.size();
   if (encoded_key->size() < hash_components_size) {
     return STATUS(InvalidArgument,
-        Substitute("expected encoded hash key to be at least $0 bytes (only found $1)",
-                   hash_components_size, encoded_key->size()));
+        Format("expected encoded hash key to be at least $0 bytes (only found $1)",
+               hash_components_size, encoded_key->size()));
   }
   for (const auto& schema : hash_bucket_schemas_) {
     (void) schema; // quiet unused variable warning
@@ -984,34 +1087,44 @@ string PartitionSchema::RangePartitionDebugString(const Partition& partition,
   return s;
 }
 
-string PartitionSchema::PartitionDebugString(const Partition& partition,
-                                             const Schema& schema) const {
+namespace {
 
+std::string HashBoundsDebugString(const Partition& partition) {
+  auto bounds = partition.GetKeysAsHashBoundsInclusive();
+  if (!bounds.ok()) {
+    return bounds.status().ToString();
+  }
+  return Format(
+      "[0x$0, 0x$1]", Uint16ToHexString(bounds->first), Uint16ToHexString(bounds->second));
+}
+
+std::string HashPartitionDebugString(const Partition& partition) {
+  return Format("hash_split: $0", HashBoundsDebugString(partition));
+}
+
+} // namespace
+
+string PartitionSchema::PartitionDebugString(
+    const Partition& partition, const Schema& schema) const {
   if (schema.num_hash_key_columns() == 0) {
     return RangePartitionDebugString(partition, schema);
   }
 
-  string s;
   if (hash_schema_) {
     switch (*hash_schema_) {
       case YBHashSchema::kRedisHash: FALLTHROUGH_INTENDED;
       case YBHashSchema::kPgsqlHash: FALLTHROUGH_INTENDED;
       case YBHashSchema::kMultiColumnHash: {
-        const string& pstart = partition.partition_key_start();
-        const string& pend = partition.partition_key_end();
-        uint16_t hash_start = PartitionSchema::DecodeMultiColumnHashLeftBound(pstart);
-        uint16_t hash_end = PartitionSchema::DecodeMultiColumnHashRightBound(pend);
-        s.append(Substitute("hash_split: [0x$0, 0x$1]",
-                            Uint16ToHexString(hash_start), Uint16ToHexString(hash_end)));
-        return s;
+        return HashPartitionDebugString(partition);
       }
     }
   }
 
+  std::string s;
   if (!partition.hash_buckets().empty()) {
     vector<string> components;
     for (int32_t bucket : partition.hash_buckets()) {
-      components.push_back(Substitute("$0", bucket));
+      components.push_back(Format("$0", bucket));
     }
     s.append("hash buckets: (");
     s.append(JoinStrings(components, ", "));
@@ -1037,7 +1150,7 @@ string PartitionSchema::PartitionDebugString(const Partition& partition,
       AppendRangeDebugStringComponentsOrString(start_row, "<start>", &start_components);
       s.append(JoinStrings(start_components, ", "));
     } else {
-      s.append(Substitute("<decode-error: $0>", status.ToString()));
+      s.append(Format("<decode-error: $0>", status.ToString()));
     }
     s.append(", ");
 
@@ -1048,7 +1161,7 @@ string PartitionSchema::PartitionDebugString(const Partition& partition,
       AppendRangeDebugStringComponentsOrString(end_row, "<end>", &end_components);
       s.append(JoinStrings(end_components, ", "));
     } else {
-      s.append(Substitute("<decode-error: $0>", status.ToString()));
+      s.append(Format("<decode-error: $0>", status.ToString()));
     }
     s.append(")");
   }
@@ -1114,9 +1227,9 @@ string PartitionSchema::RowDebugString(const ConstContiguousRow& row) const {
     int32_t bucket;
     Status s = BucketForRow(row, hash_bucket_schema, &bucket);
     if (s.ok()) {
-      components.push_back(Substitute("bucket=$0", bucket));
+      components.push_back(Format("bucket=$0", bucket));
     } else {
-      components.push_back(Substitute("<bucket-error: $0>", s.ToString()));
+      components.push_back(Format("<bucket-error: $0>", s.ToString()));
     }
   }
 
@@ -1141,9 +1254,9 @@ string PartitionSchema::RowDebugString(const YBPartialRow& row) const {
     int32_t bucket;
     Status s = BucketForRow(row, hash_bucket_schema, &bucket);
     if (s.ok()) {
-      components.push_back(Substitute("bucket=$0", bucket));
+      components.push_back(Format("bucket=$0", bucket));
     } else {
-      components.push_back(Substitute("<bucket-error: $0>", s.ToString()));
+      components.push_back(Format("<bucket-error: $0>", s.ToString()));
     }
   }
 
@@ -1164,7 +1277,7 @@ string PartitionSchema::PartitionKeyDebugString(const string& key, const Schema&
         if (key.empty()) {
           return "hash_code: NaN";
         } else {
-          return Substitute("hash_code: $0", DecodeMultiColumnHashValue(key));
+          return Format("hash_code: $0", DecodeMultiColumnHashValue(key));
         }
       case YBHashSchema::kPgsqlHash:
         return "Pgsql Hash";
@@ -1175,10 +1288,10 @@ string PartitionSchema::PartitionKeyDebugString(const string& key, const Schema&
     vector<int32_t> buckets;
     Status s = DecodeHashBuckets(&encoded_key, &buckets);
     if (!s.ok()) {
-      return Substitute("<hash-decode-error: $0>", s.ToString());
+      return Format("<hash-decode-error: $0>", s.ToString());
     }
     for (int32_t bucket : buckets) {
-      components.push_back(Substitute("bucket=$0", bucket));
+      components.push_back(Format("bucket=$0", bucket));
     }
   }
 
@@ -1188,7 +1301,7 @@ string PartitionSchema::PartitionKeyDebugString(const string& key, const Schema&
 
     Status s = DecodeRangeKey(&encoded_key, &row, &arena);
     if (!s.ok()) {
-      return Substitute("<range-decode-error: $0>", s.ToString());
+      return Format("<range-decode-error: $0>", s.ToString());
     }
 
     AppendRangeDebugStringComponentsOrMin(row, &components);
@@ -1222,7 +1335,7 @@ string PartitionSchema::DebugString(const Schema& schema) const {
         string component = "Multi Column Hash Partition. Partition columns: ";
         const std::vector<ColumnSchema>& cols = schema.columns();
         for (size_t idx = 0; idx < schema.num_hash_key_columns(); idx++) {
-          component.append(Substitute("$0($1)  ", cols[idx].name(), cols[idx].type_info()->name));
+          component.append(Format("$0($1)  ", cols[idx].name(), cols[idx].type_info()->name));
         }
         component_types.push_back(component);
         break;
@@ -1236,21 +1349,21 @@ string PartitionSchema::DebugString(const Schema& schema) const {
     vector<string> hash_components;
     for (const HashBucketSchema& hash_bucket_schema : hash_bucket_schemas_) {
       string component;
-      component.append(Substitute("(bucket count: $0", hash_bucket_schema.num_buckets));
+      component.append(Format("(bucket count: $0", hash_bucket_schema.num_buckets));
       if (hash_bucket_schema.seed != 0) {
-        component.append(Substitute(", seed: $0", hash_bucket_schema.seed));
+        component.append(Format(", seed: $0", hash_bucket_schema.seed));
       }
-      component.append(Substitute(", columns: [$0])",
-                                  ColumnIdsToColumnNames(schema, hash_bucket_schema.column_ids)));
+      component.append(Format(", columns: [$0])",
+                              ColumnIdsToColumnNames(schema, hash_bucket_schema.column_ids)));
       hash_components.push_back(component);
     }
-    component_types.push_back(Substitute("hash bucket components: [$0]",
-                                         JoinStrings(hash_components, ", ")));
+    component_types.push_back(Format("hash bucket components: [$0]",
+                                     JoinStrings(hash_components, ", ")));
   }
 
   if (!range_schema_.column_ids.empty()) {
-    component_types.push_back(Substitute("range columns: [$0]",
-                                         ColumnIdsToColumnNames(schema, range_schema_.column_ids)));
+    component_types.push_back(Format("range columns: [$0]",
+                                     ColumnIdsToColumnNames(schema, range_schema_.column_ids)));
   }
   return JoinStrings(component_types, ", ");
 }
@@ -1457,6 +1570,272 @@ void PartitionSchema::ProcessHashKeyEntry(const LWPgsqlExpressionPB& expr, std::
 
 void PartitionSchema::ProcessHashKeyEntry(const PgsqlExpressionPB& expr, std::string* out) {
   AppendToKey(expr.value(), out);
+}
+
+template <class Col>
+Result<KeyEntryValues> GetRangeComponents(
+    const Schema& schema, const Col& range_cols, const bool lower_bound) {
+  size_t column_idx = 0;
+  auto range_cols_it = range_cols.begin();
+  const auto num_range_key_columns = schema.num_range_key_columns();
+  KeyEntryValues result;
+  for (const auto& col_id : schema.column_ids()) {
+    if (!schema.is_range_column(col_id)) {
+      continue;
+    }
+
+    const ColumnSchema& column_schema = VERIFY_RESULT(schema.column_by_id(col_id));
+
+    if (schema.table_properties().partitioning_version() > 0) {
+      if (column_idx < static_cast<size_t>(range_cols.size())) {
+        result.push_back(KeyEntryValue::FromQLValuePBForKey(
+            range_cols_it->value(), column_schema.sorting_type()));
+      } else {
+        result.emplace_back(lower_bound ? KeyEntryType::kLowest : KeyEntryType::kHighest);
+      }
+    } else {
+      if (column_idx >= static_cast<size_t>(range_cols.size()) ||
+          range_cols_it->value().value_case() == QLValuePB::VALUE_NOT_SET) {
+        result.emplace_back(lower_bound ? KeyEntryType::kLowest : KeyEntryType::kHighest);
+      } else {
+        result.push_back(KeyEntryValue::FromQLValuePB(
+            range_cols_it->value(), column_schema.sorting_type()));
+      }
+    }
+
+    ++range_cols_it;
+    if (++column_idx == num_range_key_columns) {
+      break;
+    }
+  }
+
+  if (!lower_bound) {
+    result.emplace_back(KeyEntryType::kHighest);
+  }
+  return result;
+}
+
+template <class Col>
+Result<std::string> GetRangePartitionKey(const Schema& schema, const Col& range_cols) {
+  RSTATUS_DCHECK(!schema.num_hash_key_columns(), IllegalState,
+      "Cannot get range partition key for hash partitioned table");
+
+  auto range_components = VERIFY_RESULT(GetRangeComponents(schema, range_cols, true));
+  return DocKey(std::move(range_components)).Encode().ToStringBuffer();
+}
+
+#define YB_INSTANTIATE_RANGE_KEY_FUNCS(Col) \
+    template Result<KeyEntryValues> GetRangeComponents<Col>(const Schema&, const Col&, bool); \
+    template Result<std::string> GetRangePartitionKey<Col>(const Schema&, const Col&);
+
+YB_INSTANTIATE_RANGE_KEY_FUNCS(google::protobuf::RepeatedPtrField<PgsqlExpressionPB>)
+YB_INSTANTIATE_RANGE_KEY_FUNCS(ArenaList<LWPgsqlExpressionPB>)
+
+#undef YB_INSTANTIATE_RANGE_KEY_FUNCS
+
+namespace {
+
+void SetPartitionKey(const Slice& value, LWPgsqlReadRequestPB* request) {
+  request->dup_partition_key(value);
+}
+
+void SetPartitionKey(const Slice& value, LWPgsqlWriteRequestPB* request) {
+  request->dup_partition_key(value);
+}
+
+void SetPartitionKey(const Slice& value, PgsqlReadRequestPB* request) {
+  request->set_partition_key(value.cdata(), value.size());
+}
+
+void SetPartitionKey(const Slice& value, PgsqlWriteRequestPB* request) {
+  request->set_partition_key(value.cdata(), value.size());
+}
+
+template <class Req>
+void SetHashCodePartitionKey(uint16_t hash_code, Req* request) {
+  if (request->is_forward_scan()) {
+    if (hash_code == 0) {
+      request->clear_partition_key();
+    } else {
+      SetPartitionKey(PartitionSchema::EncodeMultiColumnHashValue(hash_code), request);
+    }
+  } else {
+    if (hash_code == PartitionSchema::kMaxPartitionKey) {
+      request->clear_partition_key();
+    } else {
+      SetPartitionKey(PartitionSchema::EncodeMultiColumnHashValue(hash_code + 1), request);
+    }
+  }
+}
+
+template<class Req>
+auto* GetPagingState(const Req& request) {
+  if (request.has_index_request()) {
+    return request.index_request().has_paging_state()
+        ? &request.index_request().paging_state() : nullptr;
+  }
+  return request.has_paging_state() ? &request.paging_state() : nullptr;
+}
+
+Result<uint16_t> GetHashCodeFromBound(const Slice& key) {
+  uint16_t hash_code;
+  if (PartitionSchema::IsValidHashPartitionKeyBound(key)) {
+    DCHECK(!yb_allow_dockey_bounds) << "Invalid request bound: " << key.ToDebugHexString();
+    hash_code = PartitionSchema::DecodeMultiColumnHashValue(key);
+  } else {
+    DCHECK(yb_allow_dockey_bounds) << "Invalid request bound: " << key.ToDebugHexString();
+    hash_code = VERIFY_RESULT(DocKey::DecodeHash(key));
+  }
+  return hash_code;
+}
+
+template<class Req>
+Status InitHashPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, Req* request) {
+  // Seek a specific partition_key from read_request, also set the hash_code/max_hash_code bounds.
+  // 1. paging_state -- Use the partition key provided by the server. It is a follow-up request, so
+  //    the hash code bounds are already set.
+  // 2. hash column values -- Full set of hash values allow to calculate the hash code, which sets
+  //    the partition key, and the both hash code bounds.
+  // 3. lower and upper bound -- If set, provide the value for the hash_code and the max_hash_code
+  //    respectively. Depending on the scan direction, one of them provides the partition key value.
+  if (auto* paging_state = GetPagingState(*request); paging_state) {
+    // TODO: DocDB used to set the next partition key as the hash code of the next row (see
+    // PgsqlReadOperation::SetPagingState) regardless of the scan direction. That is inconsistent
+    // with the current semantics of the partition key, which is exclusive in the backward scan.
+    // While we have fixed it in DocDB, there is a backward compatibility problem, at the time of
+    // upgrade there may be nodes still sending the inclusive hash code.
+    // So for now we extract the hash code from the next row key, later on, when we don't have to
+    // maintain backward compatibility with older versions, we can use the partition key from the
+    // paging state unconditionally.
+    if (paging_state->has_next_row_key()) {
+      auto hash_code = VERIFY_RESULT(DocKey::DecodeHash(paging_state->next_row_key()));
+      SetHashCodePartitionKey(hash_code, request);
+    } else {
+      SetPartitionKey(paging_state->next_partition_key(), request);
+    }
+    return Status::OK();
+  }
+  if (!request->partition_column_values().empty()) {
+    // If hashed columns are set, use them to compute the exact key and set the bounds
+    auto hash_code = VERIFY_RESULT(partition_schema.PgsqlHashColumnCompoundValue(
+        request->partition_column_values()));
+    request->set_hash_code(hash_code);
+    request->set_max_hash_code(hash_code);
+    SetHashCodePartitionKey(hash_code, request);
+    return Status::OK();
+  }
+  request->clear_partition_key();
+  if (request->has_lower_bound()) {
+    auto hash_code = VERIFY_RESULT(GetHashCodeFromBound(request->lower_bound().key()));
+    request->set_hash_code(hash_code);
+    if (request->is_forward_scan()) {
+      SetHashCodePartitionKey(hash_code, request);
+    }
+  }
+  if (request->has_upper_bound()) {
+    auto max_hash_code = VERIFY_RESULT(GetHashCodeFromBound(request->upper_bound().key()));
+    request->set_max_hash_code(max_hash_code);
+    if (!request->is_forward_scan()) {
+      SetHashCodePartitionKey(max_hash_code, request);
+    }
+  }
+  return Status::OK();
+}
+
+template<class Req>
+Status InitRangePartitionKey(const Schema& schema, Req* request) {
+  // Seek a specific partition_key from read_request
+  // 1. paging_state -- Use the partition key provided by the server.
+  // 2. upper or lower bound -- If the scan direction is forward, the lower bound is the
+  //    partition key. For the backward scan the partition key is implicitly exclusive, so if the
+  //    upper bound is set and is inclusive, the partition key should be set strictly greater than
+  //    the upper bound.
+  if (auto *paging_state = GetPagingState(*request); paging_state) {
+    SetPartitionKey(paging_state->next_partition_key(), request);
+    return Status::OK();
+  }
+  request->clear_partition_key();
+  if (request->has_lower_bound() && request->is_forward_scan()) {
+    SetPartitionKey(request->lower_bound().key(), request);
+  }
+  if (request->has_upper_bound() && !request->is_forward_scan()) {
+    if (request->upper_bound().is_inclusive()) {
+      // Partition key is exclusive, so we add +inf to include the upper bound value itself.
+      DocKey doc_key;
+      VERIFY_RESULT(doc_key.DecodeFrom(
+          request->upper_bound().key(), DocKeyPart::kWholeDocKey, AllowSpecial::kTrue));
+      doc_key.AddRangeComponent(KeyEntryValue(KeyEntryType::kHighest));
+      SetPartitionKey(doc_key.Encode(), request);
+    } else {
+      SetPartitionKey(request->upper_bound().key(), request);
+    }
+  }
+  return Status::OK();
+}
+
+template<class Req>
+Status InitReadPartitionKeyImpl(
+    const Schema& schema, const PartitionSchema& partition_schema, Req* request) {
+  if (schema.num_hash_key_columns() > 0) {
+    return InitHashPartitionKey(schema, partition_schema, request);
+  }
+
+  return InitRangePartitionKey(schema, request);
+}
+
+template<class Req>
+Status InitWritePartitionKeyImpl(
+    const Schema& schema, const PartitionSchema& partition_schema, Req* request) {
+  const auto& ybctid = request->ybctid_column_value().value();
+  if (schema.num_hash_key_columns() > 0) {
+    if (!IsNull(ybctid)) {
+      const uint16 hash_code = VERIFY_RESULT(DocKey::DecodeHash(ybctid.binary_value()));
+      request->set_hash_code(hash_code);
+      SetPartitionKey(PartitionSchema::EncodeMultiColumnHashValue(hash_code), request);
+      return Status::OK();
+    }
+
+    // Computing the partition_key.
+    auto partition_key = VERIFY_RESULT(partition_schema.EncodePgsqlHash(
+        request->partition_column_values()));
+    request->set_hash_code(PartitionSchema::DecodeMultiColumnHashValue(partition_key));
+    SetPartitionKey(partition_key, request);
+    return Status::OK();
+  } else {
+    // Range partitioned table
+    if (!IsNull(ybctid)) {
+      SetPartitionKey(ybctid.binary_value(), request);
+      return Status::OK();
+    }
+
+    // Computing the range key.
+    SetPartitionKey(
+        VERIFY_RESULT(GetRangePartitionKey(schema, request->range_column_values())), request);
+    return Status::OK();
+  }
+}
+
+}  // namespace
+
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, PgsqlReadRequestPB* request) {
+  return InitReadPartitionKeyImpl(schema, partition_schema, request);
+}
+
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, PgsqlWriteRequestPB* request) {
+  return InitWritePartitionKeyImpl(schema, partition_schema, request);
+}
+
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, LWPgsqlReadRequestPB* request) {
+  return InitReadPartitionKeyImpl(schema, partition_schema, request);
+}
+
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, LWPgsqlWriteRequestPB* request) {
+  return InitWritePartitionKeyImpl(schema, partition_schema, request);
 }
 
 }  // namespace yb::dockv

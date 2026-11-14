@@ -27,7 +27,8 @@
 #include "access/genam.h"
 #include "access/relscan.h"
 #include "access/skey.h"
-#include "access/yb_scan.h"
+#include "access/yb_cost.h"
+#include "access/yb_target.h"
 #include "access/ybgin.h"
 #include "access/ybgin_private.h"
 #include "commands/yb_tablegroup.h"
@@ -86,12 +87,8 @@ ybginrescan(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 	/* Initialize non-yb gin scan opaque fields. */
 	ginrescan(scan, scankey, nscankeys, orderbys, norderbys);
 
-	/* Initialize ybgin scan opaque handle. */
-	HandleYBStatus(YBCPgNewSelect(YBCGetDatabaseOid(scan->heapRelation),
-								  YbGetRelfileNodeId(scan->heapRelation),
-								  &prepare_params,
-								  YBCIsRegionLocal(scan->heapRelation),
-								  &ybso->handle));
+	ybso->handle = YbNewSelect(scan->heapRelation, &prepare_params);
+
 	YbApplyPrimaryPushdown(ybso->handle, scan->yb_rel_pushdown);
 	YbApplySecondaryIndexPushdown(ybso->handle, scan->yb_idx_pushdown);
 

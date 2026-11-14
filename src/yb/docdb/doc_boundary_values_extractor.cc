@@ -20,6 +20,7 @@
 #include "yb/dockv/value_type.h"
 
 #include "yb/gutil/casts.h"
+#include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 
@@ -39,7 +40,7 @@ class DocBoundaryValuesExtractor : public rocksdb::BoundaryValuesExtractor {
   virtual ~DocBoundaryValuesExtractor() {}
 
   Status Extract(Slice user_key, rocksdb::UserBoundaryValueRefs* values) override {
-    if (dockv::IsInternalRecordKeyType(dockv::DecodeKeyEntryType(user_key))) {
+    if (dockv::IsMetaKeyType(dockv::DecodeKeyEntryType(user_key))) {
       // Skipping internal DocDB records.
       return Status::OK();
     }
@@ -65,7 +66,7 @@ class DocBoundaryValuesExtractor : public rocksdb::BoundaryValuesExtractor {
     return Status::OK();
   }
 
-  rocksdb::UserFrontierPtr CreateFrontier() override {
+  storage::UserFrontierPtr CreateFrontier() override {
     return new docdb::ConsensusFrontier();
   }
 };
@@ -83,7 +84,7 @@ Result<dockv::KeyEntryValue> TEST_GetKeyEntryValue(
     const rocksdb::UserBoundaryValues& values, size_t index) {
   auto value = rocksdb::TEST_UserValueWithTag(values, TagForRangeComponent(index));
   if (!value) {
-    return STATUS_SUBSTITUTE(NotFound, "Not found value for index $0", index);
+    return STATUS_FORMAT(NotFound, "Not found value for index $0", index);
   }
   return dockv::KeyEntryValue::FullyDecodeFromKey(value->AsSlice());
 }

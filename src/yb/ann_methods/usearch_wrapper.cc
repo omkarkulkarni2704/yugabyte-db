@@ -13,26 +13,34 @@
 
 #include "yb/ann_methods/usearch_wrapper.h"
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <semaphore>
 
 #include "yb/ann_methods/yb_hnsw_wrapper.h"
 
+#include "yb/hnsw/hnsw_block_cache.h"
+
 #include "yb/gutil/casts.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
+#include "yb/util/mem_tracker.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/shared_lock.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
+
+#include "yb/ann_methods/index_memory_consumption.h"
 
 #include "yb/vector_index/distance.h"
 #include "yb/vector_index/index_wrapper_base.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
 #include "yb/vector_index/coordinate_types.h"
+#include "yb/vector_index/vector_payload_map.h"
 #include "yb/vector_index/vectorann_util.h"
-
-DEFINE_test_flag(bool, usearch_exact, false,
-    "Use exact search in usearch wrapper to guarantee deterministic results.");
 
 namespace unum::usearch {
 
@@ -53,7 +61,6 @@ using unum::usearch::index_dense_config_t;
 using unum::usearch::index_dense_gt;
 using unum::usearch::metric_kind_t;
 using unum::usearch::metric_punned_t;
-using unum::usearch::output_file_t;
 using unum::usearch::scalar_kind_t;
 
 using vector_index::HNSWOptions;
@@ -74,98 +81,127 @@ index_dense_config_t CreateIndexDenseConfig(const HNSWOptions& options) {
 namespace {
 
 template <IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
-class UsearchVectorIterator : public AbstractIterator<std::pair<VectorId, Vector>> {
+class UsearchVectorIterator : public vector_index::VectorIndexIterator<Vector> {
  public:
-  using IteratorPair = std::pair<VectorId, Vector>;
+  using IteratorEntry = vector_index::VectorIndexIteratorEntry<Vector>;
   using member_citerator_t = typename unum::usearch::index_dense_gt<VectorId>::member_citerator_t;
 
   UsearchVectorIterator(
-      size_t dimensions, member_citerator_t it, const index_dense_gt<VectorId>* index)
-      : dimensions_(dimensions), it_(it), index_(index) {}
+      size_t dimensions, const index_dense_gt<VectorId>* index,
+      const vector_index::VectorPayloadMap* payloads)
+      : dimensions_(dimensions), it_(index->cbegin()), end_(index->cend()), index_(index),
+        payloads_(payloads) {}
 
- protected:
-  IteratorPair Dereference() const override {
+  IteratorEntry Entry() const override {
     // TODO(vector_index) do it in more efficient way
-    Vector result_vector(dimensions_);
-    index_->get(it_.key(), result_vector.data());
-
-    return IteratorPair(it_.key(), result_vector);
+    auto member = *it_;
+    IteratorEntry result;
+    result.vector_id = member.key;
+    result.vector.resize(dimensions_);
+    index_->get(result.vector_id, result.vector.data());
+    if (payloads_) {
+      result.payload = CHECK_RESULT(payloads_->Get(member.slot));
+    }
+    return result;
   }
 
   void Next() override {
     ++it_;
   }
 
-  bool NotEquals(const AbstractIterator<IteratorPair>& other) const override {
-    const auto* other_iterator = down_cast<const UsearchVectorIterator*>(&other);
-    if (!other_iterator) return true;
-    return it_ != other_iterator->it_;
+ protected:
+  bool DoValid() const override {
+    return it_ != end_;
   }
 
  private:      // Reference to the Usearch index
   size_t dimensions_;              // Dimensionality of the vectors
   member_citerator_t it_; // Iterator over the internal Usearch entities
+  const member_citerator_t end_;
   const index_dense_gt<VectorId>* index_;
+  const vector_index::VectorPayloadMap* payloads_;
 };
 
 template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
 class UsearchIndex :
-    public vector_index::IndexWrapperBase<
+    public vector_index::IndexWrapperWithExternalPayload<
         UsearchIndex<Vector, DistanceResult>, Vector, DistanceResult> {
  public:
+  using Base = vector_index::IndexWrapperWithExternalPayload<
+      UsearchIndex<Vector, DistanceResult>, Vector, DistanceResult>;
   using IndexImpl = index_dense_gt<VectorId>;
 
   UsearchIndex(
-      const hnsw::BlockCachePtr& block_cache, const HNSWOptions& options, HnswBackend backend,
-      const MemTrackerPtr& mem_tracker)
-      : block_cache_(block_cache),
+      const hnsw::BlockCachePtr& block_cache, const HNSWOptions& options,
+      const MemTrackerPtr& mem_tracker, vector_index::StoreVectorPayload store_vector_payload)
+      : Base(store_vector_payload),
+        block_cache_(block_cache),
         dimensions_(options.dimensions),
         distance_kind_(options.distance_kind),
         metric_(options.CreateMetric<Vector>()),
-        backend_(backend),
-        index_(IndexImpl::make(metric_, CreateIndexDenseConfig(options))),
-        mem_tracker_(mem_tracker) {
+        index_(IndexImpl::make(metric_, CreateIndexDenseConfig(options))) {
     CHECK_GT(dimensions_, 0);
+    consumption_.Init(mem_tracker);
   }
 
-  ~UsearchIndex() {
-    auto current_consumption = current_consumption_.load();
-    if (current_consumption) {
-      mem_tracker_->Release(current_consumption);
-    }
-  }
-
-  std::unique_ptr<AbstractIterator<std::pair<VectorId, Vector>>> BeginImpl() const override {
+  std::unique_ptr<vector_index::VectorIndexIterator<Vector>> CreateIterator() const override {
     return std::make_unique<UsearchVectorIterator<Vector, DistanceResult>>(
-        dimensions_, index_.cbegin(), &index_);
+        dimensions_, &index_, this->payloads());
   }
 
-  std::unique_ptr<AbstractIterator<std::pair<VectorId, Vector>>> EndImpl() const override {
-    return std::make_unique<UsearchVectorIterator<Vector, DistanceResult>>(
-        dimensions_, index_.cend(), &index_);
-  }
+  Status DoReserve(
+      size_t num_vectors, size_t max_concurrent_inserts, size_t max_concurrent_reads,
+      rocksdb::Cache::ReservationMode reservation_mode) {
+    // Reserve block cache space before allocating the index to reject the operation in
+    // strict mode without first allocating the memory it is intended to control.
+    RETURN_NOT_OK(this->ReserveBlockCacheSpace(
+        block_cache_ ? &block_cache_->cache() : nullptr,
+        index_.estimate_bytes_for_num_vectors(num_vectors), reservation_mode));
 
-  Status Reserve(
-      size_t num_vectors, size_t max_concurrent_inserts, size_t max_concurrent_reads) override {
-    auto se = UpdateConsumptionOnExit();
+    // Reserve allocates both the per-vector heap structures (vectors_lookup_, nodes_) and the
+    // per-thread search contexts buffer, so we update both children when it returns.
+    auto se = UpdateAllConsumptionOnExit();
     // Usearch could allocate 3 times more entries, than requested.
     // Since it always allocate power of 2, we use this weird logic to make it pick minimal
     // power of 2 that is greater or equals than num_vectors.
     auto rounded_num_vectors = unum::usearch::ceil2(num_vectors);
     auto num_members = std::max<size_t>(rounded_num_vectors * 2 / 3, 1);
+    // TODO(vector_index): index_dense_gt allocates a contexts_ buffer of context_t per slot,
+    // and every context_t holds top_candidates / next_candidates priority queues plus a
+    // visits_hash_set_t sized to the member capacity. With many vector_index chunks per
+    // tablet that scratch storage is duplicated, scaling as O(threads x members) per chunk.
+    // Same opportunity as the hnswlib VisitedListPool TODO -- investigate sharing the search
+    // contexts (or just the visits hash set) across UsearchIndex instances of compatible
+    // capacity.
     index_.reserve(unum::usearch::index_limits_t(
       num_members, max_concurrent_inserts + max_concurrent_reads));
     search_semaphore_.emplace(max_concurrent_reads);
+    static std::once_flag log_once;
+    std::call_once(log_once, [index = &index_]() {
+      LOG(INFO) << "Usearch metric: " << index->metric().isa_name();
+    });
     return Status::OK();
   }
 
-  Status DoInsert(VectorId vector_id, const Vector& v) {
-    auto se = UpdateConsumptionOnExit();
+  Result<size_t> DoInsertVector(VectorId vector_id, const Vector& v, Slice /* payload */) {
+    // addPoint grows the node and vector tape arenas; the per-thread search contexts buffer
+    // does not change, so only the data tracker is updated.
+    auto se = UpdateDataConsumptionOnExit();
     auto add_result = index_.add(vector_id, v.data());
-    RSTATUS_DCHECK(
-        add_result, RuntimeError, "Failed to add a vector $0: $1", vector_id,
-        add_result.error.release());
-    return Status::OK();
+    // Not a DCHECK: running out of memory for the node tape is a runtime condition. A failed vector
+    // tape allocation is not reported, usearch crashes copying the vector into it.
+    if (!add_result) {
+      // usearch tells running out of memory apart from other failures only by this message, see the
+      // index_gt::add() and update() failure sites in
+      // src/inline-thirdparty/usearch/usearch/index.hpp.
+      const char* error = add_result.error.release();
+      if (std::strcmp(error, "Out of memory!") == 0) {
+        return STATUS_FORMAT(
+            ServiceUnavailable, "Not enough memory to add vector $0 to usearch index", vector_id);
+      }
+      return STATUS_FORMAT(RuntimeError, "Failed to add a vector $0: $1", vector_id, error);
+    }
+    return add_result.slot;
   }
 
   size_t Size() const override {
@@ -180,38 +216,19 @@ class UsearchIndex :
     return dimensions_;
   }
 
-  Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> DoSaveToFile(
-      const std::string& path) {
-    // TODO(vector_index) Reload via memory mapped file
-    VLOG_WITH_FUNC(2)
-        << path << ", size: " << index_.size() << ", backend: " << HnswBackend_Name(backend_);
-    if (backend_ == HnswBackend::YB_HNSW) {
-      return ImportYbHnsw<Vector, DistanceResult>(index_, path, block_cache_);
-    }
-    try {
-      if (!index_.save(output_file_t(path.c_str()))) {
-        return STATUS_FORMAT(IOError, "Failed to save index to file: $0", path);
-      }
-    } catch(std::exception& exc) {
-      return STATUS_FORMAT(IOError, "Failed to save index to file $0: $1", path, exc.what());
-    }
-    return nullptr;
+  size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
+    return index_.estimate_num_vectors_for_bytes(bytes_limit);
   }
 
-  Status DoLoadFromFile(const std::string& path, size_t max_concurrent_reads) {
-    auto se = UpdateConsumptionOnExit();
-    try {
-      auto result = decltype(index_)::make(path.c_str(), /* view= */ true);
-      if (result) {
-        search_semaphore_.emplace(max_concurrent_reads);
-        index_ = std::move(result.index);
-        VLOG_WITH_FUNC(2) << path << ": " << index_.size();
-        return Status::OK();
-      }
-      return STATUS_FORMAT(IOError, "Failed to load index from file: $0", path);
-    } catch (std::runtime_error& exc) {
-      return STATUS_FORMAT(IOError, "Failed to load index from file $0: $1", path, exc.what());
-    }
+  Result<vector_index::VectorIndexIfPtr<Vector, DistanceResult>> DoSaveIndex(
+      const std::string& path) {
+    VLOG_WITH_FUNC(2) << path << ", size: " << index_.size();
+    return ImportYbHnsw<Vector, DistanceResult>(index_, path, block_cache_, this->payloads());
+  }
+
+  Status DoLoadIndex(const std::string& path, size_t) {
+    // Saved chunks are always loaded as YbHnsw, see UsearchIndexTraits::Create.
+    return STATUS_FORMAT(NotSupported, "Usearch index cannot be loaded from file: $0", path);
   }
 
   DistanceResult Distance(const Vector& lhs, const Vector& rhs) const override {
@@ -221,21 +238,31 @@ class UsearchIndex :
 
   Result<std::vector<vector_index::VectorWithDistance<DistanceResult>>> DoSearch(
       const Vector& query_vector, const vector_index::SearchOptions& options) const {
+    SCHECK(options.tenant.empty(), NotSupported, "Usearch vector indexes have no tenants");
     std::vector<vector_index::VectorWithDistance<DistanceResult>> result_vec;
     if (index_.size() == 0) {
       return result_vec;
     }
     SemaphoreLock lock(*search_semaphore_);
+    // Usearch could copy the predicate, so pass a thin lambda over the stateful adapter.
+    vector_index::VectorIdFilterAdapter filter(options.filter, this->payloads());
     auto usearch_results = index_.filtered_search_with_ef(
-        query_vector.data(), options.max_num_results, options.filter, options.ef,
-        IndexImpl::any_thread(), FLAGS_TEST_usearch_exact);
+        query_vector.data(), options.max_num_results,
+        [&filter](const VectorId& vector_id, size_t slot) { return filter(vector_id, slot); },
+        options.ef, IndexImpl::any_thread());
+    RETURN_NOT_OK(filter.status());
     RSTATUS_DCHECK(
         usearch_results, RuntimeError, "Failed to search a vector: $0",
         usearch_results.error.release());
     result_vec.reserve(usearch_results.size());
+    const auto* payloads = this->payloads();
     for (size_t i = 0; i < usearch_results.size(); ++i) {
       auto match = usearch_results[i];
-      result_vec.emplace_back(match.member.key, match.distance);
+      ValueBuffer payload;
+      if (payloads) {
+        payload.Assign(VERIFY_RESULT(payloads->Get(match.member.slot)));
+      }
+      result_vec.emplace_back(match.member.key, match.distance, std::move(payload));
     }
     return result_vec;
   }
@@ -254,7 +281,7 @@ class UsearchIndex :
         "$0 nodes, $1 edges, $2 average edges per node",
         stats.nodes,
         stats.edges,
-        StringPrintf("%.2f", stats.edges * 1.0 / stats.nodes));
+        FixedPoint(stats.edges * 1.0 / stats.nodes, 2));
   }
 
   std::string IndexStatsStr() const override {
@@ -287,60 +314,87 @@ class UsearchIndex :
   }
 
  private:
-  auto UpdateConsumptionOnExit() {
+  // RAII helper that refreshes the index_data tracker on scope exit (e.g. on the way out of
+  // an insert path). Use this when only the per-vector heap allocations changed.
+  auto UpdateDataConsumptionOnExit() {
     return ScopeExit([this] {
-      UpdateConsumption();
+      consumption_.UpdateData(index_.index_data_bytes());
     });
   }
 
-  void UpdateConsumption() {
-    if (!mem_tracker_) {
-      return;
-    }
-    auto new_consumption = index_.impl().tape_allocator().total_allocated();
-    auto current_consumption = current_consumption_.load();
-    // usearch does not release memory, so lower new_consumption just means that we have 2
-    // concurrent calls to UpdateConsumption, and call with lesser new_consumption happened
-    // earlier.
-    if (new_consumption <= current_consumption) {
-      return;
-    }
-    std::lock_guard lock(consumption_mutex_);
-    current_consumption = current_consumption_.load();
-    if (new_consumption <= current_consumption) {
-      return;
-    }
-    mem_tracker_->Consume(new_consumption - current_consumption);
-    current_consumption_.store(new_consumption);
+  // RAII helper that refreshes both the index_data and search_contexts trackers. Use this on
+  // operations that rebuild or resize the index (e.g. Reserve, LoadFromFile) where the
+  // per-thread search contexts buffer can also change size.
+  auto UpdateAllConsumptionOnExit() {
+    return ScopeExit([this] {
+      consumption_.UpdateData(index_.index_data_bytes());
+      consumption_.UpdateSearch(index_.impl().contexts_static_bytes());
+    });
   }
 
   const hnsw::BlockCachePtr block_cache_;
   size_t dimensions_;
   DistanceKind distance_kind_;
   metric_punned_t metric_;
-  HnswBackend backend_;
   IndexImpl index_;
   mutable std::optional<std::counting_semaphore<1>> search_semaphore_;
-  MemTrackerPtr mem_tracker_;
-  std::atomic<size_t> current_consumption_;
-  simple_spinlock consumption_mutex_;
+  IndexMemoryConsumption consumption_;
+};
+
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+class UsearchIndexTraits :
+    public vector_index::VectorIndexTraitsIf<Vector, DistanceResult> {
+ public:
+  using IndexImpl = index_dense_gt<VectorId>;
+
+  UsearchIndexTraits(
+      const hnsw::BlockCachePtr& block_cache, const HNSWOptions& options,
+      const MemTrackerPtr& mem_tracker)
+      : block_cache_(block_cache), options_(options), mem_tracker_(mem_tracker),
+        metric_(options.CreateMetric<Vector>()) {
+  }
+
+  vector_index::VectorIndexIfPtr<Vector, DistanceResult> Create(
+      vector_index::FactoryMode mode,
+      vector_index::StoreVectorPayload store_vector_payload) const override {
+    if (mode == vector_index::FactoryMode::kLoad) {
+      return CreateYbHnsw<Vector, DistanceResult>(block_cache_, options_);
+    }
+    return std::make_shared<UsearchIndex<Vector, DistanceResult>>(
+        block_cache_, options_, mem_tracker_, store_vector_payload);
+  }
+
+  DistanceResult Distance(const Vector& lhs, const Vector& rhs) const override {
+    return metric_(
+        pointer_cast<const byte_t*>(lhs.data()), pointer_cast<const byte_t*>(rhs.data()));
+  }
+
+  size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
+    return IndexImpl::estimate_num_vectors_for_bytes(
+        bytes_limit, metric_, CreateIndexDenseConfig(options_));
+  }
+
+ private:
+  const hnsw::BlockCachePtr block_cache_;
+  const HNSWOptions options_;
+  const MemTrackerPtr mem_tracker_;
+  const metric_punned_t metric_;
 };
 
 }  // namespace
 
 template <vector_index::IndexableVectorType Vector,
           vector_index::ValidDistanceResultType DistanceResult>
-vector_index::VectorIndexIfPtr<Vector, DistanceResult>
-    UsearchIndexFactory<Vector, DistanceResult>::Create(
-    vector_index::FactoryMode mode, const hnsw::BlockCachePtr& block_cache,
-    const HNSWOptions& options, HnswBackend backend, const MemTrackerPtr& mem_tracker) {
-  if (backend == HnswBackend::YB_HNSW && mode == vector_index::FactoryMode::kLoad) {
-    return CreateYbHnsw<Vector, DistanceResult>(block_cache, options);
-  }
-  return std::make_shared<UsearchIndex<Vector, DistanceResult>>(
-      block_cache, options, backend, mem_tracker);
+Result<vector_index::VectorIndexTraitsPtr<Vector, DistanceResult>> CreateUsearchIndexTraits(
+    const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
+    const MemTrackerPtr& mem_tracker) {
+  return std::make_shared<UsearchIndexTraits<Vector, DistanceResult>>(
+      block_cache, options, mem_tracker);
 }
 
-template class UsearchIndexFactory<FloatVector, float>;
+template Result<vector_index::VectorIndexTraitsPtr<FloatVector, float>>
+    CreateUsearchIndexTraits<FloatVector, float>(
+        const hnsw::BlockCachePtr& block_cache, const vector_index::HNSWOptions& options,
+        const MemTrackerPtr& mem_tracker);
 
 }  // namespace yb::ann_methods

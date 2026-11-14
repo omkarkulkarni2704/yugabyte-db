@@ -13,6 +13,8 @@
 
 #include "yb/tablet/write_query.h"
 
+#include <algorithm>
+
 #include "yb/ash/wait_state.h"
 
 #include <boost/logic/tribool.hpp>
@@ -25,8 +27,10 @@
 #include "yb/client/transaction.h"
 #include "yb/client/yb_op.h"
 
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/row_mark.h"
 #include "yb/common/schema.h"
+#include "yb/common/txn_error_injection.h"
 
 #include "yb/docdb/conflict_resolution.h"
 #include "yb/docdb/consensus_frontier.h"
@@ -37,6 +41,8 @@
 #include "yb/docdb/pgsql_operation.h"
 #include "yb/docdb/redis_operation.h"
 
+#include "yb/dockv/doc_key.h"
+
 #include "yb/qlexpr/index.h"
 
 #include "yb/tablet/tablet_metadata.h"
@@ -46,12 +52,13 @@
 #include "yb/tablet/transaction_participant.h"
 #include "yb/tablet/write_query_context.h"
 
-#include "yb/tserver/tserver.pb.h"
+#include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/debug-util.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/trace.h"
 #include "yb/util/flags.h"
@@ -64,11 +71,16 @@ DEFINE_RUNTIME_bool(disable_alter_vs_write_mutual_exclusion, false,
     "operation take an exclusive lock making all write operations wait for it.");
 TAG_FLAG(disable_alter_vs_write_mutual_exclusion, advanced);
 
-DEFINE_RUNTIME_bool(skip_prefix_locks, false,
+DEFINE_RUNTIME_bool(skip_prefix_locks, true,
     "Enable to skip writing weak intent locks on intermediate prefixes of the actual PK being "
     "written. This reduces the number of key-value pairs written to the intents db, resulting in "
     "better performance. However, it may lead to high contention when serializable isolation "
     "transactions are present in the workload.");
+
+DEFINE_RUNTIME_AUTO_bool(skip_prefix_locks_for_upgrade, kLocalPersisted, false, true,
+    "The gflag is for upgrade and should not be changed. skip prefix lock is enabled only if "
+    "both skip_prefix_locks and skip_prefix_locks_for_upgrade are true. To disable the feature, "
+    "just set skip_prefix_locks to false.");
 
 DEFINE_RUNTIME_bool(skip_prefix_locks_suppress_warning_for_serializable_op, false,
     "If false, logs a warning when a serializable transaction runs with skip prefix locks enabled."
@@ -93,7 +105,7 @@ namespace {
 // Separate Redis / QL / row operations write batches from write_request in preparation for the
 // write transaction. Leave just the tablet id behind. Return Redis / QL / row operations, etc.
 // in batch_request.
-void SetupKeyValueBatch(const tserver::WriteRequestPB& client_request, LWWritePB* out_request) {
+void SetupKeyValueBatch(const tserver::WriteRequestMsg& client_request, LWWritePB* out_request) {
   out_request->ref_unused_tablet_id(""); // Backward compatibility.
   auto& out_write_batch = *out_request->mutable_write_batch();
   if (client_request.has_write_batch()) {
@@ -109,12 +121,38 @@ void SetupKeyValueBatch(const tserver::WriteRequestPB& client_request, LWWritePB
   if (client_request.has_start_time_micros()) {
     out_request->set_start_time_micros(client_request.start_time_micros());
   }
+  if (client_request.has_xrepl_origin_id()) {
+    out_request->set_xrepl_origin_id(client_request.xrepl_origin_id());
+  }
+  if (client_request.has_xrepl_source_write_ht()) {
+    out_request->set_xrepl_source_write_ht(client_request.xrepl_source_write_ht());
+  }
   out_request->set_batch_idx(client_request.batch_idx());
+  // Lift the ops' write fence into the replicated message, which is all RaftConsensus sees. The
+  // earliest fence wins; the ops share a hybrid time, so they cannot be fenced apart.
+  HybridTime ignore_after_hybrid_time;
+  for (const auto& op : client_request.pgsql_write_batch()) {
+    const auto fence = HybridTime::FromPB(op.ignore_after_hybrid_time());
+    if (!fence) {  // Not set for this op.
+      continue;
+    }
+    ignore_after_hybrid_time =
+        ignore_after_hybrid_time ? std::min(ignore_after_hybrid_time, fence) : fence;
+  }
+  if (ignore_after_hybrid_time) {
+    out_request->set_ignore_after_hybrid_time(ignore_after_hybrid_time.ToPB());
+  }
   // Actually, in production code, we could check for external hybrid time only when there are
   // no ql, pgsql, redis operations.
   // But in CDCServiceTest we have ql write batch with external time.
   if (client_request.has_external_hybrid_time()) {
     out_request->set_external_hybrid_time(client_request.external_hybrid_time());
+  }
+  if (client_request.has_xcluster_target_applied()) {
+    out_request->set_xcluster_target_applied(client_request.xcluster_target_applied());
+  }
+  if (client_request.has_origination_info()) {
+    *out_request->mutable_origination_info() = client_request.origination_info();
   }
 }
 
@@ -134,10 +172,12 @@ bool CheckSchemaVersion(
           << table_info->schema_version << " vs req's : " << schema_version
           << " is req compatible with prev version: "
           << yb::ToString(compatible_with_previous_version);
-  while (index >= resp_batch->size()) {
+  while (make_unsigned(index) >= resp_batch->size()) {
     resp_batch->Add();
   }
-  auto resp = resp_batch->Mutable(index);
+  auto it = resp_batch->begin();
+  std::advance(it, index);
+  auto resp = &*it;
   resp->Clear();
   resp->set_status(code);
 
@@ -145,7 +185,7 @@ bool CheckSchemaVersion(
   if (compatible_with_previous_version.has_value()) {
     compat_str = Format(" (compt with prev: $0)", compat);
   }
-  resp->set_error_message(Format(
+  resp->dup_error_message(Format(
       "schema version mismatch for table $0: expected $1, got $2$3",
       table_info->table_id, table_info->schema_version, schema_version,
       compat_str));
@@ -176,8 +216,8 @@ void AddReadPairs(const DocPaths& paths, docdb::LWKeyValueWriteBatchPB* write_ba
 // When reset_ops is true, the operations in the provided 'doc_ops' are reset with the current
 // schema version.
 Status CqlPopulateDocOps(
-    const TabletPtr& tablet, const tserver::WriteRequestPB* client_request,
-    docdb::DocOperations* doc_ops, tserver::WriteResponsePB* resp, bool reset_ops = false) {
+    const TabletPtr& tablet, const tserver::WriteRequestMsg* client_request,
+    docdb::DocOperations* doc_ops, tserver::WriteResponseMsg* resp, bool reset_ops = false) {
   const auto& ql_write_batch = client_request->ql_write_batch();
   doc_ops->reserve(ql_write_batch.size());
 
@@ -186,9 +226,10 @@ Status CqlPopulateDocOps(
       /* is_ysql_catalog_table */ false,
       &client_request->write_batch().subtransaction()));
   auto table_info = tablet->metadata()->primary_table_info();
-  for (int i = 0; i < ql_write_batch.size(); i++) {
+  int i = 0;
+  for (const auto& write_pb : ql_write_batch) {
     auto write_op = std::make_unique<docdb::QLWriteOperation>(
-        ql_write_batch[i], table_info->schema_version, table_info->doc_read_context,
+        write_pb, table_info->schema_version, table_info->doc_read_context,
         table_info->index_map, table_info->unique_index_key_projection, txn_op_ctx);
     if (reset_ops) {
       auto* old_write_op = down_cast<docdb::QLWriteOperation*>((*doc_ops)[i].get());
@@ -198,6 +239,7 @@ Status CqlPopulateDocOps(
       RETURN_NOT_OK(write_op->Init(resp->add_ql_response_batch()));
       doc_ops->emplace_back(std::move(write_op));
     }
+    ++i;
   }
   return Status::OK();
 }
@@ -218,7 +260,7 @@ WriteQuery::WriteQuery(
     WriteQueryContext* context,
     TabletPtr tablet,
     rpc::RpcContext* rpc_context,
-    tserver::WriteResponsePB* response)
+    tserver::WriteResponseMsg* response)
     : tablet_(tablet),
       operation_(std::make_unique<WriteOperation>(std::move(tablet))),
       term_(term),
@@ -235,7 +277,7 @@ WriteQuery::WriteQuery(
   }
 
   metrics_ = std::make_shared<TabletMetricsHolder>(
-      GetAtomicFlag(&FLAGS_batch_tablet_metrics_update), global_tablet_metrics_,
+      FLAGS_batch_tablet_metrics_update, global_tablet_metrics_,
       &scoped_tablet_metrics_);
 }
 
@@ -284,7 +326,8 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
     }
     restart_time->set_deprecated_max_of_read_time_and_local_limit_ht(local_limit->ToUint64());
     restart_time->set_local_limit_ht(local_limit->ToUint64());
-    response()->set_restart_read_key(read_restart_data_.key);
+    response()->dup_restart_read_key(
+        dockv::SubDocKey::DebugSliceToString(read_restart_data_.key.AsSlice()));
     // Global limit is ignored by caller, so we don't set it.
     Cancel(Status::OK());
     return;
@@ -295,22 +338,29 @@ void WriteQuery::DoStartSynchronization(const Status& status) {
     return;
   }
 
-  if (client_request_ && client_request_->use_async_write()) {
-    VLOG(2) << "Performing Async write: " << client_request_->ShortDebugString();
-    operation_->SetAsyncWrite(
-        [query = this](OpId opid) -> void {
-          // TODO: Add metrics for async writes.
-          // Query is still pending, but we are ready to invoke the callback.
+  if (use_async_write_ || (client_request_ && client_request_->use_async_write())) {
+    LOG_IF(DFATAL, !response_) << "Response is not set for async write query";
+    if (response_) {
+      VLOG(2) << "Performing Async write: "
+              << (client_request_ ? client_request_->ShortDebugString() : "Internal request");
+      operation_->SetAsyncWrite([query = this](Result<OpId> opid) -> void {
+        // TODO: Add metrics for async writes.
+        // Query is still pending, but we are ready to invoke the callback.
 
-          query->context_->RegisterAsyncWrite(opid);
-          opid.ToPB(query->response_->mutable_async_write_op_id());
+        Status status;
+        if (opid.ok()) {
+          query->context_->RegisterAsyncWrite(*opid);
+          opid->ToPB(query->response_->mutable_async_write_op_id());
+        } else {
+          status = std::move(opid.status());
+        }
 
-          TEST_SYNC_POINT("WriteQuery::BeforeCallbackInvoke");
-          Status status;
-          TEST_SYNC_POINT_CALLBACK("WriteQuery::SetCallbackStatus", &status);
-          query->InvokeCallback(status);
-          TEST_SYNC_POINT("WriteQuery::AfterCallbackInvoke");
-        });
+        TEST_SYNC_POINT("WriteQuery::BeforeCallbackInvoke");
+        TEST_SYNC_POINT_CALLBACK("WriteQuery::SetCallbackStatus", &status);
+        query->InvokeCallback(status);
+        TEST_SYNC_POINT("WriteQuery::AfterCallbackInvoke");
+      });
+    }
   }
 
   TRACE_FUNC();
@@ -350,13 +400,13 @@ WriteQuery::~WriteQuery() {
   }
 }
 
-void WriteQuery::set_client_request(std::reference_wrapper<const tserver::WriteRequestPB> req) {
+void WriteQuery::set_client_request(std::reference_wrapper<const tserver::WriteRequestMsg> req) {
   client_request_ = &req.get();
   read_time_ = ReadHybridTime::FromReadTimePB(req.get());
   allow_immediate_read_restart_ = !read_time_;
 }
 
-void WriteQuery::set_client_request(std::unique_ptr<tserver::WriteRequestPB> req) {
+void WriteQuery::set_client_request(std::unique_ptr<tserver::WriteRequestMsg> req) {
   set_client_request(*req);
   client_request_holder_ = std::move(req);
 }
@@ -430,6 +480,8 @@ void WriteQuery::InvokeCallback(const Status& status) {
 }
 
 void WriteQuery::ExecuteDone(const Status& status) {
+  VLOG_WITH_FUNC(4) << "status: " << status;
+
   docdb_locks_ = std::move(prepare_result_.lock_batch);
   scoped_read_operation_.Reset();
   // Reset request_scope_ using RAII here to prevent it from blocking transaction cleanup.
@@ -518,7 +570,8 @@ Result<bool> WriteQuery::RedisPrepareExecute() {
 
   doc_ops_.reserve(redis_write_batch.size());
   for (const auto& redis_request : redis_write_batch) {
-    doc_ops_.emplace_back(new docdb::RedisWriteOperation(redis_request));
+    doc_ops_.emplace_back(new docdb::RedisWriteOperation(
+        redis_request, *response_->add_redis_response_batch()));
   }
 
   return true;
@@ -532,7 +585,7 @@ Result<bool> WriteQuery::SimplePrepareExecute() {
 Result<bool> WriteQuery::CqlRePrepareExecuteIfNecessary() {
   auto tablet = VERIFY_RESULT(tablet_safe());
   auto& metadata = *tablet->metadata();
-  VLOG_WITH_FUNC(2) << "Schema version for  " << metadata.table_name() << ": "
+  VLOG_WITH_FUNC(2) << "Schema version for " << metadata.table_name() << ": "
                     << metadata.primary_table_schema_version();
   // Check if the schema version set in client_request_->ql_write_batch() is compatible with
   // the current schema pointed to by the tablet's metadata.
@@ -571,7 +624,7 @@ Result<bool> WriteQuery::CqlPrepareExecute() {
   RETURN_NOT_OK(InitExecute(ExecuteMode::kCql));
 
   auto& metadata = *tablet->metadata();
-  VLOG_WITH_FUNC(2) << "Schema version for  " << metadata.table_name() << ": "
+  VLOG_WITH_FUNC(2) << "Schema version for " << metadata.table_name() << ": "
                     << metadata.primary_table_schema_version();
 
   if (!VERIFY_RESULT(CqlCheckSchemaVersion())) {
@@ -603,7 +656,7 @@ Result<bool> WriteQuery::PgsqlPrepareExecute() {
   bool colocated = metadata.colocated() || tablet->is_sys_catalog();
 
   for (const auto& req : pgsql_write_batch) {
-    PgsqlResponsePB* resp = response_->add_pgsql_response_batch();
+    auto* resp = response_->add_pgsql_response_batch();
     // Table-level tombstones should not be requested for non-colocated tables.
     if ((req.stmt_type() == PgsqlWriteRequestPB::PGSQL_TRUNCATE_COLOCATED) && !colocated) {
       LOG(WARNING) << "cannot create table-level tombstone for a non-colocated table";
@@ -650,16 +703,16 @@ Result<bool> WriteQuery::PgsqlPrepareLock() {
   doc_ops_.reserve(pgsql_lock_batch.size());
 
   TransactionOperationContext txn_op_ctx;
-  VLOG_WITH_FUNC(2) << "transaction=" << write_batch.transaction().DebugString();
+  VLOG_WITH_FUNC(2) << "transaction=" << write_batch.transaction().ShortDebugString();
   for (const auto& req : pgsql_lock_batch) {
-    VLOG_WITH_FUNC(4) << req.DebugString();
+    VLOG_WITH_FUNC(4) << req.ShortDebugString();
     if (doc_ops_.empty()) {
       txn_op_ctx = VERIFY_RESULT(tablet->CreateTransactionOperationContext(
           write_batch.transaction(),
           /* is_ysql_catalog_table */ false,
           &write_batch.subtransaction()));
     }
-    PgsqlResponsePB* resp = response_->add_pgsql_response_batch();
+    auto* resp = response_->add_pgsql_response_batch();
     auto lock_op = std::make_unique<docdb::PgsqlLockOperation>(
         req,
         txn_op_ctx);
@@ -705,6 +758,8 @@ void WriteQuery::Execute(std::unique_ptr<WriteQuery> query) {
   query_ptr->self_ = std::move(query);
 
   auto prepare_result = query_ptr->PrepareExecute();
+  VLOG_WITH_FUNC(4)
+      << "Request: " << AsString(query_ptr->client_request_) << ", result: " << prepare_result;
 
   if (!prepare_result.ok()) {
     query_ptr->ExecuteDone(prepare_result.status());
@@ -775,8 +830,15 @@ docdb::ConflictManagementPolicy GetConflictManagementPolicy(
 }
 
 Status WriteQuery::ExecuteUnlock() {
+  const auto& lock_it = client_request_->pgsql_lock_batch().begin();
+  // Unlock all request could be different based on if the advisory lock table is still on
+  // older schema or the new schema where all columns are hashed. Hence, need to handle both.
+  //
+  // Older schema - unlock all has dbid populated, other range columns are left empty
+  // New schema - unlock all doesn't populate any columns
   bool unlock_all =
-      client_request_->pgsql_lock_batch().begin()->lock_id().lock_range_column_values_size() == 0;
+      lock_it->lock_id().lock_range_column_values().empty() &&
+      lock_it->lock_id().lock_partition_column_values_size() <= 1;
   if (unlock_all) {
     request().mutable_write_batch()->add_lock_pairs()->set_is_lock(false);
     return Status::OK();
@@ -830,10 +892,14 @@ Status WriteQuery::DoExecute() {
     auto transaction_id = VERIFY_RESULT(FullyDecodeTransactionId(
       write_batch.transaction().transaction_id()));
 
-    const bool should_skip_prefix_locks = FLAGS_skip_prefix_locks && FLAGS_ysql_enable_packed_row;
+    bool should_skip_prefix_locks = FLAGS_skip_prefix_locks &&
+        FLAGS_skip_prefix_locks_for_upgrade && FLAGS_ysql_enable_packed_row;
+    fast_mode_txn_scope_ = VERIFY_RESULT(transaction_participant->ShouldUseFastMode(
+        isolation_level_, should_skip_prefix_locks, transaction_id));
+    should_skip_prefix_locks = SkipPrefixLocks(fast_mode_txn_scope_.active(), isolation_level_);
+    write_batch.mutable_transaction()->set_skip_prefix_locks(should_skip_prefix_locks);
     skip_prefix_locks = should_skip_prefix_locks ?
         dockv::SkipPrefixLocks::kTrue : dockv::SkipPrefixLocks::kFalse;
-    write_batch.mutable_transaction()->set_skip_prefix_locks(should_skip_prefix_locks);
     VLOG_WITH_FUNC(4) << "Choose skip_prefix_locks:" << skip_prefix_locks << ", isolation_level:"
         << isolation_level_ << ", transaction id:" << transaction_id;
     if (skip_prefix_locks && isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION &&
@@ -847,11 +913,17 @@ Status WriteQuery::DoExecute() {
     }
   }
 
+  // Need to release scoped operation, because lock could take significant amount of time.
+  // Also it leads to deadlock if other operation will try to shut down RocksDB at this point.
+  scoped_read_operation_.Reset();
   dockv::PartialRangeKeyIntents partial_range_key_intents(metadata.UsePartialRangeKeyIntents());
   prepare_result_ = VERIFY_RESULT(docdb::PrepareDocWriteOperation(
       doc_ops_, write_batch.read_pairs(), metrics_, isolation_level_, row_mark_type,
       transactional_table, write_batch.has_transaction(), deadline(), partial_range_key_intents,
       tablet->shared_lock_manager(), skip_prefix_locks));
+
+  scoped_read_operation_ = tablet->CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
+  RETURN_NOT_OK(scoped_read_operation_);
 
   DEBUG_ONLY_TEST_SYNC_POINT("WriteQuery::DoExecute::PreparedDocWriteOps");
 
@@ -871,13 +943,12 @@ Status WriteQuery::DoExecute() {
   }
 
   if (!tablet->txns_enabled() || !transactional_table) {
-    CompleteExecute(HybridTime::kInvalid);
+    CompleteExecute();
     return Status::OK();
   }
 
   // The request_id field should be populated for all write requests, but any read requests which
-  // trigger a write_query will not have it populated. In this case, we use -1 as the request_id,
-  // and conflict_resolution passes the serial_no to the wait queue as the request_id.
+  // trigger a write_query will not have it populated. In this case, we use -1 as the request_id.
   DCHECK(request().has_request_id() || request().write_batch().write_pairs_size() == 0);
   auto request_id = request().has_request_id() ? request().request_id() : -1;
 
@@ -940,6 +1011,8 @@ Status WriteQuery::DoExecute() {
       IllegalState, "background_transaction_id should only be set for advisory lock requests.");
 
   // TODO(wait-queues): Ensure that wait_queue respects deadline() during conflict resolution.
+  VLOG(5) << "Going to call ResolveTransactionConflicts with read_time: "
+          << (read_time_ ? read_time_.read : HybridTime::kMax);
   return docdb::ResolveTransactionConflicts(
       doc_ops_, conflict_management_policy, write_batch, request_scope_, tablet->clock()->Now(),
       read_time_ ? read_time_.read : HybridTime::kMax, write_batch.transaction().pg_txn_start_us(),
@@ -970,7 +1043,13 @@ void WriteQuery::NonTransactionalConflictsResolved(HybridTime now, HybridTime re
     tablet->clock()->Update(result);
   }
 
-  CompleteExecute(HybridTime::kInvalid);
+  auto status = PickReadTimeIfNecessary();
+  if (!status.ok()) {
+    LOG(WARNING) << status;
+    ExecuteDone(status);
+    return;
+  }
+  CompleteExecute();
 }
 
 void WriteQuery::TransactionalConflictsResolved() {
@@ -982,30 +1061,37 @@ void WriteQuery::TransactionalConflictsResolved() {
 }
 
 Status WriteQuery::DoTransactionalConflictsResolved() {
-  HybridTime safe_time;
+  RETURN_NOT_OK(PickReadTimeIfNecessary());
+  CompleteExecute();
+  return Status::OK();
+}
+
+Status WriteQuery::PickReadTimeIfNecessary() {
+  auto tablet = VERIFY_RESULT(tablet_safe());
+  auto safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
   if (!read_time_) {
-    auto tablet = VERIFY_RESULT(tablet_safe());
-    safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
     read_time_ = ReadHybridTime::FromHybridTimeRange(
         {safe_time, tablet->clock()->NowRange().second});
+    read_time_.local_limit = safe_time;
     metrics_->Increment(tablet::TabletCounters::kPickReadTimeOnDocDB);
-  } else if (prepare_result_.need_read_snapshot &&
-             isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION) {
+    return Status::OK();
+  }
+  if (prepare_result_.need_read_snapshot &&
+      isolation_level_ == IsolationLevel::SERIALIZABLE_ISOLATION) {
     return STATUS_FORMAT(
         InvalidArgument,
         "Read time should NOT be specified for serializable isolation level: $0",
         read_time_);
   }
-
-  CompleteExecute(safe_time);
+  read_time_.local_limit = std::min(read_time_.local_limit, safe_time);
   return Status::OK();
 }
 
-void WriteQuery::CompleteExecute(HybridTime safe_time) {
-  ExecuteDone(DoCompleteExecute(safe_time));
+void WriteQuery::CompleteExecute() {
+  ExecuteDone(DoCompleteExecute());
 }
 
-Status WriteQuery::DoCompleteExecute(HybridTime safe_time) {
+Status WriteQuery::DoCompleteExecute() {
   auto tablet = VERIFY_RESULT(tablet_safe());
   if (prepare_result_.need_read_snapshot && !read_time_) {
     // A read_time will be picked by the below ScopedReadOperation::Create() call.
@@ -1021,7 +1107,7 @@ Status WriteQuery::DoCompleteExecute(HybridTime safe_time) {
   //
   // Note: Acquiring the write permit pre conflict resolution could lead to other issues.
   // Refer https://github.com/yugabyte/yugabyte-db/issues/20730 for details.
-  if (PREDICT_TRUE(!GetAtomicFlag(&FLAGS_disable_alter_vs_write_mutual_exclusion))) {
+  if (PREDICT_TRUE(!FLAGS_disable_alter_vs_write_mutual_exclusion)) {
     auto write_permit = tablet->GetPermitToWrite(deadline());
     RETURN_NOT_OK(write_permit);
     // Save the write permit to be released after the operation is submitted
@@ -1061,11 +1147,30 @@ Status WriteQuery::DoCompleteExecute(HybridTime safe_time) {
       ? docdb::InitMarkerBehavior::kRequired
       : docdb::InitMarkerBehavior::kOptional;
   auto& write_batch = *request().mutable_write_batch();
+  // Only a replication apply carries a source write time. A request can carry an origin without one
+  // (CDCSDK reports it), and is then a local write.
+  std::optional<CdrMetadata> cdr_metadata;
+  if (request().xrepl_source_write_ht()) {
+    cdr_metadata = CdrMetadata{
+        .source_origin = request().xrepl_origin_id(),
+        .source_write_ht = HybridTime::FromPB(request().xrepl_source_write_ht()),
+    };
+  }
   for (;;) {
     RETURN_NOT_OK(docdb::AssembleDocWriteBatch(
         doc_ops_, read_operation_data, tablet->doc_db(), &tablet->GetSchemaPackingProvider(),
         scoped_read_operation_, &write_batch, init_marker_behavior,
-        tablet->monotonic_counter(), &read_restart_data_, tablet->metadata()->table_name()));
+        tablet->monotonic_counter(), &read_restart_data_, tablet->metadata()->table_name(),
+        cdr_metadata));
+
+    if (!read_restart_data_.is_valid() &&
+        ShouldInjectReadRestart(read_operation_data.read_time)) {
+      const auto safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
+      read_restart_data_ = ReadRestartData{
+          InjectedReadRestartTime(read_operation_data.read_time, safe_time), {}};
+      VLOG(3) << "Injected read restart " << read_restart_data_.restart_time
+              << " into write reading at " << read_operation_data.read_time;
+    }
 
     // For serializable isolation we don't fix read time, so could do read restart locally,
     // instead of failing whole transaction.
@@ -1076,7 +1181,7 @@ Status WriteQuery::DoCompleteExecute(HybridTime safe_time) {
     read_operation_data.read_time.read = read_restart_data_.restart_time;
     if (!local_limit_updated) {
       local_limit_updated = true;
-      safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
+      auto safe_time = VERIFY_RESULT(tablet->SafeTime(RequireLease::kTrue));
       read_operation_data.read_time.local_limit = std::min(
           read_operation_data.read_time.local_limit,
           safe_time);
@@ -1090,6 +1195,8 @@ Status WriteQuery::DoCompleteExecute(HybridTime safe_time) {
       doc_op->ClearResponse();
     }
   }
+  VLOG_WITH_FUNC(4)
+      << "Write batch: " << AsString(write_batch) << ", doc ops: " << AsString(doc_ops_);
 
   if (isolation_level_ == IsolationLevel::NON_TRANSACTIONAL) {
     return Status::OK();
@@ -1148,10 +1255,6 @@ void WriteQuery::RedisExecuteDone(const Status& status) {
     StartSynchronization(std::move(self_), status);
     return;
   }
-  for (auto& doc_op : doc_ops_) {
-    auto* redis_write_operation = down_cast<docdb::RedisWriteOperation*>(doc_op.get());
-    response_->add_redis_response_batch()->Swap(&redis_write_operation->response());
-  }
 
   StartSynchronization(std::move(self_), Status::OK());
 }
@@ -1177,6 +1280,7 @@ Result<bool> WriteQuery::CqlCheckSchemaVersion() {
     if (!CheckSchemaVersion(
             table_info.get(), req.schema_version(), req.is_compatible_with_previous_version(),
             error_code, index, &resp_batch)) {
+      VLOG_WITH_FUNC(4) << "Schema version mismatch for: " << AsString(req);
       ++num_mismatches;
     }
     ++index;
@@ -1211,15 +1315,17 @@ void WriteQuery::CqlExecuteDone(const Status& status) {
 }
 
 template <class Code, class Resp>
-void WriteQuery::SchemaVersionMismatch(Code code, int size, Resp* resp) {
-  for (int i = 0; i != size; ++i) {
-    auto* entry = resp->size() > i ? resp->Mutable(i) : resp->Add();
-    if (entry->status() == code) {
+void WriteQuery::SchemaVersionMismatch(Code code, size_t size, Resp* resp) {
+  while (resp->size() < size) {
+    resp->Add();
+  }
+  for (auto& entry : *resp) {
+    if (entry.status() == code) {
       continue;
     }
-    entry->Clear();
-    entry->set_status(code);
-    entry->set_error_message("Other request entry schema version mismatch");
+    entry.Clear();
+    entry.set_status(code);
+    entry.ref_error_message("Other request entry schema version mismatch");
   }
   Cancel(Status::OK());
 }
@@ -1275,7 +1381,7 @@ void WriteQuery::CompleteQLWriteBatch(const Status& status) {
       // to the one we're trying to insert here.
       VLOG(1) << "Could not apply operation to remote index " << AsString(ql_write_op->request())
                << " due to " << AsString(ql_write_op->response());
-      ql_write_op->response()->set_error_message(
+      ql_write_op->response()->dup_error_message(
           Format("Duplicate value disallowed by unique index $0",
           tablet->metadata()->table_name()));
       ql_write_op->response()->set_status(QLResponsePB::YQL_STATUS_USAGE_ERROR);
@@ -1295,7 +1401,7 @@ struct UpdateQLIndexesTask {
   client::YBClient* client = nullptr;
   client::YBTransactionPtr txn;
   client::YBSessionPtr session;
-  const ChildTransactionDataPB* child_transaction_data = nullptr;
+  const ChildTransactionDataMsg* child_transaction_data = nullptr;
   client::YBMetaDataCache* metadata_cache;
 
   std::mutex mutex;
@@ -1345,16 +1451,17 @@ struct UpdateQLIndexesTask {
       std::lock_guard lock(mutex);
       counter += write_op->index_requests().size();
     }
-    for (auto& [index_info, index_request] : write_op->index_requests()) {
-      auto callback = [self, &index_request = index_request, write_op](const auto& index_table) {
-        self->TableResolved(&index_request, write_op, index_table);
+
+    for ([[maybe_unused]] auto& [index_info, index_request] : write_op->index_requests()) {
+      auto callback = [self, index_request = index_request, write_op](const auto& index_table) {
+        self->TableResolved(index_request, write_op, index_table);
       };
       metadata_cache->GetTableAsync(index_info->table_id(), callback);
     }
   }
 
   void TableResolved(
-      QLWriteRequestPB* index_request, docdb::QLWriteOperation* write_op,
+      QLWriteRequestMsg* index_request, docdb::QLWriteOperation* write_op,
       const Result<client::GetTableResult>& index_table) {
     if (!index_table.ok()) {
       std::lock_guard lock(mutex);
@@ -1365,9 +1472,8 @@ struct UpdateQLIndexesTask {
       return;
     }
 
-    std::shared_ptr<client::YBqlWriteOp> index_op(index_table->table->NewQLWrite());
-    index_op->mutable_request()->Swap(index_request);
-    index_op->mutable_request()->MergeFrom(*index_request);
+    std::shared_ptr<client::YBqlWriteOp> index_op(
+        index_table->table->NewQLWrite(write_op->index_arena(), index_request));
 
     std::lock_guard lock(mutex);
     session->Apply(index_op);
@@ -1431,7 +1537,7 @@ void WriteQuery::UpdateQLIndexes() {
 void WriteQuery::UpdateQLIndexesFlushed(
     const client::YBSessionPtr& session, const client::YBTransactionPtr& txn,
     const IndexOps& index_ops, client::FlushStatus* flush_status) {
-  while (GetAtomicFlag(&FLAGS_TEST_writequery_stuck_from_callback_leak)) {
+  while (FLAGS_TEST_writequery_stuck_from_callback_leak) {
     std::this_thread::sleep_for(100ms);
   }
   std::unique_ptr<WriteQuery> query(std::move(self_));
@@ -1466,13 +1572,13 @@ void WriteQuery::UpdateQLIndexesFlushed(
     std::shared_ptr<client::YBqlWriteOp> index_op = pair.first;
     auto* response = pair.second->response();
     DCHECK_ONLY_NOTNULL(response);
-    auto* index_response = index_op->mutable_response();
+    auto* index_response = &index_op->response();
 
     if (index_response->status() != QLResponsePB::YQL_STATUS_OK) {
       VLOG(1) << "Got response " << index_response->ShortDebugString()
               << " for " << AsString(index_op);
       response->set_status(index_response->status());
-      response->set_error_message(std::move(*index_response->mutable_error_message()));
+      response->dup_error_message(std::move(*index_response->mutable_error_message()));
     }
     if (txn) {
       *response->mutable_child_transaction_result() = child_result;
@@ -1560,16 +1666,17 @@ void WriteQuery::IncrementActiveWriteQueryObjectsBy(int64_t value) {
   }
 }
 
-PgsqlResponsePB* WriteQuery::GetPgsqlResponseForMetricsCapture() const {
+std::pair<PgsqlResponseMsg*, PgsqlMetricsCaptureType>
+    WriteQuery::GetPgsqlResponseAndMetricsCapture() const {
   if (!pgsql_write_ops_.empty()) {
     auto& write_op = pgsql_write_ops_.at(0);
-    if (GetAtomicFlag(&FLAGS_ysql_analyze_dump_metrics) &&
-        write_op->request().metrics_capture() ==
-            PgsqlMetricsCaptureType::PGSQL_METRICS_CAPTURE_ALL) {
-      return write_op->response();
+    auto metrics_capture = write_op->request().metrics_capture();
+    if (FLAGS_ysql_analyze_dump_metrics &&
+        metrics_capture != PgsqlMetricsCaptureType::PGSQL_METRICS_CAPTURE_NONE) {
+      return {write_op->response(), metrics_capture};
     }
   }
-  return nullptr;
+  return {nullptr, PgsqlMetricsCaptureType::PGSQL_METRICS_CAPTURE_NONE};
 }
 
 }  // namespace tablet

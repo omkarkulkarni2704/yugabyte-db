@@ -74,11 +74,13 @@
 #include "utils/syscache.h"
 
 /* YB includes */
+#include "commands/trigger.h"
 #include "commands/yb_cmds.h"
 #include "commands/yb_profile.h"
 #include "commands/yb_tablegroup.h"
 #include "libpq/libpq-be.h"
 #include "pg_yb_utils.h"
+#include "utils/backend_status.h"
 
 /* Hook for plugins to get control in ProcessUtility() */
 /*
@@ -902,6 +904,20 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 				closeAllVfds(); /* probably not necessary... */
 				/* Allowed names are restricted if you're not superuser */
 				load_file(stmt->filename, !superuser());
+
+				/*
+				 * If connection manager is used, mark the connection as sticky.
+				 * A library loaded via LOAD is local to the physical backend
+				 * that executed it; without stickiness, later queries from the
+				 * same logical client may be routed to a different backend that
+				 * has not loaded the library.
+				 */
+				if (YbIsClientYsqlConnMgr())
+				{
+					elog(LOG, "Making connection sticky for LOAD '%s'",
+						 stmt->filename);
+					yb_ysql_conn_mgr_sticky_nontxn_object = true;
+				}
 			}
 			break;
 
@@ -1166,6 +1182,47 @@ standard_ProcessUtility(PlannedStmt *pstmt,
 }
 
 /*
+ * Disallow ALTER INDEX primary_key change owner because there
+ * is no separate index table for the primary key in Yugabyte.
+ */
+static void
+YbCheckAlterPrimaryIndex(const AlterTableStmt *atstmt, Oid relid)
+{
+	char *disallowed_type = NULL;
+	ListCell   *cell;
+	/*
+	 * Find the first disallowed command type, currently only AT_ChangeOwner.
+	 */
+	foreach(cell, atstmt->cmds)
+	{
+		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(cell);
+
+		if (cmd->subtype == AT_ChangeOwner)
+		{
+			disallowed_type = " owner ";
+			break;
+		}
+	}
+
+	if (!disallowed_type)
+		return;
+
+	Relation rel = RelationIdGetRelation(relid);
+	if (!rel)
+		return;
+
+	bool is_primary_key = rel->rd_index && rel->rd_index->indisprimary;
+	bool is_temp = rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP;
+	RelationClose(rel);
+	if (is_primary_key && !is_temp)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("cannot alter the primary key index \"%s\"%sdirectly",
+						atstmt->relation->relname, disallowed_type),
+				 errhint("Alter the table instead.")));
+}
+
+/*
  * The "Slow" variant of ProcessUtility should only receive statements
  * supported by the event triggers facility.  Therefore, we always
  * perform the trigger support calls if the context allows it.
@@ -1386,6 +1443,9 @@ ProcessUtilitySlow(ParseState *pstate,
 
 					if (OidIsValid(relid))
 					{
+						if (IsYugaByteEnabled() && !YBCIsInitDbModeEnvVarSet())
+							YbCheckAlterPrimaryIndex(atstmt, relid);
+
 						AlterTableUtilityContext atcontext;
 
 						/* Set up info needed for recursive callbacks ... */
@@ -1803,13 +1863,46 @@ ProcessUtilitySlow(ParseState *pstate,
 				 * command itself is queued, which is enough.
 				 */
 				EventTriggerInhibitCommandCollection();
+
+				/*
+				 * Use volatile to ensure variables survive a siglongjmp
+				 */
+				volatile BackendType yb_old_type = MyBackendType;
+				volatile bool yb_type_changed = false;
 				PG_TRY();
 				{
+					/*
+					 * YB: To avoid blocking a concurrent CREATE INDEX CONCURRENTLY DDL,
+					 * change the backend type to YB_MATVIEW_REFRESH_DDL, which will be
+					 * ignored by the WaitForYsqlBackendsCatalogVersion query logic in
+					 * CREATE INDEX CONCURRENTLY workflow. Otherwise a regular backend
+					 * will appear as a lagging backend when the matview refresh takes
+					 * long time, causing a concurrent CREATE INDEX CONCURRENTLY to time
+					 * out during its WaitForYsqlBackendsCatalogVersion call.
+					 */
+					if (IsYugaByteEnabled() &&
+						!YBCIsLegacyModeForCatalogOps() &&
+						GetCurrentTransactionNestLevel() == 1 &&
+						YbGetTriggerDepth() == 0)
+					{
+						MyBackendType = YB_MATVIEW_REFRESH_DDL;
+						if (MyBEEntry)
+							MyBEEntry->st_backendType = MyBackendType;
+						yb_type_changed = true;
+					}
 					address = ExecRefreshMatView((RefreshMatViewStmt *) parsetree,
 												 queryString, params, qc);
 				}
 				PG_FINALLY();
 				{
+					/* Always restore if we changed it, even if an error occurred */
+					if (yb_type_changed)
+					{
+						MyBackendType = yb_old_type;
+						if (MyBEEntry)
+							MyBEEntry->st_backendType = yb_old_type;
+					}
+
 					EventTriggerUndoInhibitCommandCollection();
 				}
 				PG_END_TRY();
@@ -2016,7 +2109,7 @@ ProcessUtilitySlow(ParseState *pstate,
 					/* Run parse analysis ... */
 					stmt = transformStatsStmt(relid, stmt, queryString);
 
-					address = CreateStatistics(stmt);
+					address = CreateStatistics(stmt, true);
 				}
 				break;
 
@@ -3962,11 +4055,22 @@ YBProcessUtilityDefaultHook(PlannedStmt *pstmt,
 							DestReceiver *dest,
 							QueryCompletion *qc)
 {
-	if (IsYugaByteEnabled() &&
+	bool		track_utility = IsYugaByteEnabled() &&
 		!(IsA(pstmt->utilityStmt, ExecuteStmt) ||
 		  IsA(pstmt->utilityStmt, PrepareStmt) ||
-		  IsA(pstmt->utilityStmt, DeallocateStmt) ||
-		  IsA(pstmt->utilityStmt, ExplainStmt)))
+		  IsA(pstmt->utilityStmt, DeallocateStmt));
+	/*
+	 * EXPLAIN is excluded: EXPLAIN ANALYZE's inner executor already wraps
+	 * buffering inside its measured timer, so wrapping again here would
+	 * defer the flush past that timer.
+	 */
+	bool		wrap_buffering = track_utility &&
+		!IsA(pstmt->utilityStmt, ExplainStmt);
+
+	if (track_utility)
+		YBOnUtilityOperationBegin();
+
+	if (wrap_buffering)
 	{
 		YBBeginOperationsBuffering();
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
@@ -3976,4 +4080,7 @@ YBProcessUtilityDefaultHook(PlannedStmt *pstmt,
 	else
 		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 								params, queryEnv, dest, qc);
+
+	if (track_utility)
+		YBOnUtilityOperationEnd();
 }

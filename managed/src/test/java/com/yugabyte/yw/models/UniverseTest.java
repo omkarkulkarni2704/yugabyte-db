@@ -2,18 +2,21 @@
 package com.yugabyte.yw.models;
 
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.common.RedactingService.SECRET_REPLACEMENT;
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -21,9 +24,9 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
+import com.google.common.net.HostAndPort;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.cloud.PublicCloudConstants;
@@ -35,9 +38,18 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeActionType;
+import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.ProviderInitializer;
+import com.yugabyte.yw.common.SpecificationProviderInitializer;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
@@ -48,6 +60,8 @@ import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
+import io.ebean.DB;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -62,6 +76,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import junitparams.JUnitParamsRunner;
 import junitparams.Parameters;
@@ -76,12 +91,78 @@ public class UniverseTest extends FakeDBApplication {
   private Provider defaultProvider;
   private Customer defaultCustomer;
   private CertificateHelper certificateHelper;
+  private RuntimeConfGetter mockConfGetter;
 
   @Before
   public void setUp() {
     defaultCustomer = ModelFactory.testCustomer();
     defaultProvider = ModelFactory.awsProvider(defaultCustomer);
     certificateHelper = new CertificateHelper(app.injector().instanceOf(RuntimeConfGetter.class));
+    //    mockConfGetter = Mockito.mock(RuntimeConfGetter.class);
+    //    when(mockConfGetter.getStaticConf()).thenReturn(Mockito.mock(Config.class));
+    mockConfGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+  }
+
+  @Test
+  public void testGetSummaries() {
+    Customer otherCustomer = ModelFactory.testCustomer("tc2", "Customer 2");
+    Universe first = createUniverse("first", defaultCustomer.getId());
+    Universe second = createUniverse("second", otherCustomer.getId());
+    Universe unparsable = createUniverse("unparsable", defaultCustomer.getId());
+    Universe withoutCustomer = createUniverse("without-customer", otherCustomer.getId());
+    DB.sqlUpdate(
+            "update universe set universe_details_json = 'not json' where universe_uuid = :uuid")
+        .setParameter("uuid", unparsable.getUniverseUUID())
+        .execute();
+    DB.sqlUpdate("update universe set customer_id = null where universe_uuid = :uuid")
+        .setParameter("uuid", withoutCustomer.getUniverseUUID())
+        .execute();
+
+    // The details are not read, so a universe with details that don't parse is listed. A universe
+    // without a customer is not.
+    assertEquals(
+        Set.of(
+            new Universe.Summary(first.getUniverseUUID(), "first", defaultCustomer.getId()),
+            new Universe.Summary(second.getUniverseUUID(), "second", otherCustomer.getId()),
+            new Universe.Summary(
+                unparsable.getUniverseUUID(), "unparsable", defaultCustomer.getId())),
+        new HashSet<>(Universe.getSummaries()));
+    assertEquals(
+        List.of(new Universe.Summary(second.getUniverseUUID(), "second", otherCustomer.getId())),
+        Universe.getSummaries(otherCustomer));
+  }
+
+  @Test
+  public void testShouldEnableNodeExporterHttps() {
+    Universe u = createUniverse(defaultCustomer.getId());
+    u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+    u =
+        Universe.saveDetails(
+            u.getUniverseUUID(),
+            univ -> {
+              univ.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt =
+                  true;
+              univ.getUniverseDetails()
+                  .nodeDetailsSet
+                  .forEach(
+                      n -> n.nodeExporterSystemdLevel = NodeDetails.NodeExporterSystemdLevel.USER);
+            });
+    assertTrue(Universe.shouldEnableNodeExporterHttps(u, true));
+    assertFalse(Universe.shouldEnableNodeExporterHttps(u, false));
+
+    // One node not known to be user-level keeps the universe on HTTP...
+    NodeDetails node = u.getUniverseDetails().nodeDetailsSet.iterator().next();
+    node.nodeExporterSystemdLevel = null;
+    assertFalse(Universe.shouldEnableNodeExporterHttps(u, true));
+    // ...even while it is being removed: it still runs its exporter...
+    node.state = NodeDetails.NodeState.ToBeRemoved;
+    assertFalse(Universe.shouldEnableNodeExporterHttps(u, true));
+    // ...until it is gone.
+    node.state = NodeDetails.NodeState.Removed;
+    assertTrue(Universe.shouldEnableNodeExporterHttps(u, true));
+
+    u.getUniverseDetails().getPrimaryCluster().userIntent.enableNodeToNodeEncrypt = false;
+    assertFalse(Universe.shouldEnableNodeExporterHttps(u, true));
   }
 
   @Test
@@ -130,7 +211,7 @@ public class UniverseTest extends FakeDBApplication {
     Set<UUID> uuids =
         Sets.newHashSet(u1.getUniverseUUID(), u2.getUniverseUUID(), u3.getUniverseUUID());
 
-    Set<Universe> universes = Universe.getAllPresent(uuids);
+    Set<Universe> universes = Universe.getAllWithoutResources(uuids);
     assertNotNull(universes);
     assertEquals(universes.size(), 3);
   }
@@ -172,6 +253,63 @@ public class UniverseTest extends FakeDBApplication {
   }
 
   @Test
+  public void testStoredDetailsRedactDbPasswordsAndKeepSensitiveGFlags() {
+    mutableConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.enableGFlagsSensitiveDataApiRedaction.getKey(), "true");
+    String hba =
+        "host all all 0.0.0.0/0 ldap ldapserver=ldap.example.com ldapbindpasswd=hba-secret";
+    Map<String, String> tserverGFlags =
+        Map.of("ycql_ldap_bind_passwd", "ycql-ldap-secret", GFlagsUtil.YSQL_HBA_CONF_CSV, hba);
+    Consumer<UserIntent> setDbPasswords =
+        userIntent -> {
+          userIntent.ysqlPassword = "ysql-secret";
+          userIntent.ycqlPassword = "ycql-secret";
+        };
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.setUniverseUUID(UUID.randomUUID());
+    UserIntent userIntent = new UserIntent();
+    userIntent.universeName = "stored-secrets";
+    userIntent.specificGFlags = SpecificGFlags.construct(Map.of(), tserverGFlags);
+    setDbPasswords.accept(userIntent);
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+    UUID universeUUID = Universe.create(taskParams, defaultCustomer.getId()).getUniverseUUID();
+    assertStoredDetails(universeUUID, tserverGFlags);
+
+    Universe.saveDetails(
+        universeUUID,
+        u -> setDbPasswords.accept(u.getUniverseDetails().getPrimaryCluster().userIntent));
+    assertStoredDetails(universeUUID, tserverGFlags);
+
+    // Universe attach persists through setUniverseDetails and Ebean's save(), not save(boolean).
+    Universe universe = Universe.getOrBadRequest(universeUUID);
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    setDbPasswords.accept(details.getPrimaryCluster().userIntent);
+    universe.setUniverseDetails(details);
+    universe.save();
+    assertStoredDetails(universeUUID, tserverGFlags);
+  }
+
+  private static void assertStoredDetails(UUID universeUUID, Map<String, String> tserverGFlags) {
+    String storedJson =
+        DB.sqlQuery("SELECT universe_details_json FROM universe WHERE universe_uuid = :uuid")
+            .setParameter("uuid", universeUUID)
+            .findOne()
+            .getString("universe_details_json");
+    UniverseDefinitionTaskParams stored =
+        Json.fromJson(Json.parse(storedJson), UniverseDefinitionTaskParams.class);
+    Cluster primary = stored.getPrimaryCluster();
+    assertEquals(SECRET_REPLACEMENT, primary.userIntent.ysqlPassword);
+    assertEquals(SECRET_REPLACEMENT, primary.userIntent.ycqlPassword);
+    // Nodes get their gflags from the stored details.
+    Map<String, String> nodeGFlags =
+        GFlagsUtil.getGFlagsForNode(
+            null, UniverseTaskBase.ServerType.TSERVER, primary, stored.clusters);
+    tserverGFlags.forEach((name, value) -> assertEquals(value, nodeGFlags.get(name)));
+  }
+
+  @Test
   public void testSaveDetails() {
     Universe u = createUniverse(defaultCustomer.getId());
     Universe.UniverseUpdater updater =
@@ -206,7 +344,7 @@ public class UniverseTest extends FakeDBApplication {
             node.nodeIdx = idx;
             universeDetails.nodeDetailsSet.add(node);
           }
-          universeDetails.upsertPrimaryCluster(userIntent, null);
+          universeDetails.upsertPrimaryCluster(userIntent, null, null);
           universe.setUniverseDetails(universeDetails);
         };
     u = Universe.saveDetails(u.getUniverseUUID(), updater);
@@ -296,7 +434,7 @@ public class UniverseTest extends FakeDBApplication {
               node.isMaster = true;
             }
             node.nodeIdx = idx;
-            universeDetails.upsertPrimaryCluster(userIntent, null);
+            universeDetails.upsertPrimaryCluster(userIntent, null, null);
             universeDetails.nodeDetailsSet.add(node);
           }
           universe.setUniverseDetails(universeDetails);
@@ -328,9 +466,9 @@ public class UniverseTest extends FakeDBApplication {
     Region r1 = Region.create(defaultProvider, "region-1", "Region 1", "yb-image-1");
     Region r2 = Region.create(defaultProvider, "region-2", "Region 2", "yb-image-1");
     Region r3 = Region.create(defaultProvider, "region-3", "Region 3", "yb-image-1");
-    AvailabilityZone.createOrThrow(r1, "az-1", "AZ 1", "subnet-1");
-    AvailabilityZone.createOrThrow(r2, "az-2", "AZ 2", "subnet-2");
-    AvailabilityZone.createOrThrow(r3, "az-3", "AZ 3", "subnet-3");
+    AvailabilityZone z1 = AvailabilityZone.createOrThrow(r1, "az-1", "AZ 1", "subnet-1");
+    AvailabilityZone z2 = AvailabilityZone.createOrThrow(r2, "az-2", "AZ 2", "subnet-2");
+    AvailabilityZone z3 = AvailabilityZone.createOrThrow(r3, "az-3", "AZ 3", "subnet-3");
     List<UUID> regionList = new ArrayList<>();
     regionList.add(r1.getUuid());
     regionList.add(r2.getUuid());
@@ -350,13 +488,18 @@ public class UniverseTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = 3;
     userIntent.regionList = regionList;
-    userIntent.instanceType = instanceType;
-    userIntent.provider = defaultProvider.getUuid().toString();
-    userIntent.deviceInfo = new DeviceInfo();
-    userIntent.deviceInfo.storageType = PublicCloudConstants.StorageType.IO1;
-    userIntent.deviceInfo.numVolumes = 2;
-    userIntent.deviceInfo.diskIops = 1000;
-    userIntent.deviceInfo.volumeSize = 100;
+
+    DeviceInfo deviceInfo = new DeviceInfo();
+    deviceInfo.storageType = PublicCloudConstants.StorageType.IO1;
+    deviceInfo.numVolumes = 2;
+    deviceInfo.diskIops = 1000;
+    deviceInfo.volumeSize = 100;
+
+    PlacementInfo placementInfo = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(z1.getUuid(), placementInfo);
+    PlacementInfoUtil.addPlacementZone(z2.getUuid(), placementInfo);
+    PlacementInfoUtil.addPlacementZone(z3.getUuid(), placementInfo);
+    TestUtils.initUserIntent(userIntent, defaultProvider, instanceType, deviceInfo, "demo-access");
 
     u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater(userIntent));
     u =
@@ -364,14 +507,14 @@ public class UniverseTest extends FakeDBApplication {
             u.getUniverseUUID(),
             universe -> {
               UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
-              universeDetails.getPrimaryCluster().regions = ImmutableList.of(r1, r2, r3);
+              universeDetails.getPrimaryCluster().placementInfo = placementInfo;
               universe.setUniverseDetails(universeDetails);
             });
 
     Context context = new Context(getApp().config(), u);
     UniverseResourceDetails resourceDetails =
         UniverseResourceDetails.create(u.getUniverseDetails(), context);
-    JsonNode universeJson = Json.toJson(new UniverseResp(u, null, resourceDetails, null, null));
+    JsonNode universeJson = Json.toJson(UniverseResp.create(u, null, mockConfGetter));
     assertThat(
         universeJson.get("universeUUID").asText(),
         allOf(notNullValue(), equalTo(u.getUniverseUUID().toString())));
@@ -406,21 +549,72 @@ public class UniverseTest extends FakeDBApplication {
   }
 
   @Test
-  public void testToJSONWithNullRegionList() {
+  public void testNodeExporterSidecarScrapedInUniverseResp() {
+    RuntimeConfGetter confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+    Universe k8s =
+        ModelFactory.createUniverse("k8s-resp", defaultCustomer.getId(), CloudType.kubernetes);
+    k8s =
+        Universe.saveDetails(
+            k8s.getUniverseUUID(),
+            u ->
+                u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                    "2026.2.0.0-b1");
+    assertTrue(
+        new UniverseResp(k8s, null, null, null, null, confGetter).nodeExporterSidecarScraped);
+    assertFalse(new UniverseResp(k8s, null).nodeExporterSidecarScraped);
+
+    Universe vm = createUniverse("vm-resp", defaultCustomer.getId());
+    assertFalse(
+        new UniverseResp(vm, null, null, null, null, confGetter).nodeExporterSidecarScraped);
+  }
+
+  private Universe k8sUniverseAtVersion(String name, String ybSoftwareVersion) {
+    Universe universe =
+        ModelFactory.createUniverse(name, defaultCustomer.getId(), CloudType.kubernetes);
+    return Universe.saveDetails(
+        universe.getUniverseUUID(),
+        u ->
+            u.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                ybSoftwareVersion);
+  }
+
+  @Test
+  public void testNodeExporterSidecarScrapedFollowsUniverseKeyAndVersion() {
+    RuntimeConfGetter confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+
+    Universe keyOff = k8sUniverseAtVersion("k8s-key-off", "2026.2.0.0-b1");
+    app.injector()
+        .instanceOf(SettableRuntimeConfigFactory.class)
+        .forUniverse(keyOff)
+        .setValue(UniverseConfKeys.k8sNodeExporterEnabled.getKey(), "false");
+    assertFalse(
+        new UniverseResp(keyOff, null, null, null, null, confGetter).nodeExporterSidecarScraped);
+
+    Universe belowGate = k8sUniverseAtVersion("k8s-below-gate", "2026.1.2.0-b100");
+    assertFalse(
+        new UniverseResp(belowGate, null, null, null, null, confGetter).nodeExporterSidecarScraped);
+
+    Universe noVersion = k8sUniverseAtVersion("k8s-no-version", null);
+    assertFalse(
+        new UniverseResp(noVersion, null, null, null, null, confGetter).nodeExporterSidecarScraped);
+  }
+
+  @Test
+  public void testToJSONWithRegionList() {
     Universe u = createUniverse(defaultCustomer.getId());
     u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     UserIntent ui = u.getUniverseDetails().getPrimaryCluster().userIntent;
-    ui.provider =
-        Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid().toString();
-    ui.providerType = CloudType.aws;
-    u.getUniverseDetails().upsertPrimaryCluster(ui, null);
+    UUID providerUUID = Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid();
+    TestUtils.getProviderInitializerForTests(ui, providerUUID).setProviderType(CloudType.aws);
+
+    u.getUniverseDetails().upsertPrimaryCluster(ui, null, null);
 
     JsonNode universeJson = Json.toJson(new UniverseResp(u, null));
     assertThat(
         universeJson.get("universeUUID").asText(),
         allOf(notNullValue(), equalTo(u.getUniverseUUID().toString())));
     JsonNode clusterJson = universeJson.get("universeDetails").get("clusters").get(0);
-    assertTrue(!clusterJson.get("userIntent").has("regionList"));
+    assertTrue(clusterJson.get("userIntent").has("regionList"));
     assertNull(clusterJson.get("regions"));
     assertNull(clusterJson.get("provider"));
   }
@@ -432,8 +626,10 @@ public class UniverseTest extends FakeDBApplication {
     userIntent.replicationFactor = 3;
     userIntent.regionList = new ArrayList<>();
     userIntent.masterGFlags = null;
-    userIntent.provider =
-        Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid().toString();
+    UUID providerUUID = Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid();
+
+    TestUtils.getProviderInitializerForTests(userIntent, providerUUID)
+        .setProviderType(CloudType.aws);
 
     // SaveDetails in order to generate universeDetailsJson with null gflags
     u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater(userIntent));
@@ -474,10 +670,11 @@ public class UniverseTest extends FakeDBApplication {
     Universe u = createUniverse(defaultCustomer.getId());
     u = Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     UserIntent ui = u.getUniverseDetails().getPrimaryCluster().userIntent;
-    ui.provider =
-        Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid().toString();
-    ui.providerType = CloudType.aws;
-    u.getUniverseDetails().upsertPrimaryCluster(ui, null);
+
+    UUID providerUUID = Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid();
+    TestUtils.getProviderInitializerForTests(ui, providerUUID).setProviderType(CloudType.aws);
+
+    u.getUniverseDetails().upsertPrimaryCluster(ui, null, null);
 
     JsonNode universeJson = Json.toJson(new UniverseResp(u, null));
     assertThat(
@@ -497,7 +694,7 @@ public class UniverseTest extends FakeDBApplication {
     UserIntent userIntent = getBaseIntent();
     userIntent.masterGFlags = new HashMap<>();
     userIntent.masterGFlags.put("emulate_redis_responses", "false");
-    taskParams.upsertPrimaryCluster(userIntent, null);
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
     JsonNode clusterJson = Json.toJson(taskParams).get("clusters").get(0);
 
     assertThat(
@@ -511,24 +708,27 @@ public class UniverseTest extends FakeDBApplication {
     Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     UserIntent userIntent = getBaseIntent();
-    userIntent.providerType = CloudType.aws;
-    userIntent.instanceTags = ImmutableMap.of("Cust", "Test", "Dept", "Misc");
-    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null);
+    TestUtils.existingProviderInitializer(userIntent)
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test", "Dept", "Misc"));
+    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null, null);
 
     UserIntent newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.aws;
-    newUserIntent.instanceTags = ImmutableMap.of("Cust", "Test", "Dept", "Misc");
+    TestUtils.existingProviderInitializer(newUserIntent)
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test", "Dept", "Misc"));
     Cluster newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
     assertTrue(cluster.areTagsSame(newCluster));
 
     newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.aws;
+    TestUtils.existingProviderInitializer(newUserIntent)
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test"));
     newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
-    newUserIntent.instanceTags = ImmutableMap.of("Cust", "Test");
     assertFalse(cluster.areTagsSame(newCluster));
 
     newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.aws;
+    TestUtils.existingProviderInitializer(newUserIntent).setProviderType(CloudType.aws);
     newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
     assertFalse(cluster.areTagsSame(newCluster));
   }
@@ -541,36 +741,71 @@ public class UniverseTest extends FakeDBApplication {
     Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     UserIntent userIntent = getBaseIntent();
-    userIntent.providerType = CloudType.azu;
-    userIntent.instanceTags = ImmutableMap.of("Cust", "Test", "Dept", "Misc");
-    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null);
+    TestUtils.existingProviderInitializer(userIntent)
+        .setProviderType(CloudType.azu)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test", "Dept", "Misc"));
+    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null, null);
 
     UserIntent newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.azu;
-    newUserIntent.instanceTags = ImmutableMap.of("Cust", "Test");
+    TestUtils.existingProviderInitializer(newUserIntent)
+        .setProviderType(CloudType.azu)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test"));
     Cluster newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
     assertTrue(cluster.areTagsSame(newCluster));
 
     newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.azu;
+    TestUtils.existingProviderInitializer(newUserIntent).setProviderType(CloudType.azu);
     newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
     assertTrue(cluster.areTagsSame(newCluster));
   }
 
   @Test
+  public void testAreTagsSameMulticloud() {
+    UUID providerUUID = defaultProvider.getUuid();
+    Map<String, String> tags = ImmutableMap.of("Cust", "Test", "Dept", "Misc");
+    UserIntent userIntent1 = getBaseIntent();
+    new SpecificationProviderInitializer(userIntent1, providerUUID)
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(tags);
+    Cluster cluster = new Cluster(ClusterType.PRIMARY, userIntent1);
+
+    UserIntent userIntent2 = getBaseIntent();
+    ProviderInitializer pi =
+        new SpecificationProviderInitializer(userIntent2, providerUUID)
+            .setProviderType(CloudType.aws)
+            .setInstanceTags(tags);
+    assertTrue(cluster.areTagsSame(new Cluster(ClusterType.PRIMARY, userIntent2)));
+
+    // New provider.
+    new SpecificationProviderInitializer(userIntent2, UUID.randomUUID())
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test"));
+
+    // Still true as provider was added (existing was not modified)
+    assertTrue(cluster.areTagsSame(new Cluster(ClusterType.PRIMARY, userIntent2)));
+
+    pi.setInstanceTags(ImmutableMap.of("modified", "tags"));
+    // Now false (since the first provider's tags were changed)
+    assertFalse(cluster.areTagsSame(new Cluster(ClusterType.PRIMARY, userIntent2)));
+  }
+
+  @Test
   public void testAreTagsSameErrors() {
+    UUID providerUUID = defaultProvider.getUuid();
     Universe u = createUniverse(defaultCustomer.getId());
     Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     UserIntent userIntent = getBaseIntent();
-    userIntent.providerType = CloudType.gcp;
-    userIntent.instanceTags = ImmutableMap.of("Cust", "Test", "Dept", "Misc");
-    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null);
+    new SpecificationProviderInitializer(userIntent, providerUUID)
+        .setProviderType(CloudType.gcp)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test", "Dept", "Misc"));
+    Cluster cluster = taskParams.upsertPrimaryCluster(userIntent, null, null);
 
     UserIntent newUserIntent = getBaseIntent();
-    newUserIntent.providerType = CloudType.aws;
+    new SpecificationProviderInitializer(newUserIntent, providerUUID)
+        .setProviderType(CloudType.aws)
+        .setInstanceTags(ImmutableMap.of("Cust", "Test"));
     Cluster newCluster = new Cluster(ClusterType.PRIMARY, newUserIntent);
-    newUserIntent.instanceTags = ImmutableMap.of("Cust", "Test");
     try {
       cluster.areTagsSame(newCluster);
     } catch (IllegalArgumentException iae) {
@@ -623,13 +858,15 @@ public class UniverseTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = 3;
     userIntent.regionList = regionList;
-    userIntent.instanceType = instanceType;
-    userIntent.provider = defaultProvider.getUuid().toString();
-    userIntent.deviceInfo = new DeviceInfo();
-    userIntent.deviceInfo.storageType = PublicCloudConstants.StorageType.IO1;
-    userIntent.deviceInfo.numVolumes = 2;
-    userIntent.deviceInfo.diskIops = 1000;
-    userIntent.deviceInfo.volumeSize = 100;
+
+    DeviceInfo deviceInfo = new DeviceInfo();
+    deviceInfo.storageType = PublicCloudConstants.StorageType.IO1;
+    deviceInfo.numVolumes = 2;
+    deviceInfo.diskIops = 1000;
+    deviceInfo.volumeSize = 100;
+
+    TestUtils.initUserIntent(userIntent, defaultProvider, instanceType, deviceInfo, "demo-access");
+
     return userIntent;
   }
 
@@ -668,9 +905,12 @@ public class UniverseTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = 3;
     userIntent.regionList = new ArrayList<>();
-    userIntent.provider =
-        Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid().toString();
     userIntent.numNodes = 3;
+
+    UUID providerUUID = Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid();
+    TestUtils.getProviderInitializerForTests(userIntent, providerUUID)
+        .setProviderType(CloudType.aws);
+
     u =
         Universe.saveDetails(
             u.getUniverseUUID(),
@@ -747,8 +987,10 @@ public class UniverseTest extends FakeDBApplication {
     UserIntent userIntent = new UserIntent();
     userIntent.replicationFactor = rf;
     userIntent.regionList = new ArrayList<>();
-    userIntent.provider =
-        Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid().toString();
+    UUID providerUUID = Provider.get(defaultCustomer.getUuid(), CloudType.aws).get(0).getUuid();
+    TestUtils.getProviderInitializerForTests(userIntent, providerUUID)
+        .setProviderType(CloudType.aws);
+
     userIntent.numNodes = numNodes;
     userIntent.dedicatedNodes = dedicatedNodes;
     u =
@@ -767,6 +1009,15 @@ public class UniverseTest extends FakeDBApplication {
       Set<NodeActionType> actions = new AllowedActionsHelper(u, nd).listAllowedActions();
       assertEquals(nd.isRemovable(), actions.contains(NodeActionType.DELETE));
     }
+  }
+
+  @Test
+  public void testGetNodeActions_StoppedNode() {
+    Universe u = createUniverseWithNodes(1 /* rf */, 3 /* numNodes */, true /* setMasters */);
+    NodeDetails nd = u.getNodes().iterator().next();
+    nd.state = NodeState.Stopped;
+    assertEquals(true, nd.isActionAllowedOnState(NodeActionType.DECOMMISSION));
+    assertEquals(true, nd.isActionAllowedOnState(NodeActionType.REPLACE));
   }
 
   @Test
@@ -870,13 +1121,15 @@ public class UniverseTest extends FakeDBApplication {
     UUID az2 = UUID.randomUUID();
     overrides.setAzOverrides(constructOverrides(az1, "instType1", az2, "instType2"));
     UserIntent userIntent = new UserIntent();
-    userIntent.instanceType = "instType";
-    userIntent.masterInstanceType = "masterInstType";
+    UUID providerUUID = UUID.randomUUID();
+    ProviderInitializer pi = TestUtils.intentProviderInitializer(userIntent, providerUUID);
+    pi.setInstanceType("instType");
+    pi.setMasterInstanceType("masterInstType");
     // No overrides
     assertEquals("instType", userIntent.getInstanceType(az1));
     assertEquals("instType", userIntent.getInstanceType(az2));
     assertEquals("instType", userIntent.getInstanceType(UUID.randomUUID()));
-    assertEquals("instType", userIntent.getBaseInstanceType());
+    assertEquals("instType", userIntent.getBaseInstanceType(providerUUID));
     assertEquals("instType", userIntent.getInstanceType(UniverseTaskBase.ServerType.TSERVER, null));
     assertEquals("instType", userIntent.getInstanceType(UniverseTaskBase.ServerType.MASTER, null));
     userIntent.dedicatedNodes = true;
@@ -888,9 +1141,144 @@ public class UniverseTest extends FakeDBApplication {
     assertEquals("instType1", userIntent.getInstanceType(az1));
     assertEquals("instType2", userIntent.getInstanceType(az2));
     assertEquals("instType", userIntent.getInstanceType(UUID.randomUUID()));
-    assertEquals("instType", userIntent.getBaseInstanceType());
+    assertEquals("instType", userIntent.getBaseInstanceType(providerUUID));
     assertEquals("instType1", userIntent.getInstanceType(UniverseTaskBase.ServerType.TSERVER, az1));
     assertEquals(
         "masterInstType", userIntent.getInstanceType(UniverseTaskBase.ServerType.MASTER, az1));
+  }
+
+  @Test
+  public void testGetNodePrefixesForCustomer() {
+    Universe universeA = createUniverse("universe-a", defaultCustomer.getId());
+    Universe universeB = createUniverse("universe-b", defaultCustomer.getId());
+    Customer otherCustomer = ModelFactory.testCustomer("oc", "other@customer.com");
+    ModelFactory.awsProvider(otherCustomer);
+    Universe otherUniverse = createUniverse("other-universe", otherCustomer.getId());
+
+    Set<String> prefixes = Universe.getNodePrefixesForCustomer(defaultCustomer.getId());
+
+    assertEquals(2, prefixes.size());
+    assertTrue(prefixes.contains(universeA.getUniverseDetails().nodePrefix));
+    assertTrue(prefixes.contains(universeB.getUniverseDetails().nodePrefix));
+    assertFalse(prefixes.contains(otherUniverse.getUniverseDetails().nodePrefix));
+  }
+
+  @Test
+  public void testGetNodePrefixesForCustomerSkipsBlankPrefixes() {
+    Universe universe = createUniverse(defaultCustomer.getId());
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    details.nodePrefix = "";
+    universe.setUniverseDetails(details);
+    universe.update();
+
+    Set<String> prefixes = Universe.getNodePrefixesForCustomer(defaultCustomer.getId());
+
+    assertFalse(prefixes.contains(""));
+  }
+
+  @Test
+  public void testGetNodePrefixesForCustomerEmptyWhenNoUniverses() {
+    Customer emptyCustomer = ModelFactory.testCustomer("nc", "no-universes@customer.com");
+
+    Set<String> prefixes = Universe.getNodePrefixesForCustomer(emptyCustomer.getId());
+
+    assertTrue(prefixes.isEmpty());
+  }
+
+  @Test
+  public void testFindUniverseUuidsByNodePrefix() {
+    Universe universe = createUniverse("find-me", defaultCustomer.getId());
+    String nodePrefix = universe.getUniverseDetails().nodePrefix;
+
+    List<UUID> universeUuids =
+        Universe.findUniverseUuidsByNodePrefix(defaultCustomer.getId(), nodePrefix);
+
+    assertEquals(1, universeUuids.size());
+    assertEquals(universe.getUniverseUUID(), universeUuids.get(0));
+  }
+
+  @Test
+  public void testFindUniverseUuidsByNodePrefixNotFound() {
+    createUniverse(defaultCustomer.getId());
+
+    List<UUID> universeUuids =
+        Universe.findUniverseUuidsByNodePrefix(defaultCustomer.getId(), "nonexistent-prefix");
+
+    assertTrue(universeUuids.isEmpty());
+  }
+
+  @Test
+  public void testFindUniverseUuidsByNodePrefixCustomerIsolation() {
+    Universe universe = createUniverse("shared-name", defaultCustomer.getId());
+    Customer otherCustomer = ModelFactory.testCustomer("ic", "isolated@customer.com");
+    ModelFactory.awsProvider(otherCustomer);
+    createUniverse("shared-name", otherCustomer.getId());
+
+    List<UUID> universeUuids =
+        Universe.findUniverseUuidsByNodePrefix(
+            defaultCustomer.getId(), universe.getUniverseDetails().nodePrefix);
+
+    assertEquals(1, universeUuids.size());
+    assertEquals(universe.getUniverseUUID(), universeUuids.get(0));
+  }
+
+  @Test
+  public void testFindUniverseUuidsByNodePrefixReturnsMultipleMatches() {
+    Universe universeOne = createUniverse("u1", defaultCustomer.getId());
+    Universe universeTwo = createUniverse("u2", defaultCustomer.getId());
+    String sharedPrefix = "shared-test-prefix";
+
+    UniverseDefinitionTaskParams detailsOne = universeOne.getUniverseDetails();
+    detailsOne.nodePrefix = sharedPrefix;
+    universeOne.setUniverseDetails(detailsOne);
+    universeOne.update();
+
+    UniverseDefinitionTaskParams detailsTwo = universeTwo.getUniverseDetails();
+    detailsTwo.nodePrefix = sharedPrefix;
+    universeTwo.setUniverseDetails(detailsTwo);
+    universeTwo.update();
+
+    List<UUID> universeUuids =
+        Universe.findUniverseUuidsByNodePrefix(defaultCustomer.getId(), sharedPrefix);
+
+    assertEquals(2, universeUuids.size());
+    assertTrue(universeUuids.contains(universeOne.getUniverseUUID()));
+    assertTrue(universeUuids.contains(universeTwo.getUniverseUUID()));
+  }
+
+  @Test
+  public void testGetMasterLeaderNodeOrThrowReturnsLeader() {
+    Universe u = createUniverse(defaultCustomer.getId());
+    final Universe universe =
+        Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+    NodeDetails expectedLeader = universe.getUniverseDetails().nodeDetailsSet.iterator().next();
+
+    when(mockService.getUniverseClient(any())).thenReturn(mockYBClient);
+    when(mockYBClient.getLeaderMasterHostAndPort())
+        .thenReturn(
+            HostAndPort.fromParts(
+                expectedLeader.cloudInfo.private_ip, expectedLeader.masterRpcPort));
+
+    assertEquals(expectedLeader.nodeName, universe.getMasterLeaderNodeOrThrow().nodeName);
+  }
+
+  @Test
+  public void testGetMasterLeaderNodeOrThrowWithoutLeader() {
+    Universe u = createUniverse(defaultCustomer.getId());
+    final Universe universe =
+        Universe.saveDetails(u.getUniverseUUID(), ApiUtils.mockUniverseUpdater());
+
+    when(mockService.getUniverseClient(any())).thenReturn(mockYBClient);
+    when(mockYBClient.getLeaderMasterHostAndPort()).thenReturn(null);
+
+    // The nullable accessor keeps its contract, the strict one fails with an actionable message.
+    assertNull(universe.getMasterLeaderNode());
+    RuntimeException re =
+        assertThrows(RuntimeException.class, () -> universe.getMasterLeaderNodeOrThrow());
+    assertThat(
+        re.getMessage(),
+        allOf(
+            containsString("Could not find the master leader node"),
+            containsString(universe.getUniverseUUID().toString())));
   }
 }

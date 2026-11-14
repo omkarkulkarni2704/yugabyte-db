@@ -233,6 +233,17 @@ public class Schedule extends Model {
       example = "2022-12-12T13:07:18Z")
   private Date nextScheduleTaskTime;
 
+  // true iff created through a k8s CR and controlled by the
+  // Kubernetes Operator.
+  @Column(name = "is_kubernetes_operator_controlled")
+  @ApiModelProperty(hidden = true)
+  private boolean isKubernetesOperatorControlled = false;
+
+  public void setIsKubernetesOperatorControlled(boolean isKubernetesOperatorControlled) {
+    this.isKubernetesOperatorControlled = isKubernetesOperatorControlled;
+    this.save();
+  }
+
   public void updateNextScheduleTaskTime(Date nextScheduleTime) {
     this.nextScheduleTaskTime = nextScheduleTime;
     save();
@@ -517,16 +528,16 @@ public class Schedule extends Model {
 
   public static Schedule getOrCreateSchedule(
       UUID customerUUID, BackupRequestParams scheduleParams) {
+    // Saved as the schedule's task params, which each scheduled backup runs with.
+    scheduleParams.customerUUID = customerUUID;
     Schedule schedule = null;
     Optional<Schedule> optionalSchedule =
         Schedule.maybeGetScheduleByUniverseWithName(
-            scheduleParams.scheduleName,
-            scheduleParams.getUniverseUUID(),
-            scheduleParams.customerUUID);
+            scheduleParams.scheduleName, scheduleParams.getUniverseUUID(), customerUUID);
     if (!optionalSchedule.isPresent()) {
       schedule =
           Schedule.create(
-              scheduleParams.customerUUID,
+              customerUUID,
               scheduleParams.getUniverseUUID(),
               scheduleParams,
               TaskType.CreateBackup,
@@ -824,10 +835,12 @@ public class Schedule extends Model {
             .taskType(schedule.taskType)
             .status(schedule.status)
             .cronExpression(schedule.cronExpression)
+            .useLocalTimezone(schedule.isUseLocalTimezone())
             .runningState(schedule.runningState)
             .failureCount(schedule.failureCount)
             .backlogStatus(schedule.backlogStatus)
-            .incrementBacklogStatus(schedule.incrementBacklogStatus);
+            .incrementBacklogStatus(schedule.incrementBacklogStatus)
+            .kubernetesOperatorControlled(schedule.isKubernetesOperatorControlled());
 
     ScheduleTask lastTask = ScheduleTask.getLastTask(schedule.getScheduleUUID());
     Date lastScheduledTime = null;
@@ -945,6 +958,7 @@ public class Schedule extends Model {
             .expiryTimeUnit(params.expiryTimeUnit)
             .parallelism(params.parallelism)
             .pointInTimeRestoreEnabled(params.enablePointInTimeRestore)
+            .useRoles(params.getUseRoles())
             .build();
     return backupInfo;
   }

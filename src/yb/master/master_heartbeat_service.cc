@@ -17,7 +17,7 @@
 #include <google/protobuf/repeated_field.h>
 
 #include "yb/common/common_flags.h"
-#include "yb/common/common_util.h"
+#include "yb/common/hybrid_time.h"
 #include "yb/common/pg_catversions.h"
 
 #include "yb/consensus/metadata.pb.h"
@@ -27,37 +27,42 @@
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/catalog_manager.h"
+#include "yb/master/catalog_manager_util.h"
 #include "yb/master/leader_epoch.h"
+#include "yb/master/master.h"
 #include "yb/master/master_heartbeat.pb.h"
 #include "yb/master/master_heartbeat.service.h"
+#include "yb/master/master_tablet_service.h"
 #include "yb/master/master_service_base.h"
-#include "yb/master/master_service_base-internal.h"
+#include "yb/master/master_util.h"
+#include "yb/master/scoped_leader_shared_lock-internal.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/ts_manager.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
-#include "yb/master/ysql/ysql_manager_if.h"
 #include "yb/master/yql_partitions_vtable.h"
+#include "yb/master/ysql/ysql_manager_if.h"
+
+#include "yb/rpc/rpc_context.h"
 
 #include "yb/tserver/service_util.h"
 
 #include "yb/util/debug/trace_event.h"
-#include "yb/util/flags.h"
 #include "yb/util/status_format.h"
-
-#include "yb/rpc/rpc_context.h"
+#include "yb/util/status_log.h"
 
 DEFINE_UNKNOWN_int32(tablet_report_limit, 1000,
              "Max Number of tablets to report during a single heartbeat. "
              "If this is set to INT32_MAX, then heartbeat will report all dirty tablets.");
 TAG_FLAG(tablet_report_limit, advanced);
 
+DECLARE_bool(ysql_yb_enable_listen_notify);
+
 DEFINE_test_flag(string, master_universe_uuid, "",
                  "When set, use this mocked uuid to compare against the universe_uuid "
                  "from the tserver request.");
 
-DEFINE_RUNTIME_AUTO_bool(
-    master_enable_universe_uuid_heartbeat_check, kLocalPersisted, false, true,
+DEFINE_RUNTIME_AUTO_bool(master_enable_universe_uuid_heartbeat_check, kLocalPersisted, false, true,
     "When true, enables a sanity check between masters and tservers to prevent tservers from "
     "mistakenly heartbeating to masters in different universes. Master leader will check the "
     "universe_uuid passed by tservers against with its own copy of universe_uuid "
@@ -65,12 +70,29 @@ DEFINE_RUNTIME_AUTO_bool(
     "response.");
 TAG_FLAG(master_enable_universe_uuid_heartbeat_check, advanced);
 
+DEFINE_RUNTIME_AUTO_bool(use_tablet_report_pending_config_op_id, kLocalVolatile, false, true,
+    "When true, allows master to rely on pending_config_op_id received within TServer->Master "
+    "heartbeats.");
+
 DEFINE_test_flag(bool, skip_processing_tablet_metadata, false,
                  "Whether to skip processing tablet metadata for TSHeartbeat.");
+
+DEFINE_NON_RUNTIME_uint32(xcluster_guarded_lease_duration_ms, 2 * 60 * 1000,
+    "Duration of xCluster-guarded information lease in milliseconds; not safe to lower.");
+TAG_FLAG(xcluster_guarded_lease_duration_ms, advanced);
+
+DEFINE_test_flag(bool, no_grant_xcluster_guarded_lease, false,
+    "When true, master leaves the xCluster-guarded information lease out of heartbeat "
+    "responses.  TServers then cannot acquire or extend the xCluster lease.  The rest of the "
+    "heartbeat, including the xCluster-guarded information itself, is unaffected.");
 
 DEFINE_RUNTIME_int32(catalog_manager_report_batch_size, 1,
     "The max number of tablets evaluated in the heartbeat as a single SysCatalog update.");
 TAG_FLAG(catalog_manager_report_batch_size, advanced);
+
+DEFINE_RUNTIME_int32(master_ts_heartbeat_long_operation_warning_ms, 1000,
+    "Log a warning (and dump the handler thread's stack) if processing a TSHeartbeat RPC on the "
+    "master takes longer than this many ms.");
 
 DEFINE_RUNTIME_bool(catalog_manager_wait_for_new_tablets_to_elect_leader, true,
     "Whether the catalog manager should wait for a newly created tablet to "
@@ -110,6 +132,15 @@ DEFINE_RUNTIME_bool(use_create_table_leader_hint, true,
     "Whether the Master should hint which replica for each tablet should "
     "be leader initially on tablet creation.");
 
+DEFINE_RUNTIME_bool(send_leader_blacklisted_tservers_on_heartbeat, true,
+    "When set, the master will send the list of leader-blacklisted tservers with no leaders "
+    "on the heartbeat response.");
+TAG_FLAG(send_leader_blacklisted_tservers_on_heartbeat, advanced);
+
+DEFINE_test_flag(bool, hinted_leader_election_for_existing_tablets, false,
+    "Force hinted leader elections for existing tablets too. For tests that do restarts and "
+    "expect fast leader elections.");
+
 DEFINE_test_flag(uint64, inject_latency_during_tablet_report_ms, 0,
                  "Number of milliseconds to sleep during the processing of a tablet batch.");
 
@@ -117,13 +148,14 @@ DEFINE_test_flag(bool, simulate_sys_catalog_data_loss, false,
     "On the heartbeat processing path, simulate a scenario where tablet metadata is missing due to "
     "a corruption. ");
 
-DECLARE_bool(enable_register_ts_from_raft);
+DECLARE_bool(enable_db_history_retention_pins);
 DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
-DECLARE_int32(heartbeat_rpc_timeout_ms);
+DECLARE_bool(enable_register_ts_from_raft);
+DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
 DECLARE_bool(skip_tserver_version_checks);
+DECLARE_int32(heartbeat_rpc_timeout_ms);
 
-namespace yb {
-namespace master {
+namespace yb::master {
 
 namespace {
 
@@ -171,13 +203,12 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
 
   using ReportedTablets = std::vector<ReportedTablet>;
 
-  // Returns true if report was processed, or false if full report should be requested.
   Result<bool> ProcessTabletReport(
       const TSDescriptorPtr& ts_desc,
       const NodeInstancePB& ts_instance,
-      const TabletReportPB* full_report,
+      const TabletReportPB* report_ptr,
       const LeaderEpoch& epoch,
-      TabletReportUpdatesPB* full_report_update,
+      TabletReportUpdatesPB* report_update,
       rpc::RpcContext* rpc);
 
   Status ProcessTabletReportBatch(
@@ -187,6 +218,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       ReportedTablets::iterator begin,
       ReportedTablets::iterator end,
       const LeaderEpoch& epoch,
+      CoarseTimePoint deadline,
       TabletReportUpdatesPB* full_report_update,
       std::vector<RetryingTSRpcTaskWithTablePtr>* rpcs);
 
@@ -201,7 +233,7 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
       bool is_incremental,
       const ReportedTabletPB& report,
       const LeaderEpoch& epoch,
-      std::map<TableId, TableInfo::WriteLock>* table_write_locks,
+      std::map<TableId, TableInfo::ReadLock>* table_read_locks,
       const TabletInfoPtr& tablet,
       const TabletInfo::WriteLock& tablet_lock,
       std::map<TableId, scoped_refptr<TableInfo>>* tables,
@@ -255,12 +287,18 @@ class MasterHeartbeatServiceImpl : public MasterServiceBase, public MasterHeartb
 
   void PopulatePgCatalogVersionInfo(const TSHeartbeatRequestPB& req,
                                     TSHeartbeatResponsePB& resp);
+
+  // Populate global cluster-wide database pins in the tserver heartbeat response.
+  //
+  // Since there can be other ongoing sessions that involves DBs on a tserver but the tserver
+  // itself is unaware of, every global database pin need to be included in the response.
+  void PopulateYsqlDbOldestPinnedReadTimes(TSHeartbeatResponsePB& resp);
 };
 
 Status MasterHeartbeatServiceImpl::CheckUniverseUuidMatchFromTserver(
     const UniverseUuid& tserver_universe_uuid,
     const UniverseUuid& master_universe_uuid) {
-  if (!GetAtomicFlag(&FLAGS_master_enable_universe_uuid_heartbeat_check)) {
+  if (!FLAGS_master_enable_universe_uuid_heartbeat_check) {
     return Status::OK();
   }
 
@@ -286,10 +324,12 @@ Status MasterHeartbeatServiceImpl::CheckUniverseUuidMatchFromTserver(
 void MasterHeartbeatServiceImpl::PopulatePgCatalogVersionInfo(
     const TSHeartbeatRequestPB& req,
     TSHeartbeatResponsePB& resp) {
-  // Retrieve the ysql catalog schema version. We only check --enable_ysql
-  // when --ysql_enable_db_catalog_version_mode=true to keep the logic
-  // backward compatible.
-  if (!FLAGS_ysql_enable_db_catalog_version_mode || !FLAGS_enable_ysql) {
+  // Travels with the catalog version because it is consumed at the same moment: a backend about
+  // to bump the version needs to know what its last bump is still costing the leader.
+  resp.set_ysql_catalog_prefetch_load(GetYsqlCatalogPrefetchLoad());
+  // When YSQL is disabled fall back to a single shared catalog version so that we still send
+  // something back to legacy tservers.
+  if (!FLAGS_enable_ysql) {
     uint64_t last_breaking_version = 0;
     uint64_t catalog_version = 0;
     auto s = catalog_manager_->GetYsqlCatalogVersion(
@@ -310,9 +350,10 @@ void MasterHeartbeatServiceImpl::PopulatePgCatalogVersionInfo(
 
   DbOidToCatalogVersionMap versions;
   uint64_t fingerprint; // can only be used when versions is not empty.
+  HybridTime read_ht;
   auto s = catalog_manager_->GetYsqlAllDBCatalogVersions(
       FLAGS_enable_heartbeat_pg_catalog_versions_cache /* use_cache */,
-      &versions, &fingerprint);
+      &versions, &fingerprint, &read_ht);
   if (!s.ok() || versions.empty()) {
     LOG(WARNING) << "Could not get YSQL db catalog versions for heartbeat response: "
                  << s.ToUserMessage();
@@ -333,6 +374,9 @@ void MasterHeartbeatServiceImpl::PopulatePgCatalogVersionInfo(
   }
 
   auto* const mutable_version_data = resp.mutable_db_catalog_version_data();
+  if (read_ht.is_valid()) {
+    mutable_version_data->set_catalog_versions_read_time(read_ht.ToUint64());
+  }
   for (const auto& it : versions) {
     auto* const catalog_version = mutable_version_data->add_db_catalog_versions();
     catalog_version->set_db_oid(it.first);
@@ -385,11 +429,25 @@ void MasterHeartbeatServiceImpl::PopulatePgCatalogVersionInfo(
     << tserver::CatalogInvalMessagesDataDebugString(resp);
 }
 
+void MasterHeartbeatServiceImpl::PopulateYsqlDbOldestPinnedReadTimes(TSHeartbeatResponsePB& resp) {
+  if (!FLAGS_enable_db_history_retention_pins) {
+    return;
+  }
+  auto cluster_pins = server_->ts_manager()->GetClusterYsqlDbPinsForPublishing(
+      catalog_manager_->TimeSinceElectedLeader());
+  resp.set_cluster_ysql_db_pins_ready(cluster_pins.ready);
+  for (const auto& [db_oid, pin] : cluster_pins.pins) {
+    (*resp.mutable_cluster_ysql_db_oldest_pinned_read_times())[db_oid]
+      .set_db_level_oldest_read_time(pin.ToPB());
+  }
+}
+
 void MasterHeartbeatServiceImpl::TSHeartbeat(
     const TSHeartbeatRequestPB* req,
     TSHeartbeatResponsePB* resp,
     rpc::RpcContext rpc) {
-  LongOperationTracker long_operation_tracker("TSHeartbeat", 1s);
+  LongOperationTracker long_operation_tracker(
+      "TSHeartbeat", FLAGS_master_ts_heartbeat_long_operation_warning_ms * 1ms);
 
   consensus::ConsensusStatePB cpb;
   Status s = catalog_manager_->GetCurrentConfig(&cpb);
@@ -398,9 +456,10 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     // We could enhance to fail rpc, if there are too many error, on a case by case error basis.
     LOG(WARNING) << "Could not set master raft config : " << s.ToString();
   } else if (cpb.has_config()) {
-    if (cpb.config().opid_index() > req->config_index()) {
+    if (cpb.config().committed_op_index() > req->config_index()) {
       *resp->mutable_master_config() = std::move(cpb.config());
-      LOG(INFO) << "Set config at index " << resp->master_config().opid_index() << " for ts uuid "
+      LOG(INFO) << "Set config at index " << resp->master_config().committed_op_index()
+                << " for ts uuid "
                 << req->common().ts_instance().permanent_uuid();
     }
   } // Do nothing if config not ready.
@@ -444,7 +503,19 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     }
     TSDescriptorPtr& ts_desc = *desc_result;
 
+    // Correctness requires that this occur after UpdateAndReturnTSDescriptorOrRespond.
+    auto fill_status = catalog_manager_->GetXClusterManager()->FillXClusterGuardedInfo(
+        leader_term, *resp->mutable_xcluster_guarded_info());
+    if (!fill_status.ok()) {
+      rpc.RespondFailure(fill_status.CloneAndPrepend("Failed to fill xCluster-guarded info"));
+      return;
+    }
+
     resp->set_tablet_report_limit(FLAGS_tablet_report_limit);
+
+    if (!FLAGS_TEST_no_grant_xcluster_guarded_lease) {
+      resp->set_xcluster_guarded_lease_duration_ms(FLAGS_xcluster_guarded_lease_duration_ms);
+    }
 
     // Set the TServer metrics in TS Descriptor.
     if (req->has_metrics()) {
@@ -463,6 +534,12 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
     }
     if (!*process_tablet_report_result) {
       resp->set_needs_full_tablet_report(true);
+    }
+
+    // The tserver marks this replication status as sent once we reply, so always process it.
+    for (const auto& consumer_replication_state : req->xcluster_consumer_replication_status()) {
+      catalog_manager_->GetXClusterManager()->StoreConsumerReplicationStatus(
+          consumer_replication_state);
     }
 
     if (!req->has_tablet_report() || req->tablet_report().is_incremental()) {
@@ -485,11 +562,6 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
         }
       }
 
-      for (const auto& consumer_replication_state : req->xcluster_consumer_replication_status()) {
-        catalog_manager_->GetXClusterManager()->StoreConsumerReplicationStatus(
-            consumer_replication_state);
-      }
-
       // Only process the full compaction statuses if we have plenty of time to process the work (>
       // 50% of timeout).
       safe_time_left = CoarseMonoClock::Now() + (FLAGS_heartbeat_rpc_timeout_ms * 1ms / 2);
@@ -510,9 +582,30 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
 
     auto cluster_config = server_->catalog_manager()->GetClusterConfig();
     if (cluster_config) {
-      resp->set_oid_cache_invalidations_count(cluster_config->oid_cache_invalidations_count());
+      if (!FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
+        resp->set_deprecated_oid_cache_invalidations_count(
+            cluster_config->oid_cache_invalidations_count());
+      }
+
+      uint32_t leader_drain_version = ts_desc->pending_leader_drain_notification();
+      if (leader_drain_version && FLAGS_send_leader_blacklisted_tservers_on_heartbeat) {
+        auto leader_blacklist = ToBlacklistSet(
+            GetBlacklist(*cluster_config, /*blacklist_leader=*/ true));
+        auto leaders_drained = !std::any_of(descs.begin(), descs.end(), [&](const auto& desc) {
+          return IsBlacklisted(desc->GetRegistration(), leader_blacklist) &&
+                 desc->leader_count() != 0;
+        });
+        if (leaders_drained) {
+          for (const auto& desc : descs) {
+            if (IsBlacklisted(desc->GetRegistration(), leader_blacklist)) {
+              resp->add_leader_blacklisted_tservers_with_no_leaders(desc->permanent_uuid());
+            }
+          }
+          ts_desc->exchg_pending_leader_drain_notification(leader_drain_version, 0);
+        }
+      }
     } else {
-      LOG(WARNING) << "Could not get oid_cache_invalidations_count for heartbeat response: "
+      LOG(WARNING) << "Could not get cluster config for heartbeat response: "
                    << cluster_config.status().ToUserMessage();
     }
 
@@ -524,6 +617,8 @@ void MasterHeartbeatServiceImpl::TSHeartbeat(
       *resp->mutable_auto_flags_config() = server_->GetAutoFlagsConfig();
     }
   }
+
+  PopulateYsqlDbOldestPinnedReadTimes(*resp);
 
   PopulatePgCatalogVersionInfo(*req, *resp);
 
@@ -598,7 +693,7 @@ std::pair<MasterHeartbeatServiceImpl::ReportedTablets, std::vector<TabletId>>
 
 void MasterHeartbeatServiceImpl::DeleteOrphanedTabletReplica(
     const TabletId& tablet_id, const LeaderEpoch& epoch, const TSDescriptorPtr& ts_desc) {
-  if (GetAtomicFlag(&FLAGS_master_enable_deletion_check_for_orphaned_tablets) &&
+  if (FLAGS_master_enable_deletion_check_for_orphaned_tablets &&
       !catalog_manager_->IsDeletedTabletLoadedFromSysCatalog(tablet_id)) {
     // See the comment in deleted_tablets_loaded_from_sys_catalog_ declaration for an
     // explanation of this logic.
@@ -617,52 +712,41 @@ void MasterHeartbeatServiceImpl::DeleteOrphanedTabletReplica(
       "Report from an orphaned tablet" /* reason */, epoch);
 }
 
+// Returns true if report was processed, or false if full report should be requested.
 Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
     const TSDescriptorPtr& ts_desc,
     const NodeInstancePB& ts_instance,
-    const TabletReportPB* full_report_ptr,
+    const TabletReportPB* report_ptr,
     const LeaderEpoch& epoch,
-    TabletReportUpdatesPB* full_report_update,
+    TabletReportUpdatesPB* report_update,
     rpc::RpcContext* rpc) {
-  if (!full_report_ptr) {
+  if (!report_ptr) {
     return ts_desc->has_tablet_report();
   }
-  const auto& full_report = *full_report_ptr;
+  const auto& report = *report_ptr;
 
-  if (!ts_desc->has_tablet_report()) {
-    if (full_report.is_incremental()) {
-      LOG(WARNING) << "Invalid tablet report from " << ts_desc->permanent_uuid()
-                 << ": Received an incremental tablet report when a full one was needed";
-      return false;
-    } else if (full_report.full_report_seq_no() &&
-               full_report.full_report_seq_no() != full_report.sequence_number() &&
-               full_report.full_report_seq_no() != ts_desc->receiving_full_report_seq_no()) {
-      LOG(WARNING)
-          << ts_desc->permanent_uuid()
-          << " sent full report continuation with unexpected sequence number: "
-          << full_report.full_report_seq_no() << " vs " << ts_desc->receiving_full_report_seq_no();
-      return false;
-    }
+  if (!ts_desc->PreCheckTabletReport(report)) {
+    return false;
   }
 
-  int num_tablets = full_report.updated_tablets_size();
+  int num_tablets = report.updated_tablets_size();
   TRACE_EVENT2("master", "ProcessTabletReport",
               "requestor", rpc->requestor_string(),
               "num_tablets", num_tablets);
 
   VLOG(2) << "Received tablet report from " << rpc::RequestorString(rpc) << "("
-          << ts_desc->permanent_uuid() << "): " << full_report.DebugString();
+          << ts_desc->permanent_uuid() << "): " << report.DebugString();
 
   // TODO: on a full tablet report, we may want to iterate over the tablets we think
   // the server should have, compare vs the ones being reported, and somehow mark
   // any that have been "lost" (eg somehow the tablet metadata got corrupted or something).
   auto [reported_tablets, orphaned_tablets] =
-      GetReportedAndOrphanedTablets(full_report.updated_tablets());
+      GetReportedAndOrphanedTablets(report.updated_tablets());
 
   // Process any delete requests from orphaned tablets, identified above.
   for (const auto& tablet_id : orphaned_tablets) {
     // Every tablet in the report that is processed gets a heartbeat response entry.
-    full_report_update->add_tablets()->set_tablet_id(tablet_id);
+    report_update->add_tablets()->set_tablet_id(tablet_id);
     DeleteOrphanedTabletReplica(tablet_id, epoch, ts_desc);
   }
 
@@ -671,8 +755,9 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
   });
 
   // Calculate the deadline for this expensive loop coming up.
-  const auto safe_deadline = rpc->GetClientDeadline() -
-    (FLAGS_heartbeat_rpc_timeout_ms * 1ms * FLAGS_heartbeat_safe_deadline_ratio);
+  CoarseTimePoint safe_deadline = rpc->GetClientDeadline() -
+      static_cast<int64_t>(FLAGS_heartbeat_rpc_timeout_ms * FLAGS_heartbeat_safe_deadline_ratio) *
+          1ms;
 
   // Process tablets by batches.
   for (auto tablet_iter = reported_tablets.begin(); tablet_iter != reported_tablets.end();) {
@@ -683,7 +768,7 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
     // Keeps track of all RPCs that should be sent when we're done with a single batch.
     std::vector<RetryingTSRpcTaskWithTablePtr> rpcs;
     auto status = ProcessTabletReportBatch(
-        ts_desc, ts_instance, full_report, batch_begin, tablet_iter, epoch, full_report_update,
+        ts_desc, ts_instance, report, batch_begin, tablet_iter, epoch, safe_deadline, report_update,
         &rpcs);
     if (!status.ok()) {
       for (auto& rpc : rpcs) {
@@ -714,19 +799,19 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
       // Return from here at configured safe heartbeat deadline to give the response packet time.
       if (safe_deadline < CoarseMonoClock::Now()) {
         LOG(INFO) << "Reached Heartbeat deadline. Returning early after processing "
-                  << full_report_update->tablets_size() << " tablets";
-        full_report_update->set_processing_truncated(true);
+                  << report_update->tablets_size() << " tablets";
+        report_update->set_processing_truncated(true);
         break;
       }
     }
   } // Loop to process the next batch until fully iterated.
 
-  if (!full_report.is_incremental()) {
+  if (!report.is_incremental()) {
     // A full report may take multiple heartbeats.
     // The TS communicates how much is left to process for the full report beyond this specific HB.
     bool completed_full_report =
-        full_report.remaining_tablet_count() == 0 && !full_report_update->processing_truncated();
-    if (full_report.updated_tablets_size() == 0) {
+        report.remaining_tablet_count() == 0 && !report_update->processing_truncated();
+    if (report.updated_tablets_size() == 0) {
       LOG(INFO) << ts_desc->permanent_uuid() << " sent full tablet report with 0 tablets.";
     } else if (!ts_desc->has_tablet_report()) {
       LOG(INFO) << ts_desc->permanent_uuid()
@@ -734,19 +819,12 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
                 << reported_tablets.size() << " tablets.";
     }
     if (completed_full_report) {
-      // We have a tablet report only once we're done processing all the chunks of the initial
-      // report.
-      ts_desc->set_has_tablet_report(completed_full_report);
-    } else if (!ts_desc->receiving_full_report_seq_no()) {
-      LOG_WITH_FUNC(INFO)
-          << ts_desc->permanent_uuid() << " set full report seq no: "
-          << full_report.full_report_seq_no();
-      ts_desc->set_receiving_full_report_seq_no(full_report.full_report_seq_no());
+      ts_desc->CompleteFullReport(ts_instance);
     }
   }
 
   // 14. Queue background processing if we had updates.
-  if (full_report.updated_tablets_size() > 0) {
+  if (report.updated_tablets_size() > 0) {
     catalog_manager_->WakeBgTaskIfPendingUpdates();
   }
 
@@ -755,11 +833,64 @@ Result<bool> MasterHeartbeatServiceImpl::ProcessTabletReport(
 
 int64_t GetCommittedConsensusStateOpIdIndex(const ReportedTabletPB& report) {
   if (!report.has_committed_consensus_state() ||
-      !report.committed_consensus_state().config().has_opid_index()) {
+      !report.committed_consensus_state().config().has_committed_op_index()) {
     return consensus::kInvalidOpIdIndex;
   }
 
-  return report.committed_consensus_state().config().opid_index();
+  return report.committed_consensus_state().config().committed_op_index();
+}
+
+Result<std::optional<OpId>> GetPendingConfigOpId(const ReportedTabletPB& report) {
+  if (!report.has_pending_config_op_id()) {
+    return std::nullopt;
+  }
+  const auto op_id = OpId::FromPB(report.pending_config_op_id());
+  SCHECK_FORMAT(
+      op_id.is_valid_not_empty(), InternalError, "Unexpected pending_config_op_id: $0",
+      report.pending_config_op_id());
+  return op_id;
+}
+
+// Returns true if a replica (not already tombstoned or deleted outright) should be deleted based
+// on the comparison of its committed/pending Raft config state against the master's last-known
+// committed state. Caller must additionally verify that the replica is not a member of the current
+// Raft config before acting on a true result.
+//
+// When FLAGS_use_tablet_report_pending_config_op_id is disabled, or the report's
+// pending_config_op_id is malformed, falls back to the legacy strict-less-than comparison for
+// backward compatibility.
+bool ShouldDeleteNonMember(
+    const ReportedTabletPB& report,
+    const ConsensusStatePB& prev_cstate,
+    int64_t prev_opid_index,
+    int64_t report_opid_index,
+    const TSDescriptorPtr& ts_desc) {
+  if (!FLAGS_master_tombstone_evicted_tablet_replicas ||
+    report.tablet_data_state() == TABLET_DATA_TOMBSTONED ||
+    report.tablet_data_state() == TABLET_DATA_DELETED) {
+    return false;
+  }
+
+  if (!FLAGS_use_tablet_report_pending_config_op_id) {
+    // For backward compatibility.
+    return report_opid_index < prev_opid_index;
+  }
+
+  const auto pending_config_op_id_result = GetPendingConfigOpId(report);
+  if (!pending_config_op_id_result.ok()) {
+    YB_LOG_EVERY_N_SECS(WARNING, 5)
+        << "Error getting pending_config_op_id from tablet " << report.tablet_id()
+        << " report from " << ts_desc->permanent_uuid() << ": "
+        << pending_config_op_id_result.status();
+    // Fallback to pre-pending_config_op_id logic.
+    return report_opid_index < prev_opid_index;
+  }
+
+  const auto pending_config_op_id = pending_config_op_id_result.get();
+  const auto reported_config_may_still_be_pending =
+      pending_config_op_id.has_value() &&
+      pending_config_op_id->term >= prev_cstate.current_term();
+  return report_opid_index <= prev_opid_index && !reported_config_may_still_be_pending;
 }
 
 Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
@@ -769,6 +900,7 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     ReportedTablets::iterator begin,
     ReportedTablets::iterator end,
     const LeaderEpoch& epoch,
+    CoarseTimePoint deadline,
     TabletReportUpdatesPB* full_report_update,
     std::vector<RetryingTSRpcTaskWithTablePtr>* rpcs) {
   // First Pass. Iterate in TabletId Order to discover all Table locks we'll need.
@@ -776,7 +908,7 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
   // Maps a table ID to its corresponding TableInfo.
   std::map<TableId, TableInfoPtr> table_info_map;
 
-  std::map<TableId, TableInfo::WriteLock> table_write_locks;
+  std::map<TableId, TableInfo::ReadLock> table_read_locks;
   for (auto reported_tablet = begin; reported_tablet != end; ++reported_tablet) {
     auto table = reported_tablet->info->table();
     table_info_map[table->id()] = table;
@@ -787,15 +919,17 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     }
   }
 
-  // Need to acquire locks in Id order to prevent deadlock.
+  // Need to acquire locks in Id order to prevent deadlock. Use timed acquisition bounded by the
+  // heartbeat's RPC deadline: rather than block (and risk deadlock or long contention) we give up
+  // and let the tserver retry the report on a later heartbeat.
   for (auto& [table_id, table] : table_info_map) {
-    table_write_locks[table_id] = table->LockForWrite();
+    table_read_locks[table_id] = VERIFY_RESULT(table->TryLockForRead(deadline));
   }
 
   // Check whether this is the most recent report from this tserver before performing any
   // mutations. If not, we need to stop processing here to avoid overwriting the contents of the
-  // more recent report. If a more recent report comes after this check, it cannot concurrently
-  // modify the tables / tablets in this batch because we hold write locks on the tables.
+  // more recent report. Concurrent reports for the same tablet are serialized by the per-tablet
+  // write locks taken below.
   RETURN_NOT_OK(ts_desc->IsReportCurrent(ts_instance, full_report));
 
   std::map<TabletId, TabletInfo::WriteLock> tablet_write_locks;
@@ -816,8 +950,10 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     update->set_tablet_id(tablet_id);
 
     // Get tablet lock on demand.  This works in the batch case because the loop is ordered.
-    tablet_write_locks[tablet_id] = tablet->LockForWrite();
-    auto& table_lock = table_write_locks[table->id()];
+    // Timed acquisition bounded by the RPC deadline: give up (and let the tserver retry) rather
+    // than block on a contended/deadlocking tablet write lock.
+    tablet_write_locks[tablet_id] = VERIFY_RESULT(tablet->TryLockForWrite(deadline));
+    auto& table_lock = table_read_locks[table->id()];
     auto& tablet_lock = tablet_write_locks[tablet_id];
 
     TRACE_EVENT1("master", "HandleReportedTablet", "tablet_id", report.tablet_id());
@@ -851,20 +987,12 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
       continue;
     }
 
-    // Tombstone a replica that is no longer part of the Raft config (and
-    // not already tombstoned or deleted outright).
-    //
-    // If the report includes a committed raft config, we only tombstone if the opid_index of the
-    // committed raft config is strictly less than the latest reported committed config. This
-    // prevents us from spuriously deleting replicas that have just been added to the committed
-    // config and are in the process of copying.
+    // Tombstone a replica that is no longer part of the Raft config and should be deleted as
+    // decided by ShouldDeleteNonMember.
     const ConsensusStatePB& prev_cstate = tablet_lock->pb.committed_consensus_state();
-    const int64_t prev_opid_index = prev_cstate.config().opid_index();
+    const int64_t prev_opid_index = prev_cstate.config().committed_op_index();
     const int64_t report_opid_index = GetCommittedConsensusStateOpIdIndex(report);
-    if (FLAGS_master_tombstone_evicted_tablet_replicas &&
-        report.tablet_data_state() != TABLET_DATA_TOMBSTONED &&
-        report.tablet_data_state() != TABLET_DATA_DELETED &&
-        report_opid_index < prev_opid_index &&
+    if (ShouldDeleteNonMember(report, prev_cstate, prev_opid_index, report_opid_index, ts_desc) &&
         !IsRaftConfigMember(ts_desc->permanent_uuid(), prev_cstate.config())) {
       const string delete_msg = (report_opid_index == consensus::kInvalidOpIdIndex) ?
           "Replica has no consensus available" :
@@ -909,7 +1037,7 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     if (report.has_committed_consensus_state()) {
       const bool tablet_was_running = tablet_lock->is_running();
       if (ProcessCommittedConsensusState(
-              ts_desc, full_report.is_incremental(), report, epoch, &table_write_locks, tablet,
+              ts_desc, full_report.is_incremental(), report, epoch, &table_read_locks, tablet,
               tablet_lock, &it->tables, rpcs)) {
         // If the tablet was mutated, add it to the tablets to be re-persisted.
         //
@@ -922,7 +1050,7 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
     } else if (full_report.is_incremental() &&
         (report.state() == tablet::NOT_STARTED || report.state() == tablet::BOOTSTRAPPING)) {
       // When a tablet server is restarted, it sends a full tablet report with all of its tablets
-      // in the NOT_STARTED state, so this would make the load balancer think that all the
+      // in the NOT_STARTED state, so this would make the cluster balancer think that all the
       // tablets are being remote bootstrapped at once, so only process incremental reports here.
       UpdateTabletReplicaInLocalMemory(ts_desc, nullptr /* consensus */, report, tablet);
     }
@@ -951,14 +1079,23 @@ Status MasterHeartbeatServiceImpl::ProcessTabletReportBatch(
   tablet_write_locks.clear();
 
   // Unlock the tables; we no longer need to access their state.
-  for (auto& l : table_write_locks) {
-    l.second.Commit();
-  }
-  table_write_locks.clear();
+  table_read_locks.clear();
 
   // Update the table state if all its tablets are now running.
   for (auto& [table_id, tablets] : new_running_tablets) {
-    catalog_manager_->SchedulePostTabletCreationTasks(table_info_map[table_id], epoch, tablets);
+    const auto& table_info = table_info_map[table_id];
+    catalog_manager_->SchedulePostTabletCreationTasks(table_info, epoch, tablets);
+
+    // If this is a transaction status tablet, we need to bump the transaction table versions so
+    // that tservers update their cache of usable status tablets to include this tablet.
+    // We do one incrment per status tablet here for easier testing even though one increment total
+    // is sufficient. Transaction status creations are rare, so this should not be an issue.
+    if (table_info->GetTableType() == TRANSACTION_STATUS_TABLE_TYPE) {
+      WARN_NOT_OK(
+          catalog_manager_->IncrementTransactionTablesVersion(),
+          "Failed to increment transaction status version, transaction status tablet may not be "
+          "usable until next increment");
+    }
   }
 
   // Update the relevant tablet entries in system.partitions.
@@ -990,7 +1127,7 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
     bool is_incremental,
     const ReportedTabletPB& report,
     const LeaderEpoch& epoch,
-    std::map<TableId, TableInfo::WriteLock>* table_write_locks,
+    std::map<TableId, TableInfo::ReadLock>* table_read_locks,
     const TabletInfoPtr& tablet,
     const TabletInfo::WriteLock& tablet_lock,
     std::map<TableId, scoped_refptr<TableInfo>>* tables,
@@ -1004,13 +1141,13 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
   // cache the most up-to-date config. Since it's possible for TOMBSTONED
   // replicas with no ConsensusMetadata on disk to be reported as having no
   // committed config opid_index, we skip over those replicas.
-  if (!cstate.config().has_opid_index()) {
+  if (!cstate.config().has_committed_op_index()) {
     LOG(WARNING) << "Missing opid_index in reported config: " << report.ShortDebugString();
     return false;
   }
   if (PREDICT_TRUE(FLAGS_master_ignore_stale_cstate) &&
         (cstate.current_term() < prev_cstate.current_term() ||
-        GetCommittedConsensusStateOpIdIndex(report) < prev_cstate.config().opid_index())) {
+        GetCommittedConsensusStateOpIdIndex(report) < prev_cstate.config().committed_op_index())) {
     LOG(WARNING) << "Stale heartbeat for Tablet " << tablet->ToString()
                 << " on TS " << ts_desc->permanent_uuid()
                 << " cstate=" << cstate.ShortDebugString()
@@ -1064,7 +1201,7 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
   //   the committed config's opid_index).
   // - The new cstate has a leader, and either the old cstate didn't, or
   //   there was a term change.
-  if (cstate.config().opid_index() > prev_cstate.config().opid_index() ||
+  if (cstate.config().committed_op_index() > prev_cstate.config().committed_op_index() ||
       (cstate.has_leader_uuid() &&
           (!prev_cstate.has_leader_uuid() ||
               cstate.current_term() > prev_cstate.current_term()))) {
@@ -1109,16 +1246,16 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
           // Otherwise, the TabletServer needs to remove this peer.
           rpcs->push_back(catalog_manager_->MakeDeleteReplicaTask(
               peer_uuid, tablet->table(), tablet->tablet_id(), TABLET_DATA_TOMBSTONED,
-              prev_cstate.config().opid_index(), epoch,
+              prev_cstate.config().committed_op_index(), epoch,
               Format("TS $0 not found in new config with opid_index $1",
-                    peer_uuid, cstate.config().opid_index())));
+                    peer_uuid, cstate.config().committed_op_index())));
         }
       }
     }
     // 6d(iii). Update the in-memory ReplicaLocations for this tablet using the new config.
     VLOG(2) << "Updating replicas for tablet " << tablet->tablet_id()
           << " using config reported by " << ts_desc->permanent_uuid()
-          << " to that committed in log index " << cstate.config().opid_index()
+          << " to that committed in log index " << cstate.config().committed_op_index()
           << " with leader state from term " << cstate.current_term();
     UpdateTabletReplicasAfterConfigChange(tablet, ts_desc->permanent_uuid(), cstate, report, epoch);
 
@@ -1136,11 +1273,11 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
     LOG(INFO) << "Tablet server " << ts_desc->permanent_uuid() << " sent "
               << (is_incremental ? "incremental" : "full tablet")
               << " report for " << tablet->tablet_id()
-              << ", prev state op id: " << prev_cstate.config().opid_index()
+              << ", prev state op id: " << prev_cstate.config().committed_op_index()
               << ", prev state term: " << prev_cstate.current_term()
               << ", prev state has_leader_uuid: " << prev_cstate.has_leader_uuid()
               << ". Consensus state: " << cstate.ShortDebugString();
-    if (GetAtomicFlag(&FLAGS_enable_register_ts_from_raft) &&
+    if (FLAGS_enable_register_ts_from_raft &&
         ReplicaMapDiffersFromConsensusState(tablet, cstate)) {
       LOG(INFO) << Format("Tablet replica map differs from reported consensus state. Replica map: "
           "$0. Reported consensus state: $1.", *tablet->GetReplicaLocations(),
@@ -1153,12 +1290,28 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
   }
 
   if (FLAGS_use_create_table_leader_hint && !cstate.has_leader_uuid()) {
-    catalog_manager_->StartElectionIfReady(cstate, epoch, tablet);
+    // Start hinted election only for new tablets (CREATE TABLE / split children).
+    if (tablet_lock->pb.state() == SysTabletsEntryPB::CREATING ||
+        PREDICT_FALSE(FLAGS_TEST_hinted_leader_election_for_existing_tablets)) {
+      catalog_manager_->StartElectionIfReady(cstate, epoch, tablet);
+    } else {
+      // prev_cstate aliases the dirty copy, which 6d(iv) may have overwritten.
+      VLOG(1) << "Skipping hinted leader election for existing tablet " << tablet->tablet_id()
+              << " reported by " << ts_desc->permanent_uuid() << ", tablet state: "
+              << SysTabletsEntryPB::State_Name(tablet_lock->pb.state()) << ", previous cstate: "
+              << tablet->metadata().state().pb.committed_consensus_state().ShortDebugString()
+              << ", reported cstate: " << cstate.ShortDebugString();
+    }
+  }
+
+  if (tablet_lock->pb.split_tablet_ids_size() > 0 && tablet_lock->is_hidden()) {
+    VLOG(1) << "Skipping AlterTable for hidden already-split tablet " << tablet->ToString();
+    return tablet_was_mutated;
   }
 
   // 7. Send an AlterSchema RPC if the tablet has an old schema version.
-  if (table_write_locks->count(tablet->table()->id())) {
-    const TableInfo::WriteLock& table_lock = (*table_write_locks)[tablet->table()->id()];
+  if (table_read_locks->count(tablet->table()->id())) {
+    const TableInfo::ReadLock& table_lock = (*table_read_locks)[tablet->table()->id()];
     if (report.has_schema_version() &&
         report.schema_version() != table_lock->pb.version()) {
       if (report.schema_version() > table_lock->pb.version()) {
@@ -1212,7 +1365,7 @@ bool MasterHeartbeatServiceImpl::ProcessCommittedConsensusState(
       continue;
     }
     if (tables->count(id_to_version.first)) {
-      const auto& table_lock = (*table_write_locks)[id_to_version.first];
+      const auto& table_lock = (*table_read_locks)[id_to_version.first];
       // Ignore if same version.
       if (table_lock->pb.version() == id_to_version.second) {
         continue;
@@ -1266,7 +1419,7 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     }
     auto ts_desc_result = master_->ts_manager()->LookupTSByUUID(peer.permanent_uuid());
     if (!ts_desc_result.ok()) {
-      if (!GetAtomicFlag(&FLAGS_enable_register_ts_from_raft)) {
+      if (!FLAGS_enable_register_ts_from_raft) {
         LOG(WARNING) << "Tablet server has never reported in. "
                     << "Not including in replica locations map yet. Peer: "
                     << peer.ShortDebugString()
@@ -1305,6 +1458,11 @@ void MasterHeartbeatServiceImpl::UpdateTabletReplicasAfterConfigChange(
     if (existing_replica) {
       replica.UpdateDriveInfo(existing_replica->drive_info);
       replica.UpdateLeaderLeaseInfo(existing_replica->leader_lease_info);
+    }
+    // Like the state, the report's should_disable_lb_move only applies to the sender's replica.
+    if (ts_desc->permanent_uuid() != sender_uuid) {
+      replica.should_disable_lb_move =
+          existing_replica && existing_replica->should_disable_lb_move;
     }
     auto result = replica_locations.get()->insert({ts_desc->id(), replica});
     LOG_IF(FATAL, !result.second) << "duplicate uuid: " << ts_desc->id();
@@ -1374,7 +1532,7 @@ bool IsHtLeaseExpiredForTooLong(MicrosTime now, MicrosTime ht_lease_exp) {
   const auto now_usec = boost::posix_time::microseconds(now);
   const auto ht_lease_exp_usec = boost::posix_time::microseconds(ht_lease_exp);
   return (now_usec - ht_lease_exp_usec).total_seconds() >
-      GetAtomicFlag(&FLAGS_maximum_tablet_leader_lease_expired_secs);
+      FLAGS_maximum_tablet_leader_lease_expired_secs;
 }
 
 void MasterHeartbeatServiceImpl::ProcessTabletMetadata(
@@ -1435,6 +1593,8 @@ void MasterHeartbeatServiceImpl::ProcessTabletMetadata(
     .uncompressed_sst_file_size = storage_metadata.uncompressed_sst_file_size(),
     .may_have_orphaned_post_split_data = storage_metadata.may_have_orphaned_post_split_data(),
     .total_size = storage_metadata.total_size(),
+    .vector_index_size = storage_metadata.vector_index_size(),
+    .has_active_vector_index_backfill = storage_metadata.has_active_vector_index_backfill(),
   };
   tablet->UpdateReplicaInfo(ts_uuid, drive_info, leader_lease_info);
 }
@@ -1505,9 +1665,12 @@ Status MasterHeartbeatServiceImpl::ValidateTServerUniverseOrRespond(
   }
   auto tserver_universe_uuid = *tserver_universe_uuid_res;
 
+  // Read a locked copy: tests may change this string flag concurrently.
+  std::string test_master_universe_uuid;
+  CHECK(google::GetCommandLineOption("TEST_master_universe_uuid", &test_master_universe_uuid));
   auto master_universe_uuid_res = UniverseUuid::FromString(
-      FLAGS_TEST_master_universe_uuid.empty() ? cluster_config.universe_uuid()
-                                              : FLAGS_TEST_master_universe_uuid);
+      test_master_universe_uuid.empty() ? cluster_config.universe_uuid()
+                                        : test_master_universe_uuid);
   if (!master_universe_uuid_res) {
     LOG(WARNING) << "Could not decode cluster config universe_uuid: "
                  << master_universe_uuid_res.status().ToString();
@@ -1567,10 +1730,24 @@ MasterHeartbeatServiceImpl::RegisterTServerOrRespond(
     }
   }
 
+  const auto& ts_uuid = req.common().ts_instance().permanent_uuid();
+  auto old_desc = server_->ts_manager()->LookupTSByUUID(ts_uuid);
+  int64_t old_seqno = old_desc.ok() ? (*old_desc)->latest_seqno() : -1;
+
   auto desc_result = server_->ts_manager()->RegisterFromHeartbeat(
       req, epoch, server_->MakeCloudInfoPB(), &server_->proxy_cache());
   if (desc_result.ok()) {
     LOG(INFO) << "Registering " << req.common().ts_instance().ShortDebugString();
+
+    if (FLAGS_ysql_yb_enable_listen_notify &&
+        old_seqno >= 0 &&
+        req.common().ts_instance().instance_seqno() > old_seqno) {
+      auto s = catalog_manager_->DeleteNotificationsReplicationSlot(
+          ts_uuid, req.common().ts_instance().start_time_us());
+      WARN_NOT_OK(s, Format(
+          "Failed to delete notifications replication slot for restarted tserver $0", ts_uuid));
+    }
+
     return desc_result;
   }
   auto& status = desc_result.status();
@@ -1631,5 +1808,4 @@ std::unique_ptr<rpc::ServiceIf> MakeMasterHeartbeatService(Master* master) {
   return std::make_unique<MasterHeartbeatServiceImpl>(master);
 }
 
-} // namespace master
-} // namespace yb
+} // namespace yb::master

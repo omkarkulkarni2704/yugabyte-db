@@ -14,6 +14,7 @@ import org.yb.util.json.Checkers;
 import org.yb.util.json.JsonUtil;
 import org.yb.util.json.ObjectChecker;
 import org.yb.util.json.ObjectCheckerBuilder;
+import org.yb.util.json.PropertyName;
 import org.yb.util.json.ValueChecker;
 
 import com.google.gson.JsonArray;
@@ -62,6 +63,8 @@ public class ExplainAnalyzeUtils {
 
   public static final String QUERY_ID = "Query Identifier";
 
+  public static final String PLAN_ID = "Plan Identifier";
+
   public interface TopLevelCheckerBuilder extends ObjectCheckerBuilder {
     TopLevelCheckerBuilder plan(ObjectChecker checker);
     TopLevelCheckerBuilder storageReadRequests(ValueChecker<Long> checker);
@@ -75,6 +78,8 @@ public class ExplainAnalyzeUtils {
     TopLevelCheckerBuilder storageFlushRequests(ValueChecker<Long> checker);
     TopLevelCheckerBuilder storageFlushExecutionTime(ValueChecker<Double> checker);
     TopLevelCheckerBuilder storageExecutionTime(ValueChecker<Double> checker);
+    TopLevelCheckerBuilder readMetrics(ObjectChecker checker);
+    TopLevelCheckerBuilder writeMetrics(ObjectChecker checker);
   }
 
   public interface PlanCheckerBuilder extends ObjectCheckerBuilder {
@@ -89,6 +94,8 @@ public class ExplainAnalyzeUtils {
     PlanCheckerBuilder parentRelationship(String value);
     PlanCheckerBuilder actualLoops(ValueChecker<Long> checker);
     PlanCheckerBuilder actualRows(ValueChecker<Long> checker);
+    @PropertyName("Rows Removed by Filter")
+    PlanCheckerBuilder rowsRemovedByFilter(ValueChecker<Long> checker);
 
     // Table Reads
     // The type of param is Checker and not ValueChecker<> since
@@ -121,7 +128,8 @@ public class ExplainAnalyzeUtils {
 
     // Seek and Next Estimation
     PlanCheckerBuilder estimatedSeeks(ValueChecker<Double> checker);
-    PlanCheckerBuilder estimatedNextsAndPrevs(ValueChecker<Double> checker);
+    PlanCheckerBuilder estimatedNexts(ValueChecker<Double> checker);
+    PlanCheckerBuilder estimatedPrevs(ValueChecker<Double> checker);
 
     // Roundtrips Estimation
     PlanCheckerBuilder estimatedTableRoundtrips(Checker checker);
@@ -136,10 +144,11 @@ public class ExplainAnalyzeUtils {
 
     // DocDB Metric
     PlanCheckerBuilder readMetrics(ObjectChecker checker);
+    PlanCheckerBuilder writeMetrics(ObjectChecker checker);
   }
 
   public interface MetricsCheckerBuilder extends ObjectCheckerBuilder {
-    MetricsCheckerBuilder metric(String key, ValueChecker<Double> checker);
+    MetricsCheckerBuilder metric(String key, Checker checker);
   }
 
   public static final class ExplainAnalyzeOptionsBuilder {
@@ -356,5 +365,39 @@ public class ExplainAnalyzeUtils {
       return queryId;
     }
     throw new IllegalArgumentException("Explain plan for this query returned empty.");
+  }
+
+  public static long getExplainPlanId(Statement stmt, String query)
+  throws Exception {
+    ResultSet rs = stmt.executeQuery(String.format(
+      "EXPLAIN (FORMAT json, PLANID on) %s", query));
+    rs.next();
+    JsonElement json = JsonParser.parseString(rs.getString(1));
+    JsonArray rootArray = json.getAsJsonArray();
+    if (!rootArray.isEmpty()) {
+      long planId = rootArray.get(0).getAsJsonObject().get(PLAN_ID).getAsLong();
+
+      return planId;
+    }
+    throw new IllegalArgumentException("Explain plan for this query returned empty.");
+  }
+
+  public static String getExplainOutput(Statement stmt, String query,
+                                        String format,
+                                        boolean analyze,
+                                        boolean costs,
+                                        boolean debug,
+                                        boolean dist,
+                                        boolean summary,
+                                        boolean timing,
+                                        boolean verbose) throws Exception {
+    String explainQuery = String.format(
+        "EXPLAIN (FORMAT %s, ANALYZE %b, COSTS %b, DEBUG %b, DIST %b, SUMMARY %b, " +
+        "TIMING %b, VERBOSE %b) %s", format, analyze, costs, debug, dist, summary, timing,
+        verbose, query);
+
+    ResultSet rs = stmt.executeQuery(explainQuery);
+    assertTrue(rs.next());
+    return rs.getString(1);
   }
 }

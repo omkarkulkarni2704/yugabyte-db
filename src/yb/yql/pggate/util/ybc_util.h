@@ -13,7 +13,11 @@
 // C wrappers around some YB utilities. Suitable for inclusion into C codebases such as our modified
 // version of PostgreSQL.
 
-#pragma once
+// YB: include guard instead of pragma once: this header is installed into
+// the PostgreSQL server include directory, and pragma once does not
+// deduplicate identical copies of a header visible via two paths.
+#ifndef YB_YQL_PGGATE_UTIL_YBC_UTIL_H
+#define YB_YQL_PGGATE_UTIL_YBC_UTIL_H
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -33,19 +37,24 @@ typedef struct YbcStatusStruct* YbcStatus;
 
 bool YBCStatusIsNotFound(YbcStatus s);
 bool YBCStatusIsUnknownSession(YbcStatus s);
-bool YBCStatusIsDuplicateKey(YbcStatus s);
 bool YBCStatusIsSnapshotTooOld(YbcStatus s);
+bool YBCStatusIsResponseCacheMiss(YbcStatus s);
 bool YBCStatusIsTryAgain(YbcStatus s);
+bool YBCStatusIsTimedOut(YbcStatus s);
+bool YBCStatusIsRetryableRequestTooOld(YbcStatus s);
 bool YBCStatusIsAlreadyPresent(YbcStatus s);
 bool YBCStatusIsReplicationSlotLimitReached(YbcStatus s);
-bool YBCStatusIsFatalError(YbcStatus s);
+bool YBCStatusIsNotSupported(YbcStatus s);
 uint32_t YBCStatusPgsqlError(YbcStatus s);
 void YBCFreeStatus(YbcStatus s);
 
-const char* YBCStatusFilename(YbcStatus s);
-int YBCStatusLineNumber(YbcStatus s);
-const char* YBCStatusFuncname(YbcStatus s);
-size_t YBCStatusMessageLen(YbcStatus s);
+typedef struct YbcStatusErrorLocationInfo {
+    const char *filename;
+    int lineno;
+    const char *funcname;
+} YbcStatusErrorLocationInfo;
+
+YbcStatusErrorLocationInfo YBCStatusErrorLocation(YbcStatus s);
 const char* YBCStatusMessageBegin(YbcStatus s);
 const char* YBCMessageAsCString(YbcStatus s);
 unsigned int YBCStatusRelationOid(YbcStatus s);
@@ -59,11 +68,20 @@ typedef void* (*YbcPallocFn)(size_t size);
 
 typedef struct varlena* (*YbcCstringToTextWithLenFn)(const char* c, int size);
 
+typedef void* (*YbcSwitchMemoryContextFn)(void* context);
+
+typedef void* (*YbcCreateMemoryContextFn)(void* parent, const char* name);
+
+typedef void (*YbcDeleteMemoryContextFn)(void* context);
+
 // Global initialization of the YugaByte subsystem.
 CHECKED_YBC_STATUS YBCInit(
     const char* argv0,
     YbcPallocFn palloc_fn,
-    YbcCstringToTextWithLenFn cstring_to_text_with_len_fn);
+    YbcCstringToTextWithLenFn cstring_to_text_with_len_fn,
+    YbcSwitchMemoryContextFn switch_mem_context_fn,
+    YbcCreateMemoryContextFn create_mem_context_fn,
+    YbcDeleteMemoryContextFn delete_mem_context_fn);
 
 // From glog's log_severity.h:
 // const int GLOG_INFO = 0, GLOG_WARNING = 1, GLOG_ERROR = 2, GLOG_FATAL = 3;
@@ -139,6 +157,7 @@ const char* YBCGetWaitEventType(uint32_t wait_event_info);
 const char* YBCGetWaitEventAuxDescription(uint32_t wait_event_info);
 uint8_t YBCGetConstQueryId(YbcAshConstQueryIdType type);
 uint32_t YBCWaitEventForWaitingOnTServer();
+YbcAshAuxKind YBCGetWaitEventAuxKind(uint32_t wait_event_info);
 int YBCGetRandomUniformInt(int a, int b);
 YbcWaitEventDescriptor YBCGetWaitEventDescription(size_t index);
 int YBCGetCircularBufferSizeInKiBs();
@@ -161,6 +180,32 @@ void YBCUpdateInitPostgresMetrics();
 uint16_t YBCDecodeMultiColumnHashLeftBound(const char* partition_key, size_t key_len);
 uint16_t YBCDecodeMultiColumnHashRightBound(const char* partition_key, size_t key_len);
 
+char* YBCDecodeRangePartitionKey(const char* partition_key, size_t key_len);
+
+/*
+ * Latch whether the transaction that is about to start uses object locking. PG decides it in
+ * YbSetObjectLockingForCurrTxn: the yb_enable_object_locking_infra auto flag is on, and the
+ * transaction doesn't start with yb_read_time set. The flag is PGC_SIGHUP and yb_read_time can be
+ * changed by SET LOCAL, so without a per-transaction copy object locking could flip on or off
+ * mid-transaction. Must be called from PG's StartTransaction() before AtStart_Cache(), which
+ * already consults the value, and must not be called for savepoints or for the internal
+ * transaction restarts that happen within one PG transaction.
+ */
+void YBCSetObjectLockingForCurrTxn(bool enabled);
+
+/* The value latched by YBCSetObjectLockingForCurrTxn(). */
+bool YBCIsObjectLockingLatchedForCurrTxn();
+
+bool YBCIsObjectLockingEnabled();
+
+void YBCPgSetClampUncertaintyWindow(bool clamp);
+
+bool YBCIsAutoAnalyzeEnabled();
+
+void YBCSetupCgroups();
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
+
+#endif  // YB_YQL_PGGATE_UTIL_YBC_UTIL_H

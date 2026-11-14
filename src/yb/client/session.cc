@@ -49,23 +49,27 @@ DEFINE_RUNTIME_int32(retryable_request_timeout_secs, 660,
 
 namespace yb::client {
 
-YBSession::YBSession(YBClient* client, const scoped_refptr<ClockBase>& clock) {
+YBSession::YBSession(YBClient* client, const scoped_refptr<ClockBase>& clock,
+                     const ThreadSafeArenaPtr& arena) {
   batcher_config_.client = client;
   batcher_config_.non_transactional_read_point =
       clock ? std::make_unique<ConsistentReadPoint>(clock) : nullptr;
   const auto metric_entity = client->metric_entity();
   async_rpc_metrics_ =
       metric_entity ? std::make_shared<internal::AsyncRpcMetrics>(metric_entity) : nullptr;
+  batcher_config_.arena = arena;
 }
 
-YBSession::YBSession(YBClient* client, MonoDelta delta, const scoped_refptr<ClockBase>& clock)
-    : YBSession(client, clock) {
+YBSession::YBSession(YBClient* client, MonoDelta delta, const scoped_refptr<ClockBase>& clock,
+                     const ThreadSafeArenaPtr& arena)
+    : YBSession(client, clock, arena) {
   SetTimeout(delta);
 }
 
 YBSession::YBSession(
-    YBClient* client, CoarseTimePoint deadline, const scoped_refptr<ClockBase>& clock)
-    : YBSession(client, clock) {
+    YBClient* client, CoarseTimePoint deadline, const scoped_refptr<ClockBase>& clock,
+    const ThreadSafeArenaPtr& arena)
+    : YBSession(client, clock, arena) {
   SetDeadline(deadline);
 }
 
@@ -143,6 +147,13 @@ void YBSession::SetDeadline(CoarseTimePoint deadline) {
   }
 }
 
+void YBSession::SetPoolTag(rpc::ThreadPoolTag tag) {
+  pool_tag_ = tag;
+  if (batcher_) {
+    batcher_->SetPoolTag(tag);
+  }
+}
+
 namespace {
 
 internal::BatcherPtr CreateBatcher(
@@ -151,7 +162,7 @@ internal::BatcherPtr CreateBatcher(
 
   auto batcher = std::make_shared<internal::Batcher>(
       config.client, session, config.transaction, config.read_point(), config.force_consistent_read,
-      config.leader_term);
+      config.leader_term, config.arena);
   batcher->SetRejectionScoreSource(config.rejection_score_source);
   return batcher;
 }
@@ -199,6 +210,9 @@ void BatcherFlushDone(
       status = STATUS(
           IllegalState, "Session is closed, cannot retry operations", done_batcher->LogPrefix());
     }
+    // The batcher could outlive the callback, delaying reuse of the buffers. Timed out local calls
+    // whose handlers still run keep their own references.
+    done_batcher->SetBuffersHolder(nullptr);
     MoveErrorsAndRunCallback(
         done_batcher, std::move(errors), std::move(callback), std::move(status));
     return;
@@ -230,7 +244,7 @@ void FlushBatcherAsync(
 
 } // namespace
 
-void YBSession::FlushAsync(FlushCallback callback) {
+void YBSession::FlushAsync(FlushCallback callback, std::shared_ptr<void> buffers_holder) {
   // Swap in a new batcher to start building the next batch.
   // Save off the old batcher.
   //
@@ -241,6 +255,7 @@ void YBSession::FlushAsync(FlushCallback callback) {
   internal::BatcherPtr old_batcher;
   old_batcher.swap(batcher_);
   if (old_batcher) {
+    old_batcher->SetBuffersHolder(std::move(buffers_holder));
     FlushBatcherAsync(
         old_batcher, std::move(callback), batcher_config_,
         internal::IsWithinTransactionRetry::kFalse);
@@ -304,6 +319,9 @@ internal::Batcher& YBSession::Batcher() {
   if (!batcher_) {
     auto shared_this = shared_from_this();
     batcher_config_.session = shared_this;
+    if (!batcher_config_.arena) {
+      batcher_config_.arena = SharedThreadSafeArena();
+    }
     batcher_ = CreateBatcher(shared_this, batcher_config_);
     if (deadline_ != CoarseTimePoint()) {
       batcher_->SetDeadline(deadline_);
@@ -320,6 +338,7 @@ internal::Batcher& YBSession::Batcher() {
 
       batcher_->SetDeadline(CoarseMonoClock::now() + timeout);
     }
+    batcher_->SetPoolTag(pool_tag_);
   }
   return *batcher_;
 }
@@ -327,7 +346,7 @@ internal::Batcher& YBSession::Batcher() {
 namespace {
 void PrepareAndApplyYbOp(internal::Batcher* batcher, YBOperationPtr yb_op) {
   VLOG(5) << "YBSession Apply yb_op: " << yb_op->ToString();
-  yb_op->reset_request_id();
+  yb_op->reset_retryable_request();
   batcher->Add(std::move(yb_op));
 }
 }  // namespace
@@ -432,6 +451,17 @@ void YBSession::SetObjectLockingTxnMeta(const TransactionMetadata& object_lockin
   Batcher().SetObjectLockingTxnMeta(object_locking_txn_meta);
 }
 
+const ThreadSafeArenaPtr& YBSession::arena() {
+  if (!batcher_config_.arena) {
+    batcher_config_.arena = SharedThreadSafeArena();
+  }
+  return batcher_config_.arena;
+}
+
+void YBSession::ResetArena(const ThreadSafeArenaPtr& arena) {
+  batcher_config_.arena = arena;
+}
+
 bool ShouldSessionRetryError(const Status& status) {
   return IsRetryableClientError(status) ||
          tserver::TabletServerError(status) == tserver::TabletServerErrorPB::TABLET_SPLIT ||
@@ -453,7 +483,7 @@ int RetryableRequestTimeoutSecs(TableType table_type) {
   const int client_timeout_ms = table_type == TableType::PGSQL_TABLE_TYPE
       ? YsqlClientReadWriteTimeoutMs()
       : FLAGS_client_read_write_timeout_ms;
-  return std::min(GetAtomicFlag(&FLAGS_retryable_request_timeout_secs), client_timeout_ms / 1000);
+  return std::min(FLAGS_retryable_request_timeout_secs, client_timeout_ms / 1000);
 }
 
 } // namespace yb::client

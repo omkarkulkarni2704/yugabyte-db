@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <optional>
 #include <queue>
 
 #include <boost/range/iterator_range.hpp>
@@ -22,10 +23,12 @@
 #include "yb/rocksdb/util/heap.h"
 
 #include "yb/util/misaligned_ptr.h"
+#include "yb/util/result.h"
 
 #include "yb/vector_index/vector_index_fwd.h"
 #include "yb/vector_index/distance.h"
 #include "yb/vector_index/hnsw_util.h"
+#include "yb/vector_index/hnswlib_include.h"
 #include "yb/vector_index/usearch_include_wrapper_internal.h"
 
 namespace yb {
@@ -41,9 +44,16 @@ struct YbHnswVectorData;
 
 // Provides access to a raw bytes data for a single search.
 // Could be reused between searches using Bind/Release method.
+// After a block fails to load, the error is kept in status(), and no more blocks are loaded:
+// accessors return null pointers and empty ranges instead. A search stops after the neighbor list
+// it is visiting, and never passes a vector it failed to read to the filter.
 class SearchCache {
  public:
   const std::byte* Data(size_t index);
+
+  const Status& status() const {
+    return status_;
+  }
 
   void Bind(std::reference_wrapper<const Header> header, FileBlockCache& cache);
   void Release();
@@ -53,7 +63,9 @@ class SearchCache {
   MisalignedPtr<const YbHnswVectorData> VectorHeader(size_t vector);
   boost::iterator_range<MisalignedPtr<const VectorNo>> GetNeighborsInBaseLayer(
       size_t vector);
-  vector_index::VectorId GetVectorData(size_t vector);
+  // Returns the vector id and the payload attached to the vector, decoded from the same aux
+  // data slice. The payload is an empty slice when there is no payload.
+  std::pair<vector_index::VectorId, Slice> GetVectorIdAndPayload(size_t vector);
   const std::byte* CoordinatesPtr(size_t vector);
 
  private:
@@ -65,6 +77,7 @@ class SearchCache {
   FileBlockCache* file_block_cache_ = nullptr;
   std::vector<const std::byte*> blocks_;
   std::vector<size_t> used_blocks_;
+  Status status_;
 };
 
 class SearchCacheScope {
@@ -106,28 +119,57 @@ struct YbHnswSearchContext {
   SearchCache search_cache;
 };
 
+class YbHnswMetric {
+ public:
+  virtual ~YbHnswMetric() = default;
+  virtual HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) = 0;
+};
+
+class UsearchMetric : public YbHnswMetric {
+ public:
+  using Impl = unum::usearch::metric_punned_t;
+
+  explicit UsearchMetric(const Impl& metric) : impl_(metric) {}
+
+  HnswDistanceType Distance(const std::byte* lhs, const std::byte* rhs) override;
+
+ private:
+  unum::usearch::metric_punned_t impl_;
+};
+
 class YbHnsw {
  public:
   using CoordinateType = float;
   using DistanceType = HnswDistanceType;
-  using Metric = unum::usearch::metric_punned_t;
+  using Metric = YbHnswMetric;
+  using MetricPtr = std::unique_ptr<Metric>;
   using SearchResult = std::vector<vector_index::VectorWithDistance<DistanceType>>;
 
-  YbHnsw(const Metric& metric, BlockCachePtr block_cache);
+  YbHnsw(const UsearchMetric::Impl& metric, BlockCachePtr block_cache)
+      : YbHnsw(std::make_unique<UsearchMetric>(metric), block_cache) {
+  }
+
+  YbHnsw(MetricPtr&& metric, BlockCachePtr block_cache);
   ~YbHnsw();
 
   // Imports specified index to YbHnsw structure, also storing this structure to disk.
+  // payloads provides payloads attached to vectors, stored in the aux data.
+  // It is null when the chunk does not store payloads.
   Status Import(
-    const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path);
+    const unum::usearch::index_dense_gt<vector_index::VectorId>& index, const std::string& path,
+    const vector_index::VectorPayloadMap* payloads);
+  Status Import(
+    const HnswlibIndex<DistanceType>& index, const std::string& path,
+    const vector_index::VectorPayloadMap* payloads);
 
   // Initialize YbHnsw from specified file, using block_cache to cache blocks.
   Status Init(const std::string& path);
 
-  SearchResult Search(
+  Result<SearchResult> Search(
       const std::byte* query_vector, const vector_index::SearchOptions& options,
       YbHnswSearchContext& context) const;
 
-  SearchResult Search(
+  Result<SearchResult> Search(
       const CoordinateType* query_vector, const vector_index::SearchOptions& options,
       YbHnswSearchContext& context) const {
     return Search(
@@ -141,20 +183,35 @@ class YbHnsw {
  private:
   friend class SearchCacheScope;
 
+  // Returns the entry vector of the tenant, nullopt when the chunk has no vectors of the tenant or
+  // the directory block failed to load, see SearchCache::status().
+  std::optional<VectorNo> FindTenantEntry(Slice tenant, SearchCache& cache) const;
+
+  // Searches starting from entry at its level.
+  SearchResult SearchFrom(
+      const std::byte* query_vector, VectorNo entry, const vector_index::SearchOptions& options,
+      YbHnswSearchContext& context) const;
+
+  // Tenants are not linked to each other, so a search without a tenant searches from the entry
+  // vector of every tenant.
+  // TODO(#36087): DocDB passes no tenant yet, so a search of a chunk with tenants searches every
+  // tenant, one at a time.
+  SearchResult SearchAllTenants(
+      const std::byte* query_vector, const vector_index::SearchOptions& options,
+      YbHnswSearchContext& context) const;
+
+  size_t VectorLevel(VectorNo vector) const;
+
   std::pair<VectorNo, DistanceType> SearchInNonBaseLayers(
-      const std::byte* query_vector, SearchCache& cache) const;
+      const std::byte* query_vector, VectorNo entry, SearchCache& cache) const;
   void SearchInBaseLayer(
       const std::byte* query_vector, VectorNo best_vector, DistanceType best_dist,
       const vector_index::SearchOptions& options, YbHnswSearchContext& context) const;
   SearchResult MakeResult(size_t max_results, YbHnswSearchContext& context) const;
 
   DistanceType Distance(const std::byte* lhs, size_t vector, SearchCache& cache) const;
-  boost::iterator_range<MisalignedPtr<const CoordinateType>> MakeCoordinates(
-      const std::byte* ptr) const;
-  boost::iterator_range<MisalignedPtr<const CoordinateType>> Coordinates(
-      size_t vector, SearchCache& cache) const;
 
-  Metric metric_;
+  MetricPtr metric_;
   const BlockCachePtr block_cache_;
 
   Header header_;

@@ -11,7 +11,11 @@
 // under the License.
 //
 
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "yb/client/client_fwd.h"
 #include "yb/client/meta_cache.h"
@@ -19,13 +23,20 @@
 #include "yb/client/table_info.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema.h"
+#include "yb/common/transaction.h"
 #include "yb/common/wire_protocol.h"
+
+#include "yb/consensus/consensus.h"
+#include "yb/consensus/consensus_types.pb.h"
+#include "yb/consensus/raft_consensus.h"
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/key_entry_value.h"
 #include "yb/dockv/partition.h"
 
 #include "yb/gutil/dynamic_annotations.h"
@@ -33,12 +44,12 @@
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master_admin.pb.h"
-#include "yb/master/mini_master.h"
 
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/db/filename.h"
 
 #include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_bootstrap_if.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
@@ -50,9 +61,12 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/json_document.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/monotime.h"
 #include "yb/util/range.h"
+#include "yb/util/status_log.h"
 #include "yb/util/string_case.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/sync_point.h"
@@ -60,24 +74,34 @@
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tsan_util.h"
 
+#include "yb/client/snapshot_test_util.h"
+
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 #include "yb/yql/pgwrapper/pg_tablet_split_test_base.h"
 #include "yb/yql/pgwrapper/pg_test_utils.h"
 
+DECLARE_bool(delete_intents_sst_files);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_object_locking_for_table_locks);
-DECLARE_bool(enable_wait_queues);
+DECLARE_bool(enable_scan_choices_variable_bloom_filter);
+DECLARE_bool(rocksdb_disable_compactions);
+DECLARE_bool(use_cross_split_key_detection_algorithm);
 DECLARE_bool(ysql_enable_packed_row);
+DECLARE_bool(ysql_enable_write_pipelining);
 DECLARE_int32(cleanup_split_tablets_interval_sec);
+DECLARE_int32(intents_flush_max_delay_ms);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
+DECLARE_int32(timestamp_history_retention_interval_sec);
 DECLARE_int32(ysql_client_read_write_timeout_ms);
-DECLARE_int64(db_block_size_bytes);
-DECLARE_uint64(post_split_compaction_input_size_threshold_bytes);
-DECLARE_string(ysql_pg_conf_csv);
 DECLARE_int32(ysql_select_parallelism);
+DECLARE_int64(db_block_size_bytes);
+DECLARE_uint32(ddl_verification_timeout_multiplier);
+DECLARE_uint64(post_split_compaction_input_size_threshold_bytes);
 DECLARE_uint64(rpc_max_message_size);
 
 DECLARE_bool(TEST_asyncrpc_common_response_check_fail_once);
+DECLARE_bool(TEST_disable_flush_on_shutdown);
+DECLARE_bool(TEST_pause_apply_tablet_split);
 DECLARE_bool(TEST_pause_before_full_compaction);
 DECLARE_bool(TEST_skip_deleting_split_tablets);
 DECLARE_bool(TEST_skip_partitioning_version_validation);
@@ -193,7 +217,12 @@ class PgTabletSplitTest : public PgTabletSplitTestBase {
     RETURN_NOT_OK(WaitForTableIntentsApplied(cluster_.get(), peer->tablet_metadata()->table_id()));
     auto tablet = peer->shared_tablet_maybe_null();
     SCHECK_NOTNULL(tablet);
-    return tablet->Flush(tablet::FlushMode::kSync);
+    return tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly);
+  }
+
+  Status WaitForIntentsAppliedAndFlush() {
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    return cluster_->FlushTablets();
   }
 
   Result<RemoteTabletPtr> LookupTabletById(const TabletId& tablet_id,
@@ -215,6 +244,67 @@ class PgTabletSplitTest : public PgTabletSplitTestBase {
     auto deadline = ToCoarse(MonoTime::Now() + MonoDelta::FromSeconds(3 * kTimeMultiplier));
     return VERIFY_RESULT(client_->LookupTabletByKeyFuture(table, partition_key, deadline).get());
   }
+
+  Result<std::unordered_set<TableId>> ListYsqlTableIds() {
+    std::unordered_set<TableId> ids;
+    for (const auto& table : VERIFY_RESULT(client_->ListTables())) {
+      if (table.namespace_type() == YQL_DATABASE_PGSQL) {
+        ids.insert(table.table_id());
+      }
+    }
+    return ids;
+  }
+
+  // A DDL that populates a new relation does not always leave the new DocDB table under a name a
+  // test can look up: an ALTER rewrite leaves both tables sharing the original's name, and a
+  // matview refresh names its new heap internally. Diffing the catalog around the DDL does not
+  // depend on naming.
+  Result<std::vector<TableId>> TablesCreatedSince(const std::unordered_set<TableId>& before) {
+    std::vector<TableId> created;
+    for (const auto& table : VERIFY_RESULT(client_->ListTables())) {
+      if (table.namespace_type() == YQL_DATABASE_PGSQL && !before.count(table.table_id())) {
+        created.push_back(table.table_id());
+      }
+    }
+    return created;
+  }
+
+  // Runs |ddl| inside an open transaction and checks that every DocDB table it creates is refused
+  // for splitting until that transaction commits, and splittable once it has. A manual split drives
+  // the check directly, which avoids having to grow a table past a size threshold.
+  void AssertSplitHeldBackUntilCommit(PGConn* conn, const std::string& ddl) {
+    SCOPED_TRACE(ddl);
+    const auto before = ASSERT_RESULT(ListYsqlTableIds());
+
+    ASSERT_OK(conn->Execute("BEGIN"));
+    ASSERT_OK(conn->Execute(ddl));
+    ASSERT_OK(cluster_->FlushTablets());
+
+    const auto created = ASSERT_RESULT(TablesCreatedSince(before));
+    ASSERT_FALSE(created.empty()) << "the statement created no DocDB table";
+    for (const auto& table_id : created) {
+      SCOPED_TRACE(table_id);
+      // Split through the master admin RPC, the path yb-admin split_tablet takes. It is the entry
+      // point that runs ValidateSplitCandidate; CatalogManager::SplitTablet(TabletId), which
+      // PgTabletSplitTestBase::SplitTablet calls, schedules the split without validating it.
+      const auto tablet_id = ASSERT_RESULT(GetOnlyTabletId(table_id));
+      ASSERT_NOK_STR_CONTAINS(
+          InvokeSplitTabletRpc(cluster_.get(), tablet_id),
+          "creating transaction has not committed");
+    }
+
+    // Committing clears the DDL verifier state, so the new tables become eligible for splitting.
+    ASSERT_OK(conn->Execute("COMMIT"));
+    // Unless the new-relation fastpath is enabled for transaction blocks the rows sit in the
+    // intents DB until the commit is applied, and the split needs a key from the regular DB.
+    ASSERT_OK(WaitForIntentsAppliedAndFlush());
+    for (const auto& table_id : created) {
+      SCOPED_TRACE(table_id);
+      const auto tablet_id = ASSERT_RESULT(GetOnlyTabletId(table_id));
+      ASSERT_OK(InvokeSplitTabletRpc(cluster_.get(), tablet_id));
+      ASSERT_OK(WaitForSplitCompletion(table_id));
+    }
+  }
 };
 
 TEST_F(PgTabletSplitTest, SplitDuringLongRunningTransaction) {
@@ -225,7 +315,7 @@ TEST_F(PgTabletSplitTest, SplitDuringLongRunningTransaction) {
   ASSERT_OK(conn.Execute(
       "INSERT INTO t SELECT i, 1 FROM (SELECT generate_series(1, 10000) i) t2;"));
 
-  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
 
@@ -249,7 +339,7 @@ TEST_F(PgTabletSplitTest, SplitDuringLongRunningTransaction) {
 }
 
 // The below test asserts that the intent iterator created during conflict resolution rightly checks
-// conflicts for the empty doc key and that it doesn't get iniaited with the tablet's key bounds.
+// conflicts for the empty doc key and that it doesn't get initialized with the tablet's key bounds.
 //
 // Refer https://github.com/yugabyte/yugabyte-db/issues/22630 for details.
 #ifndef NDEBUG
@@ -266,7 +356,8 @@ TEST_F(PgTabletSplitTest, TestConflictResolutionChecksConflictsAgainstEmptyKey) 
 
   ASSERT_OK(WaitForAnySstFiles(parent_peer));
   auto tablet = ASSERT_RESULT(parent_peer->shared_tablet());
-  const auto encoded_split_key = ASSERT_RESULT(tablet->GetEncodedMiddleSplitKey());
+  const auto split_keys = ASSERT_RESULT(tablet->GetSplitKeys(kDefaultNumSplitParts));
+  const auto& encoded_split_key = split_keys.encoded_keys.front();
   const auto doc_key_hash = ASSERT_RESULT(dockv::DecodeDocKeyHash(encoded_split_key)).value();
 
   ASSERT_OK(SplitSingleTablet(table_id));
@@ -299,14 +390,149 @@ TEST_F(PgTabletSplitTest, TestConflictResolutionChecksConflictsAgainstEmptyKey) 
 }
 #endif // NDEBUG
 
+TEST_F(PgTabletSplitTest, TestDisableSplitWhenTableIsBeingHidden) {
+  // Create snapshot to prevent deletion and force table into hidden state.
+  client::SnapshotTestUtil snapshot_util(*cluster_, client_->proxy_cache());
+  ASSERT_RESULT(snapshot_util.CreateSchedule(
+      "yugabyte", client::WaitSnapshot::kFalse, 2s, 5s));
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+  ASSERT_OK(conn.Execute("CREATE INDEX idx on t(v) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("idx"));
+  const auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(1, peers.size());
+  const auto& parent_peer = peers[0];
+  ASSERT_OK(WaitForAnySstFiles(parent_peer));
+
+  // Synchronization to achieve the following order:
+  // 1. drop table computes all tablets the delete rpc needs to be sent to
+  // 2. attempt to split the tablet before the above delete rpcs get sent fails
+  // 3. delete rpcs get sent to the tservers, and the table gets hidden once they succeed
+  yb::SyncPoint::GetInstance()->LoadDependency({
+    {
+      "CatalogManager::DeleteOrHideTabletsAndSendRequests::Start",
+      "TestDDLAmidstSplitExitsGracefully::1"
+    },
+    {
+      "TestDDLAmidstSplitExitsGracefully::2",
+      "CatalogManager::DeleteOrHideTabletsAndSendRequests::AddToMaps"
+    }});
+  yb::SyncPoint::GetInstance()->ClearTrace();
+  yb::SyncPoint::GetInstance()->EnableProcessing();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ddl_verification_timeout_multiplier) = 0;
+
+  auto log_waiter = StringWaiterLogSink("Marking table as HIDDEN: idx");
+  auto status_future = std::async(std::launch::async, [&]() -> Status {
+    auto conn = VERIFY_RESULT(Connect());
+    return conn.Execute("DROP INDEX idx");
+  });
+  TEST_SYNC_POINT("TestDDLAmidstSplitExitsGracefully::1");
+  ASSERT_NOK_STR_CONTAINS(
+      InvokeSplitsAndWaitForDataCompacted(table_id, TabletSelector(1, SelectFirstTabletPolicy())),
+      "Table is in hide_state: HIDING; ignoring for splitting");
+  TEST_SYNC_POINT("TestDDLAmidstSplitExitsGracefully::2");
+  ASSERT_OK(status_future.get());
+
+  ASSERT_OK(log_waiter.WaitFor(MonoDelta::FromSeconds(5 * kTimeMultiplier)));
+}
+
+class PgTabletSplitUncommittedDdlTest : public PgTabletSplitTest {
+ protected:
+  void SetUp() override {
+    ToggleDDLMode(/* use_legacy = */ false);
+    PgTabletSplitTest::SetUp();
+  }
+};
+
+// A DocDB table created by a transaction that has not committed is still being loaded, so
+// splitting it is refused until that transaction commits. The tests below cover the DDL shapes
+// that populate a brand new DocDB table, all of which the new-relation fastpath writes to directly
+// and so can grow past a split threshold while the statement is still running.
+
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileCtasIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE src(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO src SELECT i,i FROM generate_series(1, 10000) as i"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "CREATE TABLE clone AS SELECT * FROM src");
+}
+
+// Adding a primary key rewrites the table into a new DocDB table.
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileAddPrimaryKeyIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "ALTER TABLE t ADD PRIMARY KEY (k)");
+}
+
+// Dropping the primary key rewrites the table too, into one keyed by ybrowid.
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileDropPrimaryKeyIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "ALTER TABLE t DROP CONSTRAINT t_pkey");
+}
+
+// A materialized view is backed by its own DocDB table, populated by the defining query.
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileMatviewCreationIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "CREATE MATERIALIZED VIEW mv AS SELECT * FROM t");
+}
+
+// A nonconcurrent refresh is out of place: it builds a new DocDB table through make_new_heap and
+// swaps it in at commit. (An in-place refresh, yb_refresh_matview_in_place, creates no new table
+// and is therefore unaffected by the rule under test.)
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileMatviewRefreshIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+  ASSERT_OK(conn.Execute("CREATE MATERIALIZED VIEW mv AS SELECT * FROM t"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "REFRESH MATERIALIZED VIEW NONCONCURRENTLY mv");
+}
+
+// An index is a DocDB table of its own. A nonconcurrent build populates it inline, within the
+// creating transaction, rather than through a separate backfill.
+TEST_F_EX(PgTabletSplitTest, TestDisableSplitWhileIndexCreationIsUncommitted,
+          PgTabletSplitUncommittedDdlTest) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t(k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT i,i FROM generate_series(1, 10000) as i"));
+
+  AssertSplitHeldBackUntilCommit(&conn, "CREATE INDEX NONCONCURRENTLY idx ON t(v)");
+}
+
 // Trigger a tablet split when a transaction has an outstanding statement in progress.
 // The split will cause ops to be retried at the YBSession level.
 TEST_F(PgTabletSplitTest, YB_DISABLE_TEST_IN_TSAN(SplitAmidstRunningTransaction)) {
+  // Route YSQL transactional writes through the async-write path
+  // (client::UseAsyncWrites). This is the path on which a racing WRITE_OP arriving
+  // while a SPLIT_OP is pending could have its intents leaked into the source's intents
+  // memtable via WriteOperation::AddedAsPending -> DoReplicated before the SplitOperation
+  // filter rejected it -- see the targeted AsyncWriteRaceWithSplit reproducer for the
+  // mechanism. Combined with the post-test restart below, this gives invariant-level
+  // regression coverage of the bug in this broader split-under-load context.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = true;
+
   auto conn = ASSERT_RESULT(Connect());
   auto num_rows_str = "10000";
   ASSERT_OK(conn.Execute("CREATE TABLE t(k INT, v INT) SPLIT INTO 1 TABLETS"));
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO t SELECT generate_series(1, $0), 0", num_rows_str));
-  ASSERT_OK(cluster_->FlushTablets());
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
 
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
   // Reduce max batch size so as to increase chances of encountering a WriteRpc amidst split.
@@ -333,6 +559,27 @@ TEST_F(PgTabletSplitTest, YB_DISABLE_TEST_IN_TSAN(SplitAmidstRunningTransaction)
   row_count_str = ASSERT_RESULT(conn.FetchRowAsString("SELECT COUNT(*) FROM t WHERE v=110"));
   ASSERT_EQ(row_count_str, "0");
   ASSERT_OK(conn.CommitTransaction());
+
+  // Restart the tserver to force a fresh bootstrap of the children. If the async-write
+  // race ever leaked an intent past split_op_id into the source's intents flushed_frontier,
+  // CreateSplitChildTablet's checkpoint would propagate it into the children, and the children's
+  // bootstrap would fail the prev_op_id >= committed_op_id SCHECK in
+  // TabletBootstrap::PlaySegments. With the fix in RaftConsensus::AppendNewRoundsToQueueUnlocked,
+  // no such intent is ever written, so the children inherit a clean frontier and bootstrap
+  // succeeds.
+  auto* tserver = cluster_->mini_tablet_server(0);
+  ASSERT_OK(tserver->Restart());
+  ASSERT_OK(tserver->WaitStarted());
+
+  ASSERT_OK(WaitForTableActiveTabletLeadersPeers(
+      cluster_.get(), table_id, /* num_active_leaders = */ 2));
+
+  auto verify_conn = ASSERT_RESULT(Connect());
+  // After ROLLBACK TO a + COMMIT, all rows hold v = 10 (the result of the first UPDATE).
+  // We re-check that here against the bootstrapped children.
+  const auto post_restart_count = ASSERT_RESULT(
+      verify_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t WHERE v=10"));
+  ASSERT_EQ(post_restart_count, 10000);
 }
 
 // Make sure parent tablet shutdown does not crash during long scans and does not abort them.
@@ -341,7 +588,7 @@ TEST_F(PgTabletSplitTest, SplitDuringLongScan) {
   constexpr auto kNumRows = 1000;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
-  FLAGS_ysql_client_read_write_timeout_ms =
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) =
       narrow_cast<int32_t>(ToMilliseconds(kScanAfterSplitDuration + 60s));
 
   auto conn = ASSERT_RESULT(Connect());
@@ -438,6 +685,172 @@ TEST_F(PgTabletSplitTest, CommonResponseCheckFailureAfterOperationRetry) {
 }
 #endif // NDEBUG
 
+// Checks IN-list reads of a split child before post-split compaction, while its SST
+// files still hold the parent's data. The second child gets IN values from the first
+// child's key range in two cases: a connection that cached the partitions before
+// the split, and an ordered scan of a range-partitioned table. The test pauses
+// post-split compaction to keep the children in this state. Covers GH #36918.
+class PgTabletSplitInListTest : public PgTabletSplitTest {
+ protected:
+  void TestInListReadOfSplitChildBeforePostSplitCompaction(bool range_partitioned);
+};
+
+void PgTabletSplitInListTest::TestInListReadOfSplitChildBeforePostSplitCompaction(
+    bool range_partitioned) {
+  // Left keys have a hash below kLeftHashLimit and right keys above kRightHashLimit (1/8 and 7/8
+  // of the hash range), so the split near the middle puts them in different children.
+  constexpr int kLeftHashLimit = 8192;
+  constexpr int kRightHashLimit = 57344;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_scan_choices_variable_bloom_filter) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_full_compaction) = true;
+  // Unpause compaction even if the test fails early, so the cluster can shut down.
+  auto resume_compaction = ScopeExit([] {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_full_compaction) = false;
+  });
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE t(h INT, r INT, v INT NOT NULL, s INT, $0",
+      range_partitioned ? "PRIMARY KEY(h ASC, r ASC))"
+                        : "PRIMARY KEY((h) HASH, r ASC)) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t(h, r, v) SELECT i, 1, i FROM generate_series(1, 1000) i"));
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
+
+  // Keys from both ends of the table, so they go to different children. The split point is
+  // checked below.
+  const auto left = ASSERT_RESULT(conn.FetchRows<int32_t>(range_partitioned
+      ? std::string("SELECT h FROM t ORDER BY h LIMIT 2")
+      : Format("SELECT h FROM t WHERE yb_hash_code(h) < $0 ORDER BY yb_hash_code(h), h LIMIT 2",
+               kLeftHashLimit)));
+  const auto right = ASSERT_RESULT(conn.FetchRows<int32_t>(range_partitioned
+      ? std::string("SELECT h FROM t ORDER BY h DESC LIMIT 5")
+      : Format("SELECT h FROM t WHERE yb_hash_code(h) > $0 ORDER BY yb_hash_code(h), h LIMIT 5",
+               kRightHashLimit)));
+  ASSERT_EQ(left.size(), 2U);
+  ASSERT_EQ(right.size(), 5U);
+  std::string in_list;
+  for (const auto& keys : {left, right}) {
+    for (auto key : keys) {
+      in_list += (in_list.empty() ? "" : ", ") + AsString(key);
+    }
+  }
+
+  // A second SST file with rows only for left[1] and right[0]. The scan skips it for left[0] and
+  // seeks it again at left[1]. Its right[0] row must still be returned.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO t(h, r, v) VALUES ($0, 2, 0), ($1, 2, 0)", left[1], right[0]));
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+  {
+    const auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+    ASSERT_EQ(peers.size(), 1U);
+    ASSERT_EQ(
+        ASSERT_RESULT(peers.front()->shared_tablet())->regular_db()->GetCurrentVersionNumSSTFiles(),
+        2U);
+  }
+  // 2 left keys, 5 right keys, and the rows with r = 2 for left[1] and right[0].
+  std::vector<int32_t> expected_rows = left;
+  expected_rows.insert(expected_rows.end(), right.begin(), right.end());
+  expected_rows.push_back(left[1]);
+  expected_rows.push_back(right[0]);
+  std::sort(expected_rows.begin(), expected_rows.end());
+  auto sorted = [](std::vector<int32_t> rows) {
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+
+  const auto select = Format("SELECT h FROM t WHERE h IN ($0)", in_list);
+  auto stale_conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(sorted(ASSERT_RESULT(stale_conn.FetchRows<int32_t>(select))), expected_rows);
+  // This connection caches the partitions before the split and reads again only after post-split
+  // compaction.
+  auto stale_after_compaction_conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(sorted(ASSERT_RESULT(stale_after_compaction_conn.FetchRows<int32_t>(select))),
+            expected_rows);
+  auto txn_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(txn_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(txn_conn.ExecuteFormat("UPDATE t SET s = 1 WHERE h IN ($0)", in_list));
+
+  ASSERT_OK(SplitSingleTabletAndWaitForActiveChildTablets(table_id));
+  std::string split_key;
+  for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+    const auto& meta = *peer->tablet_metadata();
+    ASSERT_FALSE(meta.rocksdb_parent_data_compacted()) << peer->tablet_id();
+    if (!meta.partition()->partition_key_start().empty()) {
+      split_key = meta.partition()->partition_key_start();
+    }
+  }
+  ASSERT_FALSE(split_key.empty());
+  // Check the split point from metadata, without reading the table.
+  if (range_partitioned) {
+    auto encode = [](int32_t h, int32_t r) {
+      return dockv::DocKey(dockv::KeyEntryValues{
+          dockv::KeyEntryValue::Int32(h), dockv::KeyEntryValue::Int32(r)}).Encode();
+    };
+    // The largest left row is (left[1], 2). right is in descending order, so its smallest row is
+    // (right.back(), 1).
+    ASSERT_LT(encode(left.back(), 2).AsSlice().compare(split_key), 0);
+    ASSERT_GE(encode(right.back(), 1).AsSlice().compare(split_key), 0);
+  } else {
+    const auto split_hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(split_key);
+    ASSERT_GE(split_hash, kLeftHashLimit);
+    ASSERT_LE(split_hash, kRightHashLimit);
+  }
+
+  // Connects after the split. Usually the tserver has not refreshed its cached partitions yet, so
+  // this connection also gets the parent's partition. If the refresh happens first, this read
+  // passes even without the fix. The stale_conn read below always hits the bug.
+  auto fresh_conn = ASSERT_RESULT(Connect());
+  EXPECT_EQ(sorted(ASSERT_RESULT(fresh_conn.FetchRows<int32_t>(select))), expected_rows)
+      << "Loaded the table after the split";
+  EXPECT_EQ(sorted(ASSERT_RESULT(stale_conn.FetchRows<int32_t>(select))), expected_rows)
+      << "Stale partitions";
+  // Connects after the reads above refreshed the tserver's partitions. A plain IN read then sends
+  // each child only its own keys, so it passes even without the fix.
+  auto late_conn = ASSERT_RESULT(Connect());
+  EXPECT_EQ(sorted(ASSERT_RESULT(late_conn.FetchRows<int32_t>(select))), expected_rows)
+      << "Fresh partitions";
+  if (range_partitioned) {
+    // An ordered scan sends the whole IN list in one read, so the second child gets left keys even
+    // with fresh partitions.
+    EXPECT_EQ(ASSERT_RESULT(late_conn.FetchRows<int32_t>(select + " ORDER BY h")), expected_rows)
+        << "Ordered, fresh partitions";
+  }
+  // Without the fix, the second child finds no rows in the regular DB and builds them from this
+  // transaction's own changes only. Then v is NULL, and the UPDATE fails the NOT NULL constraint.
+  const auto updated = txn_conn.FetchRows<int32_t>(
+      Format("UPDATE t SET s = 2 WHERE h IN ($0) RETURNING h", in_list));
+  if (updated.ok()) {
+    EXPECT_EQ(sorted(*updated), expected_rows) << "Updated in the transaction";
+  } else {
+    ADD_FAILURE() << "Update in the transaction: " << updated.status();
+  }
+  ASSERT_OK(txn_conn.RollbackTransaction());
+
+  // After post-split compaction the child has only its own data, so even stale partitions read
+  // correctly.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_full_compaction) = false;
+  std::vector<TabletId> child_ids;
+  for (const auto& peer : ListTableActiveTabletLeadersPeers(cluster_.get(), table_id)) {
+    child_ids.push_back(peer->tablet_id());
+  }
+  ASSERT_OK(WaitForPeersPostSplitCompacted(cluster_.get(), child_ids));
+  EXPECT_EQ(sorted(ASSERT_RESULT(stale_after_compaction_conn.FetchRows<int32_t>(select))),
+            expected_rows) << "Stale partitions after compaction";
+}
+
+TEST_F_EX(PgTabletSplitTest, InListReadOfHashSplitChildBeforePostSplitCompaction,
+          PgTabletSplitInListTest) {
+  ASSERT_NO_FATALS(TestInListReadOfSplitChildBeforePostSplitCompaction(
+      /* range_partitioned= */ false));
+}
+
+TEST_F_EX(PgTabletSplitTest, InListReadOfRangeSplitChildBeforePostSplitCompaction,
+          PgTabletSplitInListTest) {
+  ASSERT_NO_FATALS(TestInListReadOfSplitChildBeforePostSplitCompaction(
+      /* range_partitioned= */ true));
+}
+
 TEST_F(PgTabletSplitTest, SplitSequencesDataTable) {
   // Test that tablet splitting is blocked on system_postgres.sequences_data table
   auto conn = ASSERT_RESULT(Connect());
@@ -487,9 +900,7 @@ TEST_F(PgTabletSplitTest, SplitKeyMatchesPartitionBound) {
     LOG(INFO) << "Searching for k1 value that (kK1Value, k2) records should match lower bound of "
                  "the upper-half tablet...";
 
-    const auto boundary_hash_code =
-        dockv::PartitionSchema::GetHashPartitionBounds(*peer->tablet_metadata()->partition()).first;
-
+    const auto boundary_hash_code = peer->tablet_metadata()->partition()->GetKeyStartAsHashCode();
     std::string tmp;
     QLValuePB value;
     for (;; ++kK1Value) {
@@ -520,12 +931,12 @@ TEST_F(PgTabletSplitTest, SplitKeyMatchesPartitionBound) {
 
   // Have to make a low-level direct call of split middle key to verify an error.
   auto tablet = ASSERT_RESULT(peer->shared_tablet());
-  auto result = tablet->GetEncodedMiddleSplitKey();
+  auto result = tablet->GetSplitKeys(kDefaultNumSplitParts);
   ASSERT_NOK(result);
   ASSERT_EQ(
       tserver::TabletServerError(result.status()),
       tserver::TabletServerErrorPB::TABLET_SPLIT_KEY_RANGE_TOO_SMALL);
-  ASSERT_NE(result.status().ToString().find("with partition bounds"), std::string::npos);
+  ASSERT_NE(result.status().ToString().find("partition bounds"), std::string::npos);
 }
 
 // Tests for post split compaction with limit by size and upper bound.
@@ -538,8 +949,11 @@ TEST_F(PgTabletSplitTest, PostSplitCompactionWithLimitedSize) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) =
       std::numeric_limits<int32>::max();
 
-  // Create custom RocksDB listener to analyse files in a compaction.
+  // Create custom RocksDB listener to analyze files in a compaction.
   struct Listener : public rocksdb::EventListener {
+    using CompactedFiles = std::vector<uint64_t>;
+    using CompactionJob  = std::vector<CompactedFiles>;
+
     void OnCompactionCompleted(rocksdb::DB* db, const rocksdb::CompactionJobInfo& ci) override {
       LOG(INFO) << "Compaction completed: db = " << db
                 << ", job id = " << ci.job_id
@@ -558,13 +972,21 @@ TEST_F(PgTabletSplitTest, PostSplitCompactionWithLimitedSize) {
         EXPECT_GT(file_number, 0);
         files.push_back(file_number);
       }
-      compactions_per_db[db].push_back(std::move(files));
+
+      {
+        std::lock_guard l(mutex);
+        compactions_per_db[db].push_back(std::move(files));
+      }
       compactions_done.CountDown();
     }
 
-    using CompactedFiles = std::vector<uint64_t>;
-    using CompactionJob  = std::vector<CompactedFiles>;
-    std::unordered_map<rocksdb::DB*, CompactionJob> compactions_per_db;
+    std::unordered_map<rocksdb::DB*, CompactionJob> GetCompactions() {
+      std::lock_guard l(mutex);
+      return compactions_per_db;
+    }
+
+    std::mutex mutex;
+    std::unordered_map<rocksdb::DB*, CompactionJob> compactions_per_db GUARDED_BY(mutex);
 
     // For each regular db we expect 4 post split compactions with files and 1 empty post split
     // compaction, which is triggered to signal the whole post split compaction is done (all its
@@ -678,22 +1100,23 @@ TEST_F(PgTabletSplitTest, PostSplitCompactionWithLimitedSize) {
     expected_rows.emplace_back(k, k);
   }
 
-  // Resume post split compaciton and wait for a completion.
+  // Resume post split compaction and wait for completion.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_before_full_compaction) = false;
   ASSERT_OK(WaitForPeersPostSplitCompacted(
       cluster_.get(), { peers.front()->tablet_id(), peers.back()->tablet_id() }));
 
-  // WaitForPeersPostSplitCompacted() is waiting on tablet's meta `parent_data_compacted` field,
+  // WaitForPeersPostSplitCompacted() is waiting on tablet's meta `rocksdb_parent_data_compacted`,
   // which is updated only when regular db instances are compacted as we are not so interested in
   // intents db compactions. That's why the waiting loop can finish when the latest intents db
   // post split compaction is still running or not yet started. But in this test we are going to
   // track all compaction jobs, that's why let's wait for all expected compactions are done.
   compactions_listener.compactions_done.WaitFor(15s * kTimeMultiplier);
 
-  // Analyse compactions. The order is preserved.
+  // Analyze compactions. The order is preserved.
   // 1) We expected 4 instances (1 regular db and 1 intents db per child).
-  ASSERT_EQ(4, compactions_listener.compactions_per_db.size());
-  for (const auto& jobs : compactions_listener.compactions_per_db) {
+  auto compactions_per_db = compactions_listener.GetCompactions();
+  ASSERT_EQ(4, compactions_per_db.size());
+  for (const auto& jobs : compactions_per_db) {
     // 2) We expect at least one job.
     ASSERT_FALSE(jobs.second.empty());
     // Get type of DB.
@@ -806,16 +1229,12 @@ TEST_F(PgManyTabletsSelect, AnalyzeTableWithLargeRows) {
 
   ASSERT_OK(conn.ExecuteFormat("SET yb_fetch_row_limit = 0"));
 
-  const auto explain_str = ASSERT_RESULT(conn.FetchAllAsString(Format(
+  auto explain_json = ASSERT_RESULT(conn.FetchRow<JsonDocument>(Format(
       "EXPLAIN (ANALYZE, DIST, FORMAT JSON) SELECT * FROM $0 WHERE wide = wide", table_name)));
-  LOG(INFO) << "Explain output: " << explain_str;
-
-  rapidjson::Document explain_json;
-  explain_json.Parse(explain_str.c_str());
-
+  LOG(INFO) << "Explain output: " << ASSERT_RESULT(explain_json.Root().ToString());
   // The response is too large to fit in one request (RPC_MAX_SIZE_LIMIT), so it is split into two
-  ASSERT_EQ(explain_json[0]["Storage Read Requests"].GetInt(), 2);
-  ASSERT_EQ(explain_json[0]["Plan"]["Actual Rows"].GetInt(), rows);
+  ASSERT_EQ(ASSERT_RESULT(explain_json.Root()[0]["Storage Read Requests"].GetDouble()), 2);
+  ASSERT_EQ(ASSERT_RESULT(explain_json.Root()[0]["Plan"]["Actual Rows"].GetDouble()), rows);
 }
 
 class PgPartitioningVersionTest :
@@ -835,8 +1254,8 @@ class PgPartitioningVersionTest :
     auto tablet = VERIFY_RESULT(peer->shared_tablet());
     auto partitioning_version = tablet->schema()->table_properties().partitioning_version();
     SCHECK_EQ(expected_partitioning_version, partitioning_version, IllegalState,
-              Format("Unexpected paritioning version {0} vs {1}",
-                      expected_partitioning_version, partitioning_version));
+              Format("Unexpected partitioning version {0} vs {1}",
+                     expected_partitioning_version, partitioning_version));
 
     // Make sure SST files appear to be able to split
     RETURN_NOT_OK(WaitForAnySstFiles(cluster_.get(), peer->tablet_id()));
@@ -1090,7 +1509,8 @@ TEST_P(PgPartitioningVersionTest, IndexRowsPersistenceAfterManualSplit) {
       ASSERT_OK(WaitForAnySstFiles(parent_peer));
 
       // Keep split key to check future writes are done to the correct tablet for unique index idx1.
-      const auto encoded_split_key = ASSERT_RESULT(tablet->GetEncodedMiddleSplitKey());
+      const auto split_keys = ASSERT_RESULT(tablet->GetSplitKeys(kDefaultNumSplitParts));
+      const auto& encoded_split_key = split_keys.encoded_keys.front();
       ASSERT_TRUE(tablet->metadata()->partition_schema()->IsRangePartitioning());
       dockv::SubDocKey split_key;
       ASSERT_OK(split_key.FullyDecodeFrom(encoded_split_key, dockv::HybridTimeRequired::kFalse));
@@ -1194,7 +1614,8 @@ TEST_P(PgPartitioningVersionTest, UniqueIndexRowsPersistenceAfterManualSplit) {
     ASSERT_OK(WaitForAnySstFiles(parent_peer));
 
     // Keep split key to check future writes are done to the correct tablet for unique index idx1.
-    auto encoded_split_key = ASSERT_RESULT(tablet->GetEncodedMiddleSplitKey());
+    const auto split_keys = ASSERT_RESULT(tablet->GetSplitKeys(kDefaultNumSplitParts));
+    const auto& encoded_split_key = split_keys.encoded_keys.front();
     ASSERT_TRUE(tablet->metadata()->partition_schema()->IsRangePartitioning());
     dockv::SubDocKey split_key;
     ASSERT_OK(split_key.FullyDecodeFrom(encoded_split_key, dockv::HybridTimeRequired::kFalse));
@@ -1266,7 +1687,7 @@ TEST_P(PgPartitioningVersionTest, SplitAt) {
       [](const uint32_t partitioning_version, PartitionsKeys partitions) -> PartitionsKeys {
     for (auto& part : partitions) {
       if (partitioning_version) {
-        // Starting from paritioning version == 1, a range group of partition, created with
+        // Starting from partitioning version == 1, a range group of partition, created with
         // split at statement, will contain a `-Inf` (a.k.a `kLowest` a.k.a 0x00) value for
         // `ybuniqueidxkeysuffix` or `ybidxbasectid`.
         part.push_back("-Inf");
@@ -1409,7 +1830,7 @@ TEST_F(PgRangePartitionedTableSplitTest, SelectMiddleRangeAfterManualSplit) {
       const auto tablets = ASSERT_RESULT(GetTabletsByPartitionKey(table));
       ASSERT_EQ(tablets.size(), 3);
 
-      // Exptract middle tablet bounds.
+      // Extract middle tablet bounds.
       const auto parse_partition_key = [](const std::string& key) -> Result<int> {
         dockv::SubDocKey doc_key;
         RETURN_NOT_OK(doc_key.FullyDecodeFrom(key, dockv::HybridTimeRequired::kFalse));
@@ -1498,7 +1919,7 @@ TEST_P(PgPartitioningTest, PgGatePartitionsListAfterSplit) {
   // this value.
   ASSERT_EQ(props.num_hash_key_columns, (partitioning == Partitioning::kHash));
   if (partitioning == Partitioning::kRange) {
-    // Additionally we can check split clause for range paritioned table.
+    // Additionally we can check split clause for range partitioned table.
     const auto range_clause = ASSERT_RESULT(FetchRangeSplitClause(&conn, table_name));
 
     // Build expected split clause.
@@ -1723,5 +2144,675 @@ INSTANTIATE_TEST_CASE_P(
     PgTabletSplitTest,
     PgPartitioningVersionTest,
     ::testing::Values(0U, 1U));
+
+class PgDelayedSplitAtFollower : public PgTabletSplitTest {
+ protected:
+  size_t NumTabletServers() override {
+    return 3;
+  }
+};
+
+// Test scenario:
+// 1. 3 tservers: A (leader), B, C
+// 2. Transaction inserts a row and flushes all tablets
+// 3. Stop C
+// 4. Tablet split occurs
+// 5. After split completes at A and B, commit the transaction
+// 6. Switch leader to C
+// 7. Read the row - should return the row
+TEST_F(PgDelayedSplitAtFollower, TestDelayedSplitAtFollower) {
+  constexpr int kKey = 1000000;
+  constexpr int kValue = 100;
+  auto conn = ASSERT_RESULT(Connect());
+
+  // Create table with 1 tablet
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+
+  // Insert enough data to create SST files for splitting
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 1000), 0"));
+
+  if (FLAGS_ysql_enable_write_pipelining) {
+    // Write pipelining acks the above insert immediately, need to wait for this to be applied
+    // before doing the flush + split.
+    ASSERT_OK(WaitForTableIntentsApplied(cluster_.get(), table_id));
+  }
+
+  // Insert a row in a transaction
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $1)", kKey, kValue));
+  // Make sure every replica has applied all the writes before flushing. Otherwise a lagging
+  // follower may flush an empty regular memtable (a no-op) and end up without any level-0 SST file.
+  // If such a follower later becomes the leader, GetSplitKey fails with "No SST file at level 0",
+  // which is not retried for a manual split, so the split never completes.
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+      cluster_.get(), 30s * kTimeMultiplier, RequireLeaderIsReady::kTrue));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  // Stop tserver C (index 2)
+  const int target_tserver_idx = 2;
+  auto target_tserver = cluster_->mini_tablet_server(target_tserver_idx);
+  target_tserver->Shutdown();
+  ASSERT_OK(WaitForTableLeaders(cluster_.get(), table_id, 30s, RequireLeaderIsReady::kTrue));
+
+  // Trigger tablet split
+  LOG(INFO) << "Triggering tablet split on table_id:" << table_id;
+  ASSERT_OK(SplitSingleTablet(table_id));
+
+  // Wait for split to complete on A and B (C is down, so it won't participate)
+  // We expect 2 child tablets to be active
+  LOG(INFO) << "Waiting for split completion on A and B";
+  ASSERT_OK(WaitForSplitCompletion(table_id, 2));
+
+  LOG(INFO) << "Committing transaction";
+  ASSERT_OK(conn.CommitTransaction());
+
+  // Wait for a while so that the txn will be applied and then removed from
+  // status tablet
+  ASSERT_OK(WaitForTableIntentsApplied(cluster_.get(), table_id));
+
+  LOG(INFO) << "Restarting tserver C with TEST_pause_apply_tablet_split=true";
+  // Set the flag before restarting - this will affect the tserver when it starts
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_apply_tablet_split) = true;
+
+  // Restart C
+  ASSERT_OK(target_tserver->Start());
+  ASSERT_OK(target_tserver->WaitStarted());
+
+  // Wait for a while so that the txn and its intents are removed from C. Please note that with mvcc
+  // for split op, the txn will not be removed until the split op finishes.
+  SleepFor(15s * kTimeMultiplier);
+  ASSERT_OK(cluster_->FlushTablets());
+
+  // Reset TEST_pause_apply_tablet_split to false by restart
+  LOG(INFO) << "Change TEST_pause_apply_tablet_split to false";
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_apply_tablet_split) = false;
+  ASSERT_OK(target_tserver->Restart());
+  ASSERT_OK(target_tserver->WaitStarted());
+
+  // Check if the row exists on tserver C (index 2) using RowExistsInTablet
+  LOG(INFO) << "Checking if row exists on tserver C for all tablets";
+  auto tablet_ids = ListActiveTabletIdsForTable(cluster_.get(), table_id);
+  ASSERT_GE(tablet_ids.size(), 2) << "Should have at least two child tablet";
+
+  bool found = false;
+  for (const auto& tablet_id : tablet_ids) {
+    auto exists = RowExistsInTablet(cluster_.get(), client_.get(), table_id, tablet_id, kKey, 2);
+    ASSERT_OK(exists);
+    if (exists.ok() && *exists) {
+      found = true;
+      LOG(INFO) << "Found row with key " << kKey << " in tablet " << tablet_id
+                << " on tserver " << target_tserver_idx;
+      break;
+    }
+  }
+
+  ASSERT_TRUE(found) << " The row is not found";
+}
+
+TEST_F(PgTabletSplitTest, TestWriteId) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  // Step 1: Create a table and insert 1000 rows.
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 1000), 0"));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+
+  // Step 2: Start txn1, insert one new row, then flush tablet. The row is flushed to intents sst1
+  // file is with WriteId 0.
+  auto conn_txn1 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_txn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn_txn1.Execute("INSERT INTO t VALUES (10001, 1)"));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+
+  // Step 3: Insert second row in txn1. This row will be flushed to intents sst2 file with WriteId 1
+  ASSERT_OK(conn_txn1.Execute("INSERT INTO t VALUES (10003, 2)"));
+
+  // Step 4: Start txn2 and insert one new row. txn2 is never committed, so this ensure intents file
+  // sst2 will not be removed after txn1 is committed.
+  auto conn_txn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_txn2.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn_txn2.Execute("INSERT INTO t VALUES (10004, 4)"));
+
+  // Step 5: Trigger split and wait for split to complete. After split, intents sst2 file is
+  // generated.
+  ASSERT_OK(SplitSingleTablet(table_id));
+  ASSERT_OK(WaitForSplitCompletion(table_id, 2));
+  LOG(INFO) << "split done";
+
+  // Step 6: Update the row in txn1 and commit txn1. The row has WriteId 2.
+  ASSERT_OK(conn_txn1.Execute("UPDATE t SET v = 3 where k = 10003"));
+  ASSERT_OK(conn_txn1.CommitTransaction());
+
+  // Wait few seconds to ensure the txn is applied and the intents sst1 is removed. The regular db
+  // will be flushed before sst1 was removed.
+  SleepFor(15s * kTimeMultiplier);
+  LOG(INFO) << "Starting shutdown";
+
+  // Step 7: Restart the tserver with gflags to ensure intents are not flushed during shutdown.
+  // During bootstrap, we will replay all entries after split_op, so the write in step 6 will be
+  // replayed and inserts to intents db with WriteId 0 (note it is not 2 because the metadata of
+  // txn1 was gone after sst1 was removed). Without the fix, it will cause FATAL:
+  // "Corruption (yb/docdb/rocksdb_writer.cc:770): Unexpected write id. Expected: 2, found: 0".
+  // With the fix, we skip applying txn1 to regular db because it had been applied, it will not
+  // trigger the FATAL.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = true;
+  auto* tserver = cluster_->mini_tablet_server(0);
+  ASSERT_OK(tserver->Restart());
+  ASSERT_OK(tserver->WaitStarted());
+
+  // Verify rows exist after restart.
+  auto conn_verify = ASSERT_RESULT(Connect());
+  for (const auto& [k, expected_v] : std::vector<std::pair<int, int>>{{10001, 1}, {10003, 3}}) {
+    auto val = ASSERT_RESULT(conn_verify.FetchRow<int32_t>(
+        Format("SELECT v FROM t WHERE k = $0", k)));
+    ASSERT_EQ(val, expected_v) << "Mismatch for k=" << k;
+  }
+}
+
+// Test that reproduces the bug where a transaction's intents are never applied
+// when the parent tablet is hidden before the transaction commits.
+//
+// Scenario:
+// 1. A transaction writes intents to the parent tablet (before split).
+// 2. The tablet is split and the parent is hidden by the master.
+// 3. The transaction commits. The coordinator tries to send UPDATE_TRANSACTION_OP
+//    (APPLYING status) to the parent tablet. The master's tablet location lookup
+//    returns NotFound because the parent is hidden (catalog_manager.cc), without
+//    including the child tablet IDs in the error (unlike the "deleted" case which
+//    does include them). The coordinator marks the parent as "applied" without
+//    actually sending APPLYING to the child tablets.
+// 4. The child tablets never apply the intents. Eventually, Poll detects the
+//    transaction as "aborted" (removed from status tablet) and removes the intents.
+// 5. The committed data is lost.
+TEST_F(PgTabletSplitTest, TestCommitAfterParentHidden) {
+  constexpr int kKey = 1000000;
+  constexpr int kValue = 42;
+  auto conn = ASSERT_RESULT(Connect());
+
+  // Create table with 1 tablet.
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+
+  // Insert enough data to create SST files so the tablet can be split.
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 1000), 0"));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  // Create a snapshot schedule on the database. This is critical to reproduce the bug:
+  // Without a snapshot schedule, after split the parent tablet is DELETED (not hidden),
+  // and the master returns NotFound WITH SplitChildTabletIdsData. The coordinator then
+  // correctly retries APPLYING with the child tablets.
+  // With a snapshot schedule, IsHideOnly() returns true, so the parent is HIDDEN.
+  // The master returns NotFound WITHOUT SplitChildTabletIdsData for hidden tablets
+  // (catalog_manager.cc:12341), causing the coordinator to incorrectly mark the parent
+  // as applied and remove the transaction without ever sending APPLYING to children.
+  client::SnapshotTestUtil snapshot_util(*cluster_, client_->proxy_cache());
+  ASSERT_RESULT(snapshot_util.CreateSchedule(
+      "yugabyte", client::WaitSnapshot::kFalse, 60s, 600s));
+  LOG(INFO) << "Created snapshot schedule, waiting for first snapshot";
+  SleepFor(5s * kTimeMultiplier);
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+
+  // Get the parent tablet ID before the split so we can verify it's hidden later.
+  auto parent_tablet_id = ASSERT_RESULT(GetOnlyTabletId(table_id));
+  LOG(INFO) << "Parent tablet ID: " << parent_tablet_id;
+
+  // Start a transaction and write a row. The intents are stored on the parent tablet.
+  // Importantly, we do NOT write anything after the split, so the coordinator only
+  // knows about the parent tablet in its involved_tablets_ map.
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO t VALUES ($0, $1)", kKey, kValue));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  // Trigger tablet split.
+  LOG(INFO) << "Triggering tablet split on table_id: " << table_id;
+  ASSERT_OK(SplitSingleTablet(table_id));
+
+  // Wait for split to complete (2 active child tablets).
+  LOG(INFO) << "Waiting for split completion";
+  ASSERT_OK(WaitForSplitCompletion(table_id, 2));
+
+  // Explicitly wait for the parent tablet to be HIDDEN in the master's catalog.
+  LOG(INFO) << "Waiting for parent tablet to be hidden";
+  ASSERT_OK(WaitForTabletHidden(cluster_.get(), parent_tablet_id));
+
+  // Clear MetaCache on all tservers' internal YBClients. This is critical because:
+  // The coordinator's tserver may have the parent tablet cached in its MetaCache
+  // from before the split.
+  LOG(INFO) << "Clearing MetaCache on all tservers";
+  ClearAllMetaCachesOnTServers(cluster_.get());
+
+  LOG(INFO) << "Committing transaction";
+  ASSERT_OK(conn.CommitTransaction());
+
+  // Wait for the transaction to be fully processed and cleaned up:
+  // 1. Coordinator fails to send APPLYING to hidden parent -> marks as applied -> removes txn
+  // 2. Child tablets' Poll detects the transaction as "aborted" (unknown at status tablet)
+  //    and removes the intents.
+  SleepFor(10s * kTimeMultiplier);
+
+  auto read_conn = ASSERT_RESULT(Connect());
+  auto val = ASSERT_RESULT(read_conn.FetchRow<int32_t>(
+      Format("SELECT v FROM t WHERE k = $0", kKey)));
+  ASSERT_EQ(val, kValue);
+}
+
+TEST_F(PgTabletSplitTest, AsyncWriteRaceWithSplit) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_write_pipelining) = true;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 1000), 0"));
+
+  const auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+  ASSERT_OK(WaitForIntentsAppliedAndFlush());
+
+  const auto source_tablet_id = ASSERT_RESULT(GetOnlyTabletId(table_id));
+
+  const auto leader_peers =
+      ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+  ASSERT_EQ(leader_peers.size(), 1);
+  const auto leader_peer = leader_peers.front();
+  ASSERT_EQ(leader_peer->tablet_id(), source_tablet_id);
+  auto source_tablet = ASSERT_RESULT(leader_peer->shared_tablet());
+  auto consensus = ASSERT_RESULT(leader_peer->GetRaftConsensus());
+
+  CountDownLatch source_paused(1);
+  CountDownLatch resume_latch(1);
+  auto& sync_point = *SyncPoint::GetInstance();
+  sync_point.SetCallBack(
+      "RaftConsensus::UpdateMajorityReplicated::Start",
+      [&](void* arg) {
+        const auto& tablet_id = *static_cast<const TabletId*>(arg);
+        if (tablet_id != source_tablet_id) {
+          return;
+        }
+        source_paused.CountDown();
+        resume_latch.Wait();
+      });
+  sync_point.EnableProcessing();
+  auto sync_cleanup = ScopeExit([&]() {
+    resume_latch.CountDown();
+    sync_point.DisableProcessing();
+    sync_point.ClearAllCallBacks();
+  });
+
+  ASSERT_OK(SplitTablet(source_tablet_id));
+
+  OpId split_op_id;
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> {
+        if (source_paused.count() > 0) {
+          return false;
+        }
+        auto result = consensus->TEST_GetLastOpIdWithType(
+            consensus::OpIdType::RECEIVED_OPID, consensus::OperationType::SPLIT_OP);
+        if (!result.ok() || result->empty()) {
+          return false;
+        }
+        split_op_id = *result;
+        return true;
+      },
+      30s * kTimeMultiplier, "SPLIT_OP appended on leader and update paused"));
+  LOG(INFO) << "SPLIT_OP appended at " << split_op_id;
+
+  auto conn_writer = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_writer.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+
+  ASSERT_OK(conn_writer.Execute("SET statement_timeout = 5000"));
+  const auto insert_status =
+      conn_writer.Execute("INSERT INTO t VALUES (99999, 1)");
+  LOG(INFO) << "Racing async INSERT returned: " << insert_status;
+  WARN_NOT_OK(conn_writer.RollbackTransaction(), "rollback");
+
+  ASSERT_OK(source_tablet->Flush(
+      tablet::FlushMode::kSync, tablet::FlushFlags::kIntents, rocksdb::FlushReason::kTestOnly));
+
+  const auto stored = ASSERT_RESULT(
+      source_tablet->GetPersistentState(/* invalid_if_no_new_data = */ false));
+  LOG(INFO) << "After race+flush: split_op_id=" << split_op_id
+            << " regular_flushed_op_id=" << stored.regular
+            << " intents_flushed_op_id=" << stored.intents;
+
+  // If the async-write race fires, the leader wrote an intent at op_id = split_op_id + 1 before
+  // the SplitOperation filter rejected it. The flush turns that into an on-disk intents
+  // flushed_frontier that's strictly greater than split_op_id - exactly the state that, after
+  // split apply, makes the children fail bootstrap with "WAL files missing, or committed op id is
+  // incorrect".
+  EXPECT_LE(stored.intents.index, split_op_id.index)
+      << "Async-write race fired: source intents flushed_frontier (" << stored.intents
+      << ") advanced beyond SPLIT_OP (" << split_op_id
+      << "). After split apply, this state is propagated into the children via "
+         "Tablet::CreateSplitChildTablet's RocksDB checkpoint, and bootstrap of the children on "
+         "this replica will fail with TabletBootstrap::PlaySegments's SCHECK.";
+
+  // Make sure split actually completes, and children bootstrap cleanly.
+  resume_latch.CountDown();
+
+  ASSERT_OK(WaitForSplitCompletion(table_id, /* expected_active_leaders = */ 2));
+
+  // Force a fresh bootstrap of the children by restarting the only tserver.
+  auto* tserver = cluster_->mini_tablet_server(0);
+  ASSERT_OK(tserver->Restart());
+  ASSERT_OK(tserver->WaitStarted());
+
+  // After restart, both children should come up RUNNING. If the async-write race had
+  // leaked an intent past split_op_id, the children's bootstrap would have failed with
+  // an IllegalState here.
+  ASSERT_OK(
+      WaitForTableActiveTabletLeadersPeers(cluster_.get(), table_id, /* num_active_leaders = */ 2));
+  ASSERT_OK(WaitAllReplicasReady(cluster_.get(), 20s * kTimeMultiplier));
+
+  auto verify_conn = ASSERT_RESULT(Connect());
+  auto count = ASSERT_RESULT(verify_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM t"));
+  ASSERT_EQ(count, 1000);
+}
+
+// Reproduces a data-loss race in SimulateProcessRecentlyAppliedTransactions: during fresh
+// bootstrap, if recently_applied={helper} is populated while the loader has not yet reached
+// target (whose first_write_ht is lower), SaveToDisk persists min_replay_txn_first_write_ht >
+// target.first_write_ht. On the next bootstrap, target is Skip-loaded and target.APPLY fails
+// with "Apply of unknown leader_term:-1" and target's row never lands in RegularDB.
+TEST_F(PgTabletSplitTest, BootstrapStateLoadRaceFlush) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t (k INT PRIMARY KEY, v INT) SPLIT INTO 1 TABLETS"));
+  // Load the initial rows non-transactionally. A distributed txn here would leave an APPLYING
+  // update in the parent's WAL, and TabletBootstrap always replays those (see
+  // ShouldReplayOperation) even when already flushed. That replay calls ProcessApply ->
+  // loader_.WaitLoaded(id), which deadlocks the children's bootstrap whenever the load txn id
+  // sorts after helper_uuid, where the loader is parked by the sync point below.
+  ASSERT_OK(conn.Execute("SET yb_disable_transactional_writes = true"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 1000), 0"));
+  ASSERT_OK(conn.Execute("RESET yb_disable_transactional_writes"));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto table_id = ASSERT_RESULT(GetTableIDFromTableName("t"));
+
+  // Open txns with target writing first (so target.first_write_ht < helper.first_write_ht) and
+  // helper.UUID < target.UUID (so the loader iterates helper first and the sync point pauses
+  // before reaching target). helper writes 100 keys so its metadata lands on every post-split
+  // child.
+  auto conn_target = ASSERT_RESULT(Connect());
+  auto conn_helper = ASSERT_RESULT(Connect());
+  Uuid target_uuid;
+  Uuid helper_uuid;
+  constexpr int kMaxRetries = 100;
+  int retries = 0;
+  while (retries < kMaxRetries) {
+    ASSERT_OK(conn_target.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(conn_target.Execute("INSERT INTO t VALUES (5001, 5001)"));
+    target_uuid = ASSERT_RESULT(conn_target.FetchRow<Uuid>(
+        "SELECT yb_get_current_transaction()"));
+    ASSERT_OK(conn_helper.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(conn_helper.Execute(
+        "INSERT INTO t SELECT generate_series(6001, 6100), 0"));
+    helper_uuid = ASSERT_RESULT(conn_helper.FetchRow<Uuid>(
+        "SELECT yb_get_current_transaction()"));
+    if (helper_uuid < target_uuid) break;
+    ASSERT_OK(conn_target.RollbackTransaction());
+    ASSERT_OK(conn_helper.RollbackTransaction());
+    ++retries;
+  }
+  ASSERT_LT(retries, kMaxRetries);
+
+  // Flush intents into SSTs so split children inherit them via hard-link.
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync,
+                                   tablet::FlushFlags::kIntents));
+
+  // Set below flags to make the test deterministic
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_intents_flush_max_delay_ms) = 3600000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_skip_post_split_compaction) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_delete_intents_sst_files) = false;
+
+  std::atomic<bool> resume_loader{false};
+  std::atomic<int> helper_applies_recorded{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "TransactionLoader::Executor::LoadedTransaction",
+      [&](void* arg) {
+        const auto* loaded_id = static_cast<const TransactionId*>(arg);
+        if (loaded_id && loaded_id->GetUuid() == helper_uuid) {
+          while (!resume_loader.load()) {
+            std::this_thread::sleep_for(10ms);
+          }
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "TransactionParticipant::Impl::AddRecentlyAppliedTransaction",
+      [&](void* arg) {
+        const auto* id = static_cast<const TransactionId*>(arg);
+        if (id && id->GetUuid() == helper_uuid) {
+          helper_applies_recorded.fetch_add(1);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto sync_point_cleanup = ScopeExit([&] {
+    resume_loader.store(true);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ASSERT_OK(SplitSingleTablet(table_id));
+  ASSERT_OK(WaitForSplitCompletion(table_id, 2));
+
+  // In prod, log segment switch and RBS can trigger FlushBootstrapState. To make the test
+  // deterministic, poison each child peer's bootstrap-state file directly by calling
+  // FlushBootstrapState in the race state (transactions_loaded_=false, recently_applied={helper},
+  // target not yet in transactions_ or recently_applied). DoProcess computes threshold =
+  // min(recently_applied) = helper.first_write_ht. Since target writes first,
+  // target.first_write_ht < helper.first_write_ht, so the persisted threshold will cause target
+  // to be skip-loaded on next bootstrap.
+  // ListTableTabletPeers also returns the split-completed parent peer; drop it so counts refer
+  // only to the two children that actually run helper.APPLY.
+  auto user_peers = ListTableTabletPeers(cluster_.get(), table_id);
+  std::erase_if(user_peers, [](const tablet::TabletPeerPtr& peer) {
+    return peer->tablet_metadata()->tablet_data_state() !=
+           tablet::TabletDataState::TABLET_DATA_READY;
+  });
+  ASSERT_EQ(user_peers.size(), 2u);
+
+  // helper.APPLY runs against children. The sync point above lets the loader load helper into
+  // transactions_, but then blocks it before it can advance to target. ProcessApply(helper)
+  // unblocks (last_loaded_ >= helper.id) and moves helper into recently_applied. Wait until
+  // that has happened on EVERY child; otherwise a lagging child's flush would see
+  // recently_applied={} and compute threshold=kMax (min_running_ht_ stays kInvalid during the
+  // race window because TransactionsModifiedUnlocked early-returns when !transactions_loaded_),
+  // harmlessly skipping the poison. Note we do NOT commit target yet: with the fix, target.APPLY
+  // would block at loader_.WaitLoaded(target) holding the replica-state lock, which would block
+  // FlushBootstrapState's TakeSnapshotOfRetryableRequests for the entire pause and prevent the
+  // race-window persist.
+  ASSERT_OK(conn_helper.CommitTransaction());
+  ASSERT_OK(WaitFor(
+      [&] { return helper_applies_recorded.load() >= static_cast<int>(user_peers.size()); },
+      60s * kTimeMultiplier, "helper added to recently_applied on all children"));
+
+  std::atomic<int> flush_done_count{0};
+  TestThreadHolder flush_bootstrap_state_thread;
+  for (const auto& peer : user_peers) {
+    flush_bootstrap_state_thread.AddThread([&, peer]() {
+      WARN_NOT_OK(peer->FlushBootstrapState(), "flush bootstrap state");
+      flush_done_count.fetch_add(1);
+    });
+  }
+
+  // Let the flush-bootstrap-state threads proceed for a brief race window, then release the
+  // loader. With the fix (WaitAllLoaded inside SimulateProcess), each flush blocks here until
+  // the loader finishes, so we must release the loader before WaitFor(flush_done_count).
+  // Without the fix, SimulateProcess returned immediately in the partial-state window; either
+  // way, releasing the loader does not change what was persisted.
+  resume_loader.store(true);
+  ASSERT_OK(WaitFor([&] {
+    return flush_done_count.load() == static_cast<int>(user_peers.size());
+  }, 60s * kTimeMultiplier, "flush bootstrap state"));
+
+  // Commit target so target.APPLY enters the WAL.
+  ASSERT_OK(conn_target.CommitTransaction());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(cluster_->mini_tablet_server(0)->Restart());
+  ASSERT_OK(cluster_->mini_tablet_server(0)->WaitStarted());
+
+  // CONSISTENT_PREFIX read served from the tserver's local replica.
+  auto tablet_ids = ListActiveTabletIdsForTable(cluster_.get(), table_id);
+  ASSERT_EQ(tablet_ids.size(), 2u);
+
+  bool found = false;
+  for (const auto& tablet_id : tablet_ids) {
+    auto exists = ASSERT_RESULT(RowExistsInTablet(
+        cluster_.get(), client_.get(), table_id, tablet_id, 5001, 0));
+    if (exists) { found = true; break; }
+  }
+  LOG(INFO) << "target row k=5001 locally: " << (found ? "YES" : "NO");
+  EXPECT_TRUE(found) << "DATA LOSS: target row missing";
+}
+
+// Regression tests for #34580: a hot key with many retained versions is one DocKey too large to
+// split. The split must take the boundary after it when that is closer to the target.
+class PgTabletSplitHotKeyTest : public PgTabletSplitTest {
+ protected:
+  // Sizes only need to span several SST data blocks; the ratios between them are what matter.
+  static constexpr int kNumColdRows = 2000;   // ~1 KB each => ~2 MB spread over the key space.
+  static constexpr int kNumHotUpdates = 300;  // ~8 KB each => ~2.4 MB in a single DocKey.
+  static constexpr int kFlushEvery = 60;      // Several SST files, like the original failure.
+
+  struct HotKeySplitResult {
+    std::string partition_key;  // Split partition key chosen by GetSplitKeys.
+    double heavier_ratio = 0;   // Share of SST data in the larger child after the split.
+  };
+
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_cross_split_key_detection_algorithm) = true;
+    // Keep every version of the hot row (also through the post-split compaction).
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_timestamp_history_retention_interval_sec) = 86400;
+    PgTabletSplitTest::SetUp();
+  }
+
+  // Creates a single-tablet table (k INT, v TEXT) with the given primary key, fills it with ~1 KB
+  // cold rows k = 1..kNumColdRows (except hot_k) and one hot row k = hot_k that is updated
+  // kNumHotUpdates times with ~8 KB values. Then checks the 2-way split key and performs the split.
+  Result<HotKeySplitResult> SplitTableWithLargeHotKey(
+      const std::string& table, const std::string& primary_key, const std::string& split_clause,
+      int32_t hot_k) {
+    auto conn = VERIFY_RESULT(Connect());
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "CREATE TABLE $0(k INT, v TEXT, PRIMARY KEY ($1)) $2", table, primary_key, split_clause));
+    const auto table_id = VERIFY_RESULT(GetTableIDFromTableName(table));
+
+    // Referencing i re-evaluates the subquery per row; referencing g keeps string_agg in the
+    // subquery rather than the outer query.
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 SELECT i, "
+        "(SELECT string_agg(md5(random()::text || i::text || g::text), '') "
+        "FROM generate_series(1, 32) g) "
+        "FROM generate_series(1, $1) i WHERE i <> $2", table, kNumColdRows, hot_k));
+    RETURN_NOT_OK(cluster_->FlushTablets());
+
+    // Hot row: one key, many 8 KB versions.
+    RETURN_NOT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES ($1, 'init')", table, hot_k));
+    for (int i = 1; i <= kNumHotUpdates; ++i) {
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "UPDATE $0 SET v = "
+          "(SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 256)) "
+          "WHERE k = $1", table, hot_k));
+      if (i % kFlushEvery == 0) {
+        RETURN_NOT_OK(cluster_->FlushTablets());
+      }
+    }
+    RETURN_NOT_OK(cluster_->FlushTablets());
+
+    auto peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+    SCHECK_EQ(peers.size(), 1, IllegalState, "Expected a single tablet");
+    const auto parent_id = peers.front()->tablet_id();
+    RETURN_NOT_OK(WaitForAnySstFiles(cluster_.get(), parent_id));
+    auto parent = VERIFY_RESULT(peers.front()->shared_tablet());
+    LOG(INFO) << "Parent SST size: " << parent->GetCurrentVersionSstFilesSize();
+
+    // Direct check of the chosen split key.
+    const auto split_keys = VERIFY_RESULT(parent->GetSplitKeys(kDefaultNumSplitParts));
+    SCHECK_EQ(split_keys.partition_keys.size(), 1, IllegalState, "Expected one split key");
+    HotKeySplitResult result{.partition_key = split_keys.partition_keys[0]};
+    LOG(INFO) << "Split partition key: " << Slice(result.partition_key).ToDebugHexString();
+
+    // Actually split and measure the children after post-split compaction.
+    RETURN_NOT_OK(InvokeSplitTabletRpcAndWaitForDataCompacted(cluster_.get(), parent_id));
+    peers = ListTableActiveTabletLeadersPeers(cluster_.get(), table_id);
+    SCHECK_EQ(peers.size(), 2, IllegalState, "Expected two child tablets");
+    uint64_t total = 0, heavier = 0;
+    for (const auto& peer : peers) {
+      auto child = VERIFY_RESULT(peer->shared_tablet());
+      const auto size = child->GetCurrentVersionSstFilesSize();
+      const auto partition = child->metadata()->partition();
+      LOG(INFO) << "Child " << peer->tablet_id()
+                << " [" << Slice(partition->partition_key_start()).ToDebugHexString() << ", "
+                << Slice(partition->partition_key_end()).ToDebugHexString() << ")"
+                << " SST size: " << size;
+      total += size;
+      heavier = std::max(heavier, size);
+    }
+    result.heavier_ratio = static_cast<double>(heavier) / total;
+    LOG(INFO) << "Heavier child share: " << result.heavier_ratio;
+    return result;
+  }
+};
+
+// Hash partitioning: the split after the hot key is hash + 1.
+TEST_F(PgTabletSplitHotKeyTest, YB_DISABLE_TEST_IN_SANITIZERS(HashPartitioned)) {
+  // A hash ~10% into the hash space gives [cold ~0.2MB][hot ~2.4MB][cold ~1.8MB]: the midpoint
+  // is inside the hot key and the split after it (~2.6MB) is closer than the split before it
+  // (~0.2MB).
+  int32_t hot_k = kNumColdRows + 1;
+  uint16_t hot_hash = 0;
+  for (;; ++hot_k) {
+    std::string tmp;
+    QLValuePB value;
+    value.set_int32_value(hot_k);
+    AppendToKey(value, &tmp);
+    hot_hash = YBPartition::HashColumnCompoundValue(tmp);
+    if (hot_hash >= 0x1800 && hot_hash < 0x1A00) {
+      break;
+    }
+  }
+  LOG(INFO) << "Hot key k=" << hot_k << " hash=0x" << std::hex << hot_hash << std::dec;
+
+  const auto result = ASSERT_RESULT(SplitTableWithLargeHotKey(
+      "hot_key_hash", "k HASH", "SPLIT INTO 1 TABLETS", hot_k));
+  const auto split_hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(result.partition_key);
+
+  // The hot key itself can't be split: splitting before it puts ~95% in one child, splitting
+  // after it (hash + 1) gives ~60%. The closer legal split must win.
+  EXPECT_EQ(split_hash, hot_hash + 1) << "Split was not placed after the hot key";
+  EXPECT_LT(result.heavier_ratio, 0.7) << "Split is lopsided";
+}
+
+// Range partitioning: the split after the hot key is the next existing DocKey, which
+// NextSplitBoundary finds by seeking past every record of the hot DocKey.
+TEST_F(PgTabletSplitHotKeyTest, YB_DISABLE_TEST_IN_SANITIZERS(RangePartitioned)) {
+  // Keys are ordered by value, so a hot key 10% of the way through the cold keys gives the same
+  // layout as the hash test: [cold ~0.2MB][hot ~2.4MB][cold ~1.8MB].
+  constexpr int32_t kHotK = kNumColdRows / 10;
+  LOG(INFO) << "Hot key k=" << kHotK;
+
+  // For range partitioning the partition key is the encoded DocKey.
+  const auto doc_key = [](int32_t k) {
+    return dockv::DocKey(dockv::KeyEntryValues{dockv::KeyEntryValue::Int32(k)})
+        .Encode().ToStringBuffer();
+  };
+  const auto result = ASSERT_RESULT(SplitTableWithLargeHotKey(
+      "hot_key_range", "k ASC", /* split_clause = */ "", kHotK));
+
+  // The DocKey right after the hot key is k = kHotK + 1.
+  EXPECT_EQ(Slice(result.partition_key).ToDebugHexString(),
+            Slice(doc_key(kHotK + 1)).ToDebugHexString())
+      << "Split was not placed after the hot key";
+  EXPECT_LT(result.heavier_ratio, 0.7) << "Split is lopsided";
+}
 
 } // namespace yb::pgwrapper

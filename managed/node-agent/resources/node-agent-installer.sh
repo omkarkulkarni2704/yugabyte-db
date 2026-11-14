@@ -16,12 +16,16 @@ NODE_AGENT_REGISTRY_PATH=""
 
 # Yugabyte Anywhere SSL cert verification option.
 SKIP_VERIFY_CERT=""
+# Yugabyte Anywhere is FIPS enabled, so node agent runs in FIPS mode.
+FIPS_ENABLED="false"
 #Disable node to Yugabyte Anywhere connection.
 DISABLE_EGRESS="false"
 SILENT_INSTALL="false"
 AIRGAP_INSTALL="false"
+SE_LINUX_ENABLED="false"
 SKIP_PACKAGE_DOWNLOAD="false"
 CERT_DIR=""
+CERTIFICATE_NAME=""
 CUSTOMER_ID=""
 NODE_NAME=""
 NODE_IP=""
@@ -45,10 +49,15 @@ INSTALLER_NAME="node-agent-installer.sh"
 SYSTEMD_PATH="/etc/systemd/system"
 SERVICE_NAME="yb-node-agent.service"
 SERVICE_RESTART_INTERVAL_SEC=2
+SERVICE_TIMEOUT_STOP_SEC=10
 SESSION_INFO_URL=""
+EXISTING_SYSTEMD_USER_ID=-1
 
 ARCH=$(uname -m)
 OS=$(uname -s)
+
+CURRENT_USER=$(id -u -n)
+CURRENT_USER_ID=$(id -u)
 
 pushd () {
   command pushd "$@" > /dev/null
@@ -78,8 +87,7 @@ check_run_as_super_user() {
 
 # Function to run systemd commands as the target user
 run_as_target_user() {
-  local cmd=$1
-  XDG_RUNTIME_DIR=/run/user/$(id -u $INSTALL_USER) $cmd
+  XDG_RUNTIME_DIR=/run/user/$(id -u $INSTALL_USER) "$@"
 }
 
 export_path() {
@@ -129,7 +137,7 @@ set_node_agent_base_url() {
   local RESPONSE_FILE="/tmp/session_info_${INSTALL_USER}.json"
   local STATUS_CODE=""
   set +e
-  STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+ "-k"} -w "%{http_code}" -L --request GET \
+  STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+-k} -w "%{http_code}" -L --request GET \
     "$SESSION_INFO_URL" --header "$HEADER: $HEADER_VAL" --output "$RESPONSE_FILE"
     )
   if [ "$STATUS_CODE" != "200" ]; then
@@ -147,7 +155,7 @@ uninstall_node_agent() {
   local RESPONSE_FILE="/tmp/node_agent_${INSTALL_USER}.json"
   local STATUS_CODE=""
   set +e
-  STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+ "-k"} -w "%{http_code}" -L --request GET \
+  STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+-k} -w "%{http_code}" -L --request GET \
     "$NODE_AGENT_BASE_URL?nodeIp=$NODE_IP" --header "$HEADER: $HEADER_VAL" \
     --output "$RESPONSE_FILE"
     )
@@ -164,7 +172,7 @@ uninstall_node_agent() {
   stop_systemd_service
   if [ -n "$NODE_AGENT_UUID" ]; then
     local STATUS_CODE=""
-    STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+ "-k"} -w "%{http_code}" -L --request DELETE \
+    STATUS_CODE=$(curl -s ${SKIP_VERIFY_CERT:+-k} -w "%{http_code}" -L --request DELETE \
     "$NODE_AGENT_BASE_URL/$NODE_AGENT_UUID" --header "$HEADER: $HEADER_VAL" --output /dev/null
     )
     if [ "$STATUS_CODE" != "200" ]; then
@@ -173,6 +181,7 @@ uninstall_node_agent() {
     fi
   fi
   set -e
+  echo "Node agent uninstalled successfully. Node agent directory can be removed manually."
 }
 
 download_package() {
@@ -190,7 +199,7 @@ download_package() {
     pushd "$NODE_AGENT_RELEASE_PATH"
     local RESPONSE_CODE=""
     set +e
-    RESPONSE_CODE=$(curl -s ${SKIP_VERIFY_CERT:+ "-k"} -w "%{http_code}" --location --request GET \
+    RESPONSE_CODE=$(curl -s ${SKIP_VERIFY_CERT:+-k} -w "%{http_code}" --location --request GET \
     "$NODE_AGENT_DOWNLOAD_URL?downloadType=package&os=$OS&arch=$GO_ARCH_TYPE" \
     --header "$HEADER: $HEADER_VAL" --output "$NODE_AGENT_PKG_TGZ")
     set -e
@@ -212,8 +221,8 @@ extract_package() {
     pushd "$NODE_AGENT_RELEASE_PATH"
     set +o pipefail
     # Look for the folder containing the version file.
-    VERSION=$(tar -tzf "$NODE_AGENT_PKG_TGZ" | grep "version_metadata.json" | awk -F '/' \
-    '$2{print $2;exit}')
+    VERSION=$(tar -tzf "$NODE_AGENT_PKG_TGZ" | grep "/version_metadata.json" | awk -F '/' \
+    '$2{print $(NF-1);exit}')
     set -o pipefail
     if [ -z "$VERSION" ]; then
       echo "Node agent version cannot be determined"
@@ -239,20 +248,6 @@ setup_symlink() {
   ln -s -f "$NODE_AGENT_RELEASE_PATH/$VERSION" "$NODE_AGENT_PKG_PATH"
 }
 
-check_sudo_access() {
-  SUDO_ACCESS="false"
-  set +e
-  if [ $(id -u) = 0 ]; then
-    SUDO_ACCESS="true"
-  elif sudo -n pwd >/dev/null 2>&1; then
-    SUDO_ACCESS="true"
-  fi
-  if [ "$OS" = "Linux" ]; then
-    SE_LINUX_STATUS=$(getenforce 2>/dev/null)
-  fi
-  set -e
-}
-
 modify_firewall() {
   set +e
   if command -v firewall-cmd >/dev/null 2>&1; then
@@ -267,12 +262,19 @@ modify_firewall() {
 
 modify_selinux() {
   set +e
+  # File context rules match real paths, and restorecon/chcon -R do not follow a symlink
+  # argument, so label the resolved directory.
+  local NODE_AGENT_REAL_HOME="$NODE_AGENT_HOME"
+  NODE_AGENT_REAL_HOME=$(readlink -f "$NODE_AGENT_HOME")
+  if [ -z "$NODE_AGENT_REAL_HOME" ]; then
+    NODE_AGENT_REAL_HOME="$NODE_AGENT_HOME"
+  fi
   if ! command -v semanage >/dev/null 2>&1; then
     if [ "$AIRGAP_INSTALL" = "true" ]; then
       # The changes made with chcon are temporary in the sense that the context of the file
       # altered with chcon goes back to default when restorecon is run.
       # It should not even try to reach out to the repo.
-      run_as_super_user chcon -R -t bin_t "$NODE_AGENT_HOME"
+      run_as_super_user chcon -R -t bin_t "$NODE_AGENT_REAL_HOME"
     elif command -v yum >/dev/null 2>&1; then
       # Install the semanage package directly.
       run_as_super_user yum install -y policycoreutils-python-utils
@@ -291,63 +293,128 @@ modify_selinux() {
     if [ "$?" -ne 0 ]; then
       check_run_as_super_user semanage port -a -t http_port_t -p tcp "$NODE_PORT"
     fi
-    run_as_super_user semanage fcontext -lC | grep -F "$NODE_AGENT_HOME(/.*)?" >/dev/null 2>&1
+    run_as_super_user semanage fcontext -lC | grep -F "$NODE_AGENT_REAL_HOME(/.*)?" >/dev/null 2>&1
     if [ "$?" -ne 0 ]; then
-      check_run_as_super_user semanage fcontext -a -t bin_t "$NODE_AGENT_HOME(/.*)?"
+      check_run_as_super_user semanage fcontext -a -t bin_t "$NODE_AGENT_REAL_HOME(/.*)?"
     fi
-    check_run_as_super_user restorecon -ir "$NODE_AGENT_HOME"
+    check_run_as_super_user restorecon -ir "$NODE_AGENT_REAL_HOME"
   else
     # Let it proceed as there can be policies to allow.
     echo "Command semanage does not exist. Defaulting to using chcon"
-    check_run_as_super_user chcon -R -t bin_t "$NODE_AGENT_HOME"
+    check_run_as_super_user chcon -R -t bin_t "$NODE_AGENT_REAL_HOME"
+  fi
+  set -e
+}
+
+set_systemd_user_id() {
+  set +e
+  local UNIT_EXISTS=$(systemctl --user list-units | grep -F $SERVICE_NAME)
+  if [ -n "$UNIT_EXISTS" ]; then
+    EXISTING_SYSTEMD_USER_ID=$CURRENT_USER_ID
+  else
+    UNIT_EXISTS=$(systemctl list-units | grep -F $SERVICE_NAME)
+    if [ -n "$UNIT_EXISTS" ]; then
+      EXISTING_SYSTEMD_USER_ID=0
+    fi
   fi
   set -e
 }
 
 stop_systemd_service() {
-  local UNIT_FILE_PRESENT=""
-  local USER_SCOPED_UNIT=""
-  set +e
-  UNIT_FILE_PRESENT=$(systemctl list-units | grep -F yb-node-agent.service)
-  # If not found, check in user-level units
-  if [ -z "$UNIT_FILE_PRESENT" ]; then
-    UNIT_FILE_PRESENT=$(systemctl --user list-units | grep -F yb-node-agent.service)
-    if [ -n "$UNIT_FILE_PRESENT" ]; then
-      USER_SCOPED_UNIT="true"
-    fi
-  else
-    USER_SCOPED_UNIT="false"
+  if [ "$EXISTING_SYSTEMD_USER_ID" -eq -1 ]; then
+    # Systemd unit does not exist.
+    return
   fi
-  if [ -n "$UNIT_FILE_PRESENT" ]; then
-    if [ "$USER_SCOPED_UNIT" = "false" ] && [ "$SUDO_ACCESS" = "true" ]; then
-      run_as_super_user systemctl stop yb-node-agent >/dev/null 2>&1
-      run_as_super_user systemctl disable yb-node-agent >/dev/null 2>&1
-    elif [ "$USER_SCOPED_UNIT" = "true" ]; then
-      systemctl --user stop yb-node-agent >/dev/null 2>&1
-      systemctl --user disable yb-node-agent >/dev/null 2>&1
+  local SCOPE_PARAM=""
+  if [ "$EXISTING_SYSTEMD_USER_ID" -ne 0 ]; then
+    SCOPE_PARAM="--user"
+  fi
+  set +e
+  local UNIT_FILE=$(systemctl $SCOPE_PARAM cat $SERVICE_NAME --no-pager 2>/dev/null | head -1 | \
+  sed -e 's/#\s*//g' || true)
+  if [ "$EXISTING_SYSTEMD_USER_ID" -eq 0 ]; then
+    if [ "$CURRENT_USER_ID" -ne 0 ]; then
+      # Current user must be root as services are installed as root.
+      echo "SUDO access is required to stop the root-level systemd service."
+      echo "Uninstall node agent by running node-agent-installer.sh -c uninstall ... as root."
+      exit 1
     fi
+    run_as_super_user systemctl stop $SERVICE_NAME >/dev/null 2>&1
+    run_as_super_user systemctl disable $SERVICE_NAME >/dev/null 2>&1
+    run_as_super_user rm -f "$UNIT_FILE"
+    run_as_super_user systemctl daemon-reload
+  else
+    run_as_target_user systemctl --user stop $SERVICE_NAME >/dev/null 2>&1
+    run_as_target_user systemctl --user disable $SERVICE_NAME >/dev/null 2>&1
+    rm -f "$UNIT_FILE"
+    run_as_target_user systemctl --user daemon-reload
   fi
   set -e
 }
 
 install_systemd_service() {
   local USER_SCOPED_UNIT="false"
-  if [ "$SUDO_ACCESS" = "false" ]; then
+  local SCOPE_PARAM=""
+  local SUDO_PARAM="sudo "
+  if [ "$INSTALL_USER_ID" -ne 0 ]; then
     USER_SCOPED_UNIT="true"
+    SCOPE_PARAM="--user"
+    SUDO_PARAM=""
     SYSTEMD_PATH="$INSTALL_USER_HOME/.config/systemd/user"
   fi
   if [ "$USER_SCOPED_UNIT" = "false" ]; then
-    if [ "$SE_LINUX_STATUS" = "Enforcing" ]; then
+    if [ "$SE_LINUX_ENABLED" = "true" ]; then
       modify_selinux
     fi
     modify_firewall
   fi
   echo "* Installing Node Agent Systemd Service"
-  # Define the path to the service file.
-  SERVICE_FILE_PATH="$SYSTEMD_PATH/$SERVICE_NAME"
+  write_systemd_service_file "$USER_SCOPED_UNIT"
+  echo "* Starting the systemd service"
 
-  # Check if USER_SCOPED_UNIT is defined.
   if [ "$USER_SCOPED_UNIT" = "false" ]; then
+    #To enable the node-agent service on reboot.
+    run_as_super_user systemctl enable $SERVICE_NAME
+    run_as_super_user systemctl restart $SERVICE_NAME
+  else
+    run_as_target_user systemctl --user enable $SERVICE_NAME
+    run_as_target_user systemctl --user restart $SERVICE_NAME
+  fi
+
+  echo "* Started the systemd service"
+  echo "* Run '${SUDO_PARAM}systemctl $SCOPE_PARAM status $SERVICE_NAME' to check\
+ the status of the $SERVICE_NAME"
+  echo "* Run '${SUDO_PARAM}systemctl $SCOPE_PARAM stop $SERVICE_NAME' to stop\
+ the $SERVICE_NAME service"
+}
+
+# Upgrade existing systemd service if it exists. Used internally.
+upgrade_systemd_service() {
+  if [ "$EXISTING_SYSTEMD_USER_ID" -eq -1 ]; then
+    # User systemd unit does not exist.
+    return
+  fi
+  echo "* Upgrading Node Agent Systemd Service"
+  local USER_SCOPED_UNIT="true"
+  # Not possible to have user systemd and root user.
+  # If it is systemd user, the current user is always the systemd user.
+  # So, check only the case for root systemd.
+  if [ "$EXISTING_SYSTEMD_USER_ID" -eq 0 ]; then
+    # Systemd unit is installed as root.
+    if [ "$INSTALL_USER_ID" -ne 0 ]; then
+      # Current user is non-root. It cannot do anything.
+      return
+    fi
+    USER_SCOPED_UNIT="false"
+  fi
+  write_systemd_service_file "$USER_SCOPED_UNIT"
+}
+
+write_systemd_service_file() {
+  local USE_USER_SYSTEMD="${1:-true}"
+  local SERVICE_FILE_PATH="$SYSTEMD_PATH/$SERVICE_NAME"
+  # Check if USER_SCOPED_UNIT is defined.
+  if [ "$USE_USER_SYSTEMD" = "false" ]; then
     run_as_super_user tee "$SERVICE_FILE_PATH" <<-EOF
   [Unit]
   Description=YB Anywhere Node Agent
@@ -360,15 +427,22 @@ install_systemd_service() {
   WorkingDirectory=$NODE_AGENT_HOME
   LimitCORE=infinity
   LimitNOFILE=1048576
-  LimitNPROC=12000
-  ExecStart=$NODE_AGENT_PKG_PATH/bin/node-agent server start
+  LimitNPROC=64000
+  ExecStart="$NODE_AGENT_PKG_PATH/bin/node-agent" server start
   Restart=always
   RestartSec=$SERVICE_RESTART_INTERVAL_SEC
+  KillMode=process
+  KillSignal=SIGTERM
+  TimeoutStopSec=$SERVICE_TIMEOUT_STOP_SEC
+  FinalKillSignal=SIGKILL
 
   [Install]
   WantedBy=default.target
 EOF
   else
+    SYSTEMD_PATH="$INSTALL_USER_HOME/.config/systemd/user"
+    mkdir -p "${SYSTEMD_PATH}"
+    SERVICE_FILE_PATH="$SYSTEMD_PATH/$SERVICE_NAME"
     tee "$SERVICE_FILE_PATH" <<-EOF
   [Unit]
   Description=YB Anywhere Node Agent
@@ -378,37 +452,27 @@ EOF
   WorkingDirectory=$NODE_AGENT_HOME
   LimitCORE=infinity
   LimitNOFILE=1048576
-  LimitNPROC=12000
-  ExecStart=$NODE_AGENT_PKG_PATH/bin/node-agent server start
+  LimitNPROC=64000
+  ExecStart="$NODE_AGENT_PKG_PATH/bin/node-agent" server start
   Restart=always
   RestartSec=$SERVICE_RESTART_INTERVAL_SEC
+  KillMode=process
+  KillSignal=SIGTERM
+  TimeoutStopSec=$SERVICE_TIMEOUT_STOP_SEC
+  FinalKillSignal=SIGKILL
 
   [Install]
   WantedBy=default.target
 EOF
+  fi
   # Set the permissions after file creation. This is needed so that the service file
   # is executable during restart of systemd unit.
   chmod 755 "$SERVICE_FILE_PATH"
-  fi
-
-  echo "* Starting the systemd service"
-
-  if [ "$USER_SCOPED_UNIT" = "false" ]; then
+  if [ "$USE_USER_SYSTEMD" = "false" ]; then
     run_as_super_user systemctl daemon-reload
-    #To enable the node-agent service on reboot.
-    run_as_super_user systemctl enable yb-node-agent
-    run_as_super_user systemctl restart yb-node-agent
   else
-    run_as_target_user "systemctl --user daemon-reload"
-    run_as_target_user "systemctl --user enable yb-node-agent"
-    run_as_target_user "systemctl --user restart yb-node-agent"
+    run_as_target_user systemctl --user daemon-reload
   fi
-
-  echo "* Started the systemd service"
-  echo "* Run 'systemctl status yb-node-agent' to check\
- the status of the yb-node-agent"
-  echo "* Run 'sudo systemctl stop yb-node-agent' to stop\
- the yb-node-agent service"
 }
 
 #The usage shows only the ones available to end users.
@@ -429,10 +493,15 @@ Options:
   -p, --node_port (OPTIONAL for install command)
     Server port.
   --bind_ip (OPTIONAL if bind_ip is different than node_ip)
-  --user (REQUIRED only for install_service command)
-    Username of the installation. A sudo user can install service for a non-sudo user.
+    Bind IP for the node agent to listen on.
+  --user (REQUIRED only for install_service command for root systemd service)
+    DEPRECATED: Username of the installation. A sudo user can install service for a non-sudo user.
   --skip_verify_cert (OPTIONAL)
     Specify to skip Yugabyte Anywhere server cert verification during install.
+  --fips_enabled (REQUIRED if Yugabyte Anywhere is FIPS enabled)
+    Run node agent in FIPS mode.
+  --certificate_name (OPTIONAL for install command)
+    YBA certificate config name (label) to use for node-agent TLS.
   --airgap (OPTIONAL)
     Specify to skip installing semanage utility.
   --silent (OPTIONAL for install command)
@@ -462,16 +531,25 @@ err_msg() {
 #Main entry function.
 main() {
   echo "* Starting YB Node Agent $COMMAND."
+  #Detect and set the systemd user ID.
+  set_systemd_user_id
   if [ "$COMMAND" = "install_service" ]; then
     install_systemd_service
   elif [ "$COMMAND" = "upgrade" ]; then
     extract_package > /dev/null
     setup_symlink > /dev/null
     set_log_dir_permission > /dev/null
+    upgrade_systemd_service > /dev/null
   elif [ "$COMMAND" = "install" ]; then
     local NODE_AGENT_CONFIG_ARGS=()
     if [ "$DISABLE_EGRESS" = "false" ]; then
       #Node agent can initiate connection to Yugabyte Anywhere.
+      if [ "$INSTALL_USER_ID" -eq 0 ]; then
+        # Allow only non-root user to run the installer for onprem.
+        echo "Root user is not allowed to run $COMMAND."
+        show_usage >&2
+        exit 1
+      fi
       if [ -z "$PLATFORM_URL" ]; then
         echo "Yugabyte Anywhere URL is required."
         show_usage >&2
@@ -519,7 +597,10 @@ main() {
       stop_systemd_service
       download_package
       NODE_AGENT_CONFIG_ARGS+=(--api_token "$API_TOKEN" --url "$PLATFORM_URL" \
-      --node_port "$NODE_PORT" "${SKIP_VERIFY_CERT:+ "--skip_verify_cert"}")
+      --node_port "$NODE_PORT")
+      if [ -n "$CERTIFICATE_NAME" ]; then
+        NODE_AGENT_CONFIG_ARGS+=(--certificate_name "$CERTIFICATE_NAME")
+      fi
       if [ "$SILENT_INSTALL" = "true" ]; then
         NODE_AGENT_CONFIG_ARGS+=(--silent --node_name "$NODE_NAME" --node_ip "$NODE_IP" \
         --provider_id "$PROVIDER_ID" --instance_type "$INSTANCE_TYPE" --region_name \
@@ -559,7 +640,7 @@ main() {
       stop_systemd_service
       NODE_AGENT_CONFIG_ARGS+=(--disable_egress --id "$NODE_AGENT_ID" --customer_id "$CUSTOMER_ID" \
       --cert_dir "$CERT_DIR" --node_name "$NODE_NAME" --node_ip "$NODE_IP" \
-      --node_port "$NODE_PORT" "${SKIP_VERIFY_CERT:+ "--skip_verify_cert"}")
+      --node_port "$NODE_PORT")
       # if bind ip is provided use that.
       if [ -n "$BIND_IP" ]; then
         NODE_AGENT_CONFIG_ARGS+=( --bind_ip "$BIND_IP" )
@@ -568,7 +649,13 @@ main() {
     setup_node_agent_dir
     extract_package
     setup_symlink
-    node-agent node configure ${NODE_AGENT_CONFIG_ARGS[@]}
+    if [ -n "$SKIP_VERIFY_CERT" ]; then
+      NODE_AGENT_CONFIG_ARGS+=(--skip_verify_cert)
+    fi
+    if [ "$FIPS_ENABLED" = "true" ]; then
+      NODE_AGENT_CONFIG_ARGS+=(--fips_enabled)
+    fi
+    node-agent node configure "${NODE_AGENT_CONFIG_ARGS[@]}"
     if [ $? -ne 0 ]; then
       echo "Node agent setup failed."
       exit 1
@@ -590,8 +677,8 @@ main() {
       show_usage >&2
       exit 1
     fi
-    if [ "$SUDO_ACCESS" = "false" ]; then
-      echo "SUDO access is required."
+    if [ "$CURRENT_USER_ID" -ne 0 ] && [ "$EXISTING_SYSTEMD_USER_ID" -eq 0 ]; then
+      echo "SUDO access is required to run the command $COMMAND."
       show_usage >&2
       exit 1
     fi
@@ -626,6 +713,9 @@ while [[ $# -gt 0 ]]; do
     ;;
     --skip_verify_cert)
       SKIP_VERIFY_CERT="true"
+    ;;
+    --fips_enabled)
+      FIPS_ENABLED="true"
     ;;
     --disable_egress)
       DISABLE_EGRESS="true"
@@ -665,6 +755,10 @@ while [[ $# -gt 0 ]]; do
     ;;
     --cert_dir)
       CERT_DIR="$2"
+      shift
+    ;;
+    --certificate_name)
+      CERTIFICATE_NAME="$2"
       shift
     ;;
     --customer_id)
@@ -711,21 +805,25 @@ if [ -z "$COMMAND" ]; then
   exit 1
 fi
 
-CURRENT_USER=$(id -u -n)
-
-if [ -z "$INSTALL_USER" ]; then
-  if [ "$COMMAND" = "install_service" ]; then
-    echo "Install user is required."
+ if [ "$COMMAND" = "install_service" ]; then
+  if [ -n "$INSTALL_USER" ] && [ "$CURRENT_USER_ID" -eq 0 ]; then
+    # Root systemd service is not supported. Do not fail for backward compatibility.
+    echo "--user option is deprecated and will be removed in future releases."
+    echo "Systemd service should already be installed as the user running the installer."
+    exit 0
+  elif [ "$CURRENT_USER_ID" -eq 0 ]; then
+    echo "Install user is required for install_service."
     show_usage >&2
     exit 1
   fi
-  INSTALL_USER="$CURRENT_USER"
-elif [ "$INSTALL_USER" != "$CURRENT_USER" ] && [ "$COMMAND" != "install_service" ]; then
+elif [ -n "$INSTALL_USER" ]; then
+  echo "--user option is not supported for command $COMMAND."
   show_usage >&2
-  echo "Different user is only used for installing service."
   exit 1
 fi
 
+INSTALL_USER="$CURRENT_USER"
+INSTALL_USER_ID="$CURRENT_USER_ID"
 INSTALL_USER_HOME=$(eval cd ~"$INSTALL_USER" && pwd)
 
 if [ -z "$INSTALL_PATH" ]; then
@@ -762,15 +860,26 @@ API_TOKEN=$(echo "$API_TOKEN" | xargs)
 NODE_AGENT_DOWNLOAD_URL="$PLATFORM_URL/api/v1/node_agents/download"
 SESSION_INFO_URL="$PLATFORM_URL/api/v1/session_info"
 
-check_sudo_access
+if [ "$OS" = "Linux" ]; then
+  set +e
+  # Find the SELinux status, prefer sestatus first.
+  if command -v sestatus >/dev/null 2>&1; then
+    # Label even when permissive, as setenforce can switch to enforcing without a reboot.
+    if sestatus 2>/dev/null | grep -Eiq "^SELinux status:[[:space:]]+enabled"; then
+      SE_LINUX_ENABLED="true"
+    fi
+  elif command -v getenforce >/dev/null 2>&1; then
+    case "$(getenforce 2>/dev/null)" in
+      Enforcing|Permissive) SE_LINUX_ENABLED="true" ;;
+    esac
+  fi
+  set -e
+fi
+
 main
 
 if [ "$?" -eq 0 ] && [ "$COMMAND" = "install" ]; then
-  if [ "$DISABLE_EGRESS" == "false" ]; then
-    echo "You can install a systemd service on linux machines\
- by running $INSTALLER_NAME -c install_service --user yugabyte (Requires sudo access)."
-  else
-    echo "Automatically installing systemd service for node agent installed by YBA."
-    install_systemd_service
-  fi
+  # Always install the systemd service after a successful install.
+  echo "Installing systemd service for node agent."
+  install_systemd_service
 fi

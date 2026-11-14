@@ -18,26 +18,31 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "catalog/pg_type_d.h"
 #include "commands/event_trigger.h"
+#include "commands/extension.h"
+#include "commands/vacuum.h"
 #include "executor/spi.h"
 #include "extension_util.h"
 #include "json_util.h"
-#include "nodes/pg_list.h"
+#include "pg_yb_utils.h"
 #include "source_ddl_end_handler.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/queryjumble.h"
 
 PG_MODULE_MAGIC;
 
+#define INSERT_INTO_TABLE_NUM_ARGS 3
 
 /*
  * Extension variables.
  */
 
 static bool enable_manual_ddl_replication = false;
-char	   *ddl_queue_primary_key_ddl_end_time = NULL;
-char	   *ddl_queue_primary_key_queue_id = NULL;
+char		*ddl_queue_primary_key_ddl_end_time = NULL;
+char 		*ddl_queue_primary_key_queue_id = NULL;
 
 static const struct config_enum_entry replication_role_overrides[] = {
 	{"", XCLUSTER_ROLE_UNSPECIFIED, /* hidden */ false},
@@ -58,22 +63,74 @@ static const struct config_enum_entry replication_role_overrides[] = {
 static int	replication_role = XCLUSTER_ROLE_UNAVAILABLE;
 static int	replication_role_override = XCLUSTER_ROLE_UNSPECIFIED;
 
-/* Current nesting depth of ExecutorRun+ProcessUtility calls */
-static int	exec_nested_level = 0;
+/*
+ * Information about the current DDL.
+ * The query string, location and length represent the substring of the query
+ * that is currently being processed. This enables to capture only the DDL part
+ * of a multi-statement query, or a FUNCTION with multiple statements.
+ */
+static const char *query_string = NULL;
+static int	query_location = 0;
+static int	query_len = 0;
+static Node *parsetree = NULL;
 
-static bool captured_by_extension = false;
+static void
+CaptureStatement(PlannedStmt *pstmt, const char *queryString)
+{
+	query_location = pstmt->stmt_location;
+	query_len = pstmt->stmt_len;
 
-/* Check if the top level statement is a extension DDL. */
-static bool is_extension_ddl = false;
+	/*
+	 * Given a possibly multi-statement source string, confine our attention
+	 * to the relevant part of the string.
+	 */
+	query_string = CleanQuerytext(queryString, &query_location, &query_len);
+	parsetree = pstmt->utilityStmt;
+}
 
-/* Check if this is a DDL related to our own extension. */
-static bool is_self_extension_ddl = false;
+static void
+ClearCapturedStatement()
+{
+	query_location = 0;
+	query_len = 0;
+	query_string = NULL;
+	parsetree = NULL;
+}
+
+/*
+ * Statements form a tree via nested execution.  Once a node is processed
+ * (captured for replication), the rest of its subtree is ignored, since
+ * replaying it on the target reproduces the subtree.  processed_ddl_depth is
+ * the depth of the node being processed (0 = none); anything deeper is ignored.
+ */
+static int current_process_utility_depth = 0;
+static int processed_ddl_depth = 0;
+
+/*
+ * Depth of a DDL operating on this extension, i.e., a CREATE, ALTER, or DROP
+ * EXTENSION statement for this extension itself (0 = none).  While nonzero, we
+ * are inside the subtree anchored by that statement and the extension ignores
+ * every command.  This is also used to verify when we are exiting from this
+ * subtree (will equal current_process_utility_depth).
+ */
+static int self_extension_ddl_depth = 0;
+
+/*
+ * Is the current statement nested underneath the node being processed?
+ * The processed node's own invocation (equal depth) is not "inside".
+ */
+static bool
+InsideProcessedDdlSubtree()
+{
+	return processed_ddl_depth != 0 &&
+		   current_process_utility_depth > processed_ddl_depth;
+}
 
 /*
  * Util functions.
  */
-static void EvaluateTopDdlCommand(CommandTag command_tag);
 static void RecordTempRelationDDL();
+static void XClusterAnalyzeRelEnd(Oid relid);
 static void XClusterProcessUtility(PlannedStmt *pstmt,
 								   const char *queryString,
 								   bool readOnlyTree,
@@ -97,6 +154,7 @@ static bool yb_should_replicate_ddl = false;
 
 static YbcRecordTempRelationDDL_hook_type prev_YBCRecordTempRelationDDL = NULL;
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+static YbAnalyzeRelEnd_hook_type prev_YbAnalyzeRelEnd = NULL;
 
 /*
  * The GUC variables `enable_manual_ddl_replication` and
@@ -181,6 +239,8 @@ _PG_init(void)
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = XClusterProcessUtility;
 
+	prev_YbAnalyzeRelEnd = YbAnalyzeRelEnd_hook;
+	YbAnalyzeRelEnd_hook = XClusterAnalyzeRelEnd;
 }
 
 void
@@ -200,13 +260,6 @@ FetchReplicationRole()
 }
 
 bool
-IsDisabled()
-{
-	return !captured_by_extension || (replication_role != XCLUSTER_ROLE_AUTOMATIC_SOURCE &&
-									  replication_role != XCLUSTER_ROLE_AUTOMATIC_TARGET);
-}
-
-bool
 IsReplicationSource()
 {
 	return (replication_role == XCLUSTER_ROLE_AUTOMATIC_SOURCE);
@@ -216,6 +269,25 @@ bool
 IsReplicationTarget()
 {
 	return (replication_role == XCLUSTER_ROLE_AUTOMATIC_TARGET);
+}
+
+static bool
+IsInAutomaticMode()
+{
+	return IsReplicationSource() || IsReplicationTarget();
+}
+
+bool
+IsDisabled()
+{
+	/*
+	 * Disabled if we are not in xCluster automatic mode.
+	 * Disabled while inside a DDL operating on this extension.
+	 * Disabled for statements nested under the node being processed.
+	 */
+	return !IsInAutomaticMode() ||
+		   self_extension_ddl_depth != 0 ||
+		   InsideProcessedDdlSubtree();
 }
 
 PG_FUNCTION_INFO_V1(get_replication_role);
@@ -249,13 +321,118 @@ get_replication_role(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(role_name));
 }
 
+/*
+ * Disallow extensions whose scripts contain complex DDLs like CREATE TABLE.
+ * Called for every statement that an extension's script runs.
+ */
+static void
+ValidateExtensionScriptStatement(CommandTag command_tag)
+{
+	char	   *extension_name = get_extension_name(CurrentExtensionObject);
+
+	if (extension_name != NULL &&
+		strcmp(extension_name, EXTENSION_NAME) == 0)
+		return;
+
+	if (IsPassThroughDdlCommandSupported(command_tag))
+		return;
+
+	elog(ERROR,
+		 "Database is replicating DDLs for xCluster. Extension %s is not "
+		 "supported because it contains unsupported DDLs within the "
+		 "extension script. Create the extension before adding the "
+		 "database to xCluster.\n"
+		 "Unsupported DDL within extension: %s\n",
+		 extension_name, GetCommandTagName(command_tag));
+}
+
+static void
+RecordTempRelationDDL()
+{
+	/*
+	 * If we are manually running a DDL on a temp relation on the target, then do
+	 * not block it.
+	 */
+	if (IsReplicationTarget())
+		yb_xcluster_target_ddl_bypass = true;
+
+	if (prev_YBCRecordTempRelationDDL)
+		prev_YBCRecordTempRelationDDL();
+}
+
+void
+HandleQueryStart(PlannedStmt *pstmt, const char *queryString)
+{
+	/*
+	 * For DDLs that are handled by the handle_ddl_start event trigger,
+	 * HandleTargetDDLStart will set yb_xcluster_target_ddl_bypass to false and
+	 * then allow them on a case by case basis. For any DDL that is not handled
+	 * by the trigger, we will set yb_xcluster_target_ddl_bypass to true and
+	 * allow it to pass through.
+	 */
+	yb_xcluster_target_ddl_bypass = true;
+
+	if (!InsideProcessedDdlSubtree())
+		CaptureStatement(pstmt, queryString);
+}
+
+void
+HandleQueryEnd()
+{
+	/* The DDL operating on this extension is finishing. */
+	if (self_extension_ddl_depth == current_process_utility_depth)
+		self_extension_ddl_depth = 0;
+
+	/* The node being processed is finishing. */
+	if (processed_ddl_depth == current_process_utility_depth)
+		processed_ddl_depth = 0;
+
+	/* Only the node that captured the statement should clear it. */
+	if (!InsideProcessedDdlSubtree())
+		ClearCapturedStatement();
+}
+
+static void
+XClusterProcessUtility(PlannedStmt *pstmt,
+					   const char *queryString,
+					   bool readOnlyTree,
+					   ProcessUtilityContext context,
+					   ParamListInfo params,
+					   QueryEnvironment *queryEnv,
+					   DestReceiver *dest,
+					   QueryCompletion *qc)
+{
+	bool is_complete_query = (context != PROCESS_UTILITY_SUBCOMMAND);
+
+	current_process_utility_depth++;
+
+	if (is_complete_query)
+		HandleQueryStart(pstmt, queryString);
+
+	PG_TRY();
+	{
+		if (prev_ProcessUtility)
+			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+									params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		if (is_complete_query)
+			HandleQueryEnd();
+		current_process_utility_depth--;
+	}
+	PG_END_TRY();
+}
+
 void
 InsertIntoTable(const char *table_name, int64 ddl_end_time, int64 query_id,
 				Jsonb *yb_data)
 {
-	const int	kNumArgs = 3;
-	Oid			arg_types[kNumArgs];
-	Datum		arg_vals[kNumArgs];
+	Oid			arg_types[INSERT_INTO_TABLE_NUM_ARGS];
+	Datum		arg_vals[INSERT_INTO_TABLE_NUM_ARGS];
 	StringInfoData query_buf;
 
 	initStringInfo(&query_buf);
@@ -273,7 +450,7 @@ InsertIntoTable(const char *table_name, int64 ddl_end_time, int64 query_id,
 	arg_types[2] = JSONBOID;
 	arg_vals[2] = PointerGetDatum(yb_data);
 
-	int			exec_res = SPI_execute_with_args(query_buf.data, kNumArgs, arg_types,
+	int			exec_res = SPI_execute_with_args(query_buf.data, INSERT_INTO_TABLE_NUM_ARGS, arg_types,
 												 arg_vals, /* Nulls */ NULL, /* readonly */ false,
 												  /* tuple-count limit */ 1);
 
@@ -295,106 +472,13 @@ InsertIntoReplicatedDDLs(int64 ddl_end_time, int64 query_id)
 	JsonbParseState *state = NULL;
 
 	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
-	(void) AddStringJsonEntry(state, "query", debug_query_string);
+	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
 	JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
 	Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
 
 	InsertIntoTable(REPLICATED_DDLS_TABLE_NAME, ddl_end_time, query_id, jsonb);
 
 	CLOSE_MEM_CONTEXT_AND_SPI;
-}
-
-bool
-IsExtensionDdl(CommandTag command_tag)
-{
-	if (command_tag == CMDTAG_CREATE_EXTENSION ||
-		command_tag == CMDTAG_DROP_EXTENSION ||
-		command_tag == CMDTAG_ALTER_EXTENSION)
-	{
-		return true;
-	}
-
-	return false;
-}
-
-/*
- * Extensions DDLs result in multiple DDL statements being executed during
- * create/alter/drop of extensions. This function checks whether the current
- * DDL is being executed as part of an Extension DDL such as CREATE/ALTER/DROP
- * extension.
- */
-bool
-IsCurrentDdlPartOfExtensionDdlBatch()
-{
-	return is_extension_ddl && exec_nested_level > 1;
-}
-
-/*
- * Reports an error if the query string has multiple commands in it, or a
- * command tag that doesn't match up with the one captured from the event
- * trigger.
- *
- * Some clients can send multiple commands together as one single query string.
- * This can cause issues for this extension:
- * - If the query has a mix of DDL and DML commands, then we'd end up
- *   replicating those rows twice.
- * - Even if the query has multiple DDLs in it, it is simpler to handle these
- *   individually. Eg. we may need to add additional modifications for each
- *   individual DDL (eg setting oids).
- */
-void
-DisallowMultiStatementQueries(CommandTag command_tag)
-{
-	List	   *parse_tree = pg_parse_query(debug_query_string);
-	ListCell   *lc;
-	int			count = 0;
-
-	foreach(lc, parse_tree)
-	{
-		++count;
-		RawStmt    *stmt = (RawStmt *) lfirst(lc);
-		CommandTag	stmt_command_tag = CreateCommandTag(stmt->stmt);
-
-		/*
-		 * Exception for SELECT ... INTO: The parser tags this as a SELECT,
-		 * so we must check the parsed statement for an IntoClause.
-		 */
-		if (command_tag == CMDTAG_SELECT_INTO &&
-			stmt_command_tag == CMDTAG_SELECT &&
-			((SelectStmt *) stmt->stmt)->intoClause != NULL)
-		{
-			stmt_command_tag = CMDTAG_SELECT_INTO;
-		}
-
-		/*
-		 * Only Extension DDLs are allowed to be part of multi-statement as
-		 * they typically executes multiple DDLs under the covers.
-		 */
-		if (!IsExtensionDdl(stmt_command_tag))
-		{
-			if (count > 1 || command_tag != stmt_command_tag)
-				elog(ERROR,
-					 "Database is replicating DDLs for xCluster. In this mode only "
-					 "a single DDL command is allowed in the query string.\n"
-					 "Please run the commands one at a time.\n"
-					 "Full query string: %s. \n"
-					 "Statement 1: %s\n"
-					 "Statement 2: %s",
-					 debug_query_string,
-					 GetCommandTagName(command_tag),
-					 GetCommandTagName(stmt_command_tag));
-		}
-		else if (!IsPassThroughDdlCommandSupported(command_tag))
-		{
-			elog(ERROR,
-				 "Database is replicating DDLs for xCluster. Extension cannot be supported "
-				 "because it contains DDLs that are not yet supported by replication. \n"
-				 "Full query string: %s. \n"
-				 "Unsupported DDL within extension : %s\n",
-				 debug_query_string,
-				 GetCommandTagName(command_tag));
-		}
-	}
 }
 
 void
@@ -413,7 +497,7 @@ HandleSourceDDLEnd(EventTriggerData *trig_data)
 
 	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
 	(void) AddNumericJsonEntry(state, "version", 1);
-	(void) AddStringJsonEntry(state, "query", debug_query_string);
+	(void) AddNStringJsonEntry(state, "query", query_string, query_len);
 	(void) AddStringJsonEntry(state, "command_tag",
 							  GetCommandTagName(trig_data->tag));
 
@@ -545,9 +629,6 @@ HandleSourceTableRewrite(EventTriggerData *trig_data)
 void
 HandleSourceDDLStart(EventTriggerData *trig_data)
 {
-	if (is_self_extension_ddl)
-		return;
-
 	/* By default we don't replicate. */
 	yb_should_replicate_ddl = false;
 	if (enable_manual_ddl_replication)
@@ -560,187 +641,98 @@ HandleSourceDDLStart(EventTriggerData *trig_data)
 		return;
 	}
 
-	/*
-	 * Do some initial checks here before the source query runs.
-	 */
-	DisallowMultiStatementQueries(trig_data->tag);
 	ClearRewrittenTableOidList();
+}
+
+/*
+ * xCluster: Prevent replication from halting on phantom indexes (invalid
+ * indexes that exist on the source but not the target). DDLs referencing them
+ * are silently skipped rather than forcing replication to halt.
+ */
+static void
+yb_xcluster_handle_phantom_indexes(Node *parsetree)
+{
+	if (yb_xcluster_automatic_mode_target_ddl)
+	{
+		switch (nodeTag(parsetree))
+		{
+			case T_DropStmt:
+			{
+				DropStmt *stmt = (DropStmt *) parsetree;
+				if (stmt->removeType == OBJECT_INDEX)
+					stmt->missing_ok = true;
+				break;
+			}
+			case T_RenameStmt:
+			{
+				RenameStmt *stmt = (RenameStmt *) parsetree;
+				if (stmt->renameType == OBJECT_INDEX)
+					stmt->missing_ok = true;
+				break;
+			}
+			case T_AlterTableStmt:
+			{
+				AlterTableStmt *stmt = (AlterTableStmt *) parsetree;
+				if (stmt->objtype == OBJECT_INDEX)
+					stmt->missing_ok = true;
+				break;
+			}
+			default:
+				break;
+		}
+	}
 }
 
 void
 HandleTargetDDLStart(EventTriggerData *trig_data)
 {
-	if (IsCurrentDdlPartOfExtensionDdlBatch())
-		return;
-
 	yb_xcluster_target_ddl_bypass = false;
 
+	yb_xcluster_handle_phantom_indexes(parsetree);
+
 	/* Bypass DDLs executed in manual mode, or from the target poller. */
-	if (enable_manual_ddl_replication ||
-		yb_xcluster_automatic_mode_target_ddl || is_self_extension_ddl)
+	if (enable_manual_ddl_replication || yb_xcluster_automatic_mode_target_ddl)
 	{
 		yb_xcluster_target_ddl_bypass = true;
 		return;
 	}
 
-	DisallowMultiStatementQueries(trig_data->tag);
-
 	/*
-	 * Allow DDLs related to materialized views.
 	 * Temp relations are bypassed in RecordTempRelationDDL.
 	 * DDLs that are not caught by the trigger (ex CREATE DATABASE) are bypassed
 	 * in XClusterProcessUtility.
 	 */
-	yb_xcluster_target_ddl_bypass = IsMatViewCommand(trig_data->tag);
 }
 
-PG_FUNCTION_INFO_V1(handle_ddl_start);
-Datum
-handle_ddl_start(PG_FUNCTION_ARGS)
-{
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
-		elog(ERROR, "not fired by event trigger manager");
-
-	/*
-	 * Only process statements that have been captured by the trigger at the top
-	 * level. This allows us to bypass creation of our own extension which we
-	 * won't capture until the trigger is created, which happens in a nested
-	 * level.
-	 */
-	if (exec_nested_level == 1)
-		captured_by_extension = true;
-
-	FetchReplicationRole();
-	if (IsDisabled())
-		PG_RETURN_NULL();
-
-	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
-
-	if (exec_nested_level == 1)
-		EvaluateTopDdlCommand(trig_data->tag);
-
-	if (IsReplicationSource())
-	{
-		HandleSourceDDLStart(trig_data);
-	}
-
-	if (IsReplicationTarget())
-	{
-		HandleTargetDDLStart(trig_data);
-	}
-
-	PG_RETURN_NULL();
-}
-
-PG_FUNCTION_INFO_V1(handle_ddl_end);
-Datum
-handle_ddl_end(PG_FUNCTION_ARGS)
-{
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
-		elog(ERROR, "not fired by event trigger manager");
-
-	if (IsDisabled())
-		PG_RETURN_NULL();
-
-	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
-
-	if (is_self_extension_ddl)
-		PG_RETURN_NULL();
-
-	/*
-	 * Capture the DDL as long as its not a step within another Extension DDL
-	 * batch.
-	 */
-	if (!IsCurrentDdlPartOfExtensionDdlBatch())
-	{
-		if (IsReplicationSource())
-		{
-			HandleSourceDDLEnd(trig_data);
-		}
-		if (IsReplicationTarget())
-		{
-			HandleTargetDDLEnd(trig_data);
-		}
-	}
-
-	PG_RETURN_NULL();
-}
-
-PG_FUNCTION_INFO_V1(handle_sql_drop);
-Datum
-handle_sql_drop(PG_FUNCTION_ARGS)
-{
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
-		elog(ERROR, "not fired by event trigger manager");
-
-	if (IsDisabled())
-		PG_RETURN_NULL();
-
-	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
-
-	if (is_self_extension_ddl)
-		PG_RETURN_NULL();
-
-	if (IsReplicationSource() && !IsCurrentDdlPartOfExtensionDdlBatch())
-	{
-		HandleSourceSQLDrop(trig_data);
-	}
-
-	PG_RETURN_NULL();
-}
-
-PG_FUNCTION_INFO_V1(handle_table_rewrite);
-Datum
-handle_table_rewrite(PG_FUNCTION_ARGS)
-{
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
-		elog(ERROR, "not fired by event trigger manager");
-
-	if (IsDisabled())
-		PG_RETURN_NULL();
-
-	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
-
-	if (is_self_extension_ddl)
-		PG_RETURN_NULL();
-
-	if (IsReplicationSource())
-	{
-		HandleSourceTableRewrite(trig_data);
-	}
-
-	PG_RETURN_NULL();
-}
-
+/*
+ * If the current statement is itself an extension DDL (CREATE/ALTER/DROP
+ * EXTENSION), returns the name of the extension it targets.  If the current
+ * statement is being run from within an extension's script, returns the name
+ * of that extension.  Otherwise returns NULL.
+ */
 static char *
-GetExtensionName(CommandTag tag, List *parse_tree)
+GetExtensionName(CommandTag tag)
 {
+	/*
+	 * Postgres is in the middle of running an extension's script (see the
+	 * Postgres global creating_extension); get that extension's name.
+	 */
+	if (creating_extension)
+		return get_extension_name(CurrentExtensionObject);
+
+	if (!IsExtensionDdl(tag) || InsideProcessedDdlSubtree())
+		return NULL;
+
+	/* Otherwise get the name from the parsetree. */
 	switch (tag)
 	{
 		case CMDTAG_CREATE_EXTENSION:
-			{
-				CreateExtensionStmt *stmt;
-
-				stmt = (CreateExtensionStmt *)
-					linitial_node(RawStmt, parse_tree)->stmt;
-
-				return stmt->extname;
-			}
+				return ((CreateExtensionStmt *) parsetree)->extname;
 		case CMDTAG_ALTER_EXTENSION:
-			{
-				AlterExtensionStmt *stmt;
-
-				stmt = (AlterExtensionStmt *)
-					linitial_node(RawStmt, parse_tree)->stmt;
-
-				return stmt->extname;
-			}
+				return ((AlterExtensionStmt *) parsetree)->extname;
 		case CMDTAG_DROP_EXTENSION:
 			{
-				DropStmt   *stmt;
-
-				stmt = (DropStmt *)
-					linitial_node(RawStmt, parse_tree)->stmt;
+				DropStmt   *stmt = (DropStmt *) parsetree;
 
 				/* Ensure there is at least one object in the list. */
 				if (stmt->objects == NULL || list_length(stmt->objects) != 1)
@@ -764,89 +756,244 @@ GetExtensionName(CommandTag tag, List *parse_tree)
 	}
 }
 
+/*
+ * If this statement is a DDL operating on this extension, record its depth so
+ * that it and everything nested beneath it is ignored.  processed_ddl_depth is
+ * not reusable here since we need to ignore this DDL itself (+ its subtree).
+ */
 static void
-EvaluateTopDdlCommand(CommandTag command_tag)
+DetectSelfExtensionDdl(CommandTag command_tag)
 {
-	is_extension_ddl = false;
-	is_self_extension_ddl = false;
+	char	   *extension_name = GetExtensionName(command_tag);
 
-	if (IsExtensionDdl(command_tag))
-	{
-		is_extension_ddl = true;
-		List	   *parse_tree = pg_parse_query(debug_query_string);
-		char	   *extname = GetExtensionName(command_tag, parse_tree);
-
-		is_self_extension_ddl = extname != NULL &&
-			strcmp(extname, EXTENSION_NAME) == 0;
-	}
-
+	if (extension_name != NULL &&
+		strcmp(extension_name, EXTENSION_NAME) == 0 &&
+		self_extension_ddl_depth == 0)
+		self_extension_ddl_depth = current_process_utility_depth;
 }
 
-static void
-RecordTempRelationDDL()
+PG_FUNCTION_INFO_V1(handle_ddl_start);
+Datum
+handle_ddl_start(PG_FUNCTION_ARGS)
 {
+	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
+		elog(ERROR, "not fired by event trigger manager");
+
+	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
+
+	FetchReplicationRole();
+
+	if (creating_extension && IsInAutomaticMode())
+		ValidateExtensionScriptStatement(trig_data->tag);
+
+	if (IsDisabled())
+		PG_RETURN_NULL();
+
+	/* DDLs operating on this extension itself are ignored. */
+	DetectSelfExtensionDdl(trig_data->tag);
+	if (self_extension_ddl_depth != 0)
+		PG_RETURN_NULL();
+
 	/*
-	 * If we are manually running a DDL on a temp relation on the target, then do not block it.
+	 * Process this node: everything nested beneath it will be ignored.
+	 * IsDisabled has already filtered out nested statements.
 	 */
+	Assert(processed_ddl_depth == 0);
+	processed_ddl_depth = current_process_utility_depth;
+
+	if (IsReplicationSource())
+	{
+		HandleSourceDDLStart(trig_data);
+	}
 	if (IsReplicationTarget())
-		yb_xcluster_target_ddl_bypass = true;
+	{
+		HandleTargetDDLStart(trig_data);
+	}
 
-	if (prev_YBCRecordTempRelationDDL)
-		prev_YBCRecordTempRelationDDL();
+	PG_RETURN_NULL();
 }
 
-void
-HandleTopUtilityCommandStart()
+PG_FUNCTION_INFO_V1(handle_ddl_end);
+Datum
+handle_ddl_end(PG_FUNCTION_ARGS)
 {
-	captured_by_extension = false;
+	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
+		elog(ERROR, "not fired by event trigger manager");
 
-	/*
-	 * For DDLs that are handled by the handle_ddl_start event trigger,
-	 * HandleTargetDDLStart will set yb_xcluster_target_ddl_bypass to false and
-	 * then allow them on a case by case basis. For any DDL that is not handled
-	 * by the trigger, we will set yb_xcluster_target_ddl_bypass to true and
-	 * allow it to pass through.
-	 */
-	yb_xcluster_target_ddl_bypass = true;
+	if (IsDisabled())
+		PG_RETURN_NULL();
+
+	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
+
+	Assert(query_string != NULL);
+	Assert(query_len > 0);
+
+	if (IsReplicationSource())
+	{
+		HandleSourceDDLEnd(trig_data);
+	}
+	if (IsReplicationTarget())
+	{
+		HandleTargetDDLEnd(trig_data);
+	}
+
+	PG_RETURN_NULL();
 }
 
-void
-HandleTopUtilityCommandEnd()
+PG_FUNCTION_INFO_V1(handle_sql_drop);
+Datum
+handle_sql_drop(PG_FUNCTION_ARGS)
 {
-	captured_by_extension = false;
-	yb_xcluster_target_ddl_bypass = false;
+	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
+		elog(ERROR, "not fired by event trigger manager");
+
+	if (IsDisabled())
+		PG_RETURN_NULL();
+
+	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
+
+	if (IsReplicationSource())
+	{
+		HandleSourceSQLDrop(trig_data);
+	}
+
+	PG_RETURN_NULL();
+}
+
+PG_FUNCTION_INFO_V1(handle_table_rewrite);
+Datum
+handle_table_rewrite(PG_FUNCTION_ARGS)
+{
+	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))	/* internal error */
+		elog(ERROR, "not fired by event trigger manager");
+
+	if (IsDisabled())
+		PG_RETURN_NULL();
+
+	EventTriggerData *trig_data = (EventTriggerData *) fcinfo->context;
+
+	if (IsReplicationSource())
+	{
+		HandleSourceTableRewrite(trig_data);
+	}
+
+	PG_RETURN_NULL();
+}
+
+/*
+ * ANALYZE is not a DDL, so it does not fire the ddl_command_end event trigger.
+ * Instead the YbAnalyzeRelEnd hook calls us once per analyzed relation, and we
+ * queue an entry naming it.
+ *
+ * The target does not run the ANALYZE. It marks its own copy of the relation as
+ * having changed enough to need one, and lets the auto analyze service pick it
+ * up. Sampling on the target is what keeps the statistics consistent with the
+ * data it has actually applied, and it is also what gives it extended
+ * statistics, which have no import function to replicate them with.
+ *
+ * TODO(#34343): Because the hook is per relation, a multi relation ANALYZE
+ * queues one entry per relation and the target pays a catalog lookup and an RPC
+ * for each. Collect the relations and queue a single entry per statement.
+ */
+static void
+HandleSourceAnalyzeEnd(Oid relid)
+{
+	/* Create memory context for handling json creation + query execution. */
+	MemoryContext context_new,
+				context_old;
+	Oid			save_userid;
+	int			save_sec_context;
+
+	INIT_MEM_CONTEXT_AND_SPI_CONNECT("yb_xcluster_ddl_replication.HandleSourceAnalyzeEnd context");
+
+	JsonbParseState *state = NULL;
+
+	(void) pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	(void) AddNumericJsonEntry(state, "version", 1);
+
+	char	   *analyze_query = PushAnalyzedRelation(state, relid);
+
+	if (analyze_query)
+	{
+		(void) AddStringJsonEntry(state, "query", analyze_query);
+		(void) AddStringJsonEntry(state, "command_tag",
+								  GetCommandTagName(CMDTAG_ANALYZE));
+
+		const char *current_user = GetUserNameFromId(save_userid, false);
+
+		if (current_user)
+			(void) AddStringJsonEntry(state, "user", current_user);
+
+		JsonbValue *jsonb_val = pushJsonbValue(&state, WJB_END_OBJECT, NULL);
+		Jsonb	   *jsonb = JsonbValueToJsonb(jsonb_val);
+
+		TimestampTz epoch_time = (GetCurrentTimestamp() - SetEpochTimestamp());
+		int64		query_id = random();
+
+		InsertIntoTable(DDL_QUEUE_TABLE_NAME, epoch_time, query_id, jsonb);
+
+		/*
+		 * Also insert into the replicated_ddls table to handle switchovers, see
+		 * HandleSourceDDLEnd for details.
+		 */
+		InsertIntoReplicatedDDLs(epoch_time, query_id);
+	}
+
+	CLOSE_MEM_CONTEXT_AND_SPI;
 }
 
 static void
-XClusterProcessUtility(PlannedStmt *pstmt,
-					   const char *queryString,
-					   bool readOnlyTree,
-					   ProcessUtilityContext context,
-					   ParamListInfo params,
-					   QueryEnvironment *queryEnv,
-					   DestReceiver *dest,
-					   QueryCompletion *qc)
+XClusterAnalyzeRelEnd(Oid relid)
 {
-	exec_nested_level++;
+	if (prev_YbAnalyzeRelEnd)
+		prev_YbAnalyzeRelEnd(relid);
 
-	if (exec_nested_level == 1)
-		HandleTopUtilityCommandStart();
+	if (!yb_enable_xcluster_analyze_replication)
+		return;
 
-	PG_TRY();
+	if (enable_manual_ddl_replication)
+		return;
+
+	if (!ShouldReplicateAnalyzedRelation(relid))
+		return;
+
+	/*
+	 * ANALYZE is only captured on the source of an automatic mode replication.
+	 * On missing role, fail the ANALYZE if the extension is installed.
+	 */
+	int			role = (replication_role_override != XCLUSTER_ROLE_UNSPECIFIED ?
+						replication_role_override :
+						YBCGetXClusterRole(MyDatabaseId));
+
+	if (role == XCLUSTER_ROLE_UNAVAILABLE &&
+		OidIsValid(get_extension_oid(EXTENSION_NAME, true)))
+		ereport(ERROR,
+				(errcode(ERRCODE_YB_ERROR),
+				 errmsg("cannot replicate this ANALYZE: xCluster DDL replication is "
+						"installed in this database but this universe's replication "
+						"role is unavailable")));
+
+	if (role != XCLUSTER_ROLE_AUTOMATIC_SOURCE)
+		return;
+
+	/*
+	 * Unlike a DDL, ANALYZE is allowed in a read-only transaction (see
+	 * ClassifyUtilityCommandAsReadOnly), but capture has to write to ddl_queue, which a
+	 * read-only transaction forbids.  Warn and skip rather than fail the statement.
+	 *
+	 * TODO(#34537): capture the ANALYZE by writing to ddl_queue even in a read-only
+	 * transaction.
+	 */
+	if (XactReadOnly)
 	{
-		if (prev_ProcessUtility)
-			prev_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-								params, queryEnv, dest, qc);
-		else
-			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
-									params, queryEnv, dest, qc);
+		ereport(WARNING,
+				(errmsg("xCluster is not replicating this ANALYZE because the transaction "
+						"is read-only"),
+				 errhint("Run ANALYZE outside a read-only transaction, or run it on the "
+						 "target.")));
+		return;
 	}
-	PG_FINALLY();
-	{
-		if (exec_nested_level == 1)
-			HandleTopUtilityCommandEnd();
 
-		exec_nested_level--;
-	}
-	PG_END_TRY();
+	HandleSourceAnalyzeEnd(relid);
 }
+

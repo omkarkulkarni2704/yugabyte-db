@@ -2,6 +2,8 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
+import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.forms.UniverseTaskParams;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Universe;
@@ -12,9 +14,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.yb.client.DeleteSnapshotScheduleResponse;
 import org.yb.client.ListSnapshotSchedulesResponse;
 import org.yb.client.SnapshotScheduleInfo;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 
 @Slf4j
+@Retryable
+@Abortable
 public class DeletePitrConfig extends UniverseTaskBase {
 
   @Inject
@@ -50,7 +54,7 @@ public class DeletePitrConfig extends UniverseTaskBase {
     if (optionalPitrConfig.isPresent()) {
       PitrConfig pitrConfig = optionalPitrConfig.get();
       Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-      try (YBClient client = ybService.getUniverseClient(universe)) {
+      try (YBClientApi client = ybService.getUniverseClient(universe)) {
         ListSnapshotSchedulesResponse scheduleListResp = client.listSnapshotSchedules(null);
         for (SnapshotScheduleInfo scheduleInfo : scheduleListResp.getSnapshotScheduleInfoList()) {
           if (scheduleInfo.getSnapshotScheduleUUID().equals(pitrConfig.getUuid())) {

@@ -29,10 +29,6 @@ EXPLAIN (COSTS false) SELECT * FROM t1, t2 WHERE t1.val = t2.val;
 (7 rows)
 
 LOAD 'pg_hint_plan';
-ERROR:  LOAD not supported yet
-LINE 1: LOAD 'pg_hint_plan';
-        ^
-HINT:  Please report the issue on https://github.com/YugaByte/yugabyte-db/issues
 SET pg_hint_plan.debug_print TO on;
 SELECT setting <> 'off' FROM pg_settings WHERE name = 'compute_query_id';
  ?column? 
@@ -1661,14 +1657,16 @@ not used hint:
 duplication hint:
 error hint:
 
-                   QUERY PLAN                    
--------------------------------------------------
- Append
-   ->  Seq Scan on ischk_d1 ischk_1
-         Storage Filter: (b = '''x'''::tsvector)
-   ->  Seq Scan on ischk_d2 ischk_2
-         Storage Filter: (b = '''x'''::tsvector)
-(5 rows)
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Append
+         ->  Seq Scan on ischk_d1 ischk_1
+               Storage Filter: (b = '''x'''::tsvector)
+         ->  Seq Scan on ischk_d2 ischk_2
+               Storage Filter: (b = '''x'''::tsvector)
+(7 rows)
 
 DROP TABLE ischk;
 -- quote test

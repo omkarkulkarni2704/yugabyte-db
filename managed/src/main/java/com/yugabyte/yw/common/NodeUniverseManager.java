@@ -11,7 +11,6 @@ import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.NodeAgentPoller;
 import com.yugabyte.yw.common.concurrent.KeyLock;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
-import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -42,7 +41,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import javax.annotation.Nullable;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.io.FileUtils;
@@ -50,21 +50,34 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.time.DateUtils;
 import play.libs.Json;
 
+/**
+ * Runs commands, scripts and file transfers on DB nodes, over node agent gRPC, Kubernetes or SSH.
+ *
+ * <p>Only SSH re-parses argv (ssh.py joins it into one line), so with {@code useBash=false} {@link
+ * #runCommand} compensates through {@link #escapeForSshTransport}, and {@link #runScript} quotes
+ * its params on every transport. {@code NodeUniverseManagerTransportTest} pins this per transport;
+ * extend it for callers with unusual quoting.
+ */
 @Slf4j
 @Singleton
 public class NodeUniverseManager extends DevopsBase {
   private static final ShellProcessContext DEFAULT_CONTEXT =
       ShellProcessContext.builder().logCmdOutput(true).build();
+  // Characters no shell treats specially; Python's shlex.quote leaves the same set bare.
+  private static final Pattern SHELL_SAFE_ARG = Pattern.compile("[A-Za-z0-9_@%+=:,./-]+");
   public static final String NODE_ACTION_SSH_SCRIPT = "bin/run_node_action.py";
   public static final String CERTS_DIR = "/yugabyte-tls-config";
   public static final String K8S_CERTS_DIR = "/opt/certs/yugabyte";
   public static final String NODE_UTILS_SCRIPT = "bin/node_utils.sh";
 
+  /** Forces support bundle ysqlsh sessions read-only, independent of the statement allow list. */
+  static final String SUPPORT_BUNDLE_READ_ONLY_PGOPTIONS =
+      "export PGOPTIONS='-c default_transaction_read_only=on';";
+
   private final KeyLock<UUID> universeLock = new KeyLock<>();
 
   @Inject ImageBundleUtil imageBundleUtil;
   @Inject NodeAgentPoller nodeAgentPoller;
-  @Inject RuntimeConfGetter confGetter;
   @Inject LocalNodeUniverseManager localNodeUniverseManager;
   @Inject NodeActionRunner nodeActionRunner;
 
@@ -76,7 +89,7 @@ public class NodeUniverseManager extends DevopsBase {
   public void downloadNodeLogs(NodeDetails node, Universe universe, String targetLocalFile) {
     universeLock.acquireLock(universe.getUniverseUUID());
     try {
-      Optional<NodeAgent> optional = maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+      Optional<NodeAgent> optional = maybeUpgradeAndGetNodeAgent(universe, node);
       if (optional.isPresent()) {
         nodeActionRunner.downloadLogs(
             optional.get(), node, getYbHomeDir(node, universe), targetLocalFile, DEFAULT_CONTEXT);
@@ -104,7 +117,7 @@ public class NodeUniverseManager extends DevopsBase {
   }
 
   public String getRemoteTmpDir(NodeDetails node, Universe universe) {
-    String remoteTmpDir = GFlagsUtil.getCustomTmpDirectory(node, universe);
+    String remoteTmpDir = GFlagsUtil.getCustomTmpDirectory(confGetter, node, universe);
     if (remoteTmpDir == null || remoteTmpDir.isEmpty()) {
       remoteTmpDir = "/tmp";
     }
@@ -152,7 +165,7 @@ public class NodeUniverseManager extends DevopsBase {
           getRemoteTmpDir(node, universe)
               + "/"
               + Paths.get(filesListFilePath).getFileName().toString();
-      Optional<NodeAgent> optional = maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+      Optional<NodeAgent> optional = maybeUpgradeAndGetNodeAgent(universe, node);
       if (optional.isPresent()) {
         nodeActionRunner.downloadFile(
             optional.get(),
@@ -201,10 +214,7 @@ public class NodeUniverseManager extends DevopsBase {
       Set<String> paths,
       String targetLocalPath) {
     String nodeTmpDir = getRemoteTmpDir(node, universe);
-    Provider provider =
-        Provider.get(
-            customerUUID,
-            UUID.fromString(universe.getUniverseDetails().getPrimaryCluster().userIntent.provider));
+    Provider provider = Util.getProviderForNode(node, universe);
     ShellProcessContext context =
         ShellProcessContext.builder().sshUser(provider.getDetails().sshUser).build();
 
@@ -224,7 +234,9 @@ public class NodeUniverseManager extends DevopsBase {
         node.getNodeName());
 
     // Collect all files in a compressed archive in the tmp dir.
-    cmds = new ArrayList<>(Arrays.asList("sudo", "tar", "-czhf"));
+    // --warning=no-file-changed: live logs (e.g. /var/log/messages) can change during read; GNU tar
+    // otherwise exits 1 and the support bundle skips system logs.
+    cmds = new ArrayList<>(Arrays.asList("sudo", "tar", "--warning=no-file-changed", "-czhf"));
     String pathToTar = nodeTmpDir + "/root_files.tar.gz";
     cmds.add(pathToTar);
     cmds.addAll(paths);
@@ -247,7 +259,7 @@ public class NodeUniverseManager extends DevopsBase {
     Optional<NodeAgent> optional =
         context.isUseSshConnectionOnly()
             ? Optional.empty()
-            : maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+            : maybeUpgradeAndGetNodeAgent(universe, node);
     if (optional.isPresent()) {
       nodeActionRunner.copyFile(optional.get(), remoteFile, localFile, DEFAULT_CONTEXT);
     } else {
@@ -302,7 +314,7 @@ public class NodeUniverseManager extends DevopsBase {
     Optional<NodeAgent> optional =
         context.isUseSshConnectionOnly()
             ? Optional.empty()
-            : maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+            : maybeUpgradeAndGetNodeAgent(universe, node);
     if (optional.isPresent()) {
       nodeActionRunner.uploadFile(optional.get(), sourceFile, targetFile, permissions, context);
     } else {
@@ -329,20 +341,89 @@ public class NodeUniverseManager extends DevopsBase {
 
   public ShellResponse runCommand(
       NodeDetails node, Universe universe, List<String> command, ShellProcessContext context) {
+    return runCommand(node, universe, command, context, true /* use bash */);
+  }
+
+  /**
+   * Runs a command on the node.
+   *
+   * @param useBash false when the argv is exact and must not be re-parsed by a shell, e.g. quoted
+   *     SQL; see {@link #escapeForSshTransport} for how SSH honours it.
+   */
+  public ShellResponse runCommand(
+      NodeDetails node,
+      Universe universe,
+      List<String> command,
+      ShellProcessContext context,
+      boolean useBash) {
     Optional<NodeAgent> optional =
         context.isUseSshConnectionOnly()
             ? Optional.empty()
-            : maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+            : maybeUpgradeAndGetNodeAgent(universe, node);
     if (optional.isPresent()) {
-      return nodeActionRunner.runCommand(optional.get(), command, context);
+      return nodeActionRunner.runCommand(optional.get(), command, context, useBash);
     }
     List<String> actionArgs = new ArrayList<>();
     if (MapUtils.isNotEmpty(context.getRedactedVals())) {
       actionArgs.add("--skip_cmd_logging");
     }
     actionArgs.add("--command");
-    actionArgs.addAll(command);
+    if (fallsBackToSsh(universe.getNodeDeploymentMode(node)) && !useBash) {
+      actionArgs.addAll(escapeForSshTransport(command, useBash));
+      context = withSshEscapedRedactionKeys(context);
+    } else {
+      actionArgs.addAll(command);
+    }
     return executeNodeAction(UniverseNodeAction.RUN_COMMAND, universe, node, actionArgs, context);
+  }
+
+  /**
+   * Whether a command that bypasses node agent goes through ssh.py, the one transport that
+   * re-parses argv; kubectl exec, local and unknown don't.
+   */
+  static boolean fallsBackToSsh(CloudType cloudType) {
+    return cloudType != CloudType.kubernetes
+        && cloudType != CloudType.local
+        && cloudType != Common.CloudType.unknown;
+  }
+
+  /**
+   * Compensates for ssh.py folding argv back into one command line: it wraps each argument holding
+   * a space in single quotes without escaping the quotes inside, so {@code SELECT 'a'} reaches the
+   * shell as {@code 'SELECT 'a''}. Pre-escaping those quotes with {@code '"'"'} lets its wrapper
+   * rebuild the argument exactly. ssh.py leaves other arguments bare, so one holding a shell
+   * character ({@code ;}, {@code $(..)}, a glob, a quote) is quoted here in full, to arrive as node
+   * agent passes it. With useBash the caller asked for re-parsing, which is what ssh.py and node
+   * agent both do.
+   */
+  static List<String> escapeForSshTransport(List<String> command, boolean useBash) {
+    if (useBash) {
+      return command;
+    }
+    return command.stream().map(NodeUniverseManager::escapeArgForSsh).collect(Collectors.toList());
+  }
+
+  private static String escapeArgForSsh(String part) {
+    String quotesEscaped = part.replace("'", "'\"'\"'");
+    if (part.contains(" ")) {
+      return quotesEscaped; // ssh.py adds the enclosing quotes
+    }
+    return SHELL_SAFE_ARG.matcher(part).matches() ? part : "'" + quotesEscaped + "'";
+  }
+
+  /**
+   * Redaction matches whole arguments, so after {@link #escapeForSshTransport} rewrites one it has
+   * to match the rewritten form too, or a password in it is logged.
+   */
+  private static ShellProcessContext withSshEscapedRedactionKeys(ShellProcessContext context) {
+    if (MapUtils.isEmpty(context.getRedactedVals())) {
+      return context;
+    }
+    Map<String, String> redactedVals = new HashMap<>(context.getRedactedVals());
+    context
+        .getRedactedVals()
+        .forEach((arg, redacted) -> redactedVals.put(escapeArgForSsh(arg), redacted));
+    return context.toBuilder().redactedVals(redactedVals).build();
   }
 
   /**
@@ -396,7 +477,7 @@ public class NodeUniverseManager extends DevopsBase {
     Optional<NodeAgent> optional =
         context.isUseSshConnectionOnly()
             ? Optional.empty()
-            : maybeGetNodeAgent(universe, node, true /*check feature flag*/);
+            : maybeUpgradeAndGetNodeAgent(universe, node);
     if (optional.isPresent()) {
       return nodeActionRunner.runScript(optional.get(), localScriptPath, params, context);
     }
@@ -404,8 +485,22 @@ public class NodeUniverseManager extends DevopsBase {
     actionArgs.add("--local_script_path");
     actionArgs.add(localScriptPath);
     actionArgs.add("--params");
-    actionArgs.addAll(params);
+    actionArgs.addAll(quoteScriptParams(params));
     return executeNodeAction(UniverseNodeAction.RUN_SCRIPT, universe, node, actionArgs, context);
+  }
+
+  /**
+   * Quotes script parameters for the run_node_action.py transports (ssh, rpc and k8s), which build
+   * a {@code /bin/bash -s <params> <<'EOF'} line and let a shell split it. Node agent already
+   * quotes them the same way in {@code NodeAgentClient.executeScript}.
+   */
+  static List<String> quoteScriptParams(List<String> params) {
+    return params.stream().map(NodeUniverseManager::shellQuote).collect(Collectors.toList());
+  }
+
+  /** Wraps a value in single quotes, escaping embedded ones with the {@code '\''} idiom. */
+  private static String shellQuote(String value) {
+    return value == null ? "''" : "'" + value.replace("'", "'\\''") + "'";
   }
 
   public ShellResponse runYbAdminCommand(
@@ -507,13 +602,34 @@ public class NodeUniverseManager extends DevopsBase {
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled) {
+    return runYsqlCommand(
+        node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, true);
+  }
+
+  public ShellResponse runYsqlCommand(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      String ysqlCommand,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     Cluster curCluster = universe.getCluster(node.placementUuid);
-    if (curCluster.userIntent.providerType == CloudType.local) {
+    Provider provider = Util.getProviderForNode(node, universe);
+    if (provider.getCloudCode() == CloudType.local) {
       return localNodeUniverseManager.runYsqlCommand(
-          node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled);
+          node, universe, dbName, ysqlCommand, timeoutSec, authEnabled, cpEnabled, logCmdOutput);
     }
     return runYsqlBatchCommands(
-        node, universe, dbName, List.of(ysqlCommand), timeoutSec, authEnabled, cpEnabled);
+        node,
+        universe,
+        dbName,
+        List.of(ysqlCommand),
+        timeoutSec,
+        authEnabled,
+        cpEnabled,
+        logCmdOutput);
   }
 
   public ShellResponse runYsqlBatchCommands(
@@ -524,60 +640,309 @@ public class NodeUniverseManager extends DevopsBase {
       long timeoutSec,
       boolean authEnabled,
       boolean cpEnabled) {
+    return runYsqlBatchCommands(
+        node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled, true);
+  }
+
+  /**
+   * useBash=false: the spec is already a {@code bash -c} script, and a second wrap breaks quoted
+   * SQL literals such as the UUIDs in UpdateConsistencyCheck's INSERT.
+   */
+  public ShellResponse runYsqlBatchCommands(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
+    RemoteBashRunSpec spec =
+        buildYsqlBatchRunSpec(
+            node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled, logCmdOutput);
+    return runCommand(node, universe, spec.command, spec.context, false /* useBash */);
+  }
+
+  /**
+   * Runs support-bundle YSQL queries in one remote bash script. Each query is executed via a
+   * separate ysqlsh invocation so failures do not prevent later queries from running.
+   */
+  public ShellResponse runYsqlSupportBundleBatchCommands(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled) {
+    RemoteBashRunSpec spec =
+        buildYsqlSupportBundleBatchRunSpec(
+            node, universe, dbName, ysqlCommands, timeoutSec, authEnabled, cpEnabled);
+    return runCommand(node, universe, spec.command, spec.context, false /* useBash */);
+  }
+
+  /** Builds the {@code bash -c} ysqlsh command and its context; run it with useBash=false. */
+  public RemoteBashRunSpec buildYsqlBatchRunSpec(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled,
+      boolean logCmdOutput) {
     List<String> command = new ArrayList<>();
     command.add("bash");
     command.add("-c");
     List<String> bashCommand = new ArrayList<>();
     Cluster cluster = universe.getUniverseDetails().getPrimaryCluster();
-    String customTmpDirectory = GFlagsUtil.getCustomTmpDirectory(node, universe);
+    appendYsqlSslExport(bashCommand, cluster);
+    bashCommand.addAll(buildYsqlshInvocationArgs(node, universe, dbName, authEnabled, cpEnabled));
+    for (var ysqlCommand : ysqlCommands) {
+      bashCommand.add("-c");
+      bashCommand.add("\"" + escapeYsqlQueryForShell(ysqlCommand) + "\"");
+    }
+    String bashCommandStr = String.join(" ", bashCommand);
+    command.add(bashCommandStr);
+    return new RemoteBashRunSpec(
+        command, buildYsqlShellContext(bashCommandStr, timeoutSec, logCmdOutput));
+  }
+
+  /**
+   * Builds a support-bundle batch script that prints {@code -- query:} headers, runs each query via
+   * ysqlsh, captures stderr, records per-query exit codes, and continues after failures.
+   */
+  public RemoteBashRunSpec buildYsqlSupportBundleBatchRunSpec(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      long timeoutSec,
+      boolean authEnabled,
+      boolean cpEnabled) {
+    List<String> command = new ArrayList<>();
+    command.add("bash");
+    command.add("-c");
+    command.add(
+        buildYsqlSupportBundleBatchBashScript(
+            node, universe, dbName, ysqlCommands, authEnabled, cpEnabled));
+    String bashCommandStr = command.get(2);
+    return new RemoteBashRunSpec(
+        command, buildYsqlShellContext(bashCommandStr, timeoutSec, true /* logCmdOutput */));
+  }
+
+  String buildYsqlSupportBundleBatchBashScript(
+      NodeDetails node,
+      Universe universe,
+      String dbName,
+      List<String> ysqlCommands,
+      boolean authEnabled,
+      boolean cpEnabled) {
+    Cluster cluster = universe.getUniverseDetails().getPrimaryCluster();
+    List<String> sslExport = new ArrayList<>();
+    appendYsqlSslExport(sslExport, cluster);
+    String sslExportPrefix = sslExport.isEmpty() ? "" : sslExport.get(0);
+    String ysqlshPrefix =
+        String.join(" ", buildYsqlshInvocationArgs(node, universe, dbName, authEnabled, cpEnabled));
+    StringBuilder script = new StringBuilder();
+    if (StringUtils.isNotEmpty(sslExportPrefix)) {
+      script.append(sslExportPrefix).append(' ');
+    }
+    // Support bundles only ever read. Setting this through PGOPTIONS rather than an extra -c keeps
+    // it out of the captured output, and it must stay scoped to this builder: the shared
+    // buildYsqlBatchRunSpec serves writers such as UpdateConsistencyCheck.
+    script.append(SUPPORT_BUNDLE_READ_ONLY_PGOPTIONS).append(' ');
+    for (String ysqlCommand : ysqlCommands) {
+      script
+          .append("printf '%s\\n' ")
+          .append(shellSingleQuote("-- query: " + ysqlCommand))
+          .append("; ")
+          .append(ysqlshPrefix)
+          .append(" -c \"")
+          .append(escapeYsqlQueryForShell(ysqlCommand))
+          .append(
+              "\" 2>&1; _ec=$?; if [ $_ec -ne 0 ]; then printf '%s\\n' \"(exit code $_ec)\"; fi;")
+          .append(" printf '\\n'; ");
+    }
+    script.append("exit 0");
+    return script.toString();
+  }
+
+  private void appendYsqlSslExport(List<String> bashCommand, Cluster cluster) {
     if (cluster.userIntent.enableClientToNodeEncrypt && !cluster.userIntent.enableYSQLAuth) {
       bashCommand.add("export sslmode=\"require\";");
     }
+  }
+
+  private List<String> buildYsqlshInvocationArgs(
+      NodeDetails node, Universe universe, String dbName, boolean authEnabled, boolean cpEnabled) {
+    List<String> bashCommand = new ArrayList<>();
+    String customTmpDirectory = GFlagsUtil.getCustomTmpDirectory(confGetter, node, universe);
+    String port =
+        String.valueOf(cpEnabled ? node.internalYsqlServerRpcPort : node.ysqlServerRpcPort);
     bashCommand.add(getYbHomeDir(node, universe) + "/tserver/bin/ysqlsh");
     bashCommand.add("-h");
     if (authEnabled) {
-      bashCommand.add(
-          String.format(
-              "$(dirname \"$(ls -t %s/.yb.*/.s.PGSQL.* | head -1)\")", customTmpDirectory));
+      bashCommand.add(getYsqlSocketDirExpression(customTmpDirectory, port));
     } else {
       bashCommand.add(node.cloudInfo.private_ip);
     }
     bashCommand.add("-p");
-    if (cpEnabled) {
-      bashCommand.add(String.valueOf(node.internalYsqlServerRpcPort));
-    } else {
-      bashCommand.add(String.valueOf(node.ysqlServerRpcPort));
-    }
+    bashCommand.add(port);
     bashCommand.add("-U");
     bashCommand.add("yugabyte");
     if (StringUtils.isNotEmpty(dbName)) {
       bashCommand.add("-d");
-      bashCommand.add(dbName);
+      bashCommand.add(shellQuote(dbName));
     }
-    for (var ysqlCommand : ysqlCommands) {
-      bashCommand.add("-c");
-      // Escaping double quotes and $ at first.
-      String escapedYsqlCommand = ysqlCommand.replace("\"", "\\\"");
-      escapedYsqlCommand = escapedYsqlCommand.replace("$", "\\$");
-      // Escaping single quotes after for non k8s deployments.
-      if (!universe.getNodeDeploymentMode(node).equals(Common.CloudType.kubernetes)) {
-        escapedYsqlCommand = escapedYsqlCommand.replace("'", "'\"'\"'");
-      }
-      bashCommand.add("\"" + escapedYsqlCommand + "\"");
-    }
-    String bashCommandStr = String.join(" ", bashCommand);
-    command.add(bashCommandStr);
+    return bashCommand;
+  }
+
+  /**
+   * Escapes a YSQL query for {@code ysqlsh -c "..."}: the four characters special inside bash
+   * double quotes ({@code \}, {@code `}, {@code "}, {@code $}). Single quotes stay literal, since
+   * the {@code '"'"'} idiom here corrupts SQL literals such as the UUIDs in UpdateConsistencyCheck;
+   * the SSH transport's own quoting is handled by {@link #escapeForSshTransport}.
+   */
+  static String escapeYsqlQueryForShell(String ysqlCommand) {
+    // Backslash is escaped first so the backslashes added below are not escaped a second time.
+    return ysqlCommand
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$");
+  }
+
+  private static String shellSingleQuote(String value) {
+    return "'" + value.replace("'", "'\"'\"'") + "'";
+  }
+
+  private ShellProcessContext buildYsqlShellContext(
+      String bashCommandStr, long timeoutSec, boolean logCmdOutput) {
     Map<String, String> valsToRedact = new HashMap<>();
-    if (bashCommandStr.contains(Util.YSQL_PASSWORD_KEYWORD)) {
+    if (!logCmdOutput) {
+      valsToRedact.put(bashCommandStr, Util.REDACTED_YSQL_QUERY);
+    } else if (StringUtils.containsIgnoreCase(bashCommandStr, Util.YSQL_PASSWORD_KEYWORD)) {
       valsToRedact.put(bashCommandStr, Util.redactYsqlQuery(bashCommandStr));
     }
-    ShellProcessContext context =
-        ShellProcessContext.builder()
-            .logCmdOutput(valsToRedact.isEmpty())
-            .timeoutSecs(timeoutSec)
-            .redactedVals(valsToRedact)
-            .build();
-    return runCommand(node, universe, command, context);
+    return ShellProcessContext.builder()
+        .logCmdOutput(logCmdOutput && valsToRedact.isEmpty())
+        .timeoutSecs(timeoutSec)
+        .redactedVals(valsToRedact)
+        .build();
+  }
+
+  /** A {@code bash -c} command and its shell context, to be run with useBash=false. */
+  public static final class RemoteBashRunSpec {
+    public final List<String> command;
+    public final ShellProcessContext context;
+
+    public RemoteBashRunSpec(List<String> command, ShellProcessContext context) {
+      this.command = command;
+      this.context = context;
+    }
+  }
+
+  /**
+   * Runs support-bundle YCQL queries in one remote bash script. Each query is executed via a
+   * separate ycqlsh invocation so failures do not prevent later queries from running.
+   */
+  public ShellResponse runYcqlSupportBundleBatchCommands(
+      NodeDetails node,
+      Universe universe,
+      String keyspace,
+      List<String> ycqlCommands,
+      long timeoutSec) {
+    RemoteBashRunSpec spec =
+        buildYcqlSupportBundleBatchRunSpec(node, universe, keyspace, ycqlCommands, timeoutSec);
+    return runCommand(node, universe, spec.command, spec.context, false /* useBash */);
+  }
+
+  /**
+   * Builds a support-bundle batch script that prints {@code -- query:} headers, runs each query via
+   * ycqlsh, captures stderr, records per-query exit codes, and continues after failures. It passes
+   * no credentials: YBA has none for YCQL, so the caller skips universes with YCQL auth on.
+   */
+  public RemoteBashRunSpec buildYcqlSupportBundleBatchRunSpec(
+      NodeDetails node,
+      Universe universe,
+      String keyspace,
+      List<String> ycqlCommands,
+      long timeoutSec) {
+    List<String> command = new ArrayList<>();
+    command.add("bash");
+    command.add("-c");
+    command.add(buildYcqlSupportBundleBatchBashScript(node, universe, keyspace, ycqlCommands));
+    return new RemoteBashRunSpec(
+        command, ShellProcessContext.builder().logCmdOutput(true).timeoutSecs(timeoutSec).build());
+  }
+
+  String buildYcqlSupportBundleBatchBashScript(
+      NodeDetails node, Universe universe, String keyspace, List<String> ycqlCommands) {
+    String ycqlshPrefix = String.join(" ", buildYcqlshBaseArgs(node, universe, keyspace));
+    StringBuilder script = new StringBuilder();
+    for (String ycqlCommand : ycqlCommands) {
+      String escapedQuery = escapeYcqlQueryForShell(ensureYcqlSemicolon(ycqlCommand));
+      script
+          .append("printf '%s\\n' ")
+          .append(shellSingleQuote("-- query: " + ycqlCommand))
+          .append("; ")
+          .append(ycqlshPrefix)
+          .append(" -e \"")
+          .append(escapedQuery)
+          .append(
+              "\" 2>&1; _ec=$?; if [ $_ec -ne 0 ]; then printf '%s\\n' \"(exit code $_ec)\"; fi;")
+          .append(" printf '\\n'; ");
+    }
+    script.append("exit 0");
+    return script.toString();
+  }
+
+  private List<String> buildYcqlshBaseArgs(NodeDetails node, Universe universe, String keyspace) {
+    List<String> bashCommand = new ArrayList<>();
+    Cluster cluster = universe.getUniverseDetails().getPrimaryCluster();
+    bashCommand.add(getYbHomeDir(node, universe) + GFlagsUtil.YCQLSH_PATH);
+    if (cluster.userIntent.enableClientToNodeEncrypt) {
+      bashCommand.add("--ssl");
+    }
+    bashCommand.add(node.cloudInfo.private_ip);
+    bashCommand.add(String.valueOf(node.yqlServerRpcPort));
+    if (StringUtils.isNotEmpty(keyspace)) {
+      bashCommand.add("-k");
+      bashCommand.add(shellQuote(keyspace));
+    }
+    return bashCommand;
+  }
+
+  private static String ensureYcqlSemicolon(String ycqlCommand) {
+    String trimmed = ycqlCommand.trim();
+    if (trimmed.endsWith(";")) {
+      return trimmed;
+    }
+    return trimmed + ";";
+  }
+
+  /**
+   * Escapes a YCQL query for embedding in {@code ycqlsh -e "..."}. See {@link
+   * #escapeYsqlQueryForShell(String)} for why single quotes are not escaped.
+   */
+  private static String escapeYcqlQueryForShell(String ycqlCommand) {
+    // Backslash is escaped first so the backslashes added below are not escaped a second time.
+    return ycqlCommand
+        .replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("\"", "\\\"")
+        .replace("$", "\\$");
+  }
+
+  // ysqlsh opens <dir>/.s.PGSQL.<port>, so ignore sockets a SIGKILLed postmaster left on another
+  // port. Postgres falls back to /tmp when tmp_dir is too long; the newest socket wins.
+  static String getYsqlSocketDirExpression(String tmpDirectory, String port) {
+    String sockets = tmpDirectory + "/.yb.*/.s.PGSQL." + port;
+    if (!"/tmp".equals(tmpDirectory)) {
+      sockets += " /tmp/.yb.*/.s.PGSQL." + port;
+    }
+    return String.format("$(dirname \"$(ls -t %s 2>/dev/null | head -1)\")", sockets);
   }
 
   /**
@@ -588,10 +953,7 @@ public class NodeUniverseManager extends DevopsBase {
    * @return home directory
    */
   public String getYbHomeDir(NodeDetails node, Universe universe) {
-    UUID providerUUID =
-        UUID.fromString(
-            universe.getUniverseDetails().getClusterByUuid(node.placementUuid).userIntent.provider);
-    Provider provider = Provider.getOrBadRequest(providerUUID);
+    Provider provider = Util.getProviderForNode(node, universe);
     return provider.getYbHome();
   }
 
@@ -604,46 +966,15 @@ public class NodeUniverseManager extends DevopsBase {
     return "/tmp";
   }
 
-  public Optional<NodeAgent> maybeGetNodeAgent(
-      String nodeIp, Provider provider, @Nullable Universe universe) {
-    if (provider.getCloudCode() == CloudType.kubernetes) {
-      log.debug("Node agent is not supported on provider type {}", provider.getCloudCode());
-      return Optional.empty();
-    }
-    Optional<NodeAgent> optional =
-        getNodeAgentClient().maybeGetNodeAgent(nodeIp, provider, universe);
-    if (!optional.isPresent()) {
-      log.debug(
-          "Node agent is not enabled for node {} with provider {}", nodeIp, provider.getUuid());
-      return optional;
-    }
-    NodeAgent nodeAgent = optional.get();
-    if (nodeAgentPoller.upgradeNodeAgent(nodeAgent.getUuid(), true)) {
-      nodeAgent.refresh();
-    }
-    return optional;
-  }
-
-  public Optional<NodeAgent> maybeGetNodeAgent(
-      Universe universe, NodeDetails node, boolean checkJavaClient) {
-    UniverseDefinitionTaskParams.Cluster cluster =
-        universe.getUniverseDetails().getClusterByUuid(node.placementUuid);
+  public Optional<NodeAgent> maybeUpgradeAndGetNodeAgent(Universe universe, NodeDetails node) {
     CloudType cloudType = universe.getNodeDeploymentMode(node);
-    if (cloudType == CloudType.kubernetes) {
+    if (!NodeAgentClient.isCloudTypeSupported(cloudType)) {
       log.debug("Node agent is not supported on provider type {}", cloudType);
       return Optional.empty();
     }
-    // Check the feature flag to either enable or disable Java client.
-    if (checkJavaClient
-        && !confGetter.getConfForScope(
-            universe, UniverseConfKeys.nodeAgentNodeActionUseJavaClient)) {
-      log.debug("Node agent is not enabled for java client");
-      return Optional.empty();
-    }
-    return maybeGetNodeAgent(
-        node.cloudInfo.private_ip,
-        Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider)),
-        universe);
+    // Calls hitting here may or may not have node agent. Java client calls already validate the
+    // presence of node agents.
+    return getNodeAgentClient().maybeGetAndUpgrade(node.cloudInfo.private_ip);
   }
 
   private void addConnectionParams(
@@ -655,10 +986,12 @@ public class NodeUniverseManager extends DevopsBase {
     UniverseDefinitionTaskParams.Cluster cluster =
         universe.getUniverseDetails().getClusterByUuid(node.placementUuid);
     CloudType cloudType = universe.getNodeDeploymentMode(node);
+    UUID providerUUID = cluster.getProviderUUIDForNode(node);
+    String accessKeyCode = cluster.userIntent.getAccessKeyCodeForProvider(providerUUID);
     if (cloudType == CloudType.kubernetes) {
       Map<String, String> k8sConfig =
           KubernetesUtil.getKubernetesConfigPerPod(
-                  cluster.placementInfo,
+                  cluster.getOverallPlacement(),
                   universe.getUniverseDetails().getNodesInCluster(cluster.uuid))
               .get(node.cloudInfo.private_ip);
       if (k8sConfig == null) {
@@ -668,35 +1001,35 @@ public class NodeUniverseManager extends DevopsBase {
       commandArgs.add("--k8s_config");
       commandArgs.add(Json.stringify(Json.toJson(k8sConfig)));
     } else if (cloudType != Common.CloudType.unknown) {
-      // No need to check the feature flag as this is not for java client.
       Optional<NodeAgent> optional =
           context.isUseSshConnectionOnly()
               ? Optional.empty()
-              : maybeGetNodeAgent(universe, node, false /*check feature flag*/);
+              : maybeUpgradeAndGetNodeAgent(universe, node);
       if (optional.isPresent()) {
         NodeAgent nodeAgent = optional.get();
         commandArgs.add("rpc");
         getNodeAgentClient().addNodeAgentClientParams(nodeAgent, commandArgs, redactedVals);
-      } else if (!StringUtils.isEmpty(cluster.userIntent.accessKeyCode)) {
-        UUID providerUUID = UUID.fromString(cluster.userIntent.provider);
+      } else if (!StringUtils.isEmpty(accessKeyCode)) {
         Provider provider = Provider.getOrBadRequest(providerUUID);
-        AccessKey accessKey =
-            AccessKey.getOrBadRequest(providerUUID, cluster.userIntent.accessKeyCode);
+        AccessKey accessKey = AccessKey.getOrBadRequest(providerUUID, accessKeyCode);
         String sshPort = provider.getDetails().sshPort.toString();
-        UUID imageBundleUUID =
-            Util.retreiveImageBundleUUID(
-                universe.getUniverseDetails().arch, cluster.userIntent, provider);
-        if (imageBundleUUID != null) {
-          ImageBundle.NodeProperties toOverwriteNodeProperties =
-              imageBundleUtil.getNodePropertiesOrFail(
-                  imageBundleUUID,
-                  node.cloudInfo.region,
-                  cluster.userIntent.providerType.toString());
-          sshPort = toOverwriteNodeProperties.getSshPort().toString();
+        if (node.sshPortOverride != null) {
+          sshPort = node.sshPortOverride.toString();
+        } else {
+          UUID imageBundleUUID =
+              Util.retreiveImageBundleUUID(
+                  universe.getUniverseDetails().arch, cluster.userIntent, provider);
+          if (imageBundleUUID != null) {
+            ImageBundle.NodeProperties toOverwriteNodeProperties =
+                imageBundleUtil.getNodePropertiesOrFail(
+                    imageBundleUUID, node.cloudInfo.region, cloudType.toString());
+            sshPort = toOverwriteNodeProperties.getSshPort().toString();
+          }
         }
         commandArgs.add("ssh");
         // Default SSH port can be the custom port for custom images.
-        if (StringUtils.isNotBlank(context.getSshUser())
+        if (node.sshPortOverride == null
+            && StringUtils.isNotBlank(context.getSshUser())
             && Util.isAddressReachable(node.cloudInfo.private_ip, 22)) {
           // In case the custom ssh User is specified in the context, that will be
           // prepare node stage, where the custom sshPort might not be configured yet.
@@ -713,7 +1046,9 @@ public class NodeUniverseManager extends DevopsBase {
         }
       } else {
         String errMsg =
-            "No remote connection method is available to the node " + node.cloudInfo.private_ip;
+            String.format(
+                "No %s connection is available to the node %s",
+                context.isUseSshConnectionOnly() ? "SSH" : "remote", node.cloudInfo.private_ip);
         log.error(errMsg);
         throw new PlatformServiceException(BAD_REQUEST, errMsg);
       }
@@ -750,7 +1085,8 @@ public class NodeUniverseManager extends DevopsBase {
       context = context.toBuilder().redactedVals(redactedVals).build();
     }
     Cluster curCluster = universe.getCluster(node.placementUuid);
-    if (curCluster.userIntent.providerType == CloudType.local) {
+    CloudType cloudType = curCluster.getProviderCloudType(node);
+    if (cloudType == CloudType.local) {
       return localNodeUniverseManager.executeNodeAction(universe, node, nodeAction, commandArgs);
     }
     return shellProcessHandler.run(commandArgs, context);
@@ -764,7 +1100,8 @@ public class NodeUniverseManager extends DevopsBase {
   }
 
   /**
-   * Checks if a file or directory exists on the node in the universe
+   * Checks if a file or directory exists on the node in the universe using the default shell
+   * context (runs as the default SSH user).
    *
    * @param node
    * @param universe
@@ -772,22 +1109,36 @@ public class NodeUniverseManager extends DevopsBase {
    * @return true if file/directory exists, else false
    */
   public boolean checkNodeIfFileExists(NodeDetails node, Universe universe, String remotePath) {
+    return checkNodeIfFileExists(node, universe, remotePath, DEFAULT_CONTEXT);
+  }
+
+  /**
+   * Checks if a file or directory exists on the node in the universe under the provided shell
+   * context. Callers that supply a non-default linux_user (e.g. the file-collection API) must use
+   * this overload so the existence check runs as the same user as the surrounding operation --
+   * otherwise `test -e` may report missing for files whose parent directory is not traversable by
+   * the default user.
+   *
+   * @param node
+   * @param universe
+   * @param remotePath
+   * @param context shell context controlling the user, timeout, and other execution settings
+   * @return true if file/directory exists, else false
+   */
+  public boolean checkNodeIfFileExists(
+      NodeDetails node, Universe universe, String remotePath, ShellProcessContext context) {
     List<String> params = new ArrayList<>();
     params.add("check_file_exists");
     params.add(remotePath);
 
-    ShellResponse scriptOutput = runScript(node, universe, NODE_UTILS_SCRIPT, params);
+    ShellResponse scriptOutput = runScript(node, universe, NODE_UTILS_SCRIPT, params, context);
 
     if (!scriptOutput.isSuccess()) {
       throw new RuntimeException(
           String.format("Failed to run command. Got error: '%s'", scriptOutput.getMessage()));
     }
 
-    if (scriptOutput.extractRunCommandOutput().trim().equals("1")) {
-      return true;
-    } else {
-      return false;
-    }
+    return scriptOutput.extractRunCommandOutput().trim().equals("1");
   }
 
   /**
@@ -821,6 +1172,17 @@ public class NodeUniverseManager extends DevopsBase {
   }
 
   /**
+   * Reachability pre-check for per-node platform APIs (run-script, file-collections, ...) that uses
+   * the shared {@code yb.node_script.reachability_check_timeout_sec} runtime flag so a single knob
+   * controls the timeout across all callers.
+   */
+  public boolean isNodeReachable(NodeDetails node, Universe universe) {
+    long timeoutSecs =
+        confGetter.getGlobalConf(GlobalConfKeys.nodeScriptReachabilityCheckTimeoutSec);
+    return isNodeReachable(node, universe, timeoutSecs);
+  }
+
+  /**
    * Gets a map of all the absolute file paths to sizes at a given remote directory
    *
    * @param node
@@ -832,6 +1194,17 @@ public class NodeUniverseManager extends DevopsBase {
    */
   public Map<String, Long> getNodeFilePathAndSizes(
       NodeDetails node, Universe universe, String remoteDirPath, int maxDepth, String fileType) {
+    return getNodeFilePathAndSizes(
+        node, universe, remoteDirPath, maxDepth, fileType, DEFAULT_CONTEXT);
+  }
+
+  public Map<String, Long> getNodeFilePathAndSizes(
+      NodeDetails node,
+      Universe universe,
+      String remoteDirPath,
+      int maxDepth,
+      String fileType,
+      ShellProcessContext context) {
     String localTempFilePath =
         getLocalTmpDir() + "/" + UUID.randomUUID().toString() + "-source-files-unfiltered.txt";
     String remoteTempFilePath =
@@ -847,15 +1220,15 @@ public class NodeUniverseManager extends DevopsBase {
     findCommandParams.add(fileType);
     findCommandParams.add(remoteTempFilePath);
 
-    runScript(node, universe, NODE_UTILS_SCRIPT, findCommandParams).processErrors();
+    runScript(node, universe, NODE_UTILS_SCRIPT, findCommandParams, context).processErrors();
     // Download the files list.
-    copyFileFromNode(node, universe, remoteTempFilePath, localTempFilePath);
+    copyFileFromNode(node, universe, remoteTempFilePath, localTempFilePath, context);
 
     // Delete file from remote server after copying to local.
     List<String> removeCommand = new ArrayList<>();
     removeCommand.add("rm");
     removeCommand.add(remoteTempFilePath);
-    runCommand(node, universe, removeCommand);
+    runCommand(node, universe, removeCommand, context);
 
     // Populate the text file into array.
     List<String> nodeFilePathStrings = Arrays.asList();
@@ -939,7 +1312,11 @@ public class NodeUniverseManager extends DevopsBase {
 
   public void postProcessInMemoryGFlags(
       Map<String, String> gflags, Universe universe, NodeDetails nodeDetails) {
-    if (universe.getCluster(nodeDetails.placementUuid).userIntent.providerType == CloudType.local) {
+    if (universe
+        .getCluster(nodeDetails.placementUuid)
+        .userIntent
+        .getAllCloudTypes()
+        .contains(CloudType.local)) {
       localNodeUniverseManager.postProcessGFlagsMap(gflags, universe, nodeDetails);
     }
   }

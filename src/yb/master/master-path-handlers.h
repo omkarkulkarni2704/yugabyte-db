@@ -312,16 +312,13 @@ class MasterPathHandlers {
 
   Result<std::vector<std::pair<TabletInfoPtr, std::string>>> GetLeaderlessTablets();
 
-  Result<std::vector<std::pair<TabletInfoPtr, std::vector<std::string>>>>
-      GetUnderReplicatedTablets();
-
   // Calculates the YSQL OID of a tablegroup / colocated database parent table
   std::string GetParentTableOid(scoped_refptr<TableInfo> parent_table);
 
   // Convert location of peers to HTML, indicating the roles
   // of each tablet server in a consensus configuration.
   // This method will display 'locations' in the order given.
-  std::string RaftConfigToHtml(
+  std::string ReplicaInfoToHtml(
       const std::vector<TsUuidAndTabletReplica>&
           locations,
       const std::string& tablet_id) const;

@@ -4,6 +4,8 @@ headerTitle: Cluster management
 linkTitle: Cluster management
 description: Cluster management in YugabyteDB
 headcontent: Cluster management in YugabyteDB
+aliases:
+  - /stable/admin/cluster-management/add-remove-nodes/
 menu:
   stable:
     identifier: explore-cluster-management
@@ -17,7 +19,7 @@ type: indexpage
 {{<index/block>}}
   {{<index/item
       title="Point-in-time recovery"
-      body="Restore the state of a cluster's data from a specific point in time."
+      body="Recover from logical errors using Inspect, Clone, Rewind, or Restore to a point in time."
       href="./point-in-time-recovery-ysql/"
       icon="fa-thin fa-timer">}}
 

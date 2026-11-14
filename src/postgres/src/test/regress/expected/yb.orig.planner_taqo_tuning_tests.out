@@ -1,6 +1,9 @@
 CREATE DATABASE taqo_tuning_tests with colocation = true;
 \c taqo_tuning_tests
-SET statement_timeout = '7200s';
+-- A grace period of 2s is added to every RPC (controlled by gflag 'pg_client_extra_timeout_ms').
+-- To avoid crossing the max RPC timeout threshold (7200s), account for the above in setting
+-- the statement timeout.
+SET statement_timeout = '7198s';
 -- CREATE QUERIES
 CREATE TABLE t_range_100k (id INT, v1 INT, v2 INT, v3 INT, v4 INT, PRIMARY KEY (id ASC));
 CREATE INDEX tr100kv1 ON t_range_100k (v1 ASC);
@@ -1341,10 +1344,10 @@ EXPLAIN (COSTS OFF) SELECT * FROM t_range_100k where v1 > 50000;
 
 -- Query Hash: ac57ffed7f517fe626541e9377a9fb1d
 EXPLAIN (COSTS OFF) SELECT * FROM t_range_100k where v1 > 60000;
-                QUERY PLAN                 
--------------------------------------------
- Index Scan using tr100kv1 on t_range_100k
-   Index Cond: (v1 > 60000)
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on t_range_100k
+   Storage Filter: (v1 > 60000)
 (2 rows)
 
 -- Query Hash: d219120944637d070cd8b838064c485f

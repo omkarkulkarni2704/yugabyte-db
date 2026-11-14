@@ -25,8 +25,8 @@ import { RbacUserWithResources } from '../users/interface/Users';
 import { initialMappingValue } from '../users/components/CreateUsers';
 import { ForbiddenRoles, Role } from '../roles';
 
-import { ReactComponent as BulbIcon } from '../../../assets/bulb.svg';
-import { ReactComponent as Close } from '../../../assets/close copy.svg';
+import BulbIcon from '../../../assets/bulb.svg';
+import Close from '../../../assets/close copy.svg';
 import { YBTabPanel, YBTab, YBTabs } from '../../../components/YBTabs/YBTabs';
 
 const useStyles = makeStyles((theme) => ({
@@ -114,9 +114,26 @@ type RolesAndResourceMappingProps = {
   customTitle?: string;
   hideCustomRoles?: boolean;
   hideConnectOnlyHelpText?: boolean;
+  /** When true, SuperAdmin system role may be selected (requires runtime flag on server). */
+  allowSuperAdminRoleSelection?: boolean;
 };
 
-export const RolesAndResourceMapping: FC<RolesAndResourceMappingProps> = ({ customTitle, hideCustomRoles = false, hideConnectOnlyHelpText = false }) => {
+function isBuiltInRoleSelectionForbidden(
+  role: Role | null | undefined,
+  allowSuperAdminSelection: boolean
+) {
+  if (!role) return false;
+  if (allowSuperAdminSelection && role.name === 'SuperAdmin' && role.roleType === 'System') {
+    return false;
+  }
+  return find(ForbiddenRoles, { name: role.name, roleType: role.roleType }) !== undefined;
+}
+export const RolesAndResourceMapping: FC<RolesAndResourceMappingProps> = ({
+  customTitle,
+  hideCustomRoles = false,
+  hideConnectOnlyHelpText = false,
+  allowSuperAdminRoleSelection = false
+}) => {
   const { isLoading: isRoleListLoading, data: roles } = useQuery('roles', getAllRoles, {
     select: (data) => data.data
   });
@@ -154,9 +171,7 @@ export const RolesAndResourceMapping: FC<RolesAndResourceMappingProps> = ({ cust
 
   const [BuiltinRoleTab, CustomRoleTab] = fields.reduce(
     (prevValue, field, index) => {
-      const isForbidden =
-        find(ForbiddenRoles, { name: field.role?.name, roleType: field.role?.roleType }) !==
-        undefined;
+      const isForbidden = isBuiltInRoleSelectionForbidden(field.role, allowSuperAdminRoleSelection);
       const component = (
         <Box key={field.id} className={classes.roleMargin}>
           <div className={classes.mappingRow}>
@@ -180,10 +195,7 @@ export const RolesAndResourceMapping: FC<RolesAndResourceMappingProps> = ({ cust
                     key={role.roleUUID}
                     value={role.roleUUID}
                     data-testid={`rbac-role-select-${role.name}`}
-                    disabled={
-                      find(ForbiddenRoles, { name: role?.name, roleType: role?.roleType }) !==
-                      undefined
-                    }
+                    disabled={isBuiltInRoleSelectionForbidden(role, allowSuperAdminRoleSelection)}
                   >
                     {role.name}
                   </MenuItem>

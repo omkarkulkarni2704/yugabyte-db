@@ -23,7 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.yb.cdc.CdcConsumer;
 import org.yb.client.AlterUniverseReplicationResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 
 @Slf4j
@@ -141,7 +141,7 @@ public class XClusterConfigModifyTables extends XClusterConfigTaskBase {
 
     Universe sourceUniverse = Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID());
     Universe targetUniverse = Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID());
-    try (YBClient client = ybService.getUniverseClient(targetUniverse)) {
+    try (YBClientApi client = ybService.getUniverseClient(targetUniverse)) {
       CatalogEntityInfo.SysClusterConfigEntryPB clusterConfig =
           getClusterConfig(client, targetUniverse.getUniverseUUID());
       CdcConsumer.ProducerEntryPB replicationGroup =
@@ -182,6 +182,8 @@ public class XClusterConfigModifyTables extends XClusterConfigTaskBase {
                 "All tables to add are already in the replication group, skipping adding tables to"
                     + " XClusterConfig({})",
                 xClusterConfig.getUuid());
+            waitForTaskTableStreamsInActiveStatus(
+                xClusterConfig, sourceUniverse, tableIdsToAddBootstrapIdsMap.keySet());
           } else {
             log.info(
                 "Adding tables to XClusterConfig({}): tableIdsToAddBootstrapIdsMap {}",
@@ -198,6 +200,8 @@ public class XClusterConfigModifyTables extends XClusterConfigTaskBase {
               throw new RuntimeException(errMsg);
             }
             waitForXClusterOperation(xClusterConfig, client::isAlterUniverseReplicationDone);
+            waitForTaskTableStreamsInActiveStatus(
+                xClusterConfig, sourceUniverse, tableIdsToAddBootstrapIdsMap.keySet());
 
             // Get the stream ids from the target universe and put it in the Platform DB for the
             // added tables to the xCluster config.
@@ -308,7 +312,7 @@ public class XClusterConfigModifyTables extends XClusterConfigTaskBase {
   }
 
   private void removeTablesFromReplication(
-      YBClient client, XClusterConfig xClusterConfig, Set<String> tableIds, boolean ignoreErrors)
+      YBClientApi client, XClusterConfig xClusterConfig, Set<String> tableIds, boolean ignoreErrors)
       throws Exception {
     if (CollectionUtils.isEmpty(tableIds)) {
       return;

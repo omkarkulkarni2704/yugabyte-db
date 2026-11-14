@@ -44,6 +44,10 @@ class PgDmlWrite : public PgDml {
 
   [[nodiscard]] int32_t GetRowsAffectedCount() { return rows_affected_count_; }
 
+  [[nodiscard]] PgsqlResponsePB::PgsqlOnConflictOutcome GetOnConflictOutcome() const {
+    return on_conflict_outcome_;
+  }
+
   Status SetWriteTime(const HybridTime& write_time);
 
   Status BindRow(uint64_t ybctid, YbcBindColumn* columns, int count);
@@ -52,11 +56,12 @@ class PgDmlWrite : public PgDml {
 
  protected:
   PgDmlWrite(
-      const PgSession::ScopedRefPtr& pg_session, YbcPgTransactionSetting transaction_setting,
+      const PgSessionPtr& pg_session, YbcPgTransactionSetting transaction_setting,
       bool packed = false);
 
   // Prepare write operations.
-  Status Prepare(const PgObjectId& table_id, bool is_region_local);
+  Status Prepare(const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+                 const YbcPgSkipIntentsOptimizationInfo& skip_intents_info);
 
   // Allocate column expression.
   Result<LWPgsqlExpressionPB*> AllocColumnBindPB(PgColumn* col, PgExpr* expr) override;
@@ -74,12 +79,15 @@ class PgDmlWrite : public PgDml {
 
   int32_t rows_affected_count_ = 0;
 
+  PgsqlResponsePB::PgsqlOnConflictOutcome on_conflict_outcome_ =
+      PgsqlResponsePB::PGSQL_ON_CONFLICT_OUTCOME_UNKNOWN;
+
   bool packed_;
 
  private:
   [[nodiscard]] ArenaList<LWPgsqlColRefPB>& ColRefPBs() override;
 
-  Status DeleteEmptyPrimaryBinds();
+  Status DeleteEmptyKeyBinds();
 
   virtual PgsqlWriteRequestPB::PgsqlStmtType stmt_type() const = 0;
 

@@ -40,6 +40,7 @@
 #include "pg_yb_utils.h"
 #include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
+#include "yb_internal_conn.h"
 
 #define UINT32_ACCESS_ONCE(var)		 ((uint32)(*((volatile uint32 *)&(var))))
 
@@ -569,7 +570,9 @@ pg_stat_get_progress_info(PG_FUNCTION_ARGS)
 			 * the relevant entry
 			 */
 			beentry->st_progress_param[PROGRESS_CREATEIDX_TUPLES_DONE]
-				= *index_progress_iterator;
+				= (*index_progress_iterator > PG_INT64_MAX ?
+				   PG_INT64_MAX :
+				   (int64) *index_progress_iterator);
 			index_progress_iterator++;
 		}
 
@@ -651,9 +654,6 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 
 	YbcPgSessionTxnInfo *txn_infos = NULL;
 
-	YbcReplicationSlotDescriptor *yb_replication_slots = NULL;
-	size_t		yb_numreplicationslots = 0;
-
 	if (YBIsEnabledInPostgresEnvVar() && yb_enable_pg_locks)
 	{
 		txn_infos = (YbcPgSessionTxnInfo *)
@@ -670,9 +670,6 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 		yb_txn_rpc_timestamp = GetCurrentTimestamp();
 		HandleYBStatus(YBCPgActiveTransactions(txn_infos, num_backends));
 	}
-
-	if (IsYugaByteEnabled())
-		YBCListReplicationSlots(&yb_replication_slots, &yb_numreplicationslots);
 
 	/* 1-based index */
 	for (curr_backend = 1; curr_backend <= num_backends; curr_backend++)
@@ -745,23 +742,6 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 		else
 			nulls[16] = true;
 
-		if (IsYugaByteEnabled())
-		{
-			int			slotno;
-
-			for (slotno = 0; slotno < yb_numreplicationslots; slotno++)
-			{
-				YbcReplicationSlotDescriptor *slot = &yb_replication_slots[slotno];
-
-				if (slot->active_pid == beentry->st_procpid)
-				{
-					values[16] = slot->xmin;
-					nulls[16] = false;
-					break;
-				}
-			}
-		}
-
 		/* Values only available to role member or pg_read_all_stats */
 		if (HAS_PGSTAT_PERMISSIONS(beentry->st_userid))
 		{
@@ -803,7 +783,9 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 			proc = BackendPidGetProc(beentry->st_procpid);
 
 			if (proc == NULL && (beentry->st_backendType != B_BACKEND &&
-								 beentry->st_backendType != YB_YSQL_CONN_MGR))
+								 beentry->st_backendType != YB_YSQL_CONN_MGR &&
+								 beentry->st_backendType != YB_YSQL_CONN_MGR_CTRL &&
+								 !YbIsInternalConnBackendType(beentry->st_backendType)))
 			{
 				/*
 				 * For an auxiliary process, retrieve process info from
@@ -878,73 +860,101 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 			else
 				nulls[11] = true;
 
-			/* A zeroed client addr means we don't know */
-			memset(&zero_clientaddr, 0, sizeof(zero_clientaddr));
-			if (memcmp(&(beentry->st_clientaddr), &zero_clientaddr,
-					   sizeof(zero_clientaddr)) == 0)
+			/*
+			 * YB: For backends served by conn mgr, the physical connection
+			 * is always a Unix socket with conn mgr.
+			 * Show the logical client's address/port/hostname that the
+			 * connection manager forwarded via the yb_conn_mgr_client_*
+			 * GUCs instead.
+			 */
+			if (beentry->yb_st_cm_client_addr[0] != '\0')
 			{
-				nulls[12] = true;
-				nulls[13] = true;
-				nulls[14] = true;
+				values[12] = DirectFunctionCall1(inet_in,
+												 CStringGetDatum(beentry->yb_st_cm_client_addr));
+				if (beentry->yb_st_cm_client_hostname[0] != '\0')
+					values[13] = CStringGetTextDatum(beentry->yb_st_cm_client_hostname);
+				else
+					nulls[13] = true;
+				values[14] = Int32GetDatum(beentry->yb_st_cm_client_port >= 0
+										   ? beentry->yb_st_cm_client_port
+										   : -1);
 			}
 			else
 			{
-				if (beentry->st_clientaddr.addr.ss_family == AF_INET
-#ifdef HAVE_IPV6
-					|| beentry->st_clientaddr.addr.ss_family == AF_INET6
-#endif
-					)
+				/* YB: non-CM connection: use standard upstream client-address reporting */
+				/* A zeroed client addr means we don't know */
+				memset(&zero_clientaddr, 0, sizeof(zero_clientaddr));
+				if (memcmp(&(beentry->st_clientaddr), &zero_clientaddr,
+						sizeof(zero_clientaddr)) == 0)
 				{
-					char		remote_host[NI_MAXHOST];
-					char		remote_port[NI_MAXSERV];
-					int			ret;
-
-					remote_host[0] = '\0';
-					remote_port[0] = '\0';
-					ret = pg_getnameinfo_all(&beentry->st_clientaddr.addr,
-											 beentry->st_clientaddr.salen,
-											 remote_host, sizeof(remote_host),
-											 remote_port, sizeof(remote_port),
-											 NI_NUMERICHOST | NI_NUMERICSERV);
-					if (ret == 0)
+					nulls[12] = true;
+					nulls[13] = true;
+					nulls[14] = true;
+				}
+				else
+				{
+					/* YB: non-CM connection: use standard upstream client-address reporting */
+					if (beentry->st_clientaddr.addr.ss_family == AF_INET
+	#ifdef HAVE_IPV6
+						|| beentry->st_clientaddr.addr.ss_family == AF_INET6
+	#endif
+						)
 					{
-						clean_ipv6_addr(beentry->st_clientaddr.addr.ss_family, remote_host);
-						values[12] = DirectFunctionCall1(inet_in,
-														 CStringGetDatum(remote_host));
-						if (beentry->st_clienthostname &&
-							beentry->st_clienthostname[0])
-							values[13] = CStringGetTextDatum(beentry->st_clienthostname);
+						/* YB: non-CM connection: use standard upstream client-address reporting */
+						char		remote_host[NI_MAXHOST];
+						char		remote_port[NI_MAXSERV];
+						int			ret;
+
+						remote_host[0] = '\0';
+						remote_port[0] = '\0';
+						ret = pg_getnameinfo_all(&beentry->st_clientaddr.addr,
+												beentry->st_clientaddr.salen,
+												remote_host, sizeof(remote_host),
+												remote_port, sizeof(remote_port),
+												NI_NUMERICHOST | NI_NUMERICSERV);
+						if (ret == 0)
+						{
+							clean_ipv6_addr(beentry->st_clientaddr.addr.ss_family, remote_host);
+							values[12] = DirectFunctionCall1(inet_in,
+															CStringGetDatum(remote_host));
+							if (beentry->st_clienthostname &&
+								beentry->st_clienthostname[0])
+								values[13] = CStringGetTextDatum(beentry->st_clienthostname);
+							else
+								nulls[13] = true;
+							values[14] = Int32GetDatum(atoi(remote_port));
+						}
 						else
+						{
+							/* YB: non-CM connection: use standard upstream client-address reporting */
+							nulls[12] = true;
 							nulls[13] = true;
-						values[14] = Int32GetDatum(atoi(remote_port));
+							nulls[14] = true;
+						}
+					}
+					else if (beentry->st_clientaddr.addr.ss_family == AF_UNIX)
+					{
+						/* YB: non-CM connection: use standard upstream client-address reporting */
+						/*
+						 * Unix sockets always reports NULL for host and -1 for
+						 * port, so it's possible to tell the difference to
+						 * connections we have no permissions to view, or with
+						 * errors.
+						 */
+						nulls[12] = true;
+						nulls[13] = true;
+						values[14] = Int32GetDatum(-1);
 					}
 					else
 					{
+						/* YB: non-CM connection: use standard upstream client-address reporting */
+						/* Unknown address type, should never happen */
 						nulls[12] = true;
 						nulls[13] = true;
 						nulls[14] = true;
 					}
 				}
-				else if (beentry->st_clientaddr.addr.ss_family == AF_UNIX)
-				{
-					/*
-					 * Unix sockets always reports NULL for host and -1 for
-					 * port, so it's possible to tell the difference to
-					 * connections we have no permissions to view, or with
-					 * errors.
-					 */
-					nulls[12] = true;
-					nulls[13] = true;
-					values[14] = Int32GetDatum(-1);
-				}
-				else
-				{
-					/* Unknown address type, should never happen */
-					nulls[12] = true;
-					nulls[13] = true;
-					nulls[14] = true;
-				}
-			}
+			} /* end yb_st_cm_client_addr check */
 			/* Add backend type */
 			if (beentry->st_backendType == B_BG_WORKER)
 			{
@@ -1272,6 +1282,10 @@ pg_stat_get_backend_client_addr(PG_FUNCTION_ARGS)
 	else if (!HAS_PGSTAT_PERMISSIONS(beentry->st_userid))
 		PG_RETURN_NULL();
 
+	if (beentry->yb_st_cm_client_addr[0] != '\0')
+		PG_RETURN_DATUM(DirectFunctionCall1(inet_in,
+											CStringGetDatum(beentry->yb_st_cm_client_addr)));
+
 	/* A zeroed client addr means we don't know */
 	memset(&zero_clientaddr, 0, sizeof(zero_clientaddr));
 	if (memcmp(&(beentry->st_clientaddr), &zero_clientaddr,
@@ -1319,6 +1333,10 @@ pg_stat_get_backend_client_port(PG_FUNCTION_ARGS)
 	else if (!HAS_PGSTAT_PERMISSIONS(beentry->st_userid))
 		PG_RETURN_NULL();
 
+	if (beentry->yb_st_cm_client_addr[0] != '\0')
+		PG_RETURN_INT32(beentry->yb_st_cm_client_port >= 0
+						? beentry->yb_st_cm_client_port : -1);
+
 	/* A zeroed client addr means we don't know */
 	memset(&zero_clientaddr, 0, sizeof(zero_clientaddr));
 	if (memcmp(&(beentry->st_clientaddr), &zero_clientaddr,
@@ -1360,7 +1378,8 @@ yb_pg_stat_get_backend_catalog_version(PG_FUNCTION_ARGS)
 	if ((beentry = pgstat_fetch_stat_beentry(beid)) == NULL)
 		PG_RETURN_NULL();
 
-	if (beentry->yb_st_catalog_version.has_version)
+	if (beentry->yb_st_catalog_version.has_version &&
+		!beentry->yb_st_catalog_version.catalog_pinned_to_historical_read_time)
 		PG_RETURN_DATUM(UInt64GetDatum(beentry->yb_st_catalog_version.version));
 	else
 		PG_RETURN_NULL();
@@ -1405,7 +1424,8 @@ yb_pg_stat_get_backend_local_catalog_version(PG_FUNCTION_ARGS)
 
 		/* datid and local_catalog_version are available to all callers */
 		if (beentry->st_databaseid == InvalidOid ||
-			beentry->yb_st_catalog_version.version == 0)
+			beentry->yb_st_catalog_version.version == 0 ||
+			beentry->yb_st_catalog_version.catalog_pinned_to_historical_read_time)
 			continue;
 
 		/* for each row */
@@ -2728,7 +2748,7 @@ yb_pg_stat_retrieve_concurrent_index_progress()
 	int			num_indexes = 0;
 	Oid			database_oids[num_backends];
 	Oid			index_oids[num_backends];
-	uint64_t   *progress = NULL;
+	uint64_t   *num_rows_read_from_table = NULL;
 
 	for (curr_backend = 1; curr_backend <= num_backends; curr_backend++)
 	{
@@ -2762,10 +2782,12 @@ yb_pg_stat_retrieve_concurrent_index_progress()
 
 	if (num_indexes > 0)
 	{
-		progress = palloc(sizeof(uint64_t) * num_indexes);
+		num_rows_read_from_table = palloc(sizeof(uint64_t) * num_indexes);
 		HandleYBStatus(YBCGetIndexBackfillProgress(index_oids, database_oids,
-												   &progress, num_indexes));
+												   num_rows_read_from_table,
+												   NULL,
+												   num_indexes));
 	}
 
-	return progress;
+	return num_rows_read_from_table;
 }

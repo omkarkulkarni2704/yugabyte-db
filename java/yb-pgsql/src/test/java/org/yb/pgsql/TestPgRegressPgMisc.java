@@ -12,18 +12,33 @@
 //
 package org.yb.pgsql;
 
-
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.yb.YBTestRunner;
+import org.junit.runners.Parameterized;
+import org.yb.YBParameterizedTestRunner;
 
 /**
  * Runs the pg_regress test suite on YB code.
  */
-@RunWith(value=YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgRegressPgMisc extends BasePgRegressTestPorted {
+  // Object locking, concurrent DDL and transactional DDL are enabled/ disabled together, per the
+  // cross-flag validators in common_flags.cc, so a single parameter drives all three.
+  private final boolean useLegacyDDLMode;
+
+  public TestPgRegressPgMisc(boolean useLegacyDDLMode) {
+    this.useLegacyDDLMode = useLegacyDDLMode;
+  }
+
+  @Parameterized.Parameters(name = "useLegacyDDLMode={0}")
+  public static List<Object[]> parameters() {
+    return Arrays.asList(new Object[]{true}, new Object[]{false});
+  }
+
   @Override
   public int getTestMethodTimeoutSec() {
     return 1800;
@@ -31,9 +46,18 @@ public class TestPgRegressPgMisc extends BasePgRegressTestPorted {
 
   // Disable auto analyze likely because of issue #27973.
   // This may not be related to auto analyze at all.
+  @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
     flagMap.put("ysql_enable_auto_analyze", "false");
+    toggleDDLMode(flagMap, useLegacyDDLMode);
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, useLegacyDDLMode);
     return flagMap;
   }
 

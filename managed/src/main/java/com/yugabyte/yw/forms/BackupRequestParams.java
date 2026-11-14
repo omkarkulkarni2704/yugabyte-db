@@ -44,6 +44,22 @@ public class BackupRequestParams extends UniverseTaskParams {
   @ApiModelProperty(value = "Storage configuration UUID", required = true)
   public UUID storageConfigUUID;
 
+  // Set by YBA (not the caller) at backup time from the universe's provider, so the backup can be
+  // deleted via cross-cloud federation even after the universe/provider link is gone.
+  @YbaApi(visibility = YbaApi.YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.31.0.0")
+  @ApiModelProperty(
+      value = "YbaApi Internal. Cross-cloud federation audience captured at backup time.",
+      hidden = true)
+  public String crossCloudFederationAudience;
+
+  // Set by YBA (not the caller) at backup time; the AWS role ARN for the S3-on-GCP direction, used
+  // to rebuild federated credentials for deletion after the universe/provider link is gone.
+  @YbaApi(visibility = YbaApi.YbaApiVisibility.INTERNAL, sinceYBAVersion = "2.31.0.0")
+  @ApiModelProperty(
+      value = "YbaApi Internal. Cross-cloud federation AWS role ARN captured at backup time.",
+      hidden = true)
+  public String crossCloudFederationRoleArn;
+
   @ApiModelProperty(value = "KMS configuration UUID")
   public UUID kmsConfigUUID = null;
 
@@ -155,6 +171,25 @@ public class BackupRequestParams extends UniverseTaskParams {
   @Setter
   private Boolean dumpRoleChecks = true;
 
+  @ApiModelProperty(
+      value = "Backup privileges for roles. If false, --no-privileges will be added",
+      hidden = true)
+  @Getter
+  @Setter
+  private Boolean usePrivileges = true;
+
+  @ApiModelProperty(value = "Backup global ysql roles")
+  @Getter
+  @Setter
+  private Boolean useRoles = false;
+
+  @ApiModelProperty(
+      value = "WARNING: This is a preview API that could change. Backup stats with YSQL dump.")
+  @YbaApi(visibility = YbaApi.YbaApiVisibility.PREVIEW, sinceYBAVersion = "2025.2.2.0")
+  @Getter
+  @Setter
+  private Boolean backupStats = true;
+
   // Intermediate states to resume ybc backups
   public UUID backupUUID;
 
@@ -176,6 +211,8 @@ public class BackupRequestParams extends UniverseTaskParams {
 
   public BackupRequestParams(BackupRequestParams backupRequestParams) {
     this.storageConfigUUID = backupRequestParams.storageConfigUUID;
+    this.crossCloudFederationAudience = backupRequestParams.crossCloudFederationAudience;
+    this.crossCloudFederationRoleArn = backupRequestParams.crossCloudFederationRoleArn;
     this.kmsConfigUUID = backupRequestParams.kmsConfigUUID;
     this.setUniverseUUID(backupRequestParams.getUniverseUUID());
     this.backupType = backupRequestParams.backupType;
@@ -201,7 +238,9 @@ public class BackupRequestParams extends UniverseTaskParams {
     this.incrementalBackupFrequency = backupRequestParams.incrementalBackupFrequency;
     this.incrementalBackupFrequencyTimeUnit =
         backupRequestParams.incrementalBackupFrequencyTimeUnit;
-    // this.useRoles = backupRequestParams.useRoles;
+    this.useRoles = backupRequestParams.useRoles;
+    this.usePrivileges = backupRequestParams.usePrivileges;
+    this.dumpRoleChecks = backupRequestParams.dumpRoleChecks;
 
     // Deep copy.
     if (backupRequestParams.keyspaceTableList == null) {

@@ -8,6 +8,8 @@ import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static com.yugabyte.yw.common.ModelFactory.testCustomer;
 import static com.yugabyte.yw.common.ModelFactory.testUser;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -29,21 +31,28 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.net.HostAndPort;
 import com.google.protobuf.ByteString;
 import com.yugabyte.yw.commissioner.Common;
+import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.metrics.MetricService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AccessKey;
 import com.yugabyte.yw.models.AttachDetachSpec;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.MetricKey;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.PlatformMetrics;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.provider.AWSCloudInfo;
 import java.io.File;
@@ -67,7 +76,7 @@ import org.yb.Schema;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.GetTableSchemaResponse;
 import org.yb.client.ListTablesResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterDdlOuterClass;
 import org.yb.master.MasterTypes;
@@ -105,6 +114,57 @@ public class AttachDetachControllerTest extends FakeDBApplication {
   @Before
   public void setUp() throws Exception {
     confGetter = app.injector().instanceOf(RuntimeConfGetter.class);
+
+    // Set up YugawareMetadata with UUID for ownership validation
+    UUID yugawareUuid = UUID.randomUUID();
+    ObjectNode ywMetadata = Json.newObject();
+    ywMetadata.put("yugaware_uuid", yugawareUuid.toString());
+    ywMetadata.put("version", "2024.2.0.0-b1");
+    YugawareProperty.addConfigProperty(
+        ConfigHelper.ConfigType.YugawareMetadata.name(), ywMetadata, "Yugaware Metadata");
+
+    // Mock YsqlQueryExecutor to return consistency info
+    // For attach/import operations, always return DETACHED_UNIVERSE_UUID on first call
+    // to allow the universe to be attached, then return the actual UUID
+    final java.util.Set<UUID> seenUniverses = new java.util.HashSet<>();
+    when(mockYsqlQueryExecutor.getConsistencyInfo(any()))
+        .thenAnswer(
+            invocation -> {
+              Universe universe = invocation.getArgument(0);
+              YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+                  new YsqlQueryExecutor.ConsistencyInfoResp();
+              try {
+                java.lang.reflect.Field ywUuidField =
+                    YsqlQueryExecutor.ConsistencyInfoResp.class.getDeclaredField("ywUuid");
+                ywUuidField.setAccessible(true);
+
+                UUID universeUuid = universe.getUniverseUUID();
+                UUID uuidToReturn;
+
+                // Check if this is the first time we're seeing this universe
+                if (!seenUniverses.contains(universeUuid)) {
+                  // First call for this universe - return DETACHED_UNIVERSE_UUID to allow attach
+                  seenUniverses.add(universeUuid);
+                  uuidToReturn = AttachDetachSpec.DETACHED_UNIVERSE_UUID;
+                } else {
+                  // Subsequent calls - check the actual state
+                  Universe existingUniverse = Universe.maybeGet(universeUuid).orElse(null);
+                  if (existingUniverse != null
+                      && existingUniverse.getUniverseDetails() != null
+                      && existingUniverse.getUniverseDetails().universeDetached) {
+                    uuidToReturn = AttachDetachSpec.DETACHED_UNIVERSE_UUID;
+                  } else {
+                    uuidToReturn = yugawareUuid;
+                  }
+                }
+
+                ywUuidField.set(consistencyInfo, uuidToReturn);
+              } catch (Exception e) {
+                throw new RuntimeException("Failed to set yw_uuid in consistency info", e);
+              }
+              return consistencyInfo;
+            });
+
     customer = testCustomer();
     user = testUser(customer, Users.Role.SuperAdmin);
     authToken = user.createAuthToken();
@@ -161,19 +221,11 @@ public class AttachDetachControllerTest extends FakeDBApplication {
         String.format("%s/keys/%s/private-key.pem", storagePath, defaultProvider.getUuid());
     keyInfo.publicKey =
         String.format("%s/keys/%s/public-key.pem", storagePath, defaultProvider.getUuid());
-    keyInfo.vaultFile =
-        String.format("%s/keys/%s/key.vault", storagePath, defaultProvider.getUuid());
-    keyInfo.vaultPasswordFile =
-        String.format("%s/keys/%s/key.vault_password", storagePath, defaultProvider.getUuid());
     Files.createDirectories(Paths.get(accessKeyDir));
     File privateKeyFile = new File(keyInfo.privateKey);
     privateKeyFile.createNewFile();
     File publicKeyFile = new File(keyInfo.publicKey);
     publicKeyFile.createNewFile();
-    File vaultFile = new File(keyInfo.vaultFile);
-    vaultFile.createNewFile();
-    File vaultPasswordFile = new File(keyInfo.vaultPasswordFile);
-    vaultPasswordFile.createNewFile();
     defaultAccessKey =
         AccessKey.create(defaultProvider.getUuid(), "key-aws-" + mainUniverseName, keyInfo);
 
@@ -218,7 +270,7 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     }
     createXClusterRequestParams.putArray("tables").addAll(tables);
 
-    YBClient mockClient = mock(YBClient.class);
+    YBClientApi mockClient = mock(YBClientApi.class);
     when(mockService.getUniverseClient(any())).thenReturn(mockClient);
     GetTableSchemaResponse mockTableSchemaResponseTable1 =
         new GetTableSchemaResponse(
@@ -307,9 +359,10 @@ public class AttachDetachControllerTest extends FakeDBApplication {
         universe -> {
           UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
           UserIntent userIntent = universeDetails.getPrimaryCluster().userIntent;
-          userIntent.provider = defaultProvider.getUuid().toString();
-          userIntent.providerType = Common.CloudType.aws;
-          universe.getUniverseDetails().upsertPrimaryCluster(userIntent, null);
+          TestUtils.existingProviderInitializer(userIntent)
+              .setProviderUUID(defaultProvider.getUuid())
+              .setProviderType(Common.CloudType.aws);
+          universe.getUniverseDetails().upsertPrimaryCluster(userIntent, null, null);
           universe.setUniverseDetails(universeDetails);
           universe.updateConfig(config);
         };
@@ -354,8 +407,6 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     String expectedKeyCode = expectedAccessKey.getIdKey().keyCode;
     String expectedPublicKey = expectedAccessKey.getKeyInfo().publicKey;
     String expectedPrivateKey = expectedAccessKey.getKeyInfo().privateKey;
-    String expectedVaultPassword = expectedAccessKey.getKeyInfo().vaultPasswordFile;
-    String expectedVault = expectedAccessKey.getKeyInfo().vaultFile;
     assertEquals(expectedProviderUUID.toString(), providerJson.get("uuid").textValue());
     JsonNode cloudInfoJson = providerJson.get("details").get("cloudInfo");
     assertEquals(
@@ -369,8 +420,6 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     JsonNode keyInfoJson = accessKeyJson.get("keyInfo");
     assertEquals(expectedPublicKey, keyInfoJson.get("publicKey").textValue());
     assertEquals(expectedPrivateKey, keyInfoJson.get("privateKey").textValue());
-    assertEquals(expectedVaultPassword, keyInfoJson.get("vaultPasswordFile").textValue());
-    assertEquals(expectedVault, keyInfoJson.get("vaultFile").textValue());
 
     // Assert universe information.
     JsonNode universeJson = specJson.get("universe");
@@ -394,22 +443,12 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     assertEquals(
         confGetter.getStaticConf().getString("yb.releases.path"),
         oldPlatformPaths.get("releasesPath").textValue());
-    assertEquals(
-        confGetter.getStaticConf().getString("ybc.docker.release"),
-        oldPlatformPaths.get("ybcReleasePath").textValue());
-    assertEquals(
-        confGetter.getStaticConf().getString("ybc.releases.path"),
-        oldPlatformPaths.get("ybcReleasesPath").textValue());
 
     // Delete all existing entities and files.
     File expectedPublicKeyFile = new File(expectedPublicKey);
     File expectedPrivateKeyFile = new File(expectedPublicKey);
-    File expectedVaultPasswordFile = new File(expectedVaultPassword);
-    File expectedVaultFile = new File(expectedVault);
     expectedPublicKeyFile.delete();
     expectedPrivateKeyFile.delete();
-    expectedVaultPasswordFile.delete();
-    expectedVaultFile.delete();
     defaultProvider.delete();
     mainUniverse.delete();
     assertThrows(
@@ -432,8 +471,6 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     // Verify that all files exist.
     assertTrue(expectedPublicKeyFile.exists());
     assertTrue(expectedPrivateKeyFile.exists());
-    assertTrue(expectedVaultPasswordFile.exists());
-    assertTrue(expectedVaultFile.exists());
 
     // Verify all entities exist.
     assertTrue(Universe.maybeGet(mainUniverseUUID).isPresent());
@@ -446,8 +483,6 @@ public class AttachDetachControllerTest extends FakeDBApplication {
     assertEquals(expectedKeyCode, importedAccessKey.getIdKey().keyCode);
     assertEquals(expectedPublicKey, importedAccessKey.getKeyInfo().publicKey);
     assertEquals(expectedPrivateKey, importedAccessKey.getKeyInfo().privateKey);
-    assertEquals(expectedVaultPassword, importedAccessKey.getKeyInfo().vaultPasswordFile);
-    assertEquals(expectedVault, importedAccessKey.getKeyInfo().vaultFile);
     // Provider sensitive information.
     assertEquals(
         defaultProvider.getDetails().getCloudInfo().aws.awsAccessKeyID,
@@ -463,6 +498,60 @@ public class AttachDetachControllerTest extends FakeDBApplication {
         Boolean.valueOf(importedUniverse.getConfig().get("takeBackups")));
     assertEquals(false, importedUniverse.getUniverseDetails().updateInProgress);
     assertEquals(true, importedUniverse.getUniverseDetails().updateSucceeded);
+  }
+
+  @Test
+  public void testDeleteMetadataRemovesUniverseMetrics() {
+    MetricKey key = universeMetric(mainUniverse);
+    Result result =
+        doRequestWithAuthToken(
+            "POST",
+            "/api/customers/"
+                + customer.getUuid()
+                + "/universes/"
+                + mainUniverseUUID
+                + "/delete_metadata",
+            authToken);
+    assertOk(result);
+    assertNull(metricService.get(key));
+  }
+
+  @Test
+  public void testV2DeleteMetadataRemovesUniverseMetrics() {
+    mainUniverse =
+        Universe.saveDetails(
+            mainUniverseUUID,
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.universeDetached = true;
+              details.getPrimaryCluster().userIntent.ybSoftwareVersion = "2024.2.0.0-b2";
+              u.setUniverseDetails(details);
+            });
+    MetricKey key = universeMetric(mainUniverse);
+    Result result =
+        doRequestWithAuthToken(
+            "DELETE",
+            "/api/v2/customers/"
+                + customer.getUuid()
+                + "/universes/"
+                + mainUniverseUUID
+                + "/attach-detach-metadata",
+            authToken);
+    assertOk(result);
+    assertNull(metricService.get(key));
+  }
+
+  private MetricKey universeMetric(Universe universe) {
+    metricService.setOkStatusMetric(
+        MetricService.buildMetricTemplate(PlatformMetrics.UNIVERSE_EXISTS, universe));
+    MetricKey key =
+        MetricKey.builder()
+            .customerUuid(customer.getUuid())
+            .name(PlatformMetrics.UNIVERSE_EXISTS.getMetricName())
+            .sourceUuid(universe.getUniverseUUID())
+            .build();
+    assertNotNull(metricService.get(key));
+    return key;
   }
 
   private Result detachUniverse(JsonNode bodyJson) {

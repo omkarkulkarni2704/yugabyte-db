@@ -15,15 +15,34 @@
 
 #include "yb/hnsw/types.h"
 
+#include "yb/rocksdb/rocksdb_fwd.h"
+
 #include "yb/util/env.h"
 #include "yb/util/metrics_fwd.h"
 #include "yb/util/mem_tracker.h"
+#include "yb/util/strongly_typed_bool.h"
 
 namespace yb::hnsw {
 
+// Each block ends with the CRC32C of the rest of the block.
+constexpr size_t kBlockTrailerSize = sizeof(uint32_t);
+
+YB_STRONGLY_TYPED_BOOL(HasBlockTrailers);
+
+// Fills the trailer of a block whose contents are fully written.
+void WriteBlockTrailer(DataBlock& block);
+
 class FileBlockCacheBuilder {
  public:
+  FileBlockCacheBuilder();
+
+  // Whether the blocks of the file being built end with trailers, decided once per file.
+  HasBlockTrailers has_block_trailers() const {
+    return has_block_trailers_;
+  }
+
   void Add(DataBlock&& block) {
+    DCHECK_GT(block.size, 0);
     blocks_.push_back(std::move(block));
   }
 
@@ -34,10 +53,10 @@ class FileBlockCacheBuilder {
   }
 
  private:
+  const HasBlockTrailers has_block_trailers_;
   std::vector<DataBlock> blocks_;
 };
 
-class BlockCacheShard;
 struct CachedBlock;
 
 struct BlockCacheMetrics {
@@ -49,6 +68,8 @@ struct BlockCacheMetrics {
   CounterPtr add;
   CounterPtr evict;
   CounterPtr remove;
+  EventStatsPtr read_us;
+  EventStatsPtr take_wait_us;
 };
 
 class FileBlockCache {
@@ -74,16 +95,41 @@ class FileBlockCache {
   std::unique_ptr<RandomAccessFile> file_;
   std::unique_ptr<CachedBlock[]> blocks_;
   size_t size_ = 0;
+  // False for files without footer flag 0x02, which have no block trailers.
+  HasBlockTrailers has_block_trailers_ = HasBlockTrailers::kTrue;
+};
+
+class BlockCacheHandle {
+ public:
+  BlockCacheHandle() = default;
+
+  bool operator!() const {
+    return handle_ == nullptr;
+  }
+
+  explicit operator bool() const {
+    return handle_ != nullptr;
+  }
+
+ private:
+  explicit BlockCacheHandle(void* handle) : handle_(handle) {}
+
+  friend class BlockCache;
+  void* handle_ = nullptr;
 };
 
 class BlockCache {
  public:
   BlockCache(
       Env& env, const MemTrackerPtr& mem_tracker, const MetricEntityPtr& metric_entity,
-      size_t capacity, size_t num_shard_bits);
+      rocksdb::Cache& block_cache);
   ~BlockCache();
 
-  BlockCacheShard& NextShard();
+  // The underlying RocksDB block cache. Exposed so callers can reserve space in it (see
+  // vector_index::BlockCacheReservation / IndexWrapperBase::ReserveBlockCacheSpace).
+  rocksdb::Cache& cache() const {
+    return block_cache_;
+  }
 
   Env& env() const {
     return env_;
@@ -93,17 +139,27 @@ class BlockCache {
     return mem_tracker_;
   }
 
+  const MemTrackerPtr& metadata_mem_tracker() const {
+    return metadata_mem_tracker_;
+  }
+
   BlockCacheMetrics& metrics() const {
     return *metrics_;
   }
 
+  size_t capacity() const;
+
+  BlockCacheHandle Insert(CachedBlock& block, bool retain);
+  BlockCacheHandle Lookup(CachedBlock& block);
+  void Erase(CachedBlock& block);
+  void Release(BlockCacheHandle handle);
+
  private:
   Env& env_;
   const MemTrackerPtr mem_tracker_;
+  const MemTrackerPtr metadata_mem_tracker_;
   std::unique_ptr<BlockCacheMetrics> metrics_;
-  const size_t shards_mask_;
-  std::atomic<size_t> next_shard_ = 0;
-  std::unique_ptr<BlockCacheShard[]> shards_;
+  rocksdb::Cache& block_cache_;
 };
 
 Status WriteFooter();

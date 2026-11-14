@@ -5,8 +5,6 @@ block_indexing: true
 +++
 -->
 
-This feature is {{<tags/feature/ea idea="153">}}; you must enable it by adding the `xcluster_enable_ddl_replication` flag to the [allowed_preview_flags_csv](../../../../reference/configuration/yb-master/#allowed-preview-flags-csv) list and setting it to true on yb-master in both universes.
-
 {{< tip >}}
 Before setting up xCluster replication, ensure you have reviewed the [Prerequisites](../#prerequisites) and [Best practices](../#best-practices).
 {{< /tip >}}
@@ -69,7 +67,7 @@ The following assumes you have set up Primary and Standby universes. Refer to [S
    A full copy is needed here: it is not sufficient to just set up the same schemas on both sides via DDLs, even if there is no data. That will not properly set up some internal metadata including Postgres OIDs.
    {{< /note >}}
 
-1. Enable [point in time restore (PITR)](../../../../manage/backup-restore/point-in-time-recovery/) on the database(s) on both the Primary and Standby universes:
+1. Enable [point-in-time recovery (PITR)](../../../../manage/backup-restore/point-in-time-recovery/enable-pitr/) on the database(s) on both the Primary and Standby universes:
 
     ```sh
     ./bin/yugabyted configure point_in_time_recovery \

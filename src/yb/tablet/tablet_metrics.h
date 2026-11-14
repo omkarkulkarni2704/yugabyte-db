@@ -31,6 +31,8 @@
 //
 #pragma once
 
+#include "yb/common/pgsql_protocol.fwd.h"
+
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/util/aggregate_stats.h"
@@ -45,6 +47,8 @@ class Counter;
 class EventStats;
 class MetricEntity;
 class PgsqlResponsePB;
+
+enum PgsqlMetricsCaptureType : int;
 
 namespace tablet {
 
@@ -76,7 +80,8 @@ YB_DEFINE_ENUM(TabletCounters,
   (kFailedBatchLock)
   (kDocDBKeysFound)
   (kDocDBObsoleteKeysFound)
-  (kDocDBObsoleteKeysFoundPastCutoff))
+  (kDocDBObsoleteKeysFoundPastCutoff)
+  (kBackfillReadsRejectedBelowHistoryCutoff))
 
 YB_DEFINE_ENUM(TabletGauges, (kActiveWriteQueryObjects))
 
@@ -143,7 +148,10 @@ class ScopedTabletMetrics final : public TabletMetrics {
 
   void AddAggregateStats(TabletEventStats event_stats, const AggregateStats& other) override;
 
-  void CopyToPgsqlResponse(PgsqlResponsePB* response) const;
+  void CopyToPgsqlResponse(
+      PgsqlResponsePB* response, PgsqlMetricsCaptureType metrics_capture) const;
+  void CopyToPgsqlResponse(
+      LWPgsqlResponsePB* response, PgsqlMetricsCaptureType metrics_capture) const;
 
   // Returns number of metric changes dumped.
   size_t Dump(std::stringstream* out) const;
@@ -151,6 +159,9 @@ class ScopedTabletMetrics final : public TabletMetrics {
   void MergeAndClear(TabletMetrics* target);
 
  private:
+  template <class PB>
+  void DoCopyToPgsqlResponse(PB* response, PgsqlMetricsCaptureType metrics_capture) const;
+
   std::vector<uint64_t> counters_;
   std::vector<int64_t> gauges_;
   std::vector<AggregateStats> stats_;

@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: dcl_alter_default_privileges
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/dcl_alter_default_privileges/
 type: docs
 ---
 
@@ -56,6 +58,6 @@ Users can change default privileges only for objects that are created by them or
 
 ## See also
 
-- [`CREATE ROLE`](../dcl_create_role)
-- [`GRANT`](../dcl_grant)
-- [`REVOKE`](../dcl_revoke)
+- [CREATE ROLE](../dcl_create_role)
+- [GRANT](../dcl_grant)
+- [REVOKE](../dcl_revoke)

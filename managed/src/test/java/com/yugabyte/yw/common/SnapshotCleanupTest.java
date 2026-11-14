@@ -37,11 +37,12 @@ import org.junit.runner.RunWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.yb.CommonTypes.YQLDatabase;
 import org.yb.client.ListSnapshotSchedulesResponse;
 import org.yb.client.ListSnapshotsResponse;
 import org.yb.client.SnapshotInfo;
 import org.yb.client.SnapshotScheduleInfo;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo.SysSnapshotEntryPB.State;
 import play.libs.Json;
 
@@ -52,7 +53,7 @@ public class SnapshotCleanupTest extends FakeDBApplication {
   private SnapshotCleanup mockSnapshotCleanup;
   private Customer testCustomer;
   private Universe testUniverse;
-  private YBClient mockYBClient = null;
+  private YBClientApi mockYBClient = null;
 
   @Before
   public void setup() {
@@ -62,7 +63,7 @@ public class SnapshotCleanupTest extends FakeDBApplication {
     when(mockConfGetter.getConfForScope(
             testUniverse, UniverseConfKeys.deleteOrphanSnapshotOnStartup))
         .thenReturn(true);
-    mockYBClient = mock(YBClient.class);
+    mockYBClient = mock(YBClientApi.class);
     when(mockService.getUniverseClient(nullable(Universe.class))).thenReturn(mockYBClient);
   }
 
@@ -80,7 +81,14 @@ public class SnapshotCleanupTest extends FakeDBApplication {
 
     UUID testSchedule_UUID = UUID.randomUUID();
     SnapshotScheduleInfo testScheduleInfo =
-        new SnapshotScheduleInfo(testSchedule_UUID, 3600, 3600, testScheduledSnapshotInfoList);
+        new SnapshotScheduleInfo(
+            testSchedule_UUID,
+            3600,
+            3600,
+            testScheduledSnapshotInfoList,
+            null,
+            null,
+            YQLDatabase.YQL_DATABASE_PGSQL);
     ListSnapshotSchedulesResponse mockSchedulesResponse = mock(ListSnapshotSchedulesResponse.class);
     when(mockYBClient.listSnapshotSchedules(isNull())).thenReturn(mockSchedulesResponse);
     when(mockSchedulesResponse.getSnapshotScheduleInfoList())

@@ -1,3 +1,11 @@
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (COSTS OFF)'
 -- Test primary key ordering
 CREATE TABLE pk_asc(k int, v int, PRIMARY KEY(k ASC));
 INSERT INTO pk_asc VALUES (20, 2),(30, 3),(10, 1);
@@ -9,6 +17,10 @@ SELECT * FROM pk_asc;
  30 | 3
 (3 rows)
 
+\set query ':P SELECT * FROM pk_asc ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_asc ORDER BY k;
                QUERY PLAN               
 ----------------------------------------
@@ -23,6 +35,10 @@ SELECT * FROM pk_asc ORDER BY k;
  30 | 3
 (3 rows)
 
+\set query ':P SELECT * FROM pk_asc ORDER BY k DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_asc ORDER BY k DESC;
                    QUERY PLAN                    
 -------------------------------------------------
@@ -37,6 +53,10 @@ SELECT * FROM pk_asc ORDER BY k DESC;
  10 | 1
 (3 rows)
 
+\set query ':P SELECT * FROM pk_asc ORDER BY k NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_asc ORDER BY k NULLS FIRST;
         QUERY PLAN         
 ---------------------------
@@ -63,6 +83,10 @@ SELECT * FROM pk_desc;
  10 | 11
 (3 rows)
 
+\set query ':P SELECT * FROM pk_desc ORDER BY k;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_desc ORDER BY k;
         QUERY PLAN         
 ---------------------------
@@ -79,6 +103,10 @@ SELECT * FROM pk_desc ORDER BY k;
  30 | 13
 (3 rows)
 
+\set query ':P SELECT * FROM pk_desc ORDER BY k DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_desc ORDER BY k DESC;
         QUERY PLAN         
 ---------------------------
@@ -95,6 +123,10 @@ SELECT * FROM pk_desc ORDER BY k DESC;
  10 | 11
 (3 rows)
 
+\set query ':P SELECT * FROM pk_desc ORDER BY k NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_desc ORDER BY k NULLS FIRST;
                     QUERY PLAN                     
 ---------------------------------------------------
@@ -109,21 +141,28 @@ SELECT * FROM pk_desc ORDER BY k NULLS FIRST;
  30 | 13
 (3 rows)
 
--- Testing yb_pushdown_strict_inequality
 SELECT k FROM pk_desc WHERE k < 30 AND k > 10;
  k  
 ----
  20
 (1 row)
 
-/*+Set(yb_pushdown_strict_inequality false)*/ SELECT k FROM pk_desc WHERE k < 30 AND k > 10;
+-- NOTE: this GUC cannot be set using pg_hint_plan Set(...) because it is
+-- currently used during execution, not just planning.
+SET yb_test_skip_binding_scan_keys = true;
+SELECT k FROM pk_desc WHERE k < 30 AND k > 10;
  k  
 ----
  20
 (1 row)
 
+RESET yb_test_skip_binding_scan_keys;
 CREATE TABLE  pk_multi(h int, r int, v text, PRIMARY KEY(h, r DESC));
 INSERT INTO pk_multi(h, r, v) VALUES (1, 0, '1-0'),(1, 1, '1-1'),(1, 2, '1-2'),(1, 3, '1-3');
+\set query ':P SELECT * FROM pk_multi WHERE h = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_multi WHERE h = 1;
                  QUERY PLAN                 
 --------------------------------------------
@@ -141,7 +180,12 @@ SELECT * FROM pk_multi WHERE h = 1;
 (4 rows)
 
 -- We should still get correct results even if hash key is unset
-/*+IndexScan(pk_multi pk_multi_pkey)*/ EXPLAIN (COSTS OFF) SELECT * FROM pk_multi WHERE r IN (5,3,9,2);
+\set Q1 '/*+IndexScan(pk_multi pk_multi_pkey)*/'
+\set query ':P :Q1 SELECT * FROM pk_multi WHERE r IN (5,3,9,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(pk_multi pk_multi_pkey)*/ SELECT * FROM pk_multi WHERE r IN (5,3,9,2);
                     QUERY PLAN                    
 --------------------------------------------------
  Index Scan using pk_multi_pkey on pk_multi
@@ -155,6 +199,10 @@ SELECT * FROM pk_multi WHERE h = 1;
  1 | 2 | 1-2
 (2 rows)
 
+\set query ':P SELECT * FROM pk_multi WHERE yb_hash_code(h) = yb_hash_code(1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM pk_multi WHERE yb_hash_code(h) = yb_hash_code(1);
                  QUERY PLAN                 
 --------------------------------------------
@@ -171,30 +219,37 @@ SELECT * FROM pk_multi WHERE yb_hash_code(h) = yb_hash_code(1);
  1 | 0 | 1-0
 (4 rows)
 
--- Test yb_pushdown_is_not_null
 CREATE TABLE inn_hash(k int PRIMARY KEY, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX ON inn_hash(v ASC);
 INSERT INTO inn_hash VALUES (1,NULL),(2,102),(3,NULL),(4,104),(5,105),(6,NULL);
 SELECT * FROM inn_hash WHERE v IS NOT NULL;
  k |  v  
 ---+-----
- 2 | 102
- 4 | 104
  5 | 105
+ 4 | 104
+ 2 | 102
 (3 rows)
 
-/*+Set(yb_pushdown_is_not_null false)*/ SELECT * FROM inn_hash WHERE v IS NOT NULL;
+-- NOTE: this GUC cannot be set using pg_hint_plan Set(...) because it is
+-- currently used during execution, not just planning.
+SET yb_test_skip_binding_scan_keys = true;
+SELECT * FROM inn_hash WHERE v IS NOT NULL;
  k |  v  
 ---+-----
- 2 | 102
- 4 | 104
  5 | 105
+ 4 | 104
+ 2 | 102
 (3 rows)
 
+RESET yb_test_skip_binding_scan_keys;
 -- Test unique secondary index ordering
 CREATE TABLE usc_asc(k int, v int);
 CREATE UNIQUE INDEX ON usc_asc(v ASC NULLS FIRST);
 INSERT INTO usc_asc VALUES (44, NULL),(22, 20),(33, 30),(11, 10),(44, NULL);
+\set query ':P SELECT * FROM usc_asc ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM usc_asc ORDER BY v;
         QUERY PLAN         
 ---------------------------
@@ -213,6 +268,10 @@ SELECT * FROM usc_asc ORDER BY v;
  44 |   
 (5 rows)
 
+\set query ':P SELECT * FROM usc_asc ORDER BY v DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM usc_asc ORDER BY v DESC NULLS LAST;
                      QUERY PLAN                     
 ----------------------------------------------------
@@ -229,6 +288,10 @@ SELECT * FROM usc_asc ORDER BY v DESC NULLS LAST;
  44 |   
 (5 rows)
 
+\set query ':P SELECT * FROM usc_asc ORDER BY v NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM usc_asc ORDER BY v NULLS FIRST;
                 QUERY PLAN                 
 -------------------------------------------
@@ -248,14 +311,23 @@ SELECT * FROM usc_asc ORDER BY v NULLS FIRST;
 CREATE TABLE usc_multi_asc(k int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX ON usc_multi_asc(k, r ASC NULLS FIRST);
 INSERT INTO usc_multi_asc(k, r, v) VALUES (1, 10, 1),(1, NULL, 2),(1, 20, 3);
-EXPLAIN (COSTS OFF) SELECT * FROM usc_multi_asc WHERE k = 1;
+-- YB divergence: this query originally had no ORDER BY and relied on the secondary index scan
+-- emitting rows in index order. YB sorts the batched ybctid fetch by ybctid for scans that don't
+-- require order, and this table has no primary key (ybctid is a random ybrowid), so that implicit
+-- order is not reproducible. Add ORDER BY matching the index; the :P EXPLAIN still
+-- shows an Index Scan with no Sort node, so index-order retrieval is still verified.
+\set query ':P SELECT * FROM usc_multi_asc WHERE k = 1 ORDER BY r ASC NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM usc_multi_asc WHERE k = 1 ORDER BY r ASC NULLS FIRST;
                        QUERY PLAN                        
 ---------------------------------------------------------
  Index Scan using usc_multi_asc_k_r_idx on usc_multi_asc
    Index Cond: (k = 1)
 (2 rows)
 
-SELECT * FROM usc_multi_asc WHERE k = 1;
+SELECT * FROM usc_multi_asc WHERE k = 1 ORDER BY r ASC NULLS FIRST;
  k | r  | v 
 ---+----+---
  1 |    | 2
@@ -267,6 +339,10 @@ SELECT * FROM usc_multi_asc WHERE k = 1;
 CREATE TABLE sc_desc(k int, v int);
 CREATE INDEX ON sc_desc(v DESC NULLS LAST);
 INSERT INTO sc_desc VALUES (4, NULL),(2, 20),(3, 30),(1, 10),(4, NULL);
+\set query ':P SELECT * FROM sc_desc ORDER BY v;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM sc_desc ORDER BY v;
         QUERY PLAN         
 ---------------------------
@@ -285,6 +361,10 @@ SELECT * FROM sc_desc ORDER BY v;
  4 |   
 (5 rows)
 
+\set query ':P SELECT * FROM sc_desc ORDER BY v DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM sc_desc ORDER BY v DESC NULLS LAST;
                 QUERY PLAN                 
 -------------------------------------------
@@ -301,6 +381,10 @@ SELECT * FROM sc_desc ORDER BY v DESC NULLS LAST;
  4 |   
 (5 rows)
 
+\set query ':P SELECT * FROM sc_desc ORDER BY v NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM sc_desc ORDER BY v NULLS FIRST;
                      QUERY PLAN                     
 ----------------------------------------------------
@@ -320,14 +404,20 @@ SELECT * FROM sc_desc ORDER BY v NULLS FIRST;
 CREATE TABLE sc_multi_desc(k int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX ON sc_multi_desc(k, r DESC);
 INSERT INTO sc_multi_desc(k, r, v) VALUES (1, 10, 10),(1, 10, 10),(1, NULL, 2),(1, 20, 3);
-EXPLAIN (COSTS OFF) SELECT * FROM sc_multi_desc WHERE k = 1;
+-- YB divergence (see usc_multi_asc above): explicit ORDER BY added so the no-PK result is
+-- reproducible; the index still supplies it with no Sort node (shown by the :P EXPLAIN).
+\set query ':P SELECT * FROM sc_multi_desc WHERE k = 1 ORDER BY r DESC NULLS FIRST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_multi_desc WHERE k = 1 ORDER BY r DESC NULLS FIRST;
                        QUERY PLAN                        
 ---------------------------------------------------------
  Index Scan using sc_multi_desc_k_r_idx on sc_multi_desc
    Index Cond: (k = 1)
 (2 rows)
 
-SELECT * FROM sc_multi_desc WHERE k = 1;
+SELECT * FROM sc_multi_desc WHERE k = 1 ORDER BY r DESC NULLS FIRST;
  k | r  | v  
 ---+----+----
  1 |    |  2
@@ -338,6 +428,10 @@ SELECT * FROM sc_multi_desc WHERE k = 1;
 
 -- Testing for the case in issue #12481
 CREATE INDEX range_ind ON sc_multi_desc(v ASC, r ASC);
+\set query ':P SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;
                            QUERY PLAN                           
 ----------------------------------------------------------------
@@ -355,8 +449,21 @@ SELECT v,r FROM sc_multi_desc WHERE v IN (2,4) and r is null;
 CREATE TABLE sc_desc_nl(h int, r int, v int) SPLIT INTO 1 TABLETS;
 CREATE INDEX on sc_desc_nl(h HASH, r DESC NULLS LAST);
 INSERT INTO sc_desc_nl(h,r,v) values (1,1,1), (1,2,2), (1,3,3), (1,4,4), (1,5,5), (1, null, 6);
--- Rows should be ordered DESC NULLS LAST by r.
-SELECT * FROM sc_desc_nl WHERE h = 1;
+-- YB divergence (see usc_multi_asc above): explicit ORDER BY added so the no-PK result is
+-- reproducible. Rows come DESC NULLS LAST on r directly from the index (Index Scan, no Sort
+-- node); the :P EXPLAIN proves the NULLS LAST encoding.
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 ORDER BY r DESC NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: (h = 1)
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE h = 1 ORDER BY r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 5 | 5
@@ -367,7 +474,18 @@ SELECT * FROM sc_desc_nl WHERE h = 1;
  1 |   | 6
 (6 rows)
 
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1);
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) ORDER BY h, r DESC NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: (yb_hash_code(h) = 4624)
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) ORDER BY h, r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 5 | 5
@@ -378,7 +496,18 @@ SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1);
  1 |   | 6
 (6 rows)
 
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2;
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2 ORDER BY r DESC NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((h = 1) AND (r >= 2))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2 ORDER BY r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 5 | 5
@@ -387,7 +516,18 @@ SELECT * FROM sc_desc_nl WHERE h = 1 AND r >= 2;
  1 | 2 | 2
 (4 rows)
 
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2;
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2 ORDER BY h, r DESC NULLS LAST;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((yb_hash_code(h) = 4624) AND (r >= 2))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2 ORDER BY h, r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 5 | 5
@@ -396,7 +536,18 @@ SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r >= 2;
  1 | 2 | 2
 (4 rows)
 
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4;
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4 ORDER BY r DESC NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((h = 1) AND (r < 4))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4 ORDER BY r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 3 | 3
@@ -404,7 +555,18 @@ SELECT * FROM sc_desc_nl WHERE h = 1 AND r < 4;
  1 | 1 | 1
 (3 rows)
 
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4;
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4 ORDER BY h, r DESC NULLS LAST;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((yb_hash_code(h) = 4624) AND (r < 4))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4 ORDER BY h, r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 3 | 3
@@ -412,7 +574,18 @@ SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < 4;
  1 | 1 | 1
 (3 rows)
 
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4;
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4 ORDER BY r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4 ORDER BY r DESC NULLS LAST;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((h = 1) AND (r > 1) AND (r <= 4))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4 ORDER BY r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 4 | 4
@@ -420,7 +593,18 @@ SELECT * FROM sc_desc_nl WHERE h = 1 AND r > 1 AND r <= 4;
  1 | 2 | 2
 (3 rows)
 
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4;
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4 ORDER BY h, r DESC NULLS LAST;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4 ORDER BY h, r DESC NULLS LAST;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
+   Index Cond: ((yb_hash_code(h) = 4624) AND (r > 1) AND (r <= 4))
+(2 rows)
+
+SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r > 1 AND r <= 4 ORDER BY h, r DESC NULLS LAST;
  h | r | v 
 ---+---+---
  1 | 4 | 4
@@ -480,12 +664,10 @@ SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r < null;
 (0 rows)
 
 -- IS NULL should be pushed down and return the expected result.
-SELECT * FROM sc_desc_nl WHERE h = 1 AND r IS null;
- h | r | v 
----+---+---
- 1 |   | 6
-(1 row)
-
+\set query ':P SELECT * FROM sc_desc_nl WHERE h = 1 AND r IS null;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 AND r IS null;
                     QUERY PLAN                     
 ---------------------------------------------------
@@ -493,18 +675,28 @@ EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE h = 1 AND r IS null;
    Index Cond: ((h = 1) AND (r IS NULL))
 (2 rows)
 
-SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r IS null;
+SELECT * FROM sc_desc_nl WHERE h = 1 AND r IS null;
  h | r | v 
 ---+---+---
  1 |   | 6
 (1 row)
 
+\set query ':P SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r IS null;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r IS null;
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using sc_desc_nl_h_r_idx on sc_desc_nl
    Index Cond: ((yb_hash_code(h) = 4624) AND (r IS NULL))
 (2 rows)
+
+SELECT * FROM sc_desc_nl WHERE yb_hash_code(h) = yb_hash_code(1) AND r IS null;
+ h | r | v 
+---+---+---
+ 1 |   | 6
+(1 row)
 
 DROP TABLE sc_desc_nl;
 --------------------------------------
@@ -553,24 +745,32 @@ select * from test;
   3 |    3 |    3 |    3 |    3 |    3 | Cc   |    3 |   99
 (6 rows)
 
-EXPLAIN (COSTS OFF) SELECT * from test where col9 = 88;
+\set query ':P select * from test where col9 = 88;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where col9 = 88;
             QUERY PLAN             
 -----------------------------------
  Index Scan using idx_col9 on test
 (1 row)
-
-EXPLAIN (COSTS OFF) SELECT * from test where col9 = 99;
-          QUERY PLAN           
--------------------------------
- Seq Scan on test
-   Storage Filter: (col9 = 99)
-(2 rows)
 
 select * from test where col9 = 88;
  pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9 
 ----+------+------+------+------+------+------+------+------
   6 |    6 |    6 |    6 |    6 |    6 | Ff   |    6 |   88
 (1 row)
+
+\set query ':P select * from test where col9 = 99;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where col9 = 99;
+          QUERY PLAN           
+-------------------------------
+ Seq Scan on test
+   Storage Filter: (col9 = 99)
+(2 rows)
 
 select * from test where col9 = 99;
  pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9 
@@ -582,18 +782,17 @@ select * from test where col9 = 99;
 
 -- testing index on expressions
 create index idx_col7 ON test(col7);
-EXPLAIN (COSTS OFF) SELECT * from test where col7 = 'Dd';
+SELECT $$
+:P select * from test where col7 = 'Dd';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where col7 = 'Dd';
             QUERY PLAN             
 -----------------------------------
  Index Scan using idx_col7 on test
    Index Cond: (col7 = 'Dd'::name)
-(2 rows)
-
-EXPLAIN (COSTS OFF) SELECT * from test where lower(col7) = 'dd';
-                      QUERY PLAN                      
-------------------------------------------------------
- Seq Scan on test
-   Storage Filter: (lower((col7)::text) = 'dd'::text)
 (2 rows)
 
 select * from test where col7 = 'Dd';
@@ -602,15 +801,37 @@ select * from test where col7 = 'Dd';
   4 |    4 |    4 |    4 |    4 |    4 | Dd   |    4 |   99
 (1 row)
 
+SELECT $$
+:explain select * from test where lower(col7) = 'dd';
+$$ AS query \gset
+:query
+                      QUERY PLAN                      
+------------------------------------------------------
+ Seq Scan on test
+   Storage Filter: (lower((col7)::text) = 'dd'::text)
+(2 rows)
+
 drop index idx_col7;
 create index idx_col7 ON test(lower(col7));
 update test set col7='DdD' where pk=4;
-EXPLAIN (COSTS OFF) SELECT * from test where lower(col7) = lower('DdD');
+SELECT $$
+:P select * from test where lower(col7) = lower('DdD');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where lower(col7) = lower('DdD');
                     QUERY PLAN                     
 ---------------------------------------------------
  Index Scan using idx_col7 on test
    Index Cond: (lower((col7)::text) = 'ddd'::text)
 (2 rows)
+
+select * from test where lower(col7) = lower('DdD');
+ pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9 
+----+------+------+------+------+------+------+------+------
+  4 |    4 |    4 |    4 |    4 |    4 | DdD  |    4 |   99
+(1 row)
 
 select * from test;
  pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9 
@@ -623,15 +844,13 @@ select * from test;
   3 |    3 |    3 |    3 |    3 |    3 | Cc   |    3 |   99
 (6 rows)
 
-select * from test where lower(col7) = lower('DdD');
- pk | col2 | col3 | col4 | col5 | col6 | col7 | col8 | col9 
-----+------+------+------+------+------+------+------+------
-  4 |    4 |    4 |    4 |    4 |    4 | DdD  |    4 |   99
-(1 row)
-
 -- testing multi-column indices
 create index idx_col4_idx_col5_idx_col6 on test(col4, col5, col6);
 update test set col4=112 where pk=1;
+\set query ':P SELECT * FROM test WHERE col4 = 112;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 112;
                      QUERY PLAN                      
 -----------------------------------------------------
@@ -646,6 +865,10 @@ SELECT * FROM test WHERE col4 = 112;
 (1 row)
 
 update test set col4=222, col5=223 where pk=2;
+\set query ':P SELECT * FROM test WHERE col4 = 222 and col5 = 223;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 222 and col5 = 223;
             QUERY PLAN             
 -----------------------------------
@@ -661,6 +884,10 @@ SELECT * FROM test WHERE col4 = 222 and col5 = 223;
 (1 row)
 
 update test set col4=232, col5=345, col6=456 where pk=3;
+\set query ':P SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;
                            QUERY PLAN                           
 ----------------------------------------------------------------
@@ -674,6 +901,10 @@ SELECT * FROM test WHERE col4 = 232 and col5 = 345 and col6 = 456;
   3 |    3 |    3 |  232 |  345 |  456 | Cc   |    3 |   99
 (1 row)
 
+\set query ':P SELECT * FROM test WHERE col5 = 345;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col5 = 345;
             QUERY PLAN             
 -----------------------------------
@@ -688,6 +919,10 @@ SELECT * FROM test WHERE col5 = 345;
 (1 row)
 
 update test set col5=444, col6=35 where pk=4;
+\set query ':P SELECT * FROM test WHERE col5 = 444 and col6 = 35;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col5 = 444 and col6 = 35;
              QUERY PLAN              
 -------------------------------------
@@ -703,6 +938,10 @@ SELECT * FROM test WHERE col5 = 444 and col6 = 35;
 (1 row)
 
 update test set col6=5554 where pk=5;
+\set query ':P SELECT * FROM test WHERE col6 = 5554;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT * FROM test WHERE col6 = 5554;
            QUERY PLAN            
 ---------------------------------
@@ -718,6 +957,10 @@ SELECT * FROM test WHERE col6 = 5554;
 
 -- test index only scan with non-target column refs in qual (github issue #9176)
 -- baseline, col5 is in target columns
+\set query ':P SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;
                         QUERY PLAN                        
 ----------------------------------------------------------
@@ -733,6 +976,10 @@ SELECT col4, col5 FROM test WHERE col4 = 232 and col5 % 3 = 0;
 (1 row)
 
 -- same lines are expected without col5 in the target list
+\set query ':P SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;
                         QUERY PLAN                        
 ----------------------------------------------------------
@@ -749,6 +996,13 @@ SELECT col4 FROM test WHERE col4 = 232 and col5 % 3 = 0;
 
 -- test index scans where the filter trivially rejects everything and
 -- no request should be sent to DocDB
+\set explain 'EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)'
+SELECT $$
+:P SELECT * FROM test WHERE col3 = ANY('{}');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{}');
                         QUERY PLAN                         
 -----------------------------------------------------------
@@ -761,6 +1015,12 @@ SELECT * FROM test WHERE col3 = ANY('{}');
 ----+------+------+------+------+------+------+------+------
 (0 rows)
 
+SELECT $$
+:P SELECT * FROM test WHERE col3 = ANY('{NULL}');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{NULL}');
                         QUERY PLAN                         
 -----------------------------------------------------------
@@ -773,6 +1033,12 @@ SELECT * FROM test WHERE col3 = ANY('{NULL}');
 ----+------+------+------+------+------+------+------+------
 (0 rows)
 
+SELECT $$
+:P SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
                            QUERY PLAN                           
 ----------------------------------------------------------------
@@ -786,6 +1052,12 @@ SELECT col3 FROM test WHERE col3 = ANY('{NULL}');
 ------
 (0 rows)
 
+SELECT $$
+:P SELECT * FROM test WHERE col3 = ANY('{NULL, NULL}');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE col3 = ANY('{NULL, NULL}');
                         QUERY PLAN                         
 -----------------------------------------------------------
@@ -812,7 +1084,12 @@ select * from test;
  25 |    2 |    2 |  777 |  223 |    2 | Bb   |    2 |  199
 (6 rows)
 
-EXPLAIN (COSTS OFF) SELECT * from test where pk=17;
+\set explain 'EXPLAIN (COSTS OFF)'
+\set query ':P select * from test where pk=17;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where pk=17;
              QUERY PLAN             
 ------------------------------------
  Index Scan using test_pkey on test
@@ -825,7 +1102,11 @@ select * from test where pk=17;
  17 |    1 |   11 |  112 |    1 |    1 | Aa   |    1 |   99
 (1 row)
 
-EXPLAIN (COSTS OFF) SELECT * from test where pk=25;
+\set query ':P select * from test where pk=25;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from test where pk=25;
              QUERY PLAN             
 ------------------------------------
  Index Scan using test_pkey on test
@@ -850,6 +1131,10 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM test WHERE c
 -- test index scan where the column type does not match value type
 CREATE TABLE pk_real(c0 REAL, PRIMARY KEY(c0 asc));
 INSERT INTO pk_real(c0) VALUES(0.4);
+\set query ':P SELECT ALL pk_real.c0 FROM pk_real WHERE ((0.6)>(pk_real.c0));'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT ALL pk_real.c0 FROM pk_real WHERE ((0.6)>(pk_real.c0));
                   QUERY PLAN                  
 ----------------------------------------------
@@ -863,6 +1148,11 @@ SELECT ALL pk_real.c0 FROM pk_real WHERE ((0.6)>(pk_real.c0));
  0.4
 (1 row)
 
+-- 0.4::FLOAT4 is not equal to 0.4::DOUBLE PRECISION
+\set query ':P SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = ANY(ARRAY[0.6, 0.4]);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = ANY(ARRAY[0.6, 0.4]);
                          QUERY PLAN                         
 ------------------------------------------------------------
@@ -870,13 +1160,17 @@ EXPLAIN (COSTS OFF) SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = ANY(AR
    Index Cond: (c0 = ANY ('{0.6,0.4}'::double precision[]))
 (2 rows)
 
--- 0.4::FLOAT4 is not equal to 0.4::DOUBLE PRECISION
 SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = ANY(ARRAY[0.6, 0.4]);
  c0 
 ----
 (0 rows)
 
 INSERT INTO pk_real(c0) VALUES(0.5);
+-- 0.5::FLOAT4 is equal to 0.5::DOUBLE PRECISION
+\set query ':P SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = 0.5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = 0.5;
                   QUERY PLAN                  
 ----------------------------------------------
@@ -884,7 +1178,6 @@ EXPLAIN (COSTS OFF) SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = 0.5;
    Index Cond: (c0 = '0.5'::double precision)
 (2 rows)
 
--- 0.5::FLOAT4 is equal to 0.5::DOUBLE PRECISION
 SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = 0.5;
  c0  
 -----
@@ -893,6 +1186,10 @@ SELECT ALL pk_real.c0 FROM pk_real WHERE pk_real.c0 = 0.5;
 
 CREATE TABLE pk_smallint(c0 SMALLINT, PRIMARY KEY(c0 asc));
 INSERT INTO pk_smallint VALUES(123), (-123);
+\set query ':P SELECT c0 FROM pk_smallint WHERE (65568 > c0);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT c0 FROM pk_smallint WHERE (65568 > c0);
                     QUERY PLAN                    
 --------------------------------------------------
@@ -907,6 +1204,10 @@ SELECT c0 FROM pk_smallint WHERE (65568 > c0);
   123
 (2 rows)
 
+\set query ':P SELECT c0 FROM pk_smallint WHERE (c0 > -65539);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT c0 FROM pk_smallint WHERE (c0 > -65539);
                     QUERY PLAN                    
 --------------------------------------------------
@@ -921,6 +1222,10 @@ SELECT c0 FROM pk_smallint WHERE (c0 > -65539);
   123
 (2 rows)
 
+\set query ':P SELECT c0 FROM pk_smallint WHERE (c0 = ANY(ARRAY[-65539, 65568]));'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF) SELECT c0 FROM pk_smallint WHERE (c0 = ANY(ARRAY[-65539, 65568]));
                        QUERY PLAN                       
 --------------------------------------------------------
@@ -1058,6 +1363,11 @@ SELECT * FROM pk_int WHERE c0 > ALL(ARRAY[3, 4]);
 -- test row comparison expressions
 CREATE TABLE pk_range_int_asc (r1 INT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 asc, r2 asc, r3 asc));
 INSERT INTO pk_range_int_asc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;
+\set explain 'EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)'
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (2,3,2);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1137,6 +1447,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (2,3,2);
   2 |  3 |  2 | 67
 (67 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1215,6 +1529,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);
   2 |  2 |  4 | 64
 (64 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) < (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) < (2,3,2);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1293,6 +1611,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) < (2,3,2);
   2 |  3 |  1 | 66
 (66 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (3,3,2);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1397,6 +1719,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (3,3,2);
   3 |  3 |  2 | 92
 (92 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (3,3,2);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1443,6 +1769,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (3,3,2);
   5 |  0 |  0 | 125
 (34 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) > (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) > (3,3,2);
                                      QUERY PLAN                                      
 -------------------------------------------------------------------------------------
@@ -1488,6 +1818,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) > (3,3,2);
   5 |  0 |  0 | 125
 (33 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (2,4,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (2,4,5);
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
@@ -1525,6 +1859,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <=
   2 |  4 |  4 | 74
 (25 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <= (1,3,2) AND r3 IN (3,2,6);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <= (1,3,2) AND r3 IN (3,2,6);
                                                           QUERY PLAN                                                           
 -------------------------------------------------------------------------------------------------------------------------------
@@ -1539,6 +1877,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <=
   1 |  3 |  2 | 42
 (2 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,1,5) AND (r1, r2, r3) <= (1,4,5) ORDER BY r1 DESC, r2 DESC, r3 DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,1,5) AND (r1, r2, r3) <= (1,4,5) ORDER BY r1 DESC, r2 DESC, r3 DESC;
                                           QUERY PLAN                                          
 ----------------------------------------------------------------------------------------------
@@ -1566,6 +1908,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) >= (1,1,5) AND (r1, r2, r3) <=
   1 |  2 |  0 | 35
 (15 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) = (1,6,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) = (1,6,5);
                                      QUERY PLAN                                     
 ------------------------------------------------------------------------------------
@@ -1578,6 +1924,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) = (1,6,5);
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (1,6,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (1,6,5);
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
@@ -1639,6 +1989,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (1
   1 |  4 |  4 | 49
 (49 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) > (1,2,3) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) >= (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) > (1,2,3) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) >= (1,2,3);
                                                                                                QUERY PLAN                                                                                               
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1651,6 +2005,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (1
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1, r2, r3) > (1,2,3) AND v IS NOT NULL;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1, r2, r3) > (1,2,3) AND v IS NOT NULL;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
@@ -1664,6 +2022,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r2, r3) <= (1,1,5) AND (r1, r2, r3) > 
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);
                                                QUERY PLAN                                                
 ---------------------------------------------------------------------------------------------------------
@@ -1681,6 +2043,10 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (
   1 |  2 |  3 | 38
 (4 rows)
 
+\set query ':P SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);
                                                                    QUERY PLAN                                                                   
 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1695,9 +2061,222 @@ SELECT * FROM pk_range_int_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (
 (1 row)
 
 DROP TABLE pk_range_int_asc;
+-- Test composite keys and integer overflow (issue #32153 / DB-21846).
+CREATE TABLE pk_comp (a INT, b TEXT, PRIMARY KEY (a ASC, b ASC));
+INSERT INTO pk_comp VALUES (-5, 'q'), (-1, 'p'), (0, 'a'), (3, 'z');
+-- Lower bound below int4 range: every row qualifies.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) >= (-4294967296, ''p'') ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) >= (-4294967296, 'p') ORDER BY a, b;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=4 loops=1)
+   Index Cond: (ROW(a, b) >= ROW('-4294967296'::bigint, 'p'::text))
+(2 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) >= (-4294967296, 'p') ORDER BY a, b;
+ a  | b 
+----+---
+ -5 | q
+ -1 | p
+  0 | a
+  3 | z
+(4 rows)
+
+-- Upper bound above int4 range: every row qualifies.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) < (4294967297, ''p'') ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) < (4294967297, 'p') ORDER BY a, b;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=4 loops=1)
+   Index Cond: (ROW(a, b) < ROW('4294967297'::bigint, 'p'::text))
+(2 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) < (4294967297, 'p') ORDER BY a, b;
+ a  | b 
+----+---
+ -5 | q
+ -1 | p
+  0 | a
+  3 | z
+(4 rows)
+
+-- Upper bound below int4 range: no row qualifies.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) < (-4294967296, ''p'') ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) < (-4294967296, 'p') ORDER BY a, b;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=0 loops=1)
+   Index Cond: (ROW(a, b) < ROW('-4294967296'::bigint, 'p'::text))
+   Rows Removed by Index Recheck: 4
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) < (-4294967296, 'p') ORDER BY a, b;
+ a | b 
+---+---
+(0 rows)
+
+-- Lower bound above int4 range: no row qualifies.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) >= (4294967297, ''p'') ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) >= (4294967297, 'p') ORDER BY a, b;
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=0 loops=1)
+   Index Cond: (ROW(a, b) >= ROW('4294967297'::bigint, 'p'::text))
+   Rows Removed by Index Recheck: 4
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) >= (4294967297, 'p') ORDER BY a, b;
+ a | b 
+---+---
+(0 rows)
+
+-- NULL on a varlena key column must not crash while binding row bounds
+-- (YbDatumToBinary used to detoast a null pointer).
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) > (0, NULL) ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) > (0, NULL) ORDER BY a, b;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=1 loops=1)
+   Index Cond: (ROW(a, b) > ROW(0, NULL::text))
+   Rows Removed by Index Recheck: 1
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) > (0, NULL) ORDER BY a, b;
+ a | b 
+---+---
+ 3 | z
+(1 row)
+
+\set query ':P SELECT * FROM pk_comp WHERE (a, b) <= (0, NULL) ORDER BY a, b;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b) <= (0, NULL) ORDER BY a, b;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=2 loops=1)
+   Index Cond: (ROW(a, b) <= ROW(0, NULL::text))
+   Rows Removed by Index Recheck: 1
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b) <= (0, NULL) ORDER BY a, b;
+ a  | b 
+----+---
+ -5 | q
+ -1 | p
+(2 rows)
+
+DROP TABLE pk_comp;
+-- Same tests as above but the overflowing subkey is in the middle of PK
+CREATE TABLE pk_comp (a TEXT, b INT, c TEXT, PRIMARY KEY (a ASC, b ASC, c ASC));
+INSERT INTO pk_comp VALUES ('q', -5, 'a'), ('p', -1, 'b'), ('p', 5, 'b'), ('a', 1, 'c'), ('z', 3, 'd');
+-- Lower bound below int4 range: 4 rows qualify.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b, c) >= (''p'', -4294967296, 'a') ORDER BY a, b, c;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b, c) >= ('p', -4294967296, a) ORDER BY a, b, c;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=4 loops=1)
+   Index Cond: (ROW(a, b) >= ROW('p'::text, '-4294967296'::bigint))
+   Filter: (ROW(a, b, c) >= ROW('p'::text, '-4294967296'::bigint, a))
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b, c) >= ('p', -4294967296, a) ORDER BY a, b, c;
+ a | b  | c 
+---+----+---
+ p | -1 | b
+ p |  5 | b
+ q | -5 | a
+ z |  3 | d
+(4 rows)
+
+-- Upper bound above int4 range: 3 rows qualify.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b, c) < (''p'', 4294967297, 'a') ORDER BY a, b, c;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b, c) < ('p', 4294967297, a) ORDER BY a, b, c;
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=3 loops=1)
+   Index Cond: (ROW(a, b) <= ROW('p'::text, '4294967297'::bigint))
+   Filter: (ROW(a, b, c) < ROW('p'::text, '4294967297'::bigint, a))
+(3 rows)
+
+SELECT * FROM pk_comp WHERE (a, b, c) < ('p', 4294967297, a) ORDER BY a, b, c;
+ a | b  | c 
+---+----+---
+ a |  1 | c
+ p | -1 | b
+ p |  5 | b
+(3 rows)
+
+-- Upper bound below int4 range: 1 row qualifies.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b, c) < (''p'', -4294967296, 'a') ORDER BY a, b, c;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b, c) < ('p', -4294967296, a) ORDER BY a, b, c;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=1 loops=1)
+   Index Cond: (ROW(a, b) <= ROW('p'::text, '-4294967296'::bigint))
+   Rows Removed by Index Recheck: 2
+   Filter: (ROW(a, b, c) < ROW('p'::text, '-4294967296'::bigint, a))
+(4 rows)
+
+SELECT * FROM pk_comp WHERE (a, b, c) < ('p', -4294967296, a) ORDER BY a, b, c;
+ a | b | c 
+---+---+---
+ a | 1 | c
+(1 row)
+
+-- Lower bound above int4 range: 2 rows qualify.
+\set query ':P SELECT * FROM pk_comp WHERE (a, b, c) >= (''p'', 4294967297, 'c') ORDER BY a, b, c;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_comp WHERE (a, b, c) >= ('p', 4294967297, c) ORDER BY a, b, c;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Index Scan using pk_comp_pkey on pk_comp (actual rows=2 loops=1)
+   Index Cond: (ROW(a, b) >= ROW('p'::text, '4294967297'::bigint))
+   Rows Removed by Index Recheck: 2
+   Filter: (ROW(a, b, c) >= ROW('p'::text, '4294967297'::bigint, c))
+(4 rows)
+
+SELECT * FROM pk_comp WHERE (a, b, c) >= ('p', 4294967297, c) ORDER BY a, b, c;
+ a | b  | c 
+---+----+---
+ q | -5 | a
+ z |  3 | d
+(2 rows)
+
+DROP TABLE pk_comp;
 -- test row comparison expressions where we have differing column orderings
 CREATE TABLE pk_range_asc_desc_asc (r1 BIGINT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 asc, r2 desc, r3 asc));
 INSERT INTO pk_range_asc_desc_asc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) <= (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) <= (2,3,2);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -1778,6 +2357,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) <= (2,3,2);
   2 |  0 |  4 | 54
 (67 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -1857,6 +2440,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, v, r3) <= (2,3,60,1);
   2 |  0 |  4 | 54
 (64 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -1946,6 +2533,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2);
   5 |  0 |  0 | 125
 (76 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) > (8,7,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) > (8,7,3);
                                           QUERY PLAN                                          
 ----------------------------------------------------------------------------------------------
@@ -1958,6 +2549,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) > (8,7,3);
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1);
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -2008,6 +2603,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r
   3 |  0 |  4 | 79
 (37 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1) ORDER BY r1 DESC, r2 ASC, r3 DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1) ORDER BY r1 DESC, r2 ASC, r3 DESC;
                                                QUERY PLAN                                               
 --------------------------------------------------------------------------------------------------------
@@ -2058,6 +2657,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r
   2 |  4 |  0 | 70
 (37 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);
                                                QUERY PLAN                                                
 ---------------------------------------------------------------------------------------------------------
@@ -2075,6 +2678,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) 
   1 |  2 |  3 | 38
 (4 rows)
 
+\set query ':P SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);
                                                                    QUERY PLAN                                                                   
 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -2091,6 +2698,10 @@ SELECT * FROM pk_range_asc_desc_asc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) 
 DROP TABLE pk_range_asc_desc_asc;
 CREATE TABLE pk_range_desc_asc_desc (r1 BIGINT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 desc, r2 asc, r3 desc));
 INSERT INTO pk_range_desc_asc_desc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) <= (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) <= (2,3,2);
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -2171,6 +2782,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) <= (2,3,2);
   0 |  4 |  0 | 20
 (67 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -2250,6 +2865,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);
   0 |  4 |  0 | 20
 (64 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2);
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -2339,6 +2958,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2);
   2 |  4 |  0 |  70
 (76 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1);
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -2389,6 +3012,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, 
   2 |  4 |  0 | 70
 (37 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1) ORDER BY r1 DESC, r2 ASC, r3 DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, r3) <= (3,2,1) ORDER BY r1 DESC, r2 ASC, r3 DESC;
                                            QUERY PLAN                                            
 -------------------------------------------------------------------------------------------------
@@ -2439,6 +3066,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r2, r3) >= (1,7,2) AND (r1, r2, 
   2 |  4 |  0 | 70
 (37 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);
                                                QUERY PLAN                                                
 ---------------------------------------------------------------------------------------------------------
@@ -2456,6 +3087,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3)
   1 |  2 |  0 | 35
 (4 rows)
 
+\set query ':P SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);
                                                                    QUERY PLAN                                                                   
 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -2472,6 +3107,10 @@ SELECT * FROM pk_range_desc_asc_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3)
 DROP TABLE pk_range_desc_asc_desc;
 CREATE TABLE pk_range_int_desc (r1 INT, r2 INT, r3 INT, v INT, PRIMARY KEY(r1 desc, r2 desc, r3 desc));
 INSERT INTO pk_range_int_desc SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (2,3,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2551,6 +3190,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (2,3,2);
   0 |  0 |  1 |  1
 (67 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2629,6 +3272,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, v, r3) <= (2,3,60,1);
   0 |  0 |  1 |  1
 (64 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) < (2,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) < (2,3,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2707,6 +3354,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) < (2,3,2);
   0 |  0 |  1 |  1
 (66 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (3,3,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2811,6 +3462,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (3,3,2);
   0 |  0 |  1 |  1
 (92 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (3,3,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2857,6 +3512,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (3,3,2);
   3 |  3 |  2 |  92
 (34 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) > (3,3,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) > (3,3,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -2902,6 +3561,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) > (3,3,2);
   3 |  3 |  3 |  93
 (33 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (2,4,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (2,4,5);
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
@@ -2939,6 +3602,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <
   2 |  0 |  0 | 50
 (25 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <= (1,3,2) AND r3 IN (3,2,6);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <= (1,3,2) AND r3 IN (3,2,6);
                                                           QUERY PLAN                                                           
 -------------------------------------------------------------------------------------------------------------------------------
@@ -2953,6 +3620,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,2,3) AND (r1, r2, r3) <
   1 |  2 |  3 | 38
 (2 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (1,6,5) ORDER BY r1 ASC, r2 ASC, r3 ASC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <= (1,6,5) ORDER BY r1 ASC, r2 ASC, r3 ASC;
                                           QUERY PLAN                                           
 -----------------------------------------------------------------------------------------------
@@ -2965,6 +3636,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) >= (1,4,5) AND (r1, r2, r3) <
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) = (1,6,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) = (1,6,5);
                                       QUERY PLAN                                      
 --------------------------------------------------------------------------------------
@@ -2977,6 +3652,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) = (1,6,5);
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (1,6,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (1,6,5);
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
@@ -3038,6 +3717,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,6,5) AND (r1,r2,r3) < (
   0 |  0 |  1 |  1
 (49 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) > (1,2,3) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) >= (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) > (1,2,3) AND (r1,r2,r3) < (1,2,4) AND (r1,r2,r3) >= (1,2,3);
                                                                                                QUERY PLAN                                                                                               
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3050,6 +3733,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r2, r3) <= (1,1,5) AND (r1,r2,r3) < (
 ----+----+----+---
 (0 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2);
                                                QUERY PLAN                                                
 ---------------------------------------------------------------------------------------------------------
@@ -3067,6 +3754,10 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND 
   1 |  2 |  0 | 35
 (4 rows)
 
+\set query ':P SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND (r1,r2) >= (1,2) AND (r1,r2,r3) = (1,2,3);
                                                                    QUERY PLAN                                                                   
 ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3080,11 +3771,15 @@ SELECT * FROM pk_range_int_desc WHERE (r1, r3) <= (1,3) AND (r1,r2) < (1,3) AND 
   1 |  2 |  3 | 38
 (1 row)
 
-EXPLAIN (COSTS OFF) SELECT * FROM pk_range_int_desc WHERE r2 IN (1,3,5) ORDER BY r1 DESC, r2 DESC LIMIT 10;
-                             QUERY PLAN                             
---------------------------------------------------------------------
- Limit
-   ->  Index Scan using pk_range_int_desc_pkey on pk_range_int_desc
+\set query ':P SELECT * FROM pk_range_int_desc WHERE r2 IN (1,3,5) ORDER BY r1 DESC, r2 DESC LIMIT 10;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_desc WHERE r2 IN (1,3,5) ORDER BY r1 DESC, r2 DESC LIMIT 10;
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Index Scan using pk_range_int_desc_pkey on pk_range_int_desc (actual rows=10 loops=1)
          Index Cond: (r2 = ANY ('{1,3,5}'::integer[]))
 (3 rows)
 
@@ -3106,6 +3801,10 @@ SELECT * FROM pk_range_int_desc WHERE r2 IN (1,3,5) ORDER BY r1 DESC, r2 DESC LI
 DROP TABLE pk_range_int_desc;
 CREATE TABLE pk_range_int_text (r1 INT, r2 TEXT, r3 BIGINT, v INT, PRIMARY KEY(r1 asc, r2 asc, r3 asc));
 INSERT INTO pk_range_int_text SELECT i/25, concat('abc', ((i/5) % 5)::TEXT), i % 5, i FROM generate_series(1, 125) AS i;
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (2,''ab2''::text,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (2,'ab2'::text,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3167,6 +3866,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (2,'ab2'::text,2);
   1 | abc4 |  4 | 49
 (49 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, v, r3) <= (2,''abc3''::text,60,1);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, v, r3) <= (2,'abc3'::text,60,1);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3245,6 +3948,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, v, r3) <= (2,'abc3'::text,60,1);
   2 | abc2 |  4 | 64
 (64 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) < (2,''abc3''::text,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) < (2,'abc3'::text,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3323,6 +4030,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) < (2,'abc3'::text,2);
   2 | abc3 |  1 | 66
 (66 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (3,''abb3''::text,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (3,'abb3'::text,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3409,6 +4120,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) <= (3,'abb3'::text,2);
   2 | abc4 |  4 | 74
 (74 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (3,''abc3''::text,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (3,'abc3'::text,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3455,6 +4170,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (3,'abc3'::text,2);
   5 | abc0 |  0 | 125
 (34 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) > (3,''abc3''::text,2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) > (3,'abc3'::text,2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
@@ -3500,6 +4219,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) > (3,'abc3'::text,2);
   5 | abc0 |  0 | 125
 (33 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,''abc4''::text,5) AND (r1, r2, r3) <= (2,''abc4''::text,5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,'abc4'::text,5) AND (r1, r2, r3) <= (2,'abc4'::text,5);
                                                   QUERY PLAN                                                   
 ---------------------------------------------------------------------------------------------------------------
@@ -3537,6 +4260,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,'abc4'::text,5) AND (r1
   2 | abc4 |  4 | 74
 (25 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,''abc2''::text,3) AND (r1, r2, r3) <= (1,''abc3''::text,2) AND r3 IN (3,2,6);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,'abc2'::text,3) AND (r1, r2, r3) <= (1,'abc3'::text,2) AND r3 IN (3,2,6);
                                                                      QUERY PLAN                                                                     
 ----------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3551,6 +4278,10 @@ SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,'abc2'::text,3) AND (r1
   1 | abc3 |  2 | 42
 (2 rows)
 
+\set query ':P SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,''ab''::text,5) AND (r1, r2, r3) <= (1,''abcd''::text,5) ORDER BY r1 ASC, r2 ASC, r3 ASC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_range_int_text WHERE (r1, r2, r3) >= (1,'ab'::text,5) AND (r1, r2, r3) <= (1,'abcd'::text,5) ORDER BY r1 ASC, r2 ASC, r3 ASC;
                                                  QUERY PLAN                                                  
 -------------------------------------------------------------------------------------------------------------
@@ -3592,6 +4323,10 @@ DROP TABLE pk_range_int_text;
 CREATE TABLE null_test(a int, b int);
 CREATE INDEX ON null_test(a asc, b asc);
 INSERT INTO null_test VALUES (NULL, 9), (9, NULL), (9,8), (10,9);
+\set query ':P SELECT * FROM null_test WHERE (a,b) >= (9, 8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM null_test WHERE (a,b) >= (9, 8);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
@@ -3608,6 +4343,10 @@ SELECT * FROM null_test WHERE (a,b) >= (9, 8);
  10 | 9
 (2 rows)
 
+\set query ':P SELECT * FROM null_test WHERE (a,b) <= (9, 8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM null_test WHERE (a,b) <= (9, 8);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
@@ -3622,6 +4361,10 @@ SELECT * FROM null_test WHERE (a,b) <= (9, 8);
  9 | 8
 (1 row)
 
+\set query ':P SELECT * FROM null_test WHERE (a,b) <= (9, 8);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM null_test WHERE (a,b) <= (9, 8);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
@@ -3636,6 +4379,10 @@ SELECT * FROM null_test WHERE (a,b) <= (9, 8);
  9 | 8
 (1 row)
 
+\set query ':P SELECT * FROM null_test WHERE (a,b) >= (8, 9);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM null_test WHERE (a,b) >= (8, 9);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
@@ -3652,9 +4399,12 @@ SELECT * FROM null_test WHERE (a,b) >= (8, 9);
  10 | 9
 (3 rows)
 
-EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)
-/*+ IndexOnlyScan(null_test) */
-SELECT * FROM null_test WHERE (a,b) >= (8, 9);
+\set query ':P SELECT * FROM null_test WHERE (a,b) >= (8, 9);'
+\set Q1 '/*+ IndexOnlyScan(null_test) */'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM null_test WHERE (a,b) >= (8, 9);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  Index Only Scan using null_test_a_b_idx on null_test (actual rows=3 loops=1)
@@ -3662,7 +4412,6 @@ SELECT * FROM null_test WHERE (a,b) >= (8, 9);
    Heap Fetches: 0
 (3 rows)
 
-/*+ IndexOnlyScan(null_test) */
 SELECT * FROM null_test WHERE (a,b) >= (8, 9);
  a  | b 
 ----+---
@@ -3671,9 +4420,11 @@ SELECT * FROM null_test WHERE (a,b) >= (8, 9);
  10 | 9
 (3 rows)
 
-EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)
-/*+ IndexOnlyScan(null_test) */
-SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
+\set query ':P :Q1 SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexOnlyScan(null_test) */ SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
                                   QUERY PLAN                                  
 ------------------------------------------------------------------------------
  Index Only Scan using null_test_a_b_idx on null_test (actual rows=3 loops=1)
@@ -3681,8 +4432,7 @@ SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
    Heap Fetches: 0
 (3 rows)
 
-/*+ IndexOnlyScan(null_test) */
-SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
+/*+ IndexOnlyScan(null_test) */ SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
  a  | b 
 ----+---
   9 | 8
@@ -3690,9 +4440,12 @@ SELECT * FROM null_test WHERE a > 8 OR (a = 8 AND b >= NULL);
  10 | 9
 (3 rows)
 
-EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)
-/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */
-SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
+\set query ':P :Q1 SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);'
+\set Q1 '/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Nested Loop (actual rows=4 loops=1)
@@ -3700,11 +4453,11 @@ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
          Heap Fetches: 0
    ->  Index Only Scan using null_test_a_b_idx on null_test t2 (actual rows=1 loops=4)
          Index Cond: (ROW(a, b) <= ROW(t1.a, t1.b))
+         Rows Removed by Index Recheck: 0
          Heap Fetches: 0
-(6 rows)
+(7 rows)
 
-/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */
-SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
+/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
  a  | b | a  | b 
 ----+---+----+---
   9 | 8 |  9 | 8
@@ -3713,9 +4466,11 @@ SELECT * FROM null_test t1 JOIN null_test t2 ON (t1.a, t1.b) >= (t2.a, t2.b);
  10 | 9 | 10 | 9
 (4 rows)
 
-EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE)
-/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */
-SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);
+\set query ':P :Q1 SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Nested Loop (actual rows=4 loops=1)
@@ -3727,8 +4482,7 @@ SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND 
          Heap Fetches: 0
 (7 rows)
 
-/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */
-SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);
+/*+ Set(enable_material OFF) Leading((t1 t2)) IndexOnlyScan(t1) IndexOnlyScan(t2) */ SELECT * FROM null_test t1 JOIN null_test t2 ON t1.a > t2.a OR (t1.a = t2.a AND t1.b >= t2.b);
  a  | b | a  | b 
 ----+---+----+---
   9 | 8 |  9 | 8
@@ -3741,7 +4495,12 @@ DROP TABLE null_test;
 -- make sure row comparisons don't operate on hash keys yet
 CREATE TABLE pk_hash_range_int (h int, r1 int, r2 int, r3 int, PRIMARY KEY(h hash, r1 asc, r2 asc, r3 asc));
 INSERT INTO pk_hash_range_int SELECT i/25, (i/5) % 5, i % 5, i FROM generate_series(1, 125) AS i;
-/*+ IndexScan(pk_hash_range_int) */ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_hash_range_int WHERE (r1, r2) <= (3, 2);
+\set Q1 '/*+ IndexScan(pk_hash_range_int) */'
+\set query ':P :Q1 SELECT * FROM pk_hash_range_int WHERE (r1, r2) <= (3, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(pk_hash_range_int) */ SELECT * FROM pk_hash_range_int WHERE (r1, r2) <= (3, 2);
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Index Scan using pk_hash_range_int_pkey on pk_hash_range_int (actual rows=90 loops=1)
@@ -3844,7 +4603,11 @@ INSERT INTO pk_hash_range_int SELECT i/25, (i/5) % 5, i % 5, i FROM generate_ser
  3 |  3 |  2 |  92
 (90 rows)
 
-/*+ IndexScan(pk_hash_range_int) */ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT * FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;
+\set query ':P :Q1 SELECT * FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(pk_hash_range_int) */ SELECT * FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;
                                       QUERY PLAN                                       
 ---------------------------------------------------------------------------------------
  Index Scan using pk_hash_range_int_pkey on pk_hash_range_int (actual rows=15 loops=1)
@@ -3871,7 +4634,11 @@ INSERT INTO pk_hash_range_int SELECT i/25, (i/5) % 5, i % 5, i FROM generate_ser
  1 |  2 |  4 | 39
 (15 rows)
 
-/*+ IndexScan(pk_hash_range_int) */ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT sum(r1) FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;
+\set query ':P :Q1 SELECT sum(r1) FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) /*+ IndexScan(pk_hash_range_int) */ SELECT sum(r1) FROM pk_hash_range_int WHERE h = 1 AND (r1, r2) <= (3, 2) AND r1 <= 2;
                                          QUERY PLAN                                          
 ---------------------------------------------------------------------------------------------
  Aggregate (actual rows=1 loops=1)
@@ -3896,7 +4663,11 @@ CREATE INDEX test_idx on test_tbl(
   b ASC
 ) INCLUDE (a) SPLIT AT VALUES ((1));
 INSERT INTO test_tbl VALUES (1, 2),(2, 1),(4, 3),(5, 4);
-EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT a, b FROM test_tbl WHERE a = 4;
+\set query ':P SELECT a, b FROM test_tbl WHERE a = 4;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT a, b FROM test_tbl WHERE a = 4;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Scan using test_tbl_pkey on test_tbl (actual rows=1 loops=1)
@@ -3909,7 +4680,11 @@ SELECT a, b FROM test_tbl WHERE a = 4;
  4 | 3
 (1 row)
 
-EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT a, b FROM test_tbl WHERE b = 4;
+\set query ':P SELECT a, b FROM test_tbl WHERE b = 4;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF, ANALYZE) SELECT a, b FROM test_tbl WHERE b = 4;
                              QUERY PLAN                             
 --------------------------------------------------------------------
  Index Only Scan using test_idx on test_tbl (actual rows=1 loops=1)
@@ -3979,7 +4754,12 @@ create table sample(a int, b int, primary key(a asc, b asc));
 insert into sample values (1,1);
 insert into sample values (1,2);
 insert into sample values (2,1);
-explain (costs off) select * from sample where b < 2 and b >= 2;
+\set explain 'EXPLAIN (COSTS OFF)'
+\set query ':P select * from sample where b < 2 and b >= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b < 2 and b >= 2;
                QUERY PLAN               
 ----------------------------------------
  Index Scan using sample_pkey on sample
@@ -3991,7 +4771,11 @@ select * from sample where b < 2 and b >= 2;
 ---+---
 (0 rows)
 
-explain (costs off) select * from sample where b >= 2 and b < 2;
+\set query ':P select * from sample where b >= 2 and b < 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b >= 2 and b < 2;
                QUERY PLAN               
 ----------------------------------------
  Index Scan using sample_pkey on sample
@@ -4003,7 +4787,11 @@ select * from sample where b >= 2 and b < 2;
 ---+---
 (0 rows)
 
-explain (costs off) select * from sample where b < 2 and b >= 2;
+\set query ':P select * from sample where b < 2 and b >= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b < 2 and b >= 2;
                QUERY PLAN               
 ----------------------------------------
  Index Scan using sample_pkey on sample
@@ -4015,7 +4803,11 @@ select * from sample where b < 2 and b >= 2;
 ---+---
 (0 rows)
 
-explain (costs off) select * from sample where b <= 2 and b < 2 and b >= 2;
+\set query ':P select * from sample where b <= 2 and b < 2 and b >= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b <= 2 and b < 2 and b >= 2;
                     QUERY PLAN                     
 ---------------------------------------------------
  Index Scan using sample_pkey on sample
@@ -4027,7 +4819,11 @@ select * from sample where b <= 2 and b < 2 and b >= 2;
 ---+---
 (0 rows)
 
-explain (costs off) select * from sample where b <= 2 and b >= 2;
+\set query ':P select * from sample where b <= 2 and b >= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b <= 2 and b >= 2;
                QUERY PLAN               
 ----------------------------------------
  Index Scan using sample_pkey on sample
@@ -4040,7 +4836,11 @@ select * from sample where b <= 2 and b >= 2;
  1 | 2
 (1 row)
 
-explain (costs off) select * from sample where b <= 3 and b <= 2 and b >= 2;
+\set query ':P select * from sample where b <= 3 and b <= 2 and b >= 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from sample where b <= 3 and b <= 2 and b >= 2;
                      QUERY PLAN                     
 ----------------------------------------------------
  Index Scan using sample_pkey on sample
@@ -4067,7 +4867,14 @@ select * from t1;
   1 | {"c3": 1, "c4": 1}
 (2 rows)
 
-/*+IndexScan(t1 t1_idx)*/ explain (costs off) select * from t1 where (c2->>'c3') = '4';
+\set Q1 '/*+IndexScan(t1 t1_idx)*/'
+SELECT $$
+:P :Q1 select * from t1 where (c2->>'c3') = '4';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(t1 t1_idx)*/ select * from t1 where (c2->>'c3') = '4';
                    QUERY PLAN                    
 -------------------------------------------------
  Index Scan using t1_idx on t1
@@ -4079,7 +4886,13 @@ select * from t1;
 ----+----
 (0 rows)
 
-/*+IndexScan(t1 t1_idx)*/ explain (costs off) select * from t1 where (c2->>'c4') = '4';
+SELECT $$
+:P :Q1 select * from t1 where (c2->>'c4') = '4';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(t1 t1_idx)*/ select * from t1 where (c2->>'c4') = '4';
                    QUERY PLAN                    
 -------------------------------------------------
  Index Scan using t1_idx on t1
@@ -4091,7 +4904,13 @@ select * from t1;
 ----+----
 (0 rows)
 
-/*+IndexScan(t1 t1_idx)*/ explain (costs off) select * from t1 where (c2->>'c3') = '4' and (c2->>'c4') = '4';
+SELECT $$
+:P :Q1 select * from t1 where (c2->>'c3') = '4' and (c2->>'c4') = '4';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) /*+IndexScan(t1 t1_idx)*/ select * from t1 where (c2->>'c3') = '4' and (c2->>'c4') = '4';
                                        QUERY PLAN                                        
 -----------------------------------------------------------------------------------------
  Index Scan using t1_idx on t1
@@ -4129,10 +4948,14 @@ drop table sample;
 create table t1(k1 int, k2 int, v0 int, v1 int, v2 int, primary key ((k1, k2) hash));
 alter table t1 drop column v0;
 create index on t1(k1, k2, v1);
--- prevents "all_ordinary_keys_bound"
-set yb_pushdown_is_not_null to false;
--- inequality prevents PK usage, IN sets a scan key flag that makes v1 wanted for rechecks
-explain (costs off) select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);
+-- NOTE: this GUC cannot be set using pg_hint_plan Set(...) because it is
+-- currently used during execution, not just planning.
+SET yb_test_skip_binding_scan_keys = true;
+\set query ':P select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);
                                 QUERY PLAN                                 
 ---------------------------------------------------------------------------
  Index Scan using t1_k1_k2_v1_idx on t1
@@ -4144,21 +4967,30 @@ select v2 from t1 where k1 = 1 and k2 > 0 and v1 IN (1, 2);
 ----
 (0 rows)
 
+RESET yb_test_skip_binding_scan_keys;
 drop table t1;
-create table t1(a uuid, b timestamptz, PRIMARY KEY(b asc, a asc));
-insert into t1 values ('00000000-0000-0000-0000-000000000000', '2021-01-01 00:00:00');
-insert into t1 values ('00000000-0000-0000-0000-000000000001', '2021-01-01 00:00:00');
-explain (costs off) select * from t1 where (b, a) >= ('2021-01-01 00:00:00', '00000000-0000-0000-0000-000000000001');
-                                                                QUERY PLAN                                                                
-------------------------------------------------------------------------------------------------------------------------------------------
+-- Test row compares with shuffled column orders (tests internal attnum handling).
+create table t1(y int, a uuid, z text, b timestamptz, PRIMARY KEY(b asc, y, a, z));
+insert into t1 (a, b, y, z) values ('00000000-0000-0000-0000-000000000000', '2021-01-01 00:00:00', 2, 'foo');
+insert into t1 (a, b, y, z) values ('00000000-0000-0000-0000-000000000001', '2021-01-01 00:00:00', 1, 'bar');
+insert into t1 (a, b, y, z) values ('00000000-0000-0000-0000-000000000001', '2021-01-01 00:00:00', 2, 'foo');
+SELECT $$
+:P select * from t1 where (b, a) >= ('2021-01-01 00:00:00', '00000000-0000-0000-0000-000000000001') and (y, z) >= (2, 'baz');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (COSTS OFF) select * from t1 where (b, a) >= ('2021-01-01 00:00:00', '00000000-0000-0000-0000-000000000001') and (y, z) >= (2, 'baz');
+                                                                                    QUERY PLAN                                                                                     
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Index Scan using t1_pkey on t1
-   Index Cond: (ROW(b, a) >= ROW('Fri Jan 01 00:00:00 2021 PST'::timestamp with time zone, '00000000-0000-0000-0000-000000000001'::uuid))
+   Index Cond: ((ROW(b, a) >= ROW('Fri Jan 01 00:00:00 2021 PST'::timestamp with time zone, '00000000-0000-0000-0000-000000000001'::uuid)) AND (ROW(y, z) >= ROW(2, 'baz'::text)))
 (2 rows)
 
-select * from t1 where (b, a) >= ('2021-01-01 00:00:00', '00000000-0000-0000-0000-000000000001');
-                  a                   |              b               
---------------------------------------+------------------------------
- 00000000-0000-0000-0000-000000000001 | Fri Jan 01 00:00:00 2021 PST
+select * from t1 where (b, a) >= ('2021-01-01 00:00:00', '00000000-0000-0000-0000-000000000001') and (y, z) >= (2, 'baz');
+ y |                  a                   |  z  |              b               
+---+--------------------------------------+-----+------------------------------
+ 2 | 00000000-0000-0000-0000-000000000001 | foo | Fri Jan 01 00:00:00 2021 PST
 (1 row)
 
 drop table t1;
@@ -4166,8 +4998,15 @@ drop table t1;
 create table simple (i int);
 create index on simple(i, i asc);
 insert into simple values (1);
-explain (analyze, costs off, timing off, summary off)
-/*+ IndexOnlyScan(simple) */ SELECT 'a' FROM simple WHERE i < 5;
+\set explain 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)'
+\set Q1 '/*+ IndexOnlyScan(simple) */'
+SELECT $$
+:P :Q1 SELECT 'a' FROM simple WHERE i < 5;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexOnlyScan(simple) */ SELECT 'a' FROM simple WHERE i < 5;
                                QUERY PLAN                                
 -------------------------------------------------------------------------
  Index Only Scan using simple_i_i1_idx on simple (actual rows=1 loops=1)
@@ -4182,8 +5021,12 @@ explain (analyze, costs off, timing off, summary off)
 (1 row)
 
 -- GHI #26713 IndexOnlyScan recheck - selecting an aggregate
-explain (analyze, costs off, timing off, summary off)
-/*+ IndexOnlyScan(simple) */ SELECT COUNT(*) FROM simple WHERE i < 5;
+\set Q1 '/*+ IndexOnlyScan(simple) */'
+\set query ':P :Q1 SELECT COUNT(*) FROM simple WHERE i < 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexOnlyScan(simple) */ SELECT COUNT(*) FROM simple WHERE i < 5;
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  Aggregate (actual rows=1 loops=1)
@@ -4199,8 +5042,12 @@ explain (analyze, costs off, timing off, summary off)
 (1 row)
 
 -- GHI #26705 IndexOnlyScan recheck - selecting nothing from the table
-explain (analyze, costs off, timing off, summary off)
-/*+ IndexOnlyScan(s2) */ SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;
+\set Q1 '/*+ IndexOnlyScan(s2) */'
+\set query ':P :Q1 SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) /*+ IndexOnlyScan(s2) */ SELECT s1.* FROM simple s1, simple s2 WHERE s2.i < 5;
                                        QUERY PLAN                                       
 ----------------------------------------------------------------------------------------
  Nested Loop (actual rows=1 loops=1)
@@ -4229,9 +5076,9 @@ explain (analyze, dist, costs off, timing off, summary off)
    Index Cond: (i < 5)
    Rows Removed by Index Recheck: 996
    Heap Fetches: 0
-   Storage Index Read Requests: 2
-   Storage Index Read Ops: 6
-   Storage Index Rows Scanned: 1003
+   Storage Index Read Requests: 1
+   Storage Index Read Ops: 3
+   Storage Index Rows Scanned: 1000
 (7 rows)
 
 reset yb_fetch_row_limit;

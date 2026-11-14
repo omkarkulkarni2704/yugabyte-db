@@ -16,18 +16,21 @@
 #include <float.h>
 
 #include <chrono>
+#include <functional>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <boost/mpl/and.hpp>
-#include "yb/util/flags.h"
 
+#include "yb/ash/wait_state.h"
 #include "yb/common/entity_ids.h"
-#include "yb/qlexpr/index.h"
+#include "yb/common/transaction.h"
 #include "yb/dockv/partition.h"
 
 #include "yb/gutil/integral_types.h"
@@ -35,14 +38,18 @@
 
 #include "yb/master/async_rpc_tasks_base.h"
 #include "yb/master/catalog_entity_info.h"
+#include "yb/master/ysql_ddl_verification_task.h"
+
+#include "yb/qlexpr/index.h"
 
 #include "yb/server/monitored_task.h"
 
-#include "yb/util/status_fwd.h"
+#include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/monotime.h"
 #include "yb/util/shared_lock.h"
+#include "yb/util/status_fwd.h"
 #include "yb/util/tostring.h"
 #include "yb/util/type_traits.h"
 
@@ -59,14 +66,32 @@ class CatalogManager;
 //
 class MultiStageAlterTable {
  public:
-  // Launches the next stage of the multi stage schema change. Updates the
-  // table info, upon the completion of an alter table round if we are in the
-  // middle of an index backfill. Will update the IndexPermission from
-  // INDEX_PERM_DELETE_ONLY -> INDEX_PERM_WRITE_AND_DELETE -> BACKFILL
-  static Status LaunchNextTableInfoVersionIfNecessary(
-      CatalogManager* mgr, const scoped_refptr<TableInfo>& Info, uint32_t current_version,
-      const LeaderEpoch& epoch, bool respect_backfill_deferrals = true,
-      bool update_ysql_to_backfill = false);
+  // Advance a YSQL index from WRITE_AND_DELETE to DO_BACKFILL on postgres's request through
+  // CatalogManager::BackfillIndex, and alert tservers.  The backfill launches from
+  // HandleSchemaVersionReported once every tablet has applied the new permission.  If
+  // requester_transaction is provided, it is stored so that the backfill can monitor the liveness
+  // of the PG backend that initiated it.
+  static Status AdvanceYsqlIndexToBackfill(
+      CatalogManager* mgr, const scoped_refptr<TableInfo>& indexed_table,
+      uint32_t current_version, const LeaderEpoch& epoch,
+      std::optional<TransactionMetadata> requester_transaction);
+
+  // Advance YCQL indexes through the multi stage permission state machine
+  // (INDEX_PERM_DELETE_ONLY -> INDEX_PERM_WRITE_AND_DELETE -> INDEX_PERM_DO_BACKFILL, and
+  // the removal stages), launching backfill or deletion when an index reaches the
+  // corresponding permission.  Driven by the yb-admin backfill trigger through
+  // CatalogManager::LaunchBackfillIndexForTable, so backfill deferrals are ignored: launching
+  // deferred backfills is what the trigger is for.
+  static Status AdvanceYcqlIndexPermissions(
+      CatalogManager* mgr, const scoped_refptr<TableInfo>& indexed_table,
+      uint32_t current_version, const LeaderEpoch& epoch);
+
+  // React to all tablets having applied the given schema version: continue the permission
+  // state machine for YCQL, resume or launch pending backfills, and clear the fully applied
+  // state when there is nothing left to do.
+  static Status HandleSchemaVersionReported(
+      CatalogManager* mgr, const scoped_refptr<TableInfo>& indexed_table,
+      uint32_t current_version, const LeaderEpoch& epoch);
 
   // Clears the fully_applied_* state for the given table and optionally sets it to RUNNING.
   // If the version has changed and does not match the expected version no
@@ -91,11 +116,84 @@ class MultiStageAlterTable {
       std::optional<uint32_t> current_version = std::nullopt);
 
  private:
-  // Start Index Backfill process/step for the specified table/index.
+  // What ClassifyIndexes found in the indexed table, bucketed by the transition each index is
+  // eligible for.  It records no decisions: which buckets become work is up to the entry point.
+  struct IndexClassification {
+    // YCQL indexes at any permission other than READ_WRITE_AND_DELETE, DO_BACKFILL, and
+    // INDEX_UNUSED, with the permission each moves to next.  The master drives these transitions
+    // on its own.
+    std::unordered_map<TableId, IndexPermissions> ycql_permission_updates;
+    // YSQL indexes below INDEX_PERM_DO_BACKFILL, with the permission each moves to next.  In
+    // practice, that is WRITE_AND_DELETE moving to DO_BACKFILL, since YSQL indexes are created at
+    // WRITE_AND_DELETE.  Postgres drives these transitions, so they become work only when postgres
+    // asks through CatalogManager::BackfillIndex.
+    std::unordered_map<TableId, IndexPermissions> ysql_permission_updates;
+    // Indexes at INDEX_PERM_DO_BACKFILL, in table order.  deferrable marks the ones an entry point
+    // that honors backfill deferrals holds back for a later trigger.
+    struct ReadyIndex {
+      IndexInfoPB info;
+      bool deferrable;
+    };
+    std::vector<ReadyIndex> ready_to_backfill;
+    // YCQL indexes at INDEX_PERM_INDEX_UNUSED.  A YSQL index at that permission is ignored with a
+    // warning, see ClassifyIndexes.
+    std::vector<IndexInfoPB> indexes_to_delete;
+    // The indexes of the table's recorded backfill job when no backfill is running: the job was
+    // lost, most likely to a master failover, and must restart with exactly that set.
+    std::optional<std::vector<IndexInfoPB>> lost_backfill;
+    // Whether the table already has a backfill running.  Read before the indexed table's read lock
+    // is taken.  It only decides whether ApplyIndexStateMachineActions treats a nonempty backfill
+    // list as work to launch, and StartBackfillingData re-checks it in SetIsBackfilling.
+    bool is_backfilling = false;
+    bool is_ysql_table = false;
+  };
+
+  // The one decision an entry point makes from a classification: which ready indexes to back fill
+  // now, and which to hold back as riders that launch only alongside them.
+  struct BackfillChoice {
+    std::vector<IndexInfoPB> indexes_to_backfill;
+    std::vector<IndexInfoPB> deferred_indexes;
+  };
+
+  // Examine the indexed table under its read lock and bucket its indexes.  Returns nullopt if the
+  // table's version differs from current_version, meaning another thread already launched the
+  // next version.
+  static std::optional<IndexClassification> ClassifyIndexes(
+      const scoped_refptr<TableInfo>& indexed_table, uint32_t current_version);
+
+  // Act on a classification and the entry point's backfill choice, for the two entry points that
+  // carry backfill work.  Restarts a lost backfill in place of whatever the entry point chose,
+  // truncates the list when batching is off, clears the fully applied state when there is nothing
+  // to do, and otherwise hands the work to the per-table-type step below.
+  static Status ApplyIndexStateMachineActions(
+      CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+      const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+      const LeaderEpoch& epoch);
+
+  // The YSQL step, reached only from the schema version report: start backfilling the ready
+  // indexes.  Postgres drives YSQL permissions, so the report carries no permission update, and the
+  // master deletes and defers only YCQL indexes.
+  static Status LaunchYsqlBackfill(
+      CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+      const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+      const LeaderEpoch& epoch);
+
+  // The master drives YCQL index permissions itself: persist the next permission for every index
+  // that has one and alert tservers, delete an index that reached INDEX_PERM_INDEX_UNUSED, or start
+  // backfilling the ready indexes together with any deferred ones being released.
+  static Status ApplyYcqlActions(
+      CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+      const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+      const LeaderEpoch& epoch);
+
+  // Start Index Backfill process/step for the specified table/index.  If requester_transaction is
+  // provided, it will be used to monitor the liveness of the PG backend that initiated the
+  // backfill.
   static Status StartBackfillingData(
       CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
       const std::vector<IndexInfoPB>& idx_infos, std::optional<uint32_t> expected_version,
-      const LeaderEpoch& epoch);
+      const LeaderEpoch& epoch,
+      std::optional<TransactionMetadata> requester_transaction);
 };
 
 class BackfillTablet;
@@ -110,7 +208,8 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
                 const scoped_refptr<TableInfo> &indexed_table,
                 std::vector<IndexInfoPB> indexes,
                 const scoped_refptr<NamespaceInfo> &ns_info,
-                LeaderEpoch epoch);
+                LeaderEpoch epoch,
+                std::optional<TransactionMetadata> requester_transaction);
 
   Status Launch();
 
@@ -130,8 +229,18 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
 
   std::string description() const;
 
+  enum class State : uint8_t {
+    kRunning,
+    kSuccess,
+    kFailed,
+  };
+
+  State state() const {
+    return state_.load(std::memory_order_acquire);
+  }
+
   bool done() const {
-    return done_.load(std::memory_order_acquire);
+    return state() != State::kRunning;
   }
 
   bool timestamp_chosen() const {
@@ -153,15 +262,21 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
 
   scoped_refptr<TableInfo> table() { return indexed_table_; }
 
-  Status UpdateRowsProcessedForIndexTable(const uint64_t number_rows_processed);
-
-  const uint64_t number_rows_processed() const { return number_rows_processed_; }
+  Status UpdateRowsProcessedForIndexTable(
+      const uint64_t num_rows_read_from_table_for_backfill,
+      const std::unordered_map<TableId, double>& num_rows_backfilled_in_index);
 
   const LeaderEpoch& epoch() const { return epoch_; }
+
+  bool using_table_locks() const { return using_table_locks_.load(std::memory_order_acquire); }
+
+  const ash::WaitStateInfoPtr& wait_state() const { return wait_state_; }
 
   static bool GetIndexTableRetainsDeleteMarkers(const PersistentTableInfo& index_table);
 
   static void UnsetIndexTableRetainsDeleteMarkers(PersistentTableInfo* index_table);
+
+  Status Abort(bool from_liveness = false);
 
  private:
   void LaunchBackfillOrAbort();
@@ -174,15 +289,16 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
   Status MarkAllIndexesAsSuccess();
 
   Status MarkIndexesAsFailed(
-      const std::unordered_set<TableId>& indexes, const std::string& message);
+      const std::unordered_set<TableId>& indexes, const Status& backfill_status);
   Status MarkIndexesAsDesired(
       const std::unordered_set<TableId>& index_ids, BackfillJobPB_State state,
-      const std::string message);
+      const Status& backfill_status);
 
   Status AlterTableStateToAbort();
   Status AlterTableStateToSuccess();
 
-  Status Abort();
+  void StartRequesterLivenessMonitor();
+  void StopLivenessMonitor();
   Status CheckIfDone();
   Status UpdateIndexPermissionsForIndexes();
   Status ClearCheckpointStateInTablets();
@@ -190,6 +306,10 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
 
   // Persist the value in read_time_for_backfill_ to the sys-catalog and start the backfill job.
   Status PersistSafeTimeAndStartBackfill() EXCLUDES(mutex_);
+
+  // For the xCluster replicated backfill path, the source runs the backfill and replicates the
+  // writes, so there is no local backfill and we can just mark the backfill as done.
+  Status FinalizeReplicatedIndexBackfill(HybridTime source_backfill_ht);
 
   // We want to prevent major compactions from garbage collecting delete markers
   // on an index table, until the backfill process is complete.
@@ -209,12 +329,12 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
   const scoped_refptr<TableInfo> indexed_table_;
   const std::vector<IndexInfoPB> index_infos_;
   int32_t schema_version_;
-  std::atomic<uint64> number_rows_processed_;
 
-  std::atomic_bool done_{false};
+  std::atomic<State> state_{State::kRunning};
   std::atomic_bool timestamp_chosen_{false};
   std::atomic<size_t> tablets_pending_;
   std::atomic<size_t> num_tablets_;
+  std::atomic_bool using_table_locks_{false};
   std::shared_ptr<BackfillTableJob> backfill_job_;
   mutable simple_spinlock mutex_;
   HybridTime read_time_for_backfill_ GUARDED_BY(mutex_){HybridTime::kMin};
@@ -223,7 +343,11 @@ class BackfillTable : public std::enable_shared_from_this<BackfillTable> {
 
   const scoped_refptr<NamespaceInfo> ns_info_;
   LeaderEpoch epoch_;
+  ash::WaitStateInfoPtr wait_state_;
+  std::optional<TransactionMetadata> requester_transaction_;
+  std::weak_ptr<DdlRequesterLivenessTask> liveness_task_ GUARDED_BY(mutex_);
 };
+
 
 class BackfillTableJob : public server::MonitoredTask {
  public:
@@ -262,8 +386,11 @@ class BackfillTablet : public std::enable_shared_from_this<BackfillTablet> {
 
   Status LaunchNextChunkOrDone();
   Status Done(
-      const Status& status, const std::optional<std::string>& backfilled_until,
-      const uint64_t number_rows_processed, const std::unordered_set<TableId>& failed_indexes);
+      const Status& status,
+      const std::optional<std::string>& backfilled_until,
+      const uint64_t num_rows_read_from_table_for_backfill,
+      const std::unordered_map<TableId, double>& num_rows_backfilled_in_index,
+      const std::unordered_set<TableId>& failed_indexes);
 
   Master* master() { return backfill_table_->master(); }
 
@@ -293,9 +420,14 @@ class BackfillTablet : public std::enable_shared_from_this<BackfillTablet> {
 
   const std::string GetNamespaceName() const { return backfill_table_->GetNamespaceName(); }
 
+  const ash::WaitStateInfoPtr& wait_state() const {
+    return backfill_table_->wait_state();
+  }
+
  private:
   Status UpdateBackfilledUntil(
-      const std::string& backfilled_until, const uint64_t number_rows_processed);
+      const std::string& backfilled_until, const uint64_t num_rows_read_from_table_for_backfill,
+      const std::unordered_map<TableId, double>& num_rows_backfilled_in_index);
 
   std::shared_ptr<BackfillTable> backfill_table_;
   const TabletInfoPtr tablet_;
@@ -309,21 +441,35 @@ class BackfillTablet : public std::enable_shared_from_this<BackfillTablet> {
   std::atomic_bool done_{false};
 };
 
+// Fetches a safe read time (>= min_cutoff) from one tablet's leader. No write can commit on the
+// tablet at or below the returned time once it is returned, so the max over all tablets is a
+// correct backfill read time.
 class GetSafeTimeForTablet : public RetryingTSRpcTaskWithTable {
  public:
+  // Invoked once with the safe time or the error, except when the task is aborted.
+  using SafeTimeCallback = std::function<void(const Status&, HybridTime)>;
+
   GetSafeTimeForTablet(
-      std::shared_ptr<BackfillTable> backfill_table,
+      Master* master,
+      ThreadPool* callback_pool,
       const TabletInfoPtr& tablet,
       HybridTime min_cutoff,
-      LeaderEpoch epoch)
+      LeaderEpoch epoch,
+      ash::WaitStateInfoPtr wait_state,
+      bool only_abort_txns_not_using_table_locks,
+      std::string description_detail,
+      SafeTimeCallback callback)
       : RetryingTSRpcTaskWithTable(
-            backfill_table->master(), backfill_table->threadpool(),
+            master, callback_pool,
             std::unique_ptr<TSPicker>(new PickLeaderReplica(tablet)), tablet->table(),
             std::move(epoch),
             /* async_task_throttler */ nullptr),
-        backfill_table_(backfill_table),
         tablet_(tablet),
-        min_cutoff_(min_cutoff) {
+        min_cutoff_(min_cutoff),
+        wait_state_(std::move(wait_state)),
+        only_abort_txns_not_using_table_locks_(only_abort_txns_not_using_table_locks),
+        description_detail_(std::move(description_detail)),
+        callback_(std::move(callback)) {
     // No deadline for the task, refer to ComputeDeadline() for a single attempt deadline.
     deadline_ = MonoTime::Max();
   }
@@ -337,8 +483,7 @@ class GetSafeTimeForTablet : public RetryingTSRpcTaskWithTable {
   std::string type_name() const override { return "Get SafeTime for Tablet"; }
 
   std::string description() const override {
-    return yb::Format("GetSafeTime for $0 Backfilling index tables $1",
-                      tablet_id(), backfill_table_->requested_index_names());
+    return yb::Format("GetSafeTime for $0 $1", tablet_id(), description_detail_);
   }
 
  private:
@@ -351,9 +496,12 @@ class GetSafeTimeForTablet : public RetryingTSRpcTaskWithTable {
   void UnregisterAsyncTaskCallback() override;
 
   tserver::GetSafeTimeResponsePB resp_;
-  const std::shared_ptr<BackfillTable> backfill_table_;
   const TabletInfoPtr tablet_;
   const HybridTime min_cutoff_;
+  const ash::WaitStateInfoPtr wait_state_;
+  const bool only_abort_txns_not_using_table_locks_;
+  const std::string description_detail_;
+  const SafeTimeCallback callback_;
 };
 
 // A background task which is responsible for backfilling rows in the partitions
@@ -393,6 +541,7 @@ class BackfillChunk : public RetryingTSRpcTaskWithTable {
   }
 
   const std::unordered_set<TableId> indexes_being_backfilled_;
+  std::unordered_map<TableId, double> num_rows_backfilled_in_index_;
   tserver::BackfillIndexResponsePB resp_;
   std::shared_ptr<BackfillTablet> backfill_tablet_;
   std::string start_key_;

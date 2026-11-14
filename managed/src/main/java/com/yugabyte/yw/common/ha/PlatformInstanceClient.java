@@ -11,32 +11,34 @@
 package com.yugabyte.yw.common.ha;
 
 import static com.yugabyte.yw.common.Util.getYbaVersion;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.common.ApiHelper;
+import com.yugabyte.yw.common.ApiHelper.HttpResponse;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
+import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.controllers.HAAuthenticator;
-import com.yugabyte.yw.controllers.ReverseInternalHAController;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.io.File;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.pekko.stream.javadsl.FileIO;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
 import play.libs.Json;
-import play.mvc.Call;
 import play.mvc.Http;
-import v1.RoutesPrefix;
+import play.mvc.Http.Request;
 
 @Slf4j
 public class PlatformInstanceClient implements AutoCloseable {
@@ -53,92 +55,129 @@ public class PlatformInstanceClient implements AutoCloseable {
 
   private final Map<String, String> requestHeader;
 
-  private final ReverseInternalHAController controller;
-
   private final ConfigHelper configHelper;
 
   static {
     HA_YBA_VERSION_MISMATCH_GAUGE =
-        Gauge.build(HA_INSTANCE_VERSION_MISMATCH_NAME, "Has Instance version mismatched")
+        Gauge.builder()
+            .name(HA_INSTANCE_VERSION_MISMATCH_NAME)
+            .help("Has Instance version mismatched")
             .labelNames(HA_INSTANCE_ADDR_LABEL)
-            .register(CollectorRegistry.defaultRegistry);
+            .register(PrometheusRegistry.defaultRegistry);
+  }
+
+  private final boolean fipsEnabled;
+
+  /** The remote instance rejected the request because its FIPS mode differs from this one's. */
+  public static class FipsModeMismatchException extends PlatformServiceException {
+    public FipsModeMismatchException(String message) {
+      super(BAD_REQUEST, message);
+    }
   }
 
   public PlatformInstanceClient(
-      ApiHelper apiHelper, String clusterKey, String remoteAddress, ConfigHelper configHelper) {
+      ApiHelper apiHelper,
+      String clusterKey,
+      String remoteAddress,
+      ConfigHelper configHelper,
+      boolean fipsEnabled) {
     this.apiHelper = apiHelper;
     this.remoteAddress = remoteAddress;
-    this.requestHeader = ImmutableMap.of(HAAuthenticator.HA_CLUSTER_KEY_TOKEN_HEADER, clusterKey);
-    this.controller = new ReverseInternalHAController(this::getPrefix);
+    this.requestHeader =
+        ImmutableMap.of(
+            HAAuthenticator.HA_CLUSTER_KEY_TOKEN_HEADER,
+            clusterKey,
+            HAAuthenticator.HA_FIPS_ENABLED_HEADER,
+            Boolean.toString(fipsEnabled));
     this.configHelper = configHelper;
-  }
-
-  private String getPrefix() {
-    return String.format("%s%s", this.remoteAddress, RoutesPrefix.prefix());
+    this.fipsEnabled = fipsEnabled;
   }
 
   // Map a Call object to a request.
-  private JsonNode makeRequest(Call call, JsonNode payload) {
+  private JsonNode makeRequest(String method, String url, JsonNode payload) {
     JsonNode response;
-    switch (call.method()) {
+    switch (method) {
       case "GET":
-        response = this.apiHelper.getRequest(call.url(), this.requestHeader);
+        response = this.apiHelper.getRequest(url, this.requestHeader);
         break;
       case "PUT":
-        response = this.apiHelper.putRequest(call.url(), payload, this.requestHeader);
+        response = this.apiHelper.putRequest(url, payload, this.requestHeader);
         break;
       case "POST":
-        response = this.apiHelper.postRequest(call.url(), payload, this.requestHeader);
+        response = this.apiHelper.postRequest(url, payload, this.requestHeader);
         break;
       default:
-        throw new RuntimeException("Unsupported operation: " + call.method());
+        throw new RuntimeException("Unsupported operation: " + method);
     }
 
     if (response == null || response.get("error") != null) {
       log.error("Error received from remote instance {}: {}", this.remoteAddress, response);
+      checkFipsModeMismatch(response);
       throw new RuntimeException("Error received from remote instance " + this.remoteAddress);
     }
 
     return response;
   }
 
+  /** Throws when the remote instance refused the request for having another FIPS mode. */
+  private void checkFipsModeMismatch(@Nullable JsonNode response) {
+    if (response != null
+        && response.get("error") != null
+        && response.get("error").asText().startsWith(HAAuthenticator.FIPS_MODE_MISMATCH_ERROR)) {
+      throw new FipsModeMismatchException(
+          String.format(
+              "%s: this YBA is %s and %s is %s",
+              HAAuthenticator.FIPS_MODE_MISMATCH_ERROR,
+              HAAuthenticator.fipsModeName(fipsEnabled),
+              this.remoteAddress,
+              HAAuthenticator.fipsModeName(!fipsEnabled)));
+    }
+  }
+
   /**
-   * calls {@link com.yugabyte.yw.controllers.InternalHAController#getHAConfigByClusterKey()} on
-   * remote platform instance
+   * calls {@link com.yugabyte.yw.controllers.InternalHAController#getHAConfigByClusterKey(Request)}
+   * on remote platform instance
    *
    * @return a HighAvailabilityConfig model representing the remote platform instance's HA config
    */
   public HighAvailabilityConfig getRemoteConfig() {
-    JsonNode response = this.makeRequest(this.controller.getHAConfigByClusterKey(), null);
+    JsonNode response =
+        makeRequest("GET", remoteAddress + "/api/settings/ha/internal/config", null);
     return Json.fromJson(response, HighAvailabilityConfig.class);
   }
 
   /**
-   * calls {@link com.yugabyte.yw.controllers.InternalHAController#syncInstances(long timestamp)} on
+   * calls {@link com.yugabyte.yw.controllers.InternalHAController#syncInstances(long, Request)} on
    * remote platform instance
    *
    * @param payload the JSON platform instance data
    */
   public void syncInstances(long timestamp, JsonNode payload) {
-    this.makeRequest(this.controller.syncInstances(timestamp), payload);
+    makeRequest(
+        "PUT", remoteAddress + "/api/settings/ha/internal/config/sync/" + timestamp, payload);
   }
 
   /**
-   * calls {@link com.yugabyte.yw.controllers.InternalHAController#demoteLocalLeader(long timestamp,
-   * boolean promote)} on remote platform instance. Returns true if successful.
+   * calls {@link com.yugabyte.yw.controllers.InternalHAController#demoteLocalLeader(long, boolean,
+   * Request)} on remote platform instance. Returns true if successful.
    */
   public boolean demoteInstance(String localAddr, long timestamp, boolean promote) {
     boolean success = false;
     ObjectNode formData = Json.newObject().put("leader_address", localAddr);
-    Call call = controller.demoteLocalLeader(timestamp, promote);
-    log.info("Making a remote call to {} to demote the instance", call.url());
-    final JsonNode response = this.makeRequest(call, formData);
+    String url =
+        remoteAddress
+            + "/api/settings/ha/internal/config/demote/"
+            + timestamp
+            + "?promote="
+            + promote;
+    log.info("Making a remote call to {} to demote the instance", url);
+    final JsonNode response = makeRequest("PUT", url, formData);
     success = response != null && response.isObject();
     if (success) {
-      log.info("Successfully demoted remote instance at {}", call.url());
+      log.info("Successfully demoted remote instance at {}", url);
       maybeGenerateVersionMismatchEvent(response.get("ybaVersion"));
     } else {
-      log.warn("Failed to demote the remote instance at {}", call.url());
+      log.warn("Failed to demote the remote instance at {}", url);
     }
     return success;
   }
@@ -146,7 +185,7 @@ public class PlatformInstanceClient implements AutoCloseable {
   public boolean syncBackups(String leaderAddr, String senderAddr, File backupFile) {
     JsonNode response =
         this.apiHelper.multipartRequest(
-            this.controller.syncBackups().url(),
+            remoteAddress + "/api/settings/ha/internal/upload",
             this.requestHeader,
             buildPartsList(
                 backupFile,
@@ -162,12 +201,29 @@ public class PlatformInstanceClient implements AutoCloseable {
   }
 
   public boolean testConnection() {
+    HttpResponse response;
     try {
-      JsonNode response = this.makeRequest(this.controller.getHAConfigByClusterKey(), null);
+      // Not getRequest: it replaces an error response with its status, and the remote instance
+      // refuses another FIPS mode with a 400 whose body says so.
+      response =
+          apiHelper.getHttpRequest(
+              remoteAddress + "/api/settings/ha/internal/config", requestHeader, null, null);
     } catch (Exception e) {
+      log.error("Error testing connection to remote instance {}", remoteAddress, e);
       return false;
     }
-    return true;
+    checkFipsModeMismatch(response.getBody());
+    return response.getStatus() >= 200 && response.getStatus() < 300;
+  }
+
+  // Returns true if the backup is valid and can be restored from, false otherwise.
+  // Throws exception if there was an error in the request (e.g. remote instance is unreachable).
+  public boolean validateRemoteBackupAt(String backupName) {
+    return makeRequest(
+            "GET",
+            remoteAddress + "/api/settings/ha/internal/backups/" + backupName + "/validate",
+            null)
+        .asBoolean();
   }
 
   private void maybeGenerateVersionMismatchEvent(JsonNode remoteVersion) {
@@ -180,9 +236,9 @@ public class PlatformInstanceClient implements AutoCloseable {
     String remoteVersionStripped = remoteVersion.toString().replaceAll("^['\"]|['\"]$", "");
 
     if (!localVersion.equals(remoteVersionStripped)) {
-      HA_YBA_VERSION_MISMATCH_GAUGE.labels(remoteAddress).set(1);
+      HA_YBA_VERSION_MISMATCH_GAUGE.labelValues(remoteAddress).set(1);
     } else {
-      HA_YBA_VERSION_MISMATCH_GAUGE.labels(remoteAddress).set(0);
+      HA_YBA_VERSION_MISMATCH_GAUGE.labelValues(remoteAddress).set(0);
     }
   }
 

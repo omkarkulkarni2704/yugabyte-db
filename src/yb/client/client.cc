@@ -53,6 +53,7 @@
 #include "yb/client/client_utils.h"
 #include "yb/client/meta_cache.h"
 #include "yb/client/namespace_alterer.h"
+#include "yb/client/namespace_info.h"
 #include "yb/client/permissions.h"
 #include "yb/client/session.h"
 #include "yb/client/table.h"
@@ -60,6 +61,7 @@
 #include "yb/client/table_creator.h"
 #include "yb/client/table_info.h"
 #include "yb/client/tablet_server.h"
+#include "yb/client/transaction_status_tablets.h"
 #include "yb/client/yb_table_name.h"
 
 #include "yb/common/common.pb.h"
@@ -77,7 +79,6 @@
 #include "yb/dockv/partition.h"
 
 #include "yb/gutil/bind.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_backup.pb.h"
@@ -121,7 +122,6 @@ using namespace std::literals;
 
 using google::protobuf::RepeatedField;
 using google::protobuf::RepeatedPtrField;
-using std::make_pair;
 using std::string;
 using std::vector;
 using yb::master::AcquireObjectLocksGlobalRequestPB;
@@ -177,6 +177,8 @@ using yb::master::GetUDTypeMetadataRequestPB;
 using yb::master::GetUDTypeMetadataResponsePB;
 using yb::master::GetYsqlCatalogConfigRequestPB;
 using yb::master::GetYsqlCatalogConfigResponsePB;
+using yb::master::GetYsqlYbSystemTableInfoRequestPB;
+using yb::master::GetYsqlYbSystemTableInfoResponsePB;
 using yb::master::GrantRevokePermissionRequestPB;
 using yb::master::GrantRevokePermissionResponsePB;
 using yb::master::GrantRevokeRoleRequestPB;
@@ -187,6 +189,8 @@ using yb::master::IsLoadBalancedRequestPB;
 using yb::master::IsLoadBalancedResponsePB;
 using yb::master::IsLoadBalancerIdleRequestPB;
 using yb::master::IsLoadBalancerIdleResponsePB;
+using yb::master::IsNamespacePartOfCDCSDKRequestPB;
+using yb::master::IsNamespacePartOfCDCSDKResponsePB;
 using yb::master::IsObjectPartOfXReplRequestPB;
 using yb::master::IsObjectPartOfXReplResponsePB;
 using yb::master::ListCDCStreamsRequestPB;
@@ -243,34 +247,40 @@ constexpr int kDefaultBackfillIndexClientRpcTimeoutMs = 24 * 60 * 60 * 1000;  //
 
 }
 
-DEFINE_UNKNOWN_bool(client_suppress_created_logs, false,
-            "Suppress 'Created table ...' messages");
+DEFINE_RUNTIME_bool(client_suppress_created_logs, false,
+    "Suppress 'Created table ...' messages");
 TAG_FLAG(client_suppress_created_logs, advanced);
 TAG_FLAG(client_suppress_created_logs, hidden);
 
-DEFINE_UNKNOWN_int32(backfill_index_client_rpc_timeout_ms, kDefaultBackfillIndexClientRpcTimeoutMs,
-             "Timeout for BackfillIndex RPCs from client to master.");
+DEFINE_RUNTIME_int32(backfill_index_client_rpc_timeout_ms, kDefaultBackfillIndexClientRpcTimeoutMs,
+    "Timeout for BackfillIndex RPCs from client to master.");
 TAG_FLAG(backfill_index_client_rpc_timeout_ms, advanced);
+
+DEFINE_NON_RUNTIME_int32(TEST_yb_client_num_callback_threads, 0,
+    "When > 0, overrides the YBClient callback threadpool size. "
+    "Used in tests that need server_clientcb threads to actually process callbacks.");
+TAG_FLAG(TEST_yb_client_num_callback_threads, unsafe);
 
 DEFINE_RUNTIME_int32(ycql_num_tablets, -1,
     "The number of tablets per YCQL table. Default value is -1. "
     "Colocated tables are not affected. "
-    "If its value is not set then (1) the value of yb_num_shards_per_tserver is used "
-    "in conjunction with the number of tservers to determine the tablet count, (2) in case of "
-    "low number of CPU cores (<4) and enable_automatic_tablet_splitting is set to true, "
+    "If its value is not set (equals to -1) then (1) the value of yb_num_shards_per_tserver is "
+    "used in conjunction with the number of tservers to determine the tablet count, (2) in case "
+    "of low number of CPU cores (<4) and enable_automatic_tablet_splitting is set to true, "
     "neither the number of tservers nor yb_num_shards_per_tserver are taken into account "
-    "to determine the tablet count, the value is determined on base the number of CPU cores only."
+    "to determine the tablet count, the value is determined based on the number of CPU cores only."
     "If the user explicitly specifies a value of the tablet count in the Create Table "
     "DDL statement (with tablets = x syntax) then it takes precedence over the value "
     "of this flag. Needs to be set at tserver.");
 
-DEFINE_RUNTIME_int32(ysql_num_tablets, -1,
-    "The number of tablets per YSQL table. Default value is -1. "
-    "If its value is not set then (1) the value of ysql_num_shards_per_tserver is used "
-    "in conjunction with the number of tservers to determine the tablet count, (2) in case of "
-    "low number of CPU cores (<4) and enable_automatic_tablet_splitting is set to true, "
+DEFINE_RUNTIME_int32(ysql_num_tablets, 1,
+    "The number of tablets per YSQL table. Default value is 1 and is recommended only if "
+    "enable_automatic_tablet_splitting is true, otherwise the value might need to be set to -1. "
+    "If its value is not set (equals to -1) then (1) the value of ysql_num_shards_per_tserver is "
+    "used in conjunction with the number of tservers to determine the tablet count, (2) in case "
+    "of low number of CPU cores (<4) and enable_automatic_tablet_splitting is set to true, "
     "neither the number of tservers nor ysql_num_shards_per_tserver are taken into account "
-    "to determine the tablet count, the value is determined on base the number of CPU cores only."
+    "to determine the tablet count, the value is determined based on the number of CPU cores only."
     "If the user explicitly specifies a value of the tablet count in the Create Table "
     "DDL statement (split into x tablets syntax) then it takes precedence over the "
     "value of this flag. Needs to be set at tserver.");
@@ -280,23 +290,24 @@ DEFINE_NON_RUNTIME_uint32(wait_for_ysql_backends_catalog_version_client_master_r
     20000,
     "WaitForYsqlBackendsCatalogVersion client-to-master RPC timeout. Specifically, both the "
     "postgres-to-tserver and tserver-to-master RPC timeout.");
-
-DEFINE_RUNTIME_uint32(ddl_verification_timeout_multiplier, 5,
-    "Multiplier for the timeout used for DDL verification. DDL verification may involve waiting for"
-    " DDL operations to finish at the yb-master. This is a multiplier for"
-    " default_admin_operation_timeout which is the timeout used for a single DDL operation ");
-
 TAG_FLAG(wait_for_ysql_backends_catalog_version_client_master_rpc_timeout_ms, advanced);
 
+DEFINE_RUNTIME_uint32(ddl_verification_timeout_multiplier, 5,
+    "Multiplier for the timeout used for DDL verification. DDL verification may involve waiting "
+    "for DDL operations to finish at the yb-master. This is a multiplier for "
+    "default_admin_operation_timeout which is the timeout used for a single DDL operation ");
+
 DEFINE_test_flag(int32, create_namespace_if_not_exist_inject_delay_ms, 0,
-                 "After checking a namespace does not exist, inject delay "
-                 "before creating the namespace.");
+    "After checking a namespace does not exist, inject delay "
+    "before creating the namespace.");
 
 namespace yb::client {
 
-using internal::MetaCache;
-using std::shared_ptr;
-using std::pair;
+const CDCSDKDynamicTablesOption& DefaultDynamicTablesOption() {
+  static const CDCSDKDynamicTablesOption kDefault =
+      CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED;
+  return kDefault;
+}
 
 namespace {
 
@@ -369,7 +380,7 @@ tserver::PGReplicationSlotLsnType CDCSDKStreamInfo::GetPGReplicationSlotLsnType(
 }
 
 YBClientBuilder::YBClientBuilder()
-  : data_(new YBClientBuilder::Data()) {
+    : data_(new YBClientBuilder::Data()) {
 }
 
 YBClientBuilder::~YBClientBuilder() {
@@ -470,7 +481,7 @@ Status YBClientBuilder::DoBuild(rpc::Messenger* messenger,
   RETURN_NOT_OK(CheckCPUFlags());
 
   std::unique_ptr<YBClient> c(new YBClient());
-  c->data_->client_name_ = data_->client_name_ + "_" + c->data_->id_.ToString();
+  c->data_->client_name_ = data_->client_name_ + "_" + c->id().ToString();
 
   // Init messenger.
   if (messenger) {
@@ -494,6 +505,9 @@ Status YBClientBuilder::DoBuild(rpc::Messenger* messenger,
   c->data_->wait_for_leader_election_on_init_ = data_->wait_for_leader_election_on_init_;
 
   auto callback_threadpool_size = data_->threadpool_size_;
+  if (callback_threadpool_size == 0 && FLAGS_TEST_yb_client_num_callback_threads > 0) {
+    callback_threadpool_size = FLAGS_TEST_yb_client_num_callback_threads;
+  }
   if (callback_threadpool_size == YBClientBuilder::Data::kUseNumReactorsAsNumThreads) {
     callback_threadpool_size = c->data_->messenger_->num_reactors();
   }
@@ -529,7 +543,7 @@ Status YBClientBuilder::DoBuild(rpc::Messenger* messenger,
     }
   }
 
-  c->data_->meta_cache_.reset(new MetaCache(c.get()));
+  c->data_->meta_cache_.reset(new internal::MetaCache(c.get()));
 
   c->data_->clock_ = clock;
 
@@ -625,16 +639,43 @@ Status YBClient::TruncateTables(const TableIds& table_ids, bool wait) {
   return data_->TruncateTables(this, table_ids, deadline, wait);
 }
 
-Status YBClient::BackfillIndex(const TableId& table_id, bool wait, CoarseTimePoint deadline) {
+Status YBClient::BackfillIndex(const TableId& table_id,
+                               std::optional<TransactionMetadata> requester_transaction,
+                               bool wait, CoarseTimePoint deadline) {
   if (deadline == CoarseTimePoint()) {
     deadline = CoarseMonoClock::Now() + FLAGS_backfill_index_client_rpc_timeout_ms * 1ms;
   }
-  return data_->BackfillIndex(this, YBTableName(), table_id, deadline, wait);
+  return data_->BackfillIndex(
+      this, YBTableName(), table_id, deadline, std::move(requester_transaction), wait);
+}
+
+Status YBClient::StartTableBackfill(
+    const TableId& source_table_id, uint32_t target_table_oid,
+    uint32_t transform_fn_oid, uint64_t backfill_timestamp, int64_t pg_job_id,
+    CoarseTimePoint deadline) {
+  if (deadline == CoarseTimePoint()) {
+    deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
+  }
+  master::StartTableBackfillRequestPB req;
+  req.mutable_source_table()->set_table_id(source_table_id);
+  req.set_target_table_oid(target_table_oid);
+  req.set_transform_fn_oid(transform_fn_oid);
+  req.set_backfill_timestamp(backfill_timestamp);
+  req.set_pg_job_id(pg_job_id);
+  master::StartTableBackfillResponsePB resp;
+  RETURN_NOT_OK(data_->SyncLeaderMasterRpc(
+      deadline, req, &resp, "StartTableBackfill",
+      &MasterDdlProxy::StartTableBackfillAsync));
+  if (resp.has_error()) {
+    return StatusFromPB(resp.error().status());
+  }
+  return Status::OK();
 }
 
 Status YBClient::GetIndexBackfillProgress(
     const TableIds& index_ids,
-    RepeatedField<google::protobuf::uint64>* rows_processed_entries) {
+    RepeatedField<google::protobuf::uint64>* num_rows_read_from_table_for_backfill,
+    RepeatedField<double>* num_rows_backfilled_in_index) {
   GetIndexBackfillProgressRequestPB req;
   GetIndexBackfillProgressResponsePB resp;
   for (auto &index_id : index_ids) {
@@ -644,12 +685,20 @@ Status YBClient::GetIndexBackfillProgress(
   if (resp.has_error()) {
     return StatusFromPB(resp.error().status());
   }
-  *rows_processed_entries = std::move(resp.rows_processed_entries());
+  *num_rows_read_from_table_for_backfill = std::move(resp.num_rows_read_from_table_for_backfill());
+  *num_rows_backfilled_in_index = std::move(resp.num_rows_backfilled_in_index());
   return Status::OK();
 }
 
-Result<google::protobuf::RepeatedPtrField<tablet::TabletStatusPB>> YBClient::GetTabletsMetadata() {
+Result<google::protobuf::RepeatedPtrField<tablet::TabletStatusPB>> YBClient::GetTabletsMetadata(
+    std::optional<std::string> table_id, std::optional<std::string> partition_key) {
   master::GetTabletsMetadataRequestPB req;
+  if (table_id) {
+    req.set_table_id(*table_id);
+  }
+  if (partition_key) {
+    req.set_partition_key(*partition_key);
+  }
   master::GetTabletsMetadataResponsePB resp;
 
   CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetTabletsMetadata);
@@ -1000,7 +1049,6 @@ Status YBClient::CloneNamespace(
   }
   req.set_restore_ht(HybridTime::FromMicros(yb_clone_info.clone_time).ToUint64());
   req.set_target_namespace_name(target_namespace_name);
-  req.set_pg_source_owner(yb_clone_info.src_owner);
   req.set_pg_target_owner(yb_clone_info.tgt_owner);
 
   // Set clone_deadline to ysql_clone_pg_schema_rpc_timeout_ms to give time to clone pg schema
@@ -1139,9 +1187,35 @@ Result<vector<NamespaceInfo>> YBClient::ListNamespaces(
 }
 
 Status YBClient::GetNamespaceInfo(
-    const NamespaceId& namespace_id,
-    const NamespaceName& namespace_name,
-    const std::optional<YQLDatabase>& database_type,
+    const NamespaceName& namespace_name, const std::optional<YQLDatabase>& database_type,
+    master::GetNamespaceInfoResponsePB* ret) {
+  return GetNamespaceInfo(
+      /* namespace_id */ {}, namespace_name, database_type, /* table_id */ {}, ret);
+}
+
+Status YBClient::GetNamespaceInfo(
+    const NamespaceId& namespace_id, master::GetNamespaceInfoResponsePB* ret) {
+  return GetNamespaceInfo(
+      namespace_id, /* namespace_name */ {}, /* database_type */ {}, /* table_id */ {}, ret);
+}
+
+void YBClient::GetNamespaceInfoAsync(
+    const NamespaceId& namespace_id, std::shared_ptr<master::GetNamespaceInfoResponsePB> resp,
+    StdStatusCallback callback) {
+  data_->GetNamespaceInfo(
+      this, namespace_id, CoarseMonoClock::Now() + default_admin_operation_timeout(),
+      std::move(resp), std::move(callback));
+}
+
+Status YBClient::GetNamespaceInfoByTableId(
+    const TableId& table_id, master::GetNamespaceInfoResponsePB* ret) {
+  return GetNamespaceInfo(
+      /* namespace_id */ {}, /* namespace_name */ {}, /* database_type */ {}, table_id, ret);
+}
+
+Status YBClient::GetNamespaceInfo(
+    const NamespaceId& namespace_id, const NamespaceName& namespace_name,
+    const std::optional<YQLDatabase>& database_type, const TableId& table_id,
     master::GetNamespaceInfoResponsePB* ret) {
   GetNamespaceInfoRequestPB req;
   GetNamespaceInfoResponsePB resp;
@@ -1151,6 +1225,9 @@ Status YBClient::GetNamespaceInfo(
   }
   if (!namespace_name.empty()) {
     req.mutable_namespace_()->set_name(namespace_name);
+  }
+  if (!table_id.empty()) {
+    req.set_table_id(table_id);
   }
   if (database_type) {
     req.mutable_namespace_()->set_database_type(*database_type);
@@ -1185,9 +1262,32 @@ Status YBClient::ReservePgsqlOids(
   return Status::OK();
 }
 
-Status YBClient::GetYsqlCatalogMasterVersion(uint64_t *ysql_catalog_version) {
+Status YBClient::GetYsqlYbSystemTableInfo(
+    PgOid namespace_oid, const TableName& table_name, PgOid* oid, PgOid* relfilenode) {
+  GetYsqlYbSystemTableInfoRequestPB req;
+  GetYsqlYbSystemTableInfoResponsePB resp;
+  req.set_namespace_oid(namespace_oid);
+  req.set_table_name(table_name);
+  CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetYsqlYbSystemTableInfo);
+  *oid = resp.table_oid();
+  *relfilenode = resp.relfilenode();
+  return Status::OK();
+}
+
+Status YBClient::DEPRECATED_GetYsqlCatalogMasterVersion(uint64_t *ysql_catalog_version) {
   GetYsqlCatalogConfigRequestPB req;
   GetYsqlCatalogConfigResponsePB resp;
+  CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetYsqlCatalogConfig);
+  *ysql_catalog_version = resp.version();
+  return Status::OK();
+}
+
+Status YBClient::GetYsqlDBCatalogMasterVersion(
+    const string& database_name, uint64_t *ysql_catalog_version) {
+  GetYsqlCatalogConfigRequestPB req;
+  GetYsqlCatalogConfigResponsePB resp;
+  req.mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
+  req.mutable_namespace_()->set_name(database_name);
   CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetYsqlCatalogConfig);
   *ysql_catalog_version = resp.version();
   return Status::OK();
@@ -1273,10 +1373,10 @@ Status YBClient::DeleteTablegroup(
                                  sub_transaction_id);
 }
 
-Result<vector<master::TablegroupIdentifierPB>>
-YBClient::ListTablegroups(const NamespaceName& namespace_name) {
+Result<vector<master::TablegroupIdentifierPB>> YBClient::ListTablegroups(
+    const NamespaceName& namespace_name) {
   GetNamespaceInfoResponsePB ret;
-  Status s = GetNamespaceInfo("", namespace_name, YQL_DATABASE_PGSQL, &ret);
+  Status s = GetNamespaceInfo(namespace_name, YQL_DATABASE_PGSQL, &ret);
   if (!s.ok()) {
     return s;
   }
@@ -1324,7 +1424,7 @@ Result<std::shared_ptr<QLType>> YBClient::GetUDType(
     field_names.push_back(std::move(field_name));
   }
 
-  std::vector<shared_ptr<QLType>> field_types;
+  std::vector<std::shared_ptr<QLType>> field_types;
   field_types.reserve(udt.field_types().size());
   for (const auto& field_type : udt.field_types()) {
     field_types.push_back(QLType::FromQLTypePB(field_type));
@@ -1539,7 +1639,11 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
     const CDCSDKDynamicTablesOption& dynamic_tables_option,
     uint64_t *consistent_snapshot_time_out,
     const std::optional<ReplicationSlotLsnType>& lsn_type,
-    const std::optional<ReplicationSlotOrderingMode>& ordering_mode) {
+    const std::optional<ReplicationSlotOrderingMode>& ordering_mode,
+    const std::vector<TableId>& bound_table_ids,
+    const std::optional<std::string>& bound_publication_name,
+    const std::vector<TableId>& bound_publication_table_ids,
+    bool bound_publication_all_tables) {
   CreateCDCStreamRequestPB req;
 
   if (populate_namespace_id_as_table_id) {
@@ -1571,6 +1675,22 @@ Result<xrepl::StreamId> YBClient::CreateCDCSDKStreamForNamespace(
   }
   req.mutable_cdcsdk_stream_create_options()->set_cdcsdk_dynamic_tables_option(
       dynamic_tables_option);
+  if (!bound_table_ids.empty()) {
+    auto* bound = req.mutable_cdcsdk_stream_create_options()->mutable_bound_table_ids();
+    for (const auto& id : bound_table_ids) {
+      bound->add_table_ids(id);
+    }
+  }
+  if (bound_publication_name.has_value()) {
+    auto* create_options = req.mutable_cdcsdk_stream_create_options();
+    create_options->set_bound_publication_name(*bound_publication_name);
+    create_options->set_bound_publication_all_tables(bound_publication_all_tables);
+    // Set even when empty: an empty publication binds the stream to no tables.
+    auto* member_ids = create_options->mutable_bound_publication_table_ids();
+    for (const auto& id : bound_publication_table_ids) {
+      member_ids->add_table_ids(id);
+    }
+  }
 
   CreateCDCStreamResponsePB resp;
   deadline = PatchAdminDeadline(deadline);
@@ -1595,7 +1715,11 @@ Status YBClient::GetCDCStream(
     std::optional<std::string>* replication_slot_name,
     TableIds* unqualified_table_ids,
     std::optional<ReplicationSlotLsnType>* lsn_type,
-    std::optional<ReplicationSlotOrderingMode>* ordering_mode) {
+    std::optional<ReplicationSlotOrderingMode>* ordering_mode,
+    std::optional<bool>* detect_publication_changes_implicitly,
+    std::optional<std::string>* replication_slot_plugin_name,
+    bool* is_notification_slot,
+    std::optional<bool>* xcluster_use_target_applied_filter) {
 
   // Setting up request.
   GetCDCStreamRequestPB req;
@@ -1654,6 +1778,11 @@ Status YBClient::GetCDCStream(
     *replication_slot_name = resp.stream().cdcsdk_ysql_replication_slot_name();
   }
 
+  if (replication_slot_plugin_name &&
+      resp.stream().has_cdcsdk_ysql_replication_slot_plugin_name()) {
+    *replication_slot_plugin_name = resp.stream().cdcsdk_ysql_replication_slot_plugin_name();
+  }
+
   if (lsn_type && resp.stream().has_cdc_stream_info_options() &&
       resp.stream().cdc_stream_info_options().has_cdcsdk_ysql_replication_slot_lsn_type()) {
     *lsn_type = resp.stream().cdc_stream_info_options().cdcsdk_ysql_replication_slot_lsn_type();
@@ -1663,6 +1792,20 @@ Status YBClient::GetCDCStream(
       resp.stream().cdc_stream_info_options().has_cdcsdk_ysql_replication_slot_ordering_mode()) {
     *ordering_mode =
         resp.stream().cdc_stream_info_options().cdcsdk_ysql_replication_slot_ordering_mode();
+  }
+
+  if (detect_publication_changes_implicitly &&
+      resp.stream().has_detect_publication_changes_implicitly()) {
+    *detect_publication_changes_implicitly = resp.stream().detect_publication_changes_implicitly();
+  }
+
+  if (is_notification_slot) {
+    *is_notification_slot = resp.stream().is_notification_slot();
+  }
+
+  if (xcluster_use_target_applied_filter &&
+      resp.stream().has_xcluster_use_target_applied_filter()) {
+    *xcluster_use_target_applied_filter = resp.stream().xcluster_use_target_applied_filter();
   }
 
   return Status::OK();
@@ -1696,9 +1839,13 @@ void YBClient::GetCDCStream(
     const xrepl::StreamId& stream_id,
     std::shared_ptr<TableId> table_id,
     std::shared_ptr<std::unordered_map<std::string, std::string>> options,
-    StdStatusCallback callback) {
+    StdStatusCallback callback,
+    std::shared_ptr<bool> xcluster_use_target_applied_filter,
+    std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids) {
   auto deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
-  data_->GetCDCStream(this, stream_id, table_id, options, deadline, callback);
+  data_->GetCDCStream(
+      this, stream_id, table_id, options, deadline, std::move(callback),
+      std::move(xcluster_use_target_applied_filter), std::move(xcluster_bootstrap_tablet_ids));
 }
 
 Result<std::vector<CDCSDKStreamInfo>> YBClient::ListCDCSDKStreams() {
@@ -1784,8 +1931,8 @@ void YBClient::DeleteCDCStream(const xrepl::StreamId& stream_id, StatusCallback 
 
 Status YBClient::GetCDCDBStreamInfo(
     const std::string& db_stream_id,
-    std::vector<pair<std::string, std::string>>* db_stream_qualified_table_info,
-    std::vector<pair<std::string, std::string>>* db_stream_unqualified_table_info) {
+    std::vector<std::pair<std::string, std::string>>* db_stream_qualified_table_info,
+    std::vector<std::pair<std::string, std::string>>* db_stream_unqualified_table_info) {
   // Setting up request.
   GetCDCDBStreamInfoRequestPB req;
   req.set_db_stream_id(db_stream_id);
@@ -1817,7 +1964,7 @@ Status YBClient::GetCDCDBStreamInfo(
 
 void YBClient::GetCDCDBStreamInfo(
     const std::string& db_stream_id,
-    const std::shared_ptr<std::vector<pair<std::string, std::string>>>& db_stream_info,
+    const std::shared_ptr<std::vector<std::pair<std::string, std::string>>>& db_stream_info,
     const StdStatusCallback& callback) {
   auto deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
   data_->GetCDCDBStreamInfo(this, db_stream_id, db_stream_info, deadline, callback);
@@ -1877,6 +2024,15 @@ Result<bool> YBClient::IsObjectPartOfXRepl(const TableId& table_id) {
   CALL_SYNC_LEADER_MASTER_RPC_EX(Replication, req, resp, IsObjectPartOfXRepl);
   return resp.has_error() ? StatusFromPB(resp.error().status())
                           : Result<bool>(resp.is_object_part_of_xrepl());
+}
+
+Result<bool> YBClient::IsNamespacePartOfCDCSDK(const NamespaceId& namespace_id) {
+  IsNamespacePartOfCDCSDKRequestPB req;
+  IsNamespacePartOfCDCSDKResponsePB resp;
+  req.set_namespace_id(namespace_id);
+  CALL_SYNC_LEADER_MASTER_RPC_EX(Replication, req, resp, IsNamespacePartOfCDCSDK);
+  return resp.has_error() ? StatusFromPB(resp.error().status())
+                          : Result<bool>(resp.is_namespace_part_of_cdcsdk());
 }
 
 Result<bool> YBClient::IsBootstrapRequired(
@@ -2051,6 +2207,12 @@ void YBClient::ReleaseObjectLocksGlobalAsync(
   data_->ReleaseObjectLocksGlobalAsync(this, request, deadline, callback);
 }
 
+void YBClient::WaitForLockersMultipleGlobalAsync(
+    const master::WaitForLockersMultipleGlobalRequestPB& request, StdStatusCallback callback,
+    CoarseTimePoint deadline) {
+  data_->WaitForLockersMultipleGlobalAsync(this, request, deadline, std::move(callback));
+}
+
 void YBClient::GetTableLocations(
     const TableId& table_id, int32_t max_tablets, RequireTabletsRunning require_tablets_running,
     PartitionsOnly partitions_only, GetTableLocationsCallback callback) {
@@ -2153,7 +2315,7 @@ Result<TabletServersInfo> YBClient::ListLiveTabletServers(bool primary_only) {
 
 void YBClient::SetLocalTabletServer(
     const TabletServerId& ts_uuid,
-    const shared_ptr<tserver::TabletServerServiceProxy>& proxy,
+    const std::shared_ptr<tserver::TabletServerServiceProxy>& proxy,
     const tserver::LocalTabletServer* local_tserver) {
   data_->meta_cache_->SetLocalTabletServer(ts_uuid, proxy, local_tserver);
 }
@@ -2252,7 +2414,8 @@ Status YBClient::AddTransactionStatusTablet(const TableId& table_id) {
 Status YBClient::GetTabletsFromTableId(
     const TableId& table_id,
     const int32_t max_tablets,
-    RepeatedPtrField<TabletLocationsPB>* tablets) {
+    RepeatedPtrField<TabletLocationsPB>* tablets,
+    PartitionListVersion* partition_list_version) {
   GetTableLocationsRequestPB req;
   GetTableLocationsResponsePB resp;
   req.mutable_table()->set_table_id(table_id);
@@ -2264,6 +2427,18 @@ Status YBClient::GetTabletsFromTableId(
   }
   CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetTableLocations);
   *tablets = resp.tablet_locations();
+  if (partition_list_version) {
+    *partition_list_version = resp.partition_list_version();
+  }
+  return Status::OK();
+}
+
+Status YBClient::GetTabletsFromTableId(
+    const TableId& table_id, const int32_t max_tablets, std::vector<TabletId>* tablet_uuids,
+    std::vector<std::string>* ranges, std::vector<master::TabletLocationsPB>* locations) {
+  RepeatedPtrField<TabletLocationsPB> tablets;
+  RETURN_NOT_OK(GetTabletsFromTableId(table_id, max_tablets, &tablets));
+  FillFromRepeatedTabletLocations(tablets, tablet_uuids, ranges, locations);
   return Status::OK();
 }
 
@@ -2307,6 +2482,13 @@ Result<yb::master::GetTabletLocationsResponsePB> YBClient::GetTabletLocations(
   CALL_SYNC_LEADER_MASTER_RPC_EX(Client, req, resp, GetTabletLocations);
 
   return resp;
+}
+
+void YBClient::GetTabletLocations(
+    const std::vector<TabletId>& tablet_ids, master::IncludeHidden include_hidden,
+    GetTabletLocationsCallback callback) {
+  auto deadline = CoarseMonoClock::Now() + default_admin_operation_timeout();
+  data_->GetTabletLocations(this, tablet_ids, include_hidden, deadline, std::move(callback));
 }
 
 Result<TransactionStatusTablets> YBClient::GetTransactionStatusTablets(
@@ -2356,10 +2538,10 @@ Result<int> YBClient::WaitForYsqlBackendsCatalogVersion(
     const std::string& database_name, uint64_t version, const CoarseTimePoint& deadline,
     pid_t requestor_pg_backend_pid) {
   GetNamespaceInfoResponsePB resp;
-  RETURN_NOT_OK(GetNamespaceInfo("", database_name, YQL_DATABASE_PGSQL, &resp));
+  RETURN_NOT_OK(GetNamespaceInfo(database_name, YQL_DATABASE_PGSQL, &resp));
   PgOid database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(resp.namespace_().id()));
-  return WaitForYsqlBackendsCatalogVersion(database_oid, version, deadline,
-                                           requestor_pg_backend_pid);
+  return WaitForYsqlBackendsCatalogVersion(
+      database_oid, version, deadline, requestor_pg_backend_pid);
 }
 
 Result<int> YBClient::WaitForYsqlBackendsCatalogVersion(
@@ -2419,22 +2601,30 @@ Status YBClient::GetTablets(const YBTableName& table_name,
   return Status::OK();
 }
 
-Status YBClient::GetTabletsAndUpdateCache(
-    const YBTableName& table_name,
-    const int32_t max_tablets,
-    vector<TabletId>* tablet_uuids,
-    vector<string>* ranges,
-    std::vector<master::TabletLocationsPB>* locations) {
+Result<const TableId&> YBClient::LookupTableId(const YBTableName& table_name, TableId& scratch) {
+  if (table_name.has_table_id()) {
+    return table_name.table_id();
+  }
+
+  scratch = VERIFY_RESULT(GetYBTableInfo(table_name)).table_id;
+  return scratch;
+}
+
+Status YBClient::GetLocationsByTableIdAndUpdateCache(
+    const TableId& table_id,
+    std::vector<master::TabletLocationsPB>& locations) {
   RepeatedPtrField<TabletLocationsPB> tablets;
   PartitionListVersion partition_list_version;
-  RETURN_NOT_OK(GetTablets(
-      table_name, max_tablets, &tablets, &partition_list_version, RequireTabletsRunning::kFalse));
-  FillFromRepeatedTabletLocations(tablets, tablet_uuids, ranges, locations);
 
-  RETURN_NOT_OK(data_->meta_cache_->ProcessTabletLocations(
-      tablets, partition_list_version, /* lookup_rpc = */ nullptr, AllowSplitTablet::kFalse));
+  RETURN_NOT_OK(GetTabletsFromTableId(
+      table_id, /* max_tablets = */ 0, &tablets, &partition_list_version));
 
-  return Status::OK();
+  std::vector<TabletId> tablet_uuids;
+  FillFromRepeatedTabletLocations(tablets, &tablet_uuids, /* ranges = */ nullptr, &locations);
+  return data_->meta_cache_->ProcessTabletLocations(
+      tablets,
+      AllowSplitTablet::kFalse,
+      internal::LookupContext{ table_id, partition_list_version });
 }
 
 rpc::Messenger* YBClient::messenger() const {
@@ -2453,45 +2643,45 @@ ThreadPool *YBClient::callback_threadpool() {
   return data_->use_threadpool_for_callbacks_ ? data_->threadpool_.get() : nullptr;
 }
 
+void YBClient::SetCallbackCgroupProvider(std::function<Cgroup*(uint64_t)> provider) {
+  data_->callback_cgroup_provider_ = std::move(provider);
+}
+
+ThreadPoolToken* YBClient::GetOrCreateCallbackToken(uint64_t tag) {
+  if (!tag || !data_->callback_cgroup_provider_) {
+    return nullptr;
+  }
+  auto* cgroup = data_->callback_cgroup_provider_(tag);
+  if (!cgroup) {
+    return nullptr;
+  }
+  std::lock_guard lock(data_->per_tag_tokens_mutex_);
+  auto [it, inserted] = data_->per_tag_tokens_.try_emplace(tag);
+  if (inserted) {
+    it->second = data_->threadpool_->NewToken(ThreadPool::ExecutionMode::CONCURRENT);
+    it->second->SetTaskCgroup(cgroup);
+  }
+  return it->second.get();
+}
+
 const std::string& YBClient::proxy_uuid() const {
   return data_->uuid_;
 }
 
 const ClientId& YBClient::id() const {
-  return data_->id_;
+  return data_->request_id_allocator_->client_id();
 }
 
 const CloudInfoPB& YBClient::cloud_info() const {
   return data_->cloud_info_pb_;
 }
 
-std::pair<RetryableRequestId, RetryableRequestId> YBClient::NextRequestIdAndMinRunningRequestId() {
-  std::lock_guard lock(data_->tablet_requests_mutex_);
-  auto& requests = data_->requests_;
-  auto id = requests.request_id_seq++;
-  requests.running_requests.insert(id);
-  return std::make_pair(id, *requests.running_requests.begin());
+internal::RequestIdAllocation YBClient::NextRequestIdAndMinRunningRequestId() {
+  return data_->request_id_allocator_->Next();
 }
 
 void YBClient::AddMetaCacheInfo(JsonWriter* writer) const {
   data_->meta_cache_->AddAllTabletInfo(writer);
-}
-
-void YBClient::RequestsFinished(const RetryableRequestIdRange& request_id_range) {
-  if (request_id_range.empty()) {
-    return;
-  }
-  std::lock_guard lock(data_->tablet_requests_mutex_);
-  for (const auto& id : request_id_range) {
-    auto& requests = data_->requests_.running_requests;
-    auto it = requests.find(id);
-    if (it != requests.end()) {
-      requests.erase(it);
-    } else {
-      LOG_WITH_PREFIX(DFATAL) << "RequestsFinished called for an unknown request: "
-                              << id;
-    }
-  }
 }
 
 void YBClient::LookupTabletByKey(
@@ -2833,7 +3023,7 @@ Result<cdc::CompositeAttsMap> YBClient::GetPgCompositeAttsMap(const NamespaceNam
   return type_atts_map;
 }
 
-Result<pair<Schema, uint32_t>> YBClient::GetTableSchemaFromSysCatalog(
+Result<std::pair<Schema, uint32_t>> YBClient::GetTableSchemaFromSysCatalog(
     const TableId& table_id, const uint64_t read_time) {
   master::GetTableSchemaFromSysCatalogRequestPB req;
   master::GetTableSchemaFromSysCatalogResponsePB resp;
@@ -2844,9 +3034,14 @@ Result<pair<Schema, uint32_t>> YBClient::GetTableSchemaFromSysCatalog(
 
   CALL_SYNC_LEADER_MASTER_RPC_EX(Replication, req, resp, GetTableSchemaFromSysCatalog);
   RETURN_NOT_OK(SchemaFromPB(resp.schema(), &current_schema));
+
+  if (resp.has_pgschema_name() && !resp.pgschema_name().empty()) {
+    current_schema.SetSchemaName(resp.pgschema_name());
+  }
+
   VLOG(1) << "For table_id " << table_id << " found specific schema version from system catalog.";
 
-  return make_pair(current_schema, resp.version());
+  return std::make_pair(current_schema, resp.version());
 }
 
 Result<bool> YBClient::TableExists(const YBTableName& table_name) {
@@ -2898,7 +3093,7 @@ void YBClient::OpenTableAsync(
   DoOpenTableAsync(table_name, callback);
 }
 
-void YBClient::OpenTableAsync(const TableId& table_id, const OpenTableAsyncCallback& callback,
+void YBClient::OpenTableAsync(TableIdView table_id, const OpenTableAsyncCallback& callback,
                               master::IncludeHidden include_hidden,
                               master::GetTableSchemaResponsePB* resp) {
   DoOpenTableAsync(table_id, callback, include_hidden, resp);
@@ -2942,11 +3137,11 @@ void YBClient::GetTableSchemaCallback(
       });
 }
 
-shared_ptr<YBSession> YBClient::NewSession(MonoDelta delta) {
+std::shared_ptr<YBSession> YBClient::NewSession(MonoDelta delta) {
   return std::make_shared<YBSession>(this, delta);
 }
 
-shared_ptr<YBSession> YBClient::NewSession(CoarseTimePoint deadline) {
+std::shared_ptr<YBSession> YBClient::NewSession(CoarseTimePoint deadline) {
   return std::make_shared<YBSession>(this, deadline);
 }
 
@@ -3131,14 +3326,28 @@ Status YBClient::ClearMetacache(const std::string& namespace_id) {
   return data_->meta_cache_->ClearCacheEntries(namespace_id);
 }
 
-bool YBClient::RefreshTabletInfoWithConsensusInfo(
-    const tserver::TabletConsensusInfoPB& newly_received_info) {
+void YBClient::MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids) {
+  data_->meta_cache_->MarkTServersAsFollowers(ts_uuids);
+}
+
+template <class PB>
+bool YBClient::DoRefreshTabletInfoWithConsensusInfo(const PB& newly_received_info) {
   auto status = data_->meta_cache_->RefreshTabletInfoWithConsensusInfo(newly_received_info);
   if(!status.ok()) {
     VLOG(1) << "Partially refreshing meta-cache for tablet failed because " << status;
     return false;
   }
   return true;
+}
+
+bool YBClient::RefreshTabletInfoWithConsensusInfo(
+    const tserver::TabletConsensusInfoPB& newly_received_info) {
+  return DoRefreshTabletInfoWithConsensusInfo(newly_received_info);
+}
+
+bool YBClient::RefreshTabletInfoWithConsensusInfo(
+    const tserver::LWTabletConsensusInfoPB& newly_received_info) {
+  return DoRefreshTabletInfoWithConsensusInfo(newly_received_info);
 }
 
 int64_t YBClient::GetRaftConfigOpidIndex(const TabletId& tablet_id) {

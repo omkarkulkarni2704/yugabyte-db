@@ -32,6 +32,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -49,7 +50,9 @@
 #include "yb/master/leader_epoch.h"
 #include "yb/master/master_backup.pb.h"
 #include "yb/master/master_client.fwd.h"
+#include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_fwd.h"
+#include "yb/master/master_ysql_lease.fwd.h"
 #include "yb/master/sys_catalog_types.h"
 #include "yb/master/tasks_tracker.h"
 
@@ -90,6 +93,10 @@ struct ExternalTableSnapshotData {
   // tables' schemas and schema versions are added to the target tablet's superblock when applying
   // the clone_op.
   std::optional<int> new_table_schema_version = std::nullopt;
+  // When false, skip old DocDB vs new DocDB schema equality checks at import time for this table.
+  // This is set to false for YSQL tables that were undergoing DDL verification at backup time
+  // (i.e. the SysTablesEntryPB has ysql_ddl_txn_verifier_state).
+  bool validate_schema = true;
 };
 using ExternalTableSnapshotDataMap = std::unordered_map<TableId, ExternalTableSnapshotData>;
 
@@ -147,11 +154,14 @@ struct TabletReplicaDriveInfo {
   uint64 uncompressed_sst_file_size = 0;
   bool may_have_orphaned_post_split_data = true;
   uint64 total_size = 0;
+  uint64 vector_index_size = 0;
+  bool has_active_vector_index_backfill = false;
 
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(
         sst_files_size, wal_files_size, uncompressed_sst_file_size,
-        may_have_orphaned_post_split_data, total_size);
+        may_have_orphaned_post_split_data, total_size, vector_index_size,
+        has_active_vector_index_backfill);
   }
 };
 
@@ -193,8 +203,6 @@ struct TabletReplica {
   void UpdateDriveInfo(const TabletReplicaDriveInfo& info);
 
   void UpdateLeaderLeaseInfo(const TabletLeaderLeaseInfo& info);
-
-  bool IsStale() const;
 
   bool IsStarting() const;
 
@@ -318,6 +326,9 @@ class TabletInfo : public MetadataCowWrapper<PersistentTabletInfo> {
   // TODO: Make Set/Update private so users are forced to use the catalog manager wrappers which
   // update the tablet locations version.
   void SetReplicaLocations(std::shared_ptr<TabletReplicaMap> replica_locations);
+  // Removes this tablet's replicas from their tservers' replica load; later replica changes do not
+  // count. Called when the tablet is deleted or replaced.
+  void StopCountingReplicaLoad() EXCLUDES(lock_);
   std::shared_ptr<const TabletReplicaMap> GetReplicaLocations() const;
   Result<TSDescriptorPtr> GetLeader() const;
   Result<TabletReplicaDriveInfo> GetLeaderReplicaDriveInfo() const;
@@ -418,6 +429,9 @@ class TabletInfo : public MetadataCowWrapper<PersistentTabletInfo> {
   std::shared_ptr<TabletReplicaMap> replica_locations_ GUARDED_BY(lock_) =
       std::make_shared<TabletReplicaMap>();
 
+  // Whether replica_locations_ is counted in TSDescriptor::replica_load_.
+  bool counts_replica_load_ GUARDED_BY(lock_) = true;
+
   // Reported schema version (in-memory only).
   std::unordered_map<TableId, uint32_t> reported_schema_version_ GUARDED_BY(lock_);
 
@@ -460,12 +474,15 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
 
   bool is_running() const {
     // Historically, we have always treated PREPARING (tablets not yet ready) and RUNNING as the
-    // same. Changing it now will require all callers of this function to be aware of the new state.
+    // same, so preparing is also considered running even though the tablets are not all running.
+    // ALTERING tables are running.
     return pb.state() == SysTablesEntryPB::PREPARING || pb.state() == SysTablesEntryPB::RUNNING ||
            pb.state() == SysTablesEntryPB::ALTERING;
   }
 
-  bool visible_to_client() const { return is_running() && !is_hidden(); }
+  // A HIDING table is already dropped or removed by PITR. Exposing it would let a client with a
+  // stale cache write to a colocated table whose parent tablet still accepts writes.
+  bool visible_to_client() const { return is_running() && !started_hiding(); }
 
   bool is_hiding() const {
     return pb.hide_state() == SysTablesEntryPB::HIDING;
@@ -605,6 +622,10 @@ struct PersistentTableInfo : public Persistent<SysTablesEntryPB> {
     return SysTablesEntryPB_State_Name(pb.state());
   }
 
+  const std::string& hide_state_name() const {
+    return SysTablesEntryPB_HideState_Name(pb.hide_state());
+  }
+
   // Helper to set the state of the tablet with a custom message.
   void set_state(SysTablesEntryPB::State state, const std::string& msg);
 
@@ -660,6 +681,7 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   bool is_running() const;
   bool is_deleted() const;
   bool is_hidden() const;
+  bool started_hiding() const;
   bool IsPreparing() const;
   bool IsOperationalForClient() const {
     auto l = LockForRead();
@@ -705,10 +727,10 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   bool is_matview() const;
 
   // Return the table's ID. Does not require synchronization.
-  virtual const std::string& id() const override { return table_id_; }
+  virtual const TableId& id() const override { return table_id_; }
 
   // Return the indexed table id if the table is an index table. Otherwise, return an empty string.
-  std::string indexed_table_id() const;
+  TableId indexed_table_id() const;
 
   bool is_index() const {
     return !indexed_table_id().empty();
@@ -757,6 +779,8 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // Add a tablet to this table.
   Status AddTablet(const TabletInfoPtr& tablet);
 
+  Status AddTablet(const TabletInfoPtr& tablet, const PersistentTabletInfo& tablet_state);
+
   // Finds a tablet whose partition can be shrunk.
   // This is only used for transaction status tables.
   Result<TabletWithSplitPartitions> FindSplittableHashPartitionForStatusTable() const;
@@ -765,9 +789,9 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // new_tablet's partition should be the remainder of old_tablet's original partition.
   // This should only be used for transaction status tables, where the partition ranges
   // are not actually used.
-  void AddStatusTabletViaSplitPartition(TabletInfoPtr old_tablet,
-                                        const dockv::Partition& partition,
-                                        const TabletInfoPtr& new_tablet);
+  Result<TabletInfo::WriteLock> AddStatusTabletViaSplitPartition(TabletInfoPtr old_tablet,
+                                                                 const dockv::Partition& partition,
+                                                                 const TabletInfoPtr& new_tablet);
 
   // Replace existing tablet with a new one.
   Status ReplaceTablet(const TabletInfoPtr& old_tablet, const TabletInfoPtr& new_tablet);
@@ -780,13 +804,20 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // If deactivate_only is set to true then it only
   // deactivates the tablet (i.e. removes it only from partitions_ and not from tablets_).
   // See the declaration of partitions_ structure to understand what constitutes inactive tablets.
+  // REQUIRES: the caller holds a write lock on the tablet, since the tablet's partition is read
+  // from its dirty state. Use RemoveInactiveTablet below to drop an already deactivated tablet.
   Result<bool> RemoveTablet(
       const TabletId& tablet_id, DeactivateOnly deactivate_only = DeactivateOnly::kFalse);
 
   // Remove multiple tablets from this table.
   // Return true if all given tablets were removed from 'partitions_'.
+  // REQUIRES: the caller holds a write lock on each tablet. See RemoveTablet above.
   Result<bool> RemoveTablets(
       const TabletInfos& tablets, DeactivateOnly deactivate_only = DeactivateOnly::kFalse);
+
+  // Removes the tablet from 'tablets_' if it is inactive, i.e. no longer in 'partitions_'. Returns
+  // whether it is inactive. Requires no lock on the tablet.
+  bool RemoveInactiveTablet(const TabletInfoPtr& tablet);
 
   // This only returns tablets which are in RUNNING state.
   Result<TabletInfos> GetTabletsInRange(const GetTableLocationsRequestPB* req) const;
@@ -818,7 +849,10 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
 
   // Get info of the specified index.
   qlexpr::IndexInfo GetIndexInfo(const TableId& index_id) const;
-  std::vector<qlexpr::IndexInfo> GetIndexInfos() const;
+
+  // Get TableIds of all or a specific type of indexes.
+  TableIds GetIndexIds() const;
+  TableIds GetVectorIndexIds() const;
 
   // Returns true if all tablets of the table are deleted.
   Result<bool> AreAllTabletsDeleted() const;
@@ -847,6 +881,15 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // (dirty copy is modified) and yet to be persisted.
   Result<bool> AreAllTabletsRunning(const std::set<TabletId>& new_running_tablets = {});
 
+  // Atomically claims the right to schedule the post tablet create task set for this table.
+  // Returns true only for the first caller, and subsequent callers get false until
+  // ClearPostTabletCreateTasksScheduled() is called.
+  bool TrySetPostTabletCreateTasksScheduled();
+
+  // Clears the post tablet create tasks scheduled atomic, allowing the next caller to
+  // schedule the post tablet create task.
+  void ClearPostTabletCreateTasksScheduled();
+
   // Returns true if the table is backfilling an index.
   bool IsBackfilling() const {
     SharedLock l(lock_);
@@ -860,6 +903,30 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
     is_backfilling_ = false;
   }
 
+  // Store/retrieve the DDL transaction from the PG backend that initiated the backfill.
+  // Stored when CatalogManager::BackfillIndex moves the index from WRITE_AND_DELETE to
+  // DO_BACKFILL; retrieved when StartBackfillingData actually creates the BackfillTable.
+  // schema_version must be the table version produced by the permission update (current + 1).
+  void SetPendingBackfillRequesterTransaction(
+      std::optional<TransactionMetadata> txn, uint32_t schema_version) {
+    std::lock_guard l(lock_);
+    pending_backfill_requester_transaction_ = std::move(txn);
+    pending_backfill_requester_transaction_version_ = schema_version;
+  }
+
+  // Returns the stored transaction and clears it, but only if schema_version matches the value
+  // passed to SetPendingBackfillRequesterTransaction.  Returns nullopt otherwise so that a stale
+  // transaction from an earlier backfill attempt is never used for a later one.
+  std::optional<TransactionMetadata> TakePendingBackfillRequesterTransaction(
+      uint32_t schema_version) {
+    std::lock_guard l(lock_);
+    if (!pending_backfill_requester_transaction_ ||
+        pending_backfill_requester_transaction_version_ != schema_version) {
+      return std::nullopt;
+    }
+    return std::exchange(pending_backfill_requester_transaction_, std::nullopt);
+  }
+
   // Returns true if an "Alter" operation is in-progress.
   Result<bool> IsAlterInProgress(uint32_t version) const;
 
@@ -871,7 +938,7 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
 
   // Returns whether this is a type of table that will use tablespaces
   // for placement.
-  bool UsesTablespacesForPlacement() const;
+  bool TableTypeUsesTablespacesForPlacement() const;
 
   bool IsColocationParentTable() const;
   bool IsColocatedDbParentTable() const;
@@ -888,20 +955,15 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   bool IsSecondaryTable() const;
   bool IsSequencesSystemTable() const;
   bool IsSequencesSystemTable(const ReadLock& lock) const;
+  // YSQL tables backed by PG catalog have a pg schema name. DocDB-only tables such as
+  // system_postgres.sequences_data are excluded.
+  bool ShouldLookupPgSchemaName() const;
+  bool ShouldLookupPgSchemaName(const ReadLock& lock) const;
   bool IsXClusterDDLReplicationDDLQueueTable() const;
   bool IsXClusterDDLReplicationReplicatedDDLsTable() const;
   bool IsXClusterDDLReplicationTable() const {
     return LockForRead()->IsXClusterDDLReplicationTable();
   }
-
-  // Provides the ID of the tablespace that will be used to determine
-  // where the tablets for this table should be placed when the table
-  // is first being created.
-  TablespaceId TablespaceIdForTableCreation() const;
-
-  // Set the tablespace to use during table creation. This will determine
-  // where the tablets of the newly created table should reside.
-  void SetTablespaceIdForTableCreation(const TablespaceId& tablespace_id);
 
   void SetMatview();
 
@@ -915,6 +977,8 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   std::vector<TransactionId> EraseDdlTxnsWaitingForSchemaVersion(
       int schema_version) EXCLUDES(lock_);
 
+  std::vector<std::pair<int, TransactionId>> GetDdlTxnsWaitingForSchemaVersion() const;
+
   void AddDdlTxnForRollbackToSubTxnWaitingForSchemaVersion(
       int schema_version, const TransactionId& txn) EXCLUDES(lock_);
 
@@ -924,16 +988,29 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   bool IsUserCreated() const;
   bool IsUserTable() const;
   bool IsUserIndex() const;
+  bool HasUserSpecifiedPrimaryKey() const;
 
   bool IsUserCreated(const ReadLock& lock) const;
   bool IsUserTable(const ReadLock& lock) const;
   bool IsUserIndex(const ReadLock& lock) const;
+  bool HasUserSpecifiedPrimaryKey(const ReadLock& lock) const;
+
+  void SetExcludeAbortingTransactionId(const TransactionId& txn_id) {
+    std::lock_guard l(lock_);
+    exclude_aborting_transaction_id_ = txn_id;
+  }
+
+  TransactionId GetExcludeAbortingTransactionId() const {
+    SharedLock l(lock_);
+    return exclude_aborting_transaction_id_;
+  }
 
  private:
   friend class RefCountedThreadSafe<TableInfo>;
   ~TableInfo();
 
-  Status AddTabletUnlocked(const TabletInfoPtr& tablet) REQUIRES(lock_);
+  Status AddTabletUnlocked(
+      const TabletInfoPtr& tablet, const PersistentTabletInfo& tablet_state) REQUIRES(lock_);
   Result<bool> RemoveTabletUnlocked(
       const TableId& tablet_id,
       DeactivateOnly deactivate_only = DeactivateOnly::kFalse) REQUIRES(lock_);
@@ -958,7 +1035,9 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // with the introduction of DBClone, SELECT AS-OF features.
   // TODO(#24956) If a tablet T1[0,100] splits into T2[0,50] and T3[50,100] and later the table is
   // Hidden, the partitions_ structure may end up with T1 and T3 as start_keys are unique.
-  // TODO(#15043): remove tablets from tablets_ once they have been deleted from all TServers.
+  // DELETED tablets are removed from this map by CatalogManager::RemoveDeletedTabletsFromTables,
+  // except in a table that has started hiding or deleting, or with the cleanup turned off by a
+  // flag, so a DELETED tablet may still be present here.
   std::map<TabletId, std::weak_ptr<TabletInfo>> tablets_ GUARDED_BY(lock_);
 
   // Protects partitions_ and tablets_.
@@ -967,6 +1046,17 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // In memory state set during backfill to prevent multiple backfill jobs.
   bool is_backfilling_ = false;
 
+  // In-memory guard ensuring the post-tablet-create task set is scheduled at most once per table.
+  std::atomic<bool> post_tablet_create_tasks_scheduled_{false};
+
+  TransactionId exclude_aborting_transaction_id_ GUARDED_BY(lock_) {TransactionId::Nil()};
+
+  // DDL transaction from the PG backend that initiated the backfill, and the table schema version
+  // at which it was stored. Set when BackfillIndex updates permissions (WRITE_AND_DELETE ->
+  // DO_BACKFILL) and cleared when StartBackfillingData creates the BackfillTable.
+  std::optional<TransactionMetadata> pending_backfill_requester_transaction_ GUARDED_BY(lock_);
+  uint32_t pending_backfill_requester_transaction_version_ GUARDED_BY(lock_) = 0;
+
   std::atomic<bool> is_system_{false};
 
   const bool colocated_;
@@ -974,13 +1064,6 @@ class TableInfo : public RefCountedThreadSafe<TableInfo>,
   // The last error Status of the currently running CreateTable. Will be OK, if freshly constructed
   // object, or if the CreateTable was successful.
   Status create_table_error_;
-
-  // This field denotes the tablespace id that the user specified while
-  // creating the table. This will be used only to place tablets at the time
-  // of table creation. At all other times, this information needs to be fetched
-  // from PG catalog tables because the user may have used Alter Table to change
-  // the table's tablespace.
-  TablespaceId tablespace_id_for_table_creation_;
 
   // This field denotes the table is under xcluster bootstrapping. This is used to prevent create
   // table from completing. Not needed once D23712 lands.
@@ -1137,7 +1220,8 @@ class ObjectLockInfo : public MetadataCowWrapper<PersistentObjectLockInfo> {
   virtual const std::string& id() const override { return ts_uuid_; }
 
   Result<std::variant<ObjectLockInfo::WriteLock, SysObjectLockEntryPB::LeaseInfoPB>>
-  RefreshYsqlOperationLease(const NodeInstancePB& instance, MonoDelta lease_ttl) EXCLUDES(mutex_);
+  RefreshYsqlOperationLease(const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl)
+      EXCLUDES(mutex_);
 
   virtual void Load(const SysObjectLockEntryPB& metadata) override;
 
@@ -1160,6 +1244,34 @@ struct PersistentClusterConfigInfo : public Persistent<SysClusterConfigEntryPB> 
 // This is the in memory representation of the cluster config information serialized proto data,
 // using metadata() for CowObject access.
 class ClusterConfigInfo : public SingletonMetadataCowWrapper<PersistentClusterConfigInfo> {};
+
+// This wraps around the proto holding the cluster-wide ysql catalog history retention pin. The
+// master leader publishes it from the pins tservers report to it; every master reads it back so
+// that a follower does not compact catalog history out from under a pinned read time it cannot
+// see.
+struct PersistentHistoryRetentionPinInfo : public Persistent<SysHistoryRetentionPinEntryPB> {};
+
+class HistoryRetentionPinInfo
+    : public SingletonMetadataCowWrapper<PersistentHistoryRetentionPinInfo> {
+ public:
+  HybridTime ysql_pin() const { return HybridTime(ysql_pin_.load(std::memory_order_acquire)); }
+
+  void Load(const SysHistoryRetentionPinEntryPB& metadata) override {
+    SingletonMetadataCowWrapper::Load(metadata);
+    RefreshCachedYsqlPin();
+  }
+
+  void RefreshCachedYsqlPin() {
+    auto l = LockForRead();
+    ysql_pin_.store(
+        l->pb.has_ysql_oldest_pinned_read_time() ? l->pb.ysql_oldest_pinned_read_time()
+                                                 : HybridTime::kInvalid.value(),
+        std::memory_order_release);
+  }
+
+ private:
+  std::atomic<HybridTimeRepr> ysql_pin_{HybridTime::kInvalid.value()};
+};
 
 struct PersistentRedisConfigInfo : public Persistent<SysRedisConfigEntryPB> {};
 
@@ -1299,7 +1411,7 @@ auto AddInfoEntryToPB(Info* info, google::protobuf::RepeatedPtrField<SysRowEntry
 
 struct SplitTabletIds {
   const TabletId& source;
-  const std::pair<const TabletId&, const TabletId&> children;
+  const std::vector<TabletId>& children;
 
   std::string ToString() const {
     return YB_STRUCT_TO_STRING(source, children);
@@ -1315,6 +1427,10 @@ struct PersistentCDCStreamInfo : public Persistent<SysCDCStreamEntryPB> {
 
   const google::protobuf::RepeatedPtrField<std::string>& unqualified_table_id() const {
     return pb.unqualified_table_id();
+  }
+
+  const google::protobuf::RepeatedPtrField<std::string>& dropped_table_id() const {
+    return pb.dropped_table_id();
   }
 
   const NamespaceId& namespace_id() const {
@@ -1362,11 +1478,25 @@ class CDCStreamInfo : public RefCountedThreadSafe<CDCStreamInfo>,
 
   const ReplicationSlotName GetCdcsdkYsqlReplicationSlotName() const;
 
+  // Whether the stream's table set is governed by the publication it is bound to.
+  bool IsCdcsdkYsqlPublicationsBoundStream() const;
+
+  // Name of the publication this stream is statically bound to. Non-empty exactly when
+  // IsCdcsdkYsqlPublicationsBoundStream() returns true.
+  const std::string GetCdcsdkYsqlBoundPublicationName() const;
+
+  // Whether a newly created table joins this publications bound stream.
+  bool CdcsdkYsqlIncludesNewTables() const;
+
   bool IsConsistentSnapshotStream() const;
 
   const google::protobuf::Map<::std::string, ::yb::PgReplicaIdentity> GetReplicaIdentityMap() const;
 
   bool IsDynamicTableAdditionDisabled() const;
+
+  bool IsTablesWithoutPrimaryKeyAllowed() const;
+
+  bool DetectPublicationChangesImplicitly() const;
 
   std::string ToString() const override;
 
@@ -1630,6 +1760,12 @@ class SnapshotInfo : public RefCountedThreadSafe<SnapshotInfo>,
 
 bool IsReplicationInfoSet(const ReplicationInfoPB& replication_info);
 
+// Instantiates a new tablet without any write locks or starting mutation.
+// If tablet_id is not specified, generates a new id via GenerateObjectId().
+TabletInfoPtr MakeUnlockedTabletInfo(
+    const TableInfoPtr& table,
+    const TabletId& tablet_id = TabletId());
+
 // Leaves the tablet "write locked" with the new info in the "dirty" state field.
 TabletInfoPtr MakeTabletInfo(
     const TableInfoPtr& table,
@@ -1651,3 +1787,41 @@ void SetupTabletInfo(
     SysTabletsEntryPB::State state);
 
 } // namespace yb::master
+
+namespace yb {
+
+// CowObject hooks specialized for the table/tablet COW objects to enforce the table<->tablet
+// commit-order rule (#10304); see cow_object.h. The tablet maintains the per-thread
+// held-tablet-write-lock count; the table asserts none are held when it commits.
+template <>
+inline void CowObject<master::PersistentTabletInfo>::PostStartMutation() {
+  if (!exclude_from_held_tablet_count_) {
+    ++MutableHeldTabletWriteLockCount();
+  }
+}
+template <>
+inline void CowObject<master::PersistentTabletInfo>::PostAbortMutation() {
+  if (!exclude_from_held_tablet_count_) {
+    --MutableHeldTabletWriteLockCount();
+  }
+}
+template <>
+inline void CowObject<master::PersistentTabletInfo>::PostCommitMutation() {
+  if (!exclude_from_held_tablet_count_) {
+    --MutableHeldTabletWriteLockCount();
+  }
+}
+template <>
+inline void CowObject<master::PersistentTableInfo>::PreCommitMutation() {
+  bool holding_tablet_write_locks = MutableHeldTabletWriteLockCount() != 0;
+  bool assert_suppressed = MutableTableCommitAssertSuppressionDepth() != 0;
+  if (holding_tablet_write_locks && !assert_suppressed) {
+    LOG(DFATAL)
+        << "Committing a table COW object while holding "
+        << MutableHeldTabletWriteLockCount()
+        << " tablet write lock(s): potential ProcessTabletReportBatch deadlock (#10304). "
+        << "Commit/release all tablet write locks before committing the table.";
+  }
+}
+
+}  // namespace yb

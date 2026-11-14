@@ -40,7 +40,7 @@ import org.yb.CommonNet.PlacementInfoPB;
 import org.yb.CommonNet.ReplicationInfoPB;
 import org.yb.client.AbstractModifyMasterClusterConfig;
 import org.yb.client.ProtobufHelper;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 
 @Slf4j
@@ -76,7 +76,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       log.info("Running {}: masterAddresses={}.", getName(), universe.getMasterAddresses());
 
       ModifyUniverseConfig modifyConfig =
@@ -94,9 +94,11 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
         ModifyUniverseConfig.mapToCloudInfoPB(
             primaryCluster.placementInfo,
             (az, cloudInfo) -> {
-              List<CloudInfoPB> list =
-                  rankings.computeIfAbsent(az.leaderPreference, x -> new ArrayList<>());
-              list.add(cloudInfo);
+              if (az.leaderPreference > 0) {
+                List<CloudInfoPB> list =
+                    rankings.computeIfAbsent(az.leaderPreference, x -> new ArrayList<>());
+                list.add(cloudInfo);
+              }
             });
         client.setPreferredZones(rankings);
       }
@@ -117,7 +119,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
     final List<Cluster> targetClusterStates;
 
     public ModifyUniverseConfig(
-        YBClient client,
+        YBClientApi client,
         UUID universeUUID,
         Set<String> blacklistNodes,
         List<Cluster> targetClusterStates) {
@@ -129,7 +131,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
 
     public static void generatePlacementInfoPB(
         PlacementInfoPB.Builder placementInfoPB, Cluster cluster) {
-      PlacementInfo placementInfo = cluster.placementInfo;
+      PlacementInfo placementInfo = cluster.getOverallPlacement();
       mapToCloudInfoPB(
           placementInfo,
           (placementAz, ccb) -> {
@@ -193,7 +195,7 @@ public class UpdatePlacementInfo extends UniverseTaskBase {
           getTargetClusterState(
               universe.getUniverseDetails().getPrimaryCluster(), targetClusterStates);
 
-      PlacementInfo placementInfo = primaryCluster.placementInfo;
+      PlacementInfo placementInfo = primaryCluster.getOverallPlacement();
       generatePlacementInfoPB(placementInfoPB, primaryCluster);
 
       List<Cluster> readOnlyClusters = universe.getUniverseDetails().getReadOnlyClusters();

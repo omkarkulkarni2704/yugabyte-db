@@ -13,11 +13,12 @@
 
 #include "yb/yql/redis/redisserver/redis_service.h"
 
+#include <semaphore>
 #include <thread>
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/lockfree/queue.hpp>
-#include "yb/util/flags.h"
+#include <boost/thread/locks.hpp>
 
 #include "yb/client/client.h"
 #include "yb/client/error.h"
@@ -32,18 +33,18 @@
 #include "yb/common/wire_protocol.h"
 
 #include "yb/gutil/casts.h"
-#include "yb/gutil/strings/join.h"
 
 #include "yb/master/master_heartbeat.pb.h"
 
 #include "yb/rpc/connection.h"
 #include "yb/rpc/rpc_controller.h"
-#include "yb/rpc/rpc_introspection.pb.h"
 
 #include "yb/tserver/tablet_server_interface.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
-#include "yb/util/locks.h"
+#include "yb/util/atomic.h"
+#include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/memory/mc_types.h"
 #include "yb/util/metrics.h"
@@ -59,11 +60,10 @@
 using std::string;
 using std::vector;
 
-using yb::operator"" _MB;
+using yb::operator""_MB;
 using namespace std::literals;
 using namespace std::placeholders;
 using yb::client::YBMetaDataCache;
-using strings::Substitute;
 using yb::rpc::Connection;
 
 DEFINE_REDIS_histogram_EX(error,
@@ -115,6 +115,11 @@ DEFINE_UNKNOWN_int32(redis_password_caching_duration_ms, 5000,
 
 DEFINE_UNKNOWN_bool(redis_safe_batch, true, "Use safe batching with Redis service");
 DEFINE_UNKNOWN_bool(enable_redis_auth, true, "Enable AUTH for the Redis service");
+
+DEFINE_test_flag(int32, redis_delay_session_release_ms, 0,
+                 "Delay before a completed block returns its session to the pool. Responses are "
+                 "already queued to the client at that point, so this widens the window in which "
+                 "the client sees a command as done while the session is still checked out.");
 
 DECLARE_string(placement_cloud);
 DECLARE_string(placement_region);
@@ -216,12 +221,12 @@ class Operation {
     return operation_ ? operation_->space_used_by_request() : 0;
   }
 
-  RedisResponsePB& response() {
+  RedisResponseMsg& response() {
     switch (type_) {
       case OperationType::kRead:
-        return *down_cast<YBRedisReadOp*>(operation_.get())->mutable_response();
+        return down_cast<YBRedisReadOp*>(operation_.get())->response();
       case OperationType::kWrite:
-        return *down_cast<YBRedisWriteOp*>(operation_.get())->mutable_response();
+        return down_cast<YBRedisWriteOp*>(operation_.get())->response();
       case OperationType::kNone: FALLTHROUGH_INTENDED;
       case OperationType::kLocal:
         FATAL_INVALID_ENUM_VALUE(OperationType, type_);
@@ -261,7 +266,7 @@ class Operation {
 
   void GetKeys(RedisKeyList* keys) const {
     if (FLAGS_redis_safe_batch) {
-      keys->emplace_back(operation_ ? operation_->GetKey() : Slice());
+      keys->emplace_back(operation_ ? operation_->GetKey() : std::string_view());
     }
   }
 
@@ -294,14 +299,14 @@ class Operation {
 
     if (status.ok()) {
       if (operation_) {
-        call_->RespondSuccess(index_, metrics_, &response());
+        call_->RespondSuccess(
+            index_, metrics_, std::shared_ptr<LWRedisResponsePB>(operation_, &response()));
       } else {
-        RedisResponsePB resp;
-        call_->RespondSuccess(index_, metrics_, &resp);
+        call_->RespondSuccess(index_, metrics_, rpc::MakeSharedMessage<LWRedisResponsePB>());
       }
     } else if ((type_ == OperationType::kRead || type_ == OperationType::kWrite) &&
                response().code() == RedisResponsePB_RedisStatusCode_SERVER_ERROR) {
-      call_->Respond(index_, false, &response());
+      call_->Respond(index_, false, std::shared_ptr<LWRedisResponsePB>(operation_, &response()));
     } else {
       call_->RespondFailure(index_, status);
     }
@@ -463,7 +468,7 @@ class Block : public std::enable_shared_from_this<Block> {
     bool tablet_not_found = false;
     if (!flush_status->status.ok()) {
       for (const auto& error : flush_status->errors) {
-        if (error->status().IsNotFound()) {
+        if (error->status().IsNotFound() || error->status().IsDeleted()) {
           tablet_not_found = true;
         }
         op_errors[&error->failed_op()] = std::move(error->status());
@@ -494,6 +499,7 @@ class Block : public std::enable_shared_from_this<Block> {
     auto allow_local_calls_in_curr_thread = false;
     if (session_) {
       allow_local_calls_in_curr_thread = session_->allow_local_calls_in_curr_thread();
+      AtomicFlagSleepMs(&FLAGS_TEST_redis_delay_session_release_ms);
       session_pool_->Release(session_);
       session_.reset();
     }
@@ -810,6 +816,35 @@ struct RedisServiceImplData : public RedisServiceData {
   MonoTime redis_cached_password_validity_expiry_;
   vector<string> redis_cached_passwords_;
 
+  // A batch context holds raw pointers into this object, session_pool_ among them, and its blocks
+  // are completed by YBClient flush callbacks running on client threads that server shutdown does
+  // not synchronize with. So this object has to outlive every context it handed itself to.
+  // outstanding_contexts_ counts those contexts plus one reference for the service itself;
+  // whoever drops it to zero posts contexts_drained_.
+  void RegisterContext() {
+    outstanding_contexts_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void UnregisterContext() {
+    if (outstanding_contexts_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      contexts_drained_.release();
+    }
+  }
+
+  // Every operation is bounded by redis_service_yb_client_timeout_millis, so all callbacks
+  // eventually run and this wait terminates.
+  void WaitForOutstandingContexts() {
+    // Drop the service's own reference, so the last context to go posts the semaphore.
+    UnregisterContext();
+    while (!contexts_drained_.try_acquire_for(1s)) {
+      LOG(WARNING) << "Waiting for " << outstanding_contexts_.load(std::memory_order_acquire)
+                   << " in-flight Redis batches to complete";
+    }
+  }
+
+  std::atomic<size_t> outstanding_contexts_{1};
+  std::binary_semaphore contexts_drained_{0};
+
   RedisServer* server_ = nullptr;
 };
 
@@ -825,9 +860,12 @@ class BatchContextImpl : public BatchContext {
         operations_(&arena_),
         lookups_left_(0),
         tablets_(&arena_) {
+    impl_data_->RegisterContext();
   }
 
-  virtual ~BatchContextImpl() {}
+  virtual ~BatchContextImpl() {
+    impl_data_->UnregisterContext();
+  }
 
   const RedisClientCommand& command(size_t idx) const override {
     return call_->client_batch()[idx];
@@ -915,6 +953,10 @@ class BatchContextImpl : public BatchContext {
     return Format("{ tablets: $0 }", tablets_);
   }
 
+  const ThreadSafeArenaPtr& arena() const override {
+    return thread_safe_arena_;
+  };
+
  private:
   template <class... Args>
   void DoApply(Args&&... args) {
@@ -978,6 +1020,7 @@ class BatchContextImpl : public BatchContext {
   std::atomic<bool> retry_lookups_;
   std::atomic<size_t> lookups_left_;
   MCUnorderedMap<Slice, TabletOperations, Slice::Hash> tablets_;
+  ThreadSafeArenaPtr thread_safe_arena_ = SharedThreadSafeArena();
 };
 
 } // namespace
@@ -987,10 +1030,7 @@ class RedisServiceImpl::Impl {
   Impl(RedisServer* server, string yb_tier_master_address);
 
   ~Impl() {
-    // Wait for DebugSleep to finish.
-    // We use DebugSleep only during tests.
-    // So just for long enough, giving extra 400ms for it.
-    std::this_thread::sleep_for(500ms);
+    data_.WaitForOutstandingContexts();
   }
 
   void Handle(yb::rpc::InboundCallPtr call_ptr);
@@ -1487,7 +1527,7 @@ void RedisServiceImpl::Impl::Handle(rpc::InboundCallPtr call_ptr) {
       continue;
     } else if (!AllowedInClientMode(cmd_info, conn_context->ClientMode())) {
       RespondWithFailure(
-          call, idx, Substitute(
+          call, idx, Format(
                          "Command $0 not allowed in client mode $1.", cmd_info->name,
                          yb::ToString(conn_context->ClientMode())));
       continue;

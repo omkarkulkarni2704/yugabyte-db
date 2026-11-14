@@ -13,10 +13,12 @@ package com.yugabyte.yw.forms;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.yugabyte.yw.cloud.UniverseResourceDetails;
 import com.yugabyte.yw.cloud.UniverseResourceDetails.Context;
-import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.AllowedTasks;
+import com.yugabyte.yw.common.ConfigHelper;
+import com.yugabyte.yw.common.KubernetesUtil;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -24,19 +26,23 @@ import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.DrConfig;
+import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.common.YbaApi;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
 import io.swagger.annotations.ApiModel;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -45,6 +51,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.yaml.snakeyaml.Yaml;
 import play.Environment;
+import play.libs.Json;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
 // TODO is this description accurate?
@@ -66,12 +73,17 @@ public class UniverseResp {
     if (batchRollEnabled) {
       rollMaxBatchSize = UpgradeTaskBase.getMaxNodesToRoll(universe);
     }
+    String ybaSoftwareVersion = currentYbaSoftwareVersion();
+    String localInstanceAddress = HighAvailabilityConfig.getLocalInstanceAddress().orElse(null);
     return new UniverseResp(
         universe,
         taskUUID,
         resourceDetails,
         allowedTasks.get(universe.getUniverseUUID()),
-        rollMaxBatchSize);
+        rollMaxBatchSize,
+        ybaSoftwareVersion,
+        localInstanceAddress,
+        confGetter);
   }
 
   public static List<UniverseResp> create(
@@ -91,6 +103,8 @@ public class UniverseResp {
           }
         });
 
+    String ybaSoftwareVersion = currentYbaSoftwareVersion();
+    String localInstanceAddress = HighAvailabilityConfig.getLocalInstanceAddress().orElse(null);
     return universeList.stream()
         .map(
             universe ->
@@ -98,13 +112,41 @@ public class UniverseResp {
                     universe,
                     null,
                     customer,
-                    context.getProvider(
-                        UUID.fromString(
-                            universe.getUniverseDetails().getPrimaryCluster().userIntent.provider)),
+                    context.getProvider(getProviderUUID(universe)),
                     UniverseResourceDetails.create(universe.getUniverseDetails(), context),
                     allowedTasks.get(universe.getUniverseUUID()),
-                    suggests.get(universe.getUniverseUUID())))
+                    suggests.get(universe.getUniverseUUID()),
+                    ybaSoftwareVersion,
+                    localInstanceAddress,
+                    confGetter))
         .collect(Collectors.toList());
+  }
+
+  /**
+   * YBA release to be injected to API responses for the sake of backwards compatibility of removed
+   * platformVersion field.
+   */
+  private static String currentYbaSoftwareVersion() {
+    try {
+      ConfigHelper configHelper = StaticInjectorHolder.injector().instanceOf(ConfigHelper.class);
+      Object v = configHelper.getConfig(ConfigHelper.ConfigType.SoftwareVersion).get("version");
+      return v == null ? null : Objects.toString(v, null);
+    } catch (RuntimeException e) {
+      log.warn("Could not read YBA software version for UniverseResp: ", e);
+      return null;
+    }
+  }
+
+  private static UUID getProviderUUID(Universe universe) {
+    return universe
+        .getUniverseDetails()
+        .getPrimaryCluster()
+        .userIntent
+        .getAllProviderUUIDs()
+        .stream()
+        .sorted()
+        .findFirst()
+        .get();
   }
 
   private static void fillRegions(Collection<Universe> universes) {
@@ -136,8 +178,7 @@ public class UniverseResp {
   public static void fillClusterRegions(List<Cluster> clusters) {
     Set<UUID> regionUuids =
         clusters.stream()
-            .filter(cluster -> CollectionUtils.isNotEmpty(cluster.userIntent.regionList))
-            .flatMap(cluster -> cluster.userIntent.regionList.stream())
+            .flatMap(c -> getClusterRegionUUIDs(c).stream())
             .collect(Collectors.toSet());
     if (CollectionUtils.isEmpty(regionUuids)) {
       return;
@@ -146,15 +187,36 @@ public class UniverseResp {
         Region.findByUuids(regionUuids).stream()
             .collect(Collectors.toMap(region -> region.getUuid(), Function.identity()));
     clusters.stream()
-        .filter(cluster -> CollectionUtils.isNotEmpty(cluster.userIntent.regionList))
         .forEach(
             cluster -> {
               cluster.regions =
-                  cluster.userIntent.regionList.stream()
+                  getClusterRegionUUIDs(cluster).stream()
                       .filter(regionMap::containsKey)
                       .map(regionMap::get)
                       .collect(Collectors.toList());
             });
+  }
+
+  private static Set<UUID> getClusterRegionUUIDs(Cluster cluster) {
+    Set<UUID> result = new HashSet<>();
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+    if (placementInfo != null) {
+      placementInfo
+          .azInfoStream()
+          .filter(azInfo -> azInfo.region != null && azInfo.region.uuid != null)
+          .forEach(azInfo -> result.add(azInfo.region.uuid));
+    }
+    return result;
+  }
+
+  private static void copyClusterRegions(
+      UniverseDefinitionTaskParams source, UniverseDefinitionTaskParams target) {
+    Map<UUID, Cluster> currentClusters =
+        source.clusters.stream().collect(Collectors.toMap(c -> c.uuid, c -> c));
+    // source.clusters should be the same as target.clusters (as it was just json copy)
+    for (Cluster cluster : target.clusters) {
+      cluster.regions = currentClusters.get(cluster.uuid).regions;
+    }
   }
 
   @ApiModelProperty(value = "Universe UUID")
@@ -203,12 +265,38 @@ public class UniverseResp {
   @YbaApi(visibility = YbaApi.YbaApiVisibility.INTERNAL, sinceYBAVersion = "2024.1.0.0")
   public final RollMaxBatchSize rollMaxBatchSize;
 
+  @ApiModelProperty(value = "YugabyteDB Anywhere platform software version for this YBA instance")
+  public final String platformVersion;
+
+  @ApiModelProperty(
+      value =
+          "YbaApi Internal. Whether YBA scrapes the node_exporter sidecar on this Kubernetes"
+              + " universe")
+  @YbaApi(visibility = YbaApi.YbaApiVisibility.INTERNAL, sinceYBAVersion = "2026.2.0.0")
+  public final boolean nodeExporterSidecarScraped;
+
   public UniverseResp(Universe entity) {
-    this(entity, null, null, null, null);
+    this(
+        entity,
+        null,
+        null,
+        null,
+        null,
+        currentYbaSoftwareVersion(),
+        HighAvailabilityConfig.getLocalInstanceAddress().orElse(null),
+        null);
   }
 
   public UniverseResp(Universe entity, UUID taskUUID) {
-    this(entity, taskUUID, null, null, null);
+    this(
+        entity,
+        taskUUID,
+        null,
+        null,
+        null,
+        currentYbaSoftwareVersion(),
+        HighAvailabilityConfig.getLocalInstanceAddress().orElse(null),
+        null);
   }
 
   public UniverseResp(
@@ -216,16 +304,39 @@ public class UniverseResp {
       UUID taskUUID,
       UniverseResourceDetails resources,
       AllowedTasks allowedTasks,
-      RollMaxBatchSize rollMaxBatchSize) {
+      RollMaxBatchSize rollMaxBatchSize,
+      RuntimeConfGetter confGetter) {
+    this(
+        entity,
+        taskUUID,
+        resources,
+        allowedTasks,
+        rollMaxBatchSize,
+        currentYbaSoftwareVersion(),
+        HighAvailabilityConfig.getLocalInstanceAddress().orElse(null),
+        confGetter);
+  }
+
+  public UniverseResp(
+      Universe entity,
+      UUID taskUUID,
+      UniverseResourceDetails resources,
+      AllowedTasks allowedTasks,
+      RollMaxBatchSize rollMaxBatchSize,
+      String platformVersion,
+      String localInstanceAddress,
+      RuntimeConfGetter confGetter) {
     this(
         entity,
         taskUUID,
         Customer.get(entity.getCustomerId()),
-        Provider.getOrBadRequest(
-            UUID.fromString(entity.getUniverseDetails().getPrimaryCluster().userIntent.provider)),
+        Provider.getOrBadRequest(getProviderUUID(entity)),
         resources,
         allowedTasks,
-        rollMaxBatchSize);
+        rollMaxBatchSize,
+        platformVersion,
+        localInstanceAddress,
+        confGetter);
   }
 
   public UniverseResp(
@@ -235,13 +346,26 @@ public class UniverseResp {
       Provider provider,
       UniverseResourceDetails resources,
       AllowedTasks allowedTasks,
-      RollMaxBatchSize rollMaxBatchSize) {
+      RollMaxBatchSize rollMaxBatchSize,
+      String platformVersion,
+      String localInstanceAddress,
+      RuntimeConfGetter confGetter) {
     universeUUID = entity.getUniverseUUID();
     name = entity.getName();
     creationDate = entity.getCreationDate().toString();
     version = entity.getVersion();
     dnsName = getDnsName(customer, provider);
-    universeDetails = new UniverseDefinitionTaskParamsResp(entity.getUniverseDetails(), entity);
+    UniverseDefinitionTaskParams details = entity.getUniverseDetails();
+    if (Util.isMulticloud(entity)) {
+      details =
+          Json.fromJson(
+              Json.toJson(entity.getUniverseDetails()), UniverseDefinitionTaskParams.class);
+      Util.convertSingleProviderSpecsToOldSchema(confGetter, details);
+      // regions is READ_ONLY, so the JSON clone above does not deserialize it.
+      // create() fills regions on the entity in one query; other constructors fill here.
+      copyClusterRegions(entity.getUniverseDetails(), details);
+    }
+    universeDetails = new UniverseDefinitionTaskParamsResp(details, entity, localInstanceAddress);
     this.taskUUID = taskUUID;
     this.resources = resources;
     universeConfig = entity.getConfig();
@@ -257,6 +381,14 @@ public class UniverseResp {
     this.allowedTasks = allowedTasks == null ? null : new AllowedUniverseTasksResp(allowedTasks);
 
     this.rollMaxBatchSize = rollMaxBatchSize;
+    this.platformVersion = platformVersion;
+    this.nodeExporterSidecarScraped =
+        confGetter != null
+            && Util.isKubernetesBasedUniverse(entity)
+            && KubernetesUtil.isNodeExporterSidecarEnabled(
+                entity.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion,
+                entity,
+                confGetter);
   }
 
   // TODO(UI folks): Remove this. This is redundant as it is already available in resources
@@ -284,18 +416,12 @@ public class UniverseResp {
     UniverseDefinitionTaskParams.Cluster cluster =
         universe.getUniverseDetails().getPrimaryCluster();
     String sampleAppCommand;
-    if (cluster.userIntent.providerType == null) {
-      return null;
-    }
-    boolean isKubernetesProvider =
-        cluster.userIntent.providerType.equals(Common.CloudType.kubernetes);
+    boolean isKubernetesProvider = Util.isKubernetesBasedUniverse(universe.getUniverseDetails());
     // Building --nodes param value of the command
     nodeDetailsSet.stream()
         .filter(
             nodeDetails ->
-                (nodeDetails.isTserver
-                    && nodeDetails.state != null
-                    && nodeDetails.state.name().equals("Live")))
+                (nodeDetails.isTserver && nodeDetails.state == NodeDetails.NodeState.Live))
         .forEach(
             nodeDetails ->
                 nodeBuilder.append(

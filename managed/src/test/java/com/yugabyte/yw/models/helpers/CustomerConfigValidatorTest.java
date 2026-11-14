@@ -12,6 +12,7 @@ import static com.yugabyte.yw.models.configs.validators.ConfigDataValidator.fiel
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.BACKUP_LOCATION_FIELDNAME;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_AZURE;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_GCS;
+import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_NFS;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_S3;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.REGION_FIELDNAME;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.REGION_LOCATIONS_FIELDNAME;
@@ -24,6 +25,8 @@ import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.azure.core.http.rest.PagedIterable;
@@ -44,7 +47,10 @@ import com.google.cloud.storage.StorageException;
 import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.common.*;
 import com.yugabyte.yw.common.CloudUtil.ExtraPermissionToValidate;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigType;
 import com.yugabyte.yw.models.configs.StubbedCustomerConfigValidator;
@@ -99,7 +105,9 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             mockStorageUtilFactory,
             app.injector().instanceOf(RuntimeConfGetter.class),
             mockAWSUtil,
-            mockGCPUtil);
+            mockAZUtil,
+            mockGCPUtil,
+            mockOCIUtil);
     when(mockStorageUtilFactory.getCloudUtil("AZ")).thenReturn(mockAZUtil);
     doCallRealMethod().when(mockAWSUtil).getRegionLocationsMap(any());
     doCallRealMethod().when(mockGCPUtil).getRegionLocationsMap(any());
@@ -297,11 +305,12 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     S3Client client = mock(S3Client.class);
     doCallRealMethod()
         .when(mockAWSUtil)
-        .validateOnBucket(client, bucket, "", ImmutableList.of(ExtraPermissionToValidate.NULL));
+        .validateOnBucket(
+            client, bucket, "", ImmutableList.of(ExtraPermissionToValidate.NULL), false);
     assertThat(
         () ->
             mockAWSUtil.validateOnBucket(
-                client, bucket, "", ImmutableList.of(ExtraPermissionToValidate.NULL)),
+                client, bucket, "", ImmutableList.of(ExtraPermissionToValidate.NULL), false),
         thrown(
             PlatformServiceException.class,
             "Unsupported permission "
@@ -322,7 +331,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             client,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     UUID myUUID = UUID.randomUUID();
     String fileName = myUUID.toString() + ".txt";
@@ -386,7 +396,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             client,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     UUID myUUID = UUID.randomUUID();
     String fileName = myUUID.toString() + ".txt";
@@ -418,7 +429,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             client,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     S3Object object = mock(S3Object.class);
     ResponseInputStream<GetObjectResponse> inputStream = mock(ResponseInputStream.class);
@@ -472,7 +484,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             client,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     S3Object object = mock(S3Object.class);
     ResponseInputStream<GetObjectResponse> inputStream = mock(ResponseInputStream.class);
@@ -528,7 +541,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             client,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     S3Object object = mock(S3Object.class);
     ResponseInputStream<GetObjectResponse> inputStream = mock(ResponseInputStream.class);
@@ -648,6 +662,33 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     }
   }
 
+  @Test
+  public void testValidateDataContent_Storage_GCS_FederationConfigSkipsCredentialValidation() {
+    // A useGcpIam GCS config (GKE workload identity or cross-cloud federation) must skip the
+    // credential/bucket check even when creds are refused; only the URL format is validated.
+    ((StubbedCustomerConfigValidator) customerConfigValidator).setRefuseKeys(true);
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, "gs://itest-backup/test");
+    data.put("USE_GCP_IAM", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_GCS, data);
+    // Does not throw despite refuseKeys=true.
+    customerConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testValidateDataContent_Storage_S3_FederationConfigSkipsCredentialValidation() {
+    // A cross-cloud federation S3 config (S3-on-GCP) must skip the credential/bucket check even
+    // when creds are refused; only the URL format is validated.
+    ((StubbedCustomerConfigValidator) customerConfigValidator).setRefuseKeys(true);
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, "s3://itest-backup/test");
+    data.put("IAM_INSTANCE_PROFILE", true);
+    data.put("USE_CROSS_CLOUD_FEDERATION", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_S3, data);
+    // Does not throw despite refuseKeys=true.
+    customerConfigValidator.validateConfig(config);
+  }
+
   private void setupGCPReadValidation(
       Storage storage,
       boolean validationShouldFail,
@@ -663,7 +704,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
   }
 
   private CustomerConfig createGcsConfig(String bucketName) {
@@ -718,7 +760,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     Page<Blob> mockBlobPage = mock(Page.class);
     Iterable<Blob> mockIterable = mock(Iterable.class);
@@ -759,7 +802,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     assertThat(
         () -> customerConfigValidator.validateConfig(config),
@@ -788,7 +832,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     assertCloudConfigValidationReadFailure(incorrectData, fileName, config);
   }
@@ -811,7 +856,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     Page<Blob> mockBlobPage = mock(Page.class);
     Iterable<Blob> mockIterable = mock(Iterable.class);
@@ -848,7 +894,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
             storage,
             bucketName,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     Page<Blob> mockBlobPage = mock(Page.class);
     Iterable<Blob> mockIterable = mock(Iterable.class);
@@ -941,7 +988,8 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
         .validateOnBlobContainerClient(
             blobContainerClient,
             "",
-            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST));
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            false);
 
     when(blobClient.openInputStream()).thenReturn(blobIs);
 
@@ -1011,11 +1059,12 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     BlobContainerClient bcc = mock(BlobContainerClient.class);
     doCallRealMethod()
         .when(mockAZUtil)
-        .validateOnBlobContainerClient(bcc, "", ImmutableList.of(ExtraPermissionToValidate.NULL));
+        .validateOnBlobContainerClient(
+            bcc, "", ImmutableList.of(ExtraPermissionToValidate.NULL), false);
     assertThat(
         () ->
             mockAZUtil.validateOnBlobContainerClient(
-                bcc, "", ImmutableList.of(ExtraPermissionToValidate.NULL)),
+                bcc, "", ImmutableList.of(ExtraPermissionToValidate.NULL), false),
         thrown(
             PlatformServiceException.class,
             "Unsupported permission "
@@ -1088,7 +1137,7 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     "https://stoe.ws.net/container, fakeToken, null, false",
     "https://stoe.ws.net, fakeToken, Invalid azUriPath format: https://stoe.ws.net, false",
     "http://stoe.ws.net, fakeToken, Invalid field value 'http://stoe.ws.net', false",
-    "https://storagetestazure.windows.net/container, tttt, Invalid SAS token!, true"
+    "https://storagetestazure.windows.net/container, tttt, Invalid credentials!, true"
   })
   @Test
   public void testValidateDataContent_Storage_AZPreflightCheckValidator(
@@ -1116,6 +1165,151 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
     } else {
       customerConfigValidator.validateConfig(config);
     }
+  }
+
+  @Test
+  public void
+      testValidateDataContent_Storage_S3PreflightCheckValidator_SkipDeleteForImmutableStorage()
+          throws IOException {
+    String bucketName = "test";
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, "s3://" + bucketName);
+    data.put(AWS_ACCESS_KEY_ID_FIELDNAME, "testAccessKey");
+    data.put(AWS_SECRET_ACCESS_KEY_FIELDNAME, "SecretKey");
+    data.put("IMMUTABLE_STORAGE", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_S3, data);
+
+    S3Client client = ((StubbedCustomerConfigValidator) customerConfigValidator).s3Client;
+
+    doCallRealMethod()
+        .when(mockAWSUtil)
+        .validateOnBucket(
+            client,
+            bucketName,
+            "",
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            true);
+
+    UUID myUUID = UUID.randomUUID();
+    String fileName = myUUID.toString() + ".txt";
+    when(mockAWSUtil.getRandomUUID()).thenReturn(myUUID);
+
+    S3Object objSummary = mock(S3Object.class);
+    when(objSummary.key()).thenReturn(fileName);
+    List<S3Object> objSummaryList = new ArrayList<>();
+    objSummaryList.add(objSummary);
+
+    ListObjectsV2Response mockObjectListing = mock(ListObjectsV2Response.class);
+    when(mockObjectListing.contents()).thenReturn(objSummaryList);
+    when(client.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(mockObjectListing);
+
+    ResponseBytes<GetObjectResponse> mockResponseBytes = mock(ResponseBytes.class);
+    when(mockResponseBytes.asUtf8String()).thenReturn("dummy-text");
+    when(client.getObjectAsBytes(any(GetObjectRequest.class))).thenReturn(mockResponseBytes);
+
+    customerConfigValidator.validateConfig(config);
+
+    verify(client, times(0)).deleteObject(any(DeleteObjectRequest.class));
+  }
+
+  @Test
+  public void
+      testValidateDataContent_Storage_GCSPreflightCheckValidator_SkipDeleteForImmutableStorage() {
+    UUID myUUID = UUID.randomUUID();
+    String fileName = myUUID.toString() + ".txt";
+    when(mockGCPUtil.getRandomUUID()).thenReturn(myUUID);
+    String bucketName = "test";
+
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, "gs://" + bucketName);
+    data.put(GCS_CREDENTIALS_JSON_FIELDNAME, "{}");
+    data.put("IMMUTABLE_STORAGE", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_GCS, data);
+
+    Storage storage = ((StubbedCustomerConfigValidator) customerConfigValidator).gcpStorage;
+
+    when(storage.readAllBytes(bucketName, fileName)).thenReturn(CloudUtil.DUMMY_DATA.getBytes());
+    doCallRealMethod()
+        .when(mockGCPUtil)
+        .validateOnBucket(
+            storage,
+            bucketName,
+            "",
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            true);
+
+    Page<Blob> mockBlobPage = mock(Page.class);
+    Iterable<Blob> mockIterable = mock(Iterable.class);
+    List<Blob> blobList = new ArrayList<Blob>();
+    when(mockIterable.spliterator()).thenAnswer(invocation -> blobList.spliterator());
+    when(mockBlobPage.iterateAll()).thenReturn(mockIterable);
+    when(storage.list(eq(bucketName), any())).thenReturn(mockBlobPage);
+
+    Blob mockBlob = mock(Blob.class);
+    when(mockBlob.getName()).thenReturn(fileName);
+    blobList.add(mockBlob);
+
+    customerConfigValidator.validateConfig(config);
+
+    verify(storage, times(0)).delete(any(BlobId.class));
+  }
+
+  @Test
+  public void
+      testValidateDataContent_Storage_AZPreflightCheckValidator_SkipDeleteForImmutableStorage()
+          throws IOException {
+    UUID myUUID = UUID.randomUUID();
+    String fileName = myUUID.toString() + ".txt";
+    when(mockAZUtil.getRandomUUID()).thenReturn(myUUID);
+
+    String containerUrl = "https://storagetestazure.windows.net/container";
+    ObjectNode data = Json.newObject();
+    data.put(BACKUP_LOCATION_FIELDNAME, containerUrl);
+    data.put(AZUtil.AZURE_STORAGE_SAS_TOKEN_FIELDNAME, "fakeToken");
+    data.put("IMMUTABLE_STORAGE", true);
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_AZURE, data);
+
+    BlobContainerClient blobContainerClient =
+        ((StubbedCustomerConfigValidator) customerConfigValidator).blobContainerClient;
+    BlobClient blobClient = mock(BlobClient.class);
+    BlobInputStream blobIs = mock(BlobInputStream.class);
+
+    when(blobContainerClient.getBlobClient(any())).thenReturn(blobClient);
+    doCallRealMethod()
+        .when(mockAZUtil)
+        .validateOnBlobContainerClient(
+            blobContainerClient,
+            "",
+            ImmutableList.of(ExtraPermissionToValidate.READ, ExtraPermissionToValidate.LIST),
+            true);
+
+    when(blobClient.openInputStream()).thenReturn(blobIs);
+
+    doAnswer(
+            new Answer() {
+              @Override
+              public Object answer(InvocationOnMock invocation) {
+                Object[] args = invocation.getArguments();
+                byte[] data = (byte[]) args[0];
+                byte[] content = CloudUtil.DUMMY_DATA.getBytes();
+                System.arraycopy(content, 0, data, 0, content.length);
+                return null;
+              }
+            })
+        .when(blobIs)
+        .read(any());
+
+    PagedIterable<BlobItem> mockIterable = mock(PagedIterable.class);
+    when(blobContainerClient.listBlobs()).thenReturn(mockIterable);
+    ArrayList<BlobItem> listBlobItems = new ArrayList<BlobItem>();
+    BlobItem mockBlobItem = mock(BlobItem.class);
+    when(mockBlobItem.getName()).thenReturn(fileName);
+    when(mockIterable.spliterator()).thenAnswer(invocation -> listBlobItems.spliterator());
+    listBlobItems.add(mockBlobItem);
+
+    customerConfigValidator.validateConfig(config);
+
+    verify(blobClient, times(0)).delete();
   }
 
   @Parameters(method = "testValidateAlertsPreferencesEmailsParams")
@@ -1150,6 +1344,79 @@ public class CustomerConfigValidatorTest extends FakeDBApplication {
       {"qwe@asd.com,qweqwe", "invalid email address qweqwe"},
       {"qwe@asd.com,qwe1@asd.com", null}
     };
+  }
+
+  @Test
+  public void testValidateConfig_SkipStorageValidationRuntimeConfig() {
+    ((StubbedCustomerConfigValidator) customerConfigValidator).setRefuseKeys(true);
+    CustomerConfig config = createS3Config("test");
+
+    assertThat(
+        () -> customerConfigValidator.validateConfig(config),
+        thrown(PlatformServiceException.class));
+
+    setSkipStorageValidation(true);
+
+    customerConfigValidator.validateConfig(config);
+  }
+
+  @Test
+  public void testValidateConfig_SkipStorageValidationKeepsFieldValidation() {
+    setSkipStorageValidation(true);
+    ObjectNode data = Json.newObject();
+    data.put(AWS_ACCESS_KEY_ID_FIELDNAME, "testAccessKey");
+    data.put(AWS_SECRET_ACCESS_KEY_FIELDNAME, "SecretKey");
+    CustomerConfig config = createConfig(ConfigType.STORAGE, NAME_S3, data);
+
+    // BACKUP_LOCATION is @NotNull on the data object, so bean validation rejects it even though
+    // the storage validators are disarmed.
+    assertThat(
+        () -> customerConfigValidator.validateConfig(config),
+        thrown(PlatformServiceException.class));
+  }
+
+  @Test
+  public void testValidateConfig_SkipStorageValidationLeavesNonStorageConfigsAlone() {
+    setSkipStorageValidation(true);
+    ObjectNode data = Json.newObject();
+    data.put("alertingEmail", "qweqwe");
+    CustomerConfig config = createConfig(ConfigType.ALERTS, ALERTS_PREFERENCES, data);
+
+    assertThat(
+        () -> customerConfigValidator.validateConfig(config),
+        thrown(
+            PlatformServiceException.class,
+            "errorJson: {\""
+                + fieldFullName("alertingEmail")
+                + "\":[\"invalid email address qweqwe\"]}"));
+  }
+
+  @Test
+  public void testValidateConfig_SkipStorageValidationKeepsNameConflictCheck() {
+    setSkipStorageValidation(true);
+    Customer customer = ModelFactory.testCustomer();
+    ModelFactory.createNfsStorageConfig(customer, "TEST_NFS");
+
+    CustomerConfig duplicate =
+        new CustomerConfig()
+            .setCustomerUUID(customer.getUuid())
+            .setName(NAME_NFS)
+            .setConfigName("TEST_NFS")
+            .setType(ConfigType.STORAGE)
+            .setData(Json.newObject().put(BACKUP_LOCATION_FIELDNAME, "/foo/bar"));
+
+    assertThat(
+        () -> customerConfigValidator.validateConfig(duplicate),
+        thrown(
+            PlatformServiceException.class,
+            "errorJson: {\"configName\":[\"Configuration TEST_NFS already exists\"]}"));
+  }
+
+  private void setSkipStorageValidation(boolean value) {
+    app.injector()
+        .instanceOf(SettableRuntimeConfigFactory.class)
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.skipStorageConfigValidation.getKey(), String.valueOf(value));
   }
 
   private CustomerConfig createConfig(ConfigType type, String name, ObjectNode data) {

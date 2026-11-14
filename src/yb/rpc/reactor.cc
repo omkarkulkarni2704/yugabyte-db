@@ -49,7 +49,6 @@
 #include "yb/ash/wait_state.h"
 
 #include "yb/gutil/ref_counted.h"
-#include "yb/gutil/stringprintf.h"
 
 #include "yb/rpc/connection_context.h"
 #include "yb/rpc/connection.h"
@@ -62,6 +61,7 @@
 #include "yb/rpc/server_event.h"
 
 #include "yb/util/atomic.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/errno.h"
 #include "yb/util/flags.h"
@@ -252,7 +252,7 @@ Reactor::Reactor(Messenger* messenger,
                  int index,
                  const MessengerBuilder &bld)
     : messenger_(*messenger),
-      name_(StringPrintf("%s_R%03d", messenger->name().c_str(), index)),
+      name_(Format("$0_R$1", messenger->name(), ZeroPadded(index, 3))),
       log_prefix_(name_ + ": "),
       loop_(kDefaultLibEvFlags),
       connection_keepalive_time_(bld.connection_keepalive_time()),
@@ -262,7 +262,8 @@ Reactor::Reactor(Messenger* messenger,
                                  SOURCE_LOCATION())),
       num_connections_to_server_(bld.num_connections_to_server()),
       completed_call_queue_(std::make_shared<CompletedCallQueue>()),
-      cur_time_(CoarseMonoClock::Now()) {
+      cur_time_(CoarseMonoClock::Now()),
+      cgroup_(bld.system_high_cgroup()) {
   static std::once_flag libev_once;
   std::call_once(libev_once, DoInitLibEv);
 
@@ -568,10 +569,10 @@ ConnectionPtr Reactor::AssignOutboundCall(const OutboundCallPtr& call) {
   }
 
   call->SetConnection(conn);
-  call->SetCompletedCallQueue(completed_call_queue_);
   conn->QueueOutboundCall(call);
 
   if (ShouldTrackOutboundCalls()) {
+    call->SetCompletedCallQueue(completed_call_queue_);
     auto expires_at = call->expires_at();
     tracked_outbound_calls_.insert(TrackedOutboundCall {
       .call_id = call->call_id(),
@@ -635,7 +636,7 @@ void Reactor::ScanIdleConnections() {
     if (connection_delta > connection_keepalive_time_) {
       conn->Shutdown(STATUS_FORMAT(
           NetworkError, "Connection timed out after $0", ToSeconds(connection_delta)));
-      LOG_WITH_PREFIX(INFO)
+      VLOG(2)
           << "DEBUG: Closing idle connection: " << conn->ToString()
           << " - it has been idle for " << ToSeconds(connection_delta) << "s";
       VLOG(1) << "(delta: " << ToSeconds(connection_delta)
@@ -730,6 +731,12 @@ void Reactor::CheckCurrentThread() const {
 }
 
 void Reactor::RunThread() {
+#ifdef __linux__
+  if (cgroup_) {
+    WARN_NOT_OK(cgroup_->MoveCurrentThreadToGroup(),
+                LogPrefix() + "Failed to move reactor thread to cgroup");
+  }
+#endif
   ThreadRestrictions::SetWaitAllowed(false);
   ThreadRestrictions::SetIOAllowed(false);
   DVLOG_WITH_PREFIX(6) << "Calling Reactor::RunThread()...";
@@ -781,6 +788,15 @@ Status Reactor::FindOrStartConnection(const ConnectionId &conn_id,
     auto outbound_address = conn_id.remote().address().is_v6()
         ? messenger_.outbound_address_v6()
         : messenger_.outbound_address_v4();
+#if defined(__APPLE__)
+    // macOS picks the destination as the source for unbound loopback sockets (src == dst);
+    // bind to the loopback address like Linux does.
+    if (outbound_address.is_unspecified() && conn_id.remote().address().is_loopback()) {
+      outbound_address = conn_id.remote().address().is_v6()
+          ? IpAddress(boost::asio::ip::address_v6::loopback())
+          : IpAddress(boost::asio::ip::address_v4::loopback());
+    }
+#endif
     if (!outbound_address.is_unspecified()) {
       auto status = sock.SetReuseAddr(true);
       if (status.ok()) {

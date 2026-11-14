@@ -23,7 +23,11 @@
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 
+#include "yb/ash/wait_state.h"
+
+#include "yb/client/client.h"
 #include "yb/client/transaction_rpc.h"
+#include "yb/client/transaction_status_tablets.h"
 
 #include "yb/common/pgsql_error.h"
 #include "yb/common/transaction_error.h"
@@ -42,9 +46,9 @@
 #include "yb/tablet/cleanup_aborts_task.h"
 #include "yb/tablet/cleanup_intents_task.h"
 #include "yb/tablet/operations/update_txn_operation.h"
-#include "yb/tablet/remove_intents_task.h"
 #include "yb/tablet/running_transaction.h"
 #include "yb/tablet/running_transaction_context.h"
+#include "yb/tablet/tablet.h"
 #include "yb/tablet/transaction_loader.h"
 #include "yb/tablet/transaction_participant_context.h"
 #include "yb/tablet/transaction_status_resolver.h"
@@ -56,7 +60,6 @@
 #include "yb/util/async_util.h"
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/countdown_latch.h"
-#include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/lru_cache.h"
@@ -114,6 +117,12 @@ DEFINE_RUNTIME_AUTO_bool(cdc_write_post_apply_metadata, kLocalPersisted, false, 
 DEFINE_RUNTIME_bool(cdc_immediate_transaction_cleanup, true,
     "Clean up transactions from memory after apply, even if its changes have not yet been "
     "streamed by CDC.");
+
+DEFINE_RUNTIME_bool(cdc_enable_time_based_intent_retention, false,
+    "When true, the cleanup of intent sst files for tablets under CDCSDK replication is done based "
+    "on the age of these files. These files will be retained for at least "
+    "cdc_min_sec_to_retain_intent seconds and then will be asynchronously deleted.");
+
 DEFINE_test_flag(int32, stopactivetxns_sleep_in_abort_cb_ms, 0,
     "Delays the abort callback in StopActiveTxns to repro GitHub #23399.");
 
@@ -126,6 +135,7 @@ DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_int32(clear_deadlocked_txns_info_older_than_heartbeats);
 
 DECLARE_bool(use_bootstrap_intent_ht_filter);
+DECLARE_bool(consistent_restore);
 
 METRIC_DEFINE_simple_counter(
     tablet, transaction_not_found, "Total number of missing transactions during load",
@@ -135,7 +145,9 @@ METRIC_DEFINE_simple_gauge_uint64(
     yb::MetricUnit::kTransactions);
 METRIC_DEFINE_simple_gauge_uint64(
     tablet, aborted_transactions_pending_cleanup,
-    "Total number of aborted transactions running in participant",
+    "Number of transactions held in memory whose last known status is ABORTED; includes "
+    "transactions the coordinator has forgotten, which it reports as ABORTED and which may "
+    "actually have committed",
     yb::MetricUnit::kTransactions);
 METRIC_DEFINE_simple_gauge_uint64(
     tablet, wal_replayable_applied_transactions,
@@ -149,6 +161,25 @@ METRIC_DEFINE_event_stats(tablet, conflict_resolution_num_keys_scanned,
                                "Total Keys Scanned During Conflict Resolution",
                                yb::MetricUnit::kKeys,
                                "Number of keys scanned during conflict resolution)");
+METRIC_DEFINE_simple_counter(
+    tablet, fast_mode_si_transactions,
+    "Total number of fast mode serializable transactions and operations in participant",
+    yb::MetricUnit::kTransactions);
+METRIC_DEFINE_simple_counter(
+    tablet, fast_mode_rr_rc_transactions,
+    "Total number of fast mode RR/RC transactions and operations in participant",
+    yb::MetricUnit::kTransactions);
+METRIC_DEFINE_simple_counter(tablet, slow_mode_si_transactions,
+    "Total number of slow mode serializable transactions in participant",
+    yb::MetricUnit::kTransactions);
+METRIC_DEFINE_simple_gauge_uint64(
+    tablet, current_fast_mode_si_transactions,
+    "Current number of fast mode serializable transactions and operations in participant",
+    yb::MetricUnit::kTransactions);
+METRIC_DEFINE_simple_gauge_uint64(
+    tablet, current_fast_mode_rr_rc_transactions,
+    "Current number of fast mode RR/RC transactions and operations in participant",
+    yb::MetricUnit::kTransactions);
 
 DEFINE_test_flag(int32, txn_participant_inject_latency_on_apply_update_txn_ms, 0,
                  "How much latency to inject when a update txn operation is applied.");
@@ -166,12 +197,40 @@ DEFINE_test_flag(bool, skip_process_apply, false,
 DEFINE_test_flag(bool, load_transactions_sync, false,
                  "If true, the test will block until the loader has finished loading all txns.");
 
-namespace yb {
-namespace tablet {
+DEFINE_RUNTIME_bool(skip_prefix_locks_wait_all_transactions_loaded, true,
+                    "If true, always wait until the loader has finished loading all txns during "
+                    "choosing the skip prefix locks mode for RR/RC transactions");
+
+DEFINE_test_flag(bool, skip_prefix_locks_invariance_check, false,
+                 "If true, do some sanity check for skip prefix lock. For example, when a txn is "
+                 "added to participant.");
+
+DEFINE_test_flag(bool, skip_prefix_locks_skip_fast_mode_removal, false,
+                 "If true, will skip removing a fast mode transaction");
+
+DEFINE_test_flag(uint64, wait_inactive_transaction_cleanup_sleep_ms, 0,
+                 "The amount of time the thread sleeps while waiting for the transaction to be "
+                 "cleaned up");
+
+namespace yb::tablet {
 
 namespace {
 
 YB_STRONGLY_TYPED_BOOL(PostApplyCleanup);
+
+constexpr size_t kSIModeIdx = 0;
+constexpr size_t kRRRCModeIdx = 1;
+
+ash::WaitStateInfoPtr InitMinRunningHybridTimeWaitState(TabletIdView tablet_id) {
+  auto bg_wait_state = ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>();
+  if (bg_wait_state) {
+    bg_wait_state->set_root_request_id(yb::Uuid::Generate());
+    bg_wait_state->set_query_id(
+        std::to_underlying(yb::ash::FixedQueryId::kQueryIdForMinRunningHybridTime));
+    bg_wait_state->UpdateTabletId(tablet_id);
+  }
+  return bg_wait_state;
+}
 
 } // namespace
 
@@ -209,8 +268,8 @@ class TransactionParticipant::Impl
             CreateMetrics::kFalse)),
         recently_applied_(typename RecentlyAppliedTransactions::allocator_type(mem_tracker_)),
         loader_(this, entity),
-        poller_(log_prefix_, std::bind(&Impl::Poll, this)),
-        wait_queue_poller_(log_prefix_, std::bind(&Impl::PollWaitQueue, this)) {
+        poller_(log_prefix_, [this] { Poll(); }),
+        wait_queue_poller_(log_prefix_, [this] { PollWaitQueue(); }) {
     LOG_WITH_PREFIX(INFO) << "Create";
     metric_transactions_running_ = METRIC_transactions_running.Instantiate(entity, 0);
     metric_transaction_not_found_ = METRIC_transaction_not_found.Instantiate(entity);
@@ -222,9 +281,18 @@ class TransactionParticipant::Impl
         METRIC_conflict_resolution_latency.Instantiate(entity);
     metric_conflict_resolution_num_keys_scanned_ =
         METRIC_conflict_resolution_num_keys_scanned.Instantiate(entity);
+    metric_fast_mode_transactions_[kSIModeIdx] =
+        METRIC_fast_mode_si_transactions.Instantiate(entity);
+    metric_fast_mode_transactions_[kRRRCModeIdx] =
+        METRIC_fast_mode_rr_rc_transactions.Instantiate(entity);
+    metric_slow_mode_si_transactions_ = METRIC_slow_mode_si_transactions.Instantiate(entity);
+    metric_current_fast_mode_si_transactions_ =
+        METRIC_current_fast_mode_si_transactions.Instantiate(entity, 0);
+    metric_current_fast_mode_rr_rc_transactions_ =
+        METRIC_current_fast_mode_rr_rc_transactions.Instantiate(entity, 0);
   }
 
-  ~Impl() {
+  ~Impl() override {
     if (StartShutdown()) {
       CompleteShutdown();
     } else {
@@ -247,6 +315,9 @@ class TransactionParticipant::Impl
     if (!closing_.compare_exchange_strong(expected, true)) {
       return false;
     }
+
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "TransactionParticipant::Impl::StartShutdown", &participant_context_);
 
     auto was_started = loader_.Started();
     loader_.StartShutdown();
@@ -283,7 +354,8 @@ class TransactionParticipant::Impl
       UniqueLock lock(mutex_);
       WaitOnConditionVariable(
           &requests_completed_cond_, &lock,
-          [this] { return running_requests_.empty(); });
+          [this] NO_THREAD_SAFETY_ANALYSIS { return running_requests_.empty(); });
+      running_requests_closed_ = true;
 
       MinRunningNotifier min_running_notifier(nullptr /* applier */);
       DumpClear(RemoveReason::kShutdown);
@@ -315,13 +387,40 @@ class TransactionParticipant::Impl
     return closing_.load(std::memory_order_acquire);
   }
 
+  Status CheckClosing() const override {
+    if (Closing()) {
+      return STATUS(ShutdownInProgress, "Tablet is shutting down");
+    }
+    return Status::OK();
+  }
+
   void Start() {
     LOG_WITH_PREFIX(INFO) << "Start";
+
+    std::lock_guard lock(mutex_);
+    for (auto& deferred : deferred_apply_intents_tasks_) {
+      auto it = transactions_.find(deferred.transaction_id);
+      if (it == transactions_.end()) {
+        LOG_WITH_PREFIX(DFATAL)
+            << "Unknown transaction for deferred apply: " << deferred.transaction_id;
+        continue;
+      }
+      ScopedRWOperation operation(pending_op_counter_blocking_rocksdb_shutdown_start_);
+      if (!operation.ok()) {
+        LOG_WITH_PREFIX(WARNING)
+            << "Deferred apply rejected for: " << deferred.transaction_id;
+        continue;
+      }
+      (**it).SetApplyData(deferred.apply_state, &deferred.apply_data, &operation);
+    }
+    deferred_apply_intents_tasks_.clear();
+
+    started_ = true;
     start_latch_.CountDown();
   }
 
   // Adds new running transaction.
-  Result<bool> Add(const TransactionMetadata& metadata) {
+  Result<bool> Add(const TransactionMetadata& metadata, HybridTime batch_write_ht) {
     RETURN_NOT_OK(loader_.WaitLoaded(metadata.transaction_id));
 
     MinRunningNotifier min_running_notifier(&applier_);
@@ -333,18 +432,23 @@ class TransactionParticipant::Impl
     if (WasTransactionRecentlyRemoved(metadata.transaction_id) ||
         cleanup_cache_.Erase(metadata.transaction_id) != 0) {
       RETURN_NOT_OK(GetTransactionDeadlockStatusUnlocked(metadata.transaction_id));
-      auto status = STATUS_EC_FORMAT(
-          TryAgain, PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED),
-          "Transaction was recently aborted: $0", metadata.transaction_id);
-      return status.CloneAndAddErrorCode(TransactionError(TransactionErrorCode::kAborted));
+      return CreateAbortedStatus("Transaction was recently aborted: $0", metadata.transaction_id);
+    }
+    // Do not (re)create a transaction that started at or before a restore boundary.
+    if (metadata.start_time <= ignore_all_transactions_started_before_) {
+      return CreateAbortedStatus(
+          "Transaction $0 started at $1, which is at or before the restore boundary $2",
+          metadata.transaction_id, metadata.start_time, ignore_all_transactions_started_before_);
     }
     VLOG_WITH_PREFIX(4) << "Create new transaction: " << metadata.transaction_id;
 
     VLOG_WITH_PREFIX(3) << "Adding a new transaction txn_id: " << metadata.transaction_id
-                        << " with begin_time: " << metadata.start_time.ToUint64();
+                        << " with begin_time: " << metadata.start_time.ToUint64()
+                        << " (" << metadata.start_time << ")";
 
     auto txn = std::make_shared<RunningTransaction>(
-        metadata, TransactionalBatchData(), OneWayBitmap(), metadata.start_time, this);
+        metadata, TransactionalBatchData(), OneWayBitmap(), metadata.start_time, batch_write_ht,
+        this, metric_aborted_transactions_pending_cleanup_);
 
     {
       // Some transactions might not have metadata flushed into intents DB, but may have apply state
@@ -433,6 +537,11 @@ class TransactionParticipant::Impl
 
   template <class PB>
   Result<TransactionMetadata> PrepareMetadata(const PB& pb) {
+    // If this is a historical read, we don't need to check the transaction status.
+    if (pb.is_read_only_historical_committed_txn()) {
+      return TransactionMetadata::FromPB(pb);
+    }
+
     if (pb.has_isolation()) {
       auto metadata = VERIFY_RESULT(TransactionMetadata::FromPB(pb));
       std::unique_lock<std::mutex> lock(mutex_);
@@ -455,9 +564,7 @@ class TransactionParticipant::Impl
     if (!lock_and_iterator.found()) {
       return lock_and_iterator.did_txn_deadlock()
                  ? lock_and_iterator.deadlock_status
-                 : STATUS(
-                       TryAgain, Format("Unknown transaction, could be recently aborted: $0", id),
-                       Slice(), PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED));
+                 : CreateAbortedStatus("Unknown transaction, could be recently aborted: $0", id);
     }
     RETURN_NOT_OK(lock_and_iterator.transaction().CheckAborted());
     return lock_and_iterator.transaction().metadata();
@@ -518,13 +625,20 @@ class TransactionParticipant::Impl
   }
 
   // Registers a request, giving it a newly allocated id and returning this id.
-  Result<int64_t> RegisterRequest() {
-    if (Closing()) {
-      LOG_WITH_PREFIX(INFO) << "Closing, not allow request to be registered";
-      return STATUS_FORMAT(ShutdownInProgress, "Tablet is shutting down");
+  Result<int64_t> RegisterRequest(bool allow_when_closing) {
+    if (!allow_when_closing) {
+      auto closing_status = CheckClosing();
+      if (!closing_status.ok()) {
+        LOG_WITH_PREFIX(INFO) << "Closing, not allow request to be registered";
+        return closing_status;
+      }
     }
 
     std::lock_guard lock(mutex_);
+    if (running_requests_closed_) {
+      LOG_WITH_PREFIX(DFATAL) << "Forced register request on closed participant";
+      return STATUS(ShutdownInProgress, "Tablet is shutting down");
+    }
     auto result = NextRequestIdUnlocked();
     running_requests_.push_back(result);
     return result;
@@ -685,16 +799,6 @@ class TransactionParticipant::Impl
     QueueWritePostApplyMetadata(std::move(post_apply_metadatas));
   }
 
-  void NotifyAbortedTransactionIncrement (const TransactionId& id) override {
-    VLOG_WITH_PREFIX(4) << "Transaction: " << id << " is aborted";
-    metric_aborted_transactions_pending_cleanup_->Increment();
-  }
-
-  void NotifyAbortedTransactionDecrement (const TransactionId& id) override {
-    VLOG_WITH_PREFIX(4) << "Aborted Transaction: " << id << " is removed";
-    metric_aborted_transactions_pending_cleanup_->Decrement();
-  }
-
   void SignalAborted(const TransactionId& id) EXCLUDES(mutex_) override {
     // We don't acquire this->mutex_ in here, but exclude it as the downstream code acquires
     // wait-queue mutex which might be contentious. Additionally, this would also help avoid
@@ -827,7 +931,14 @@ class TransactionParticipant::Impl
       std::lock_guard lock(mutex_);
       const OpId& cdcsdk_checkpoint_op_id = GetLatestCheckPointUnlocked();
 
-      if (cdcsdk_checkpoint_op_id != OpId::Max()) {
+      if (cdcsdk_checkpoint_op_id != OpId::Max() &&
+          FLAGS_cdc_enable_time_based_intent_retention) {
+        // Time-based intent retention is enabled on this CDC tablet. Defer the intent cleanup to
+        // the intent SST file cleanup pathway, which enforces the retention interval. Leaving the
+        // set empty means no intents are removed here.
+        VLOG_WITH_PREFIX(2)
+            << "Skipping aborted transaction intent cleanup due to time-based intent retention";
+      } else if (cdcsdk_checkpoint_op_id != OpId::Max()) {
         for (const auto& [transaction_id, apply_op_id] : txns) {
           const OpId* apply_record_op_id = &apply_op_id;
           if (!apply_op_id.valid()) {
@@ -835,7 +946,7 @@ class TransactionParticipant::Impl
             // apply op id to metadata. If cdc_immediate_transaction_cleanup is not false, it has
             // been removed from memory already, but we don't know if CDC still needs it, so we
             // can't cleanup and have to depend on SST file cleanup.
-            if (GetAtomicFlag(&FLAGS_cdc_immediate_transaction_cleanup)) {
+            if (FLAGS_cdc_immediate_transaction_cleanup) {
               VLOG_WITH_PREFIX(1)
                   << "Transaction with unknown apply record opId, unsafe to cleanup. "
                   << "TransactionId: " << transaction_id;
@@ -875,7 +986,7 @@ class TransactionParticipant::Impl
   }
 
   Status ProcessApply(const TransactionApplyData& data) {
-    if (PREDICT_FALSE(GetAtomicFlag(&FLAGS_TEST_skip_process_apply))) {
+    if (PREDICT_FALSE(FLAGS_TEST_skip_process_apply)) {
       return Status::OK();
     }
     VLOG_WITH_PREFIX(2) << "Apply: " << data.ToString();
@@ -939,12 +1050,17 @@ class TransactionParticipant::Impl
         // TODO(wait-queues): Consider signaling before replicating the transaction update.
         wait_queue_->SignalCommitted(data.transaction_id, data.commit_ht);
       }
-      auto apply_state = applier_.ApplyIntents(data);
+      if (data.apply_to_storages.Any()) {
+        auto apply_state = applier_.ApplyIntents(data);
+        TEST_SYNC_POINT("TransactionParticipant::ApplyIntentsDone");
 
-      VLOG_WITH_PREFIX(4) << "TXN: " << data.transaction_id << ": apply state: "
-                          << apply_state.ToString();
+        VLOG_WITH_PREFIX(4) << "TXN: " << data.transaction_id << ": apply state: "
+                            << apply_state.ToString();
 
-      RETURN_NOT_OK(UpdateAppliedTransaction(data, apply_state, &operation));
+        RETURN_NOT_OK(UpdateAppliedTransaction(data, apply_state, &operation));
+      } else if (!data.sealed) {
+        return ProcessCleanup(data, CleanupType::kImmediate);
+      }
     }
 
     NotifyApplied(data);
@@ -965,8 +1081,19 @@ class TransactionParticipant::Impl
       if (!apply_state.active()) {
         RemoveUnlocked(
             lock_and_iterator.iterator, RemoveReason::kApplied, &min_running_notifier);
-      } else {
+      } else if (started_) {
         lock_and_iterator.transaction().SetApplyData(apply_state, &data, operation);
+      } else {
+        // During bootstrap, the strand/thread pool may not be ready yet, so we cannot
+        // schedule the async ApplyIntentsTask. Record the apply state on the transaction
+        // and defer the task scheduling until Start() is called, similar to how the
+        // transaction loader defers pending applies.
+        lock_and_iterator.transaction().SetApplyData(apply_state);
+        deferred_apply_intents_tasks_.push_back(DeferredApplyIntentsTask{
+          .transaction_id = data.transaction_id,
+          .apply_data = data,
+          .apply_state = apply_state,
+        });
       }
     }
     return Status::OK();
@@ -1010,16 +1137,17 @@ class TransactionParticipant::Impl
     if (handle != rpcs_.InvalidHandle()) {
       *handle = UpdateTransaction(
           TransactionRpcDeadline(),
-          nullptr /* remote_tablet */,
+          /*tablet=*/nullptr,
           client,
           &req,
-          [this, handle](const Status& status,
-                         const tserver::UpdateTransactionRequestPB& req,
-                         const tserver::UpdateTransactionResponsePB& resp) {
+          GuardedByWeak(weak_from_this(), [this, handle](
+              const Status& status,
+              const tserver::UpdateTransactionRequestPB& req,
+              const tserver::UpdateTransactionResponsePB& resp) {
             client::UpdateClock(resp, &participant_context_);
             rpcs_.Unregister(handle);
             LOG_IF_WITH_PREFIX(WARNING, !status.ok()) << "Failed to send applied: " << status;
-          });
+          }));
       (**handle).SendRpc();
     }
   }
@@ -1087,7 +1215,7 @@ class TransactionParticipant::Impl
         return STATUS_FORMAT(InternalError, "Flag TEST_txn_participant_error_on_load set.");
       }
       loader_.Start(pending_op_counter_blocking_rocksdb_shutdown_start, db_);
-      if (PREDICT_FALSE(GetAtomicFlag(&FLAGS_TEST_load_transactions_sync))) {
+      if (PREDICT_FALSE(FLAGS_TEST_load_transactions_sync)) {
         RETURN_NOT_OK(loader_.WaitAllLoaded());
         std::this_thread::sleep_for(500ms);
       }
@@ -1132,20 +1260,20 @@ class TransactionParticipant::Impl
     return &participant_context_;
   }
 
-  void SetMinReplayTxnStartTimeLowerBound(HybridTime start_ht) {
-    if (start_ht == HybridTime::kMax || start_ht == HybridTime::kInvalid ||
+  void SetMinReplayTxnFirstWriteTimeLowerBound(HybridTime hybrid_time) {
+    if (hybrid_time == HybridTime::kMax || hybrid_time == HybridTime::kInvalid ||
         !FLAGS_use_bootstrap_intent_ht_filter) {
       return;
     }
-    HybridTime current_ht = min_replay_txn_start_ht_.load(std::memory_order_acquire);
-    while ((!current_ht || current_ht < start_ht)
-        && !min_replay_txn_start_ht_.compare_exchange_weak(current_ht, start_ht)) {}
-    VLOG_WITH_PREFIX(1) << "Set min replay txn start time to at least " << start_ht
+    HybridTime current_ht = min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
+    while ((!current_ht || current_ht < hybrid_time)
+        && !min_replay_txn_first_write_ht_.compare_exchange_weak(current_ht, hybrid_time)) {}
+    VLOG_WITH_PREFIX(1) << "Set min replay txn start time to at least " << hybrid_time
                         << ", was " << current_ht;
   }
 
-  HybridTime MinReplayTxnStartTime() override {
-    return min_replay_txn_start_ht_.load(std::memory_order_acquire);
+  HybridTime MinReplayTxnFirstWriteTime() override {
+    return min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
   }
 
   // Returns the minimum start time among all running transactions.
@@ -1153,8 +1281,16 @@ class TransactionParticipant::Impl
   // Returns kMax if there are no running transactions.
   HybridTime MinRunningHybridTime() {
     auto result = min_running_ht_.load(std::memory_order_acquire);
+    // Refreshing the status of the oldest running transaction below is best-effort. Issuing the
+    // status request needs a ready local client (SendStatusRequest blocks on
+    // client_future().get()). This code runs on the Raft apply path (Tablet::ApplyIntents ->
+    // MinRunningHybridTime), and blocking there can deadlock: local client initialization itself
+    // depends on this tablet's apply making progress (e.g. the master sys catalog right after a
+    // restart, where the client cannot locate a leader master until the pending write is applied).
+    // Skip the refresh until the client is ready; it will be retried later.
     if (result == HybridTime::kMax || result == HybridTime::kInvalid
-        || !transactions_loaded_.load()) {
+        || !transactions_loaded_.load()
+        || !IsReady(participant_context_.client_future())) {
       return result;
     }
     auto now = CoarseMonoClock::now();
@@ -1174,6 +1310,11 @@ class TransactionParticipant::Impl
         static const std::string kRequestReason = "min running check"s;
         // Get transaction status
         auto now_ht = participant_context_.Now();
+        auto min_running_wait_state =
+            InitMinRunningHybridTimeWaitState(participant_context_.tablet_id());
+        ash::MinRunningHybridTimeTracker().Track(min_running_wait_state);
+        ADOPT_WAIT_STATE(min_running_wait_state);
+        SET_WAIT_STATUS(TransactionStatusCache_DoGetCommitData);
         StatusRequest status_request = {
             .id = &first_txn.id(),
             .read_ht = now_ht,
@@ -1183,9 +1324,11 @@ class TransactionParticipant::Impl
             .serial_no = 0,
             .reason = &kRequestReason,
             .flags = TransactionLoadFlags{},
-            .callback = [this, id = first_txn.id()](Result<TransactionStatusResult> result) {
+            .callback = [this, id = first_txn.id(), min_running_wait_state]
+                (Result<TransactionStatusResult> result) {
               // Aborted status will result in cleanup of intents.
               VLOG_WITH_PREFIX(1) << "Min running status " << id << ": " << result;
+              ash::MinRunningHybridTimeTracker().Untrack(min_running_wait_state);
             }
         };
         first_txn.RequestStatusAt(status_request, &lock);
@@ -1216,6 +1359,10 @@ class TransactionParticipant::Impl
     // committed/applied, aborted or we realize that transaction was not committed at
     // resolve_at.
     for (;;) {
+      // Committed transactions are no longer applied once shutdown starts, so waiting for them
+      // below would block until the deadline and stall shutdown of the calling RPC handler thread.
+      RETURN_NOT_OK(CheckClosing());
+
       TransactionStatusResolver resolver(
           &participant_context_, &rpcs_, FLAGS_max_transactions_in_status_request,
           [this, resolve_at, &recheck_ids, &committed_ids](
@@ -1297,9 +1444,20 @@ class TransactionParticipant::Impl
         if (committed_ids.empty()) {
           break;
         } else {
-          // We are waiting only for committed transactions to be applied.
-          // So just add some delay.
-          std::this_thread::sleep_for(10ms * std::min<size_t>(10, committed_ids.size()));
+          // We are waiting only for committed transactions to be applied. Honor the deadline
+          // instead of spinning forever: the resolver returns quickly for already-committed
+          // transactions, so nothing in this loop observes the deadline otherwise. A committed
+          // transaction that never gets applied (e.g. when the applier is stopped during
+          // shutdown) would keep this loop sleeping indefinitely and block callers such as CDC
+          // GetChanges from returning.
+          auto now = CoarseMonoClock::Now();
+          if (now >= deadline) {
+            return STATUS(
+                TimedOut, "Timed out waiting for committed transactions to be applied");
+          }
+          // So just add some delay, but don't sleep past the deadline.
+          std::this_thread::sleep_for(std::min<CoarseMonoClock::Duration>(
+              10ms * std::min<size_t>(10, committed_ids.size()), deadline - now));
         }
       }
     }
@@ -1317,9 +1475,14 @@ class TransactionParticipant::Impl
     return transactions_.size();
   }
 
-  void SetMinReplayTxnStartTimeUpdateCallback(std::function<void(HybridTime)> callback) {
+  bool AllTransactionsLoaded() const {
+    auto completed = loader_.Completed();
+    return completed.ok() && *completed;
+  }
+
+  void SetMinReplayTxnFirstWriteTimeUpdateCallback(std::function<void(HybridTime)> callback) {
     std::lock_guard lock(mutex_);
-    min_replay_txn_start_ht_callback_ = std::move(callback);
+    min_replay_txn_first_write_ht_callback_ = std::move(callback);
   }
 
   OneWayBitmap TEST_TransactionReplicatedBatches(const TransactionId& id) {
@@ -1351,7 +1514,8 @@ class TransactionParticipant::Impl
   }
 
   Status StopActiveTxnsPriorTo(
-      HybridTime cutoff, CoarseTimePoint deadline, TransactionId* exclude_txn_id) {
+      OnlyAbortTxnsNotUsingTableLocks only_abort_txns_not_using_table_locks, HybridTime cutoff,
+      CoarseTimePoint deadline, TransactionId* exclude_txn_id) {
     vector<TransactionId> ids_to_abort;
     {
       std::lock_guard lock(mutex_);
@@ -1359,6 +1523,12 @@ class TransactionParticipant::Impl
         if (txn->start_ht() > cutoff ||
             (exclude_txn_id != nullptr && txn->id() == *exclude_txn_id)) {
           break;
+        }
+        if (only_abort_txns_not_using_table_locks && txn->metadata().using_table_locks) {
+          VLOG_WITH_PREFIX(2) << "Skipping transaction " << txn->id()
+                              << " because it is using table locks and we are only aborting txns "
+                                 "that are not using table locks";
+          continue;
         }
         if (!txn->WasAborted()) {
           ids_to_abort.push_back(txn->id());
@@ -1423,19 +1593,19 @@ class TransactionParticipant::Impl
         std::max(ignore_all_transactions_started_before_, limit);
   }
 
-  TransactionStatusResult DoUpdateTransactionStatusLocation(
+  TransactionStatusResult DoUpdateTransactionPromoting(
       RunningTransaction& transaction, const TabletId& new_status_tablet) REQUIRES(mutex_) {
     const auto& metadata = transaction.metadata();
     VLOG_WITH_PREFIX(2) << "Update transaction status location for transaction: "
                         << metadata.transaction_id << " from tablet " << metadata.status_tablet
                         << " to " << new_status_tablet;
-    transaction.UpdateTransactionStatusLocation(new_status_tablet);
+    transaction.UpdateTransactionPromoting(new_status_tablet);
     return TransactionStatusResult{
         TransactionStatus::PROMOTED, transaction.last_known_status_hybrid_time(),
         transaction.last_known_aborted_subtxn_set(), new_status_tablet};
   }
 
-  Status ApplyUpdateTransactionStatusLocation(
+  Status ApplyUpdateTransactionPromoting(
       const TransactionId& transaction_id, const TabletId& new_status_tablet) {
     RETURN_NOT_OK(loader_.WaitLoaded(transaction_id));
     MinRunningNotifier min_running_notifier(&applier_);
@@ -1449,15 +1619,14 @@ class TransactionParticipant::Impl
         // before the update RPC is received.
         YB_LOG_WITH_PREFIX_HIGHER_SEVERITY_WHEN_TOO_MANY(INFO, WARNING, 1s, 50)
             << "Request to unknown transaction " << transaction_id;
-        return STATUS_EC_FORMAT(
-            Expired, PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED),
+        return CreateExpiredStatus(
             "Transaction $0 expired or aborted by a conflict", transaction_id);
       }
 
       auto& transaction = *it;
       RETURN_NOT_OK_SET_CODE(transaction->CheckPromotionAllowed(),
-                             PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_CONFLICT));
-      txn_status_res = DoUpdateTransactionStatusLocation(*transaction, new_status_tablet);
+                             PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED));
+      txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
       TransactionsModifiedUnlocked(&min_running_notifier);
     }
 
@@ -1467,12 +1636,14 @@ class TransactionParticipant::Impl
     return Status::OK();
   }
 
-  Status ReplicateUpdateTransactionStatusLocation(
-      const TransactionId& transaction_id, const TabletId& new_status_tablet) {
+  Status ReplicateUpdateTransactionPromoting(
+      const TransactionId& transaction_id, const ReplicatedData& data,
+      const TabletId& new_status_tablet) {
     RETURN_NOT_OK(loader_.WaitLoaded(transaction_id));
     MinRunningNotifier min_running_notifier(&applier_);
 
     TransactionStatusResult txn_status_res;
+    bool signal_promoted{wait_queue_};
     {
       std::lock_guard lock(mutex_);
 
@@ -1485,17 +1656,23 @@ class TransactionParticipant::Impl
       auto& transaction = *it;
       // Leader has already applied the update.
       if (transaction->metadata().status_tablet == new_status_tablet) {
-        return Status::OK();
+        signal_promoted = false;
+      } else {
+        txn_status_res = DoUpdateTransactionPromoting(*transaction, new_status_tablet);
+        TransactionsModifiedUnlocked(&min_running_notifier);
       }
-
-      txn_status_res = DoUpdateTransactionStatusLocation(*transaction, new_status_tablet);
-      TransactionsModifiedUnlocked(&min_running_notifier);
     }
 
-    if (wait_queue_) {
+    if (signal_promoted) {
       wait_queue_->SignalPromoted(transaction_id, std::move(txn_status_res));
     }
-    return Status::OK();
+
+    VLOG_WITH_PREFIX(3) << "Writing status moved metadata for promoted operation";
+    yb::LWTransactionMetadataPB update(&data.state.arena());
+    update.set_locality(TransactionLocality::GLOBAL);
+    update.ref_status_tablet(data.state.tablets().front());
+    return applier_.WriteTransactionMetadataUpdate(
+        data.op_id, data.hybrid_time, data.state.transaction_id(), update);
   }
 
   void RecordConflictResolutionKeysScanned(int64_t num_keys) {
@@ -1503,14 +1680,17 @@ class TransactionParticipant::Impl
   }
 
   void RecordConflictResolutionScanLatency(MonoDelta latency) {
-    metric_conflict_resolution_latency_->Increment(latency.ToMilliseconds());
+    metric_conflict_resolution_latency_->Increment(latency.ToMicroseconds());
   }
 
   Result<HybridTime> SimulateProcessRecentlyAppliedTransactions(
       const OpId& retryable_requests_flushed_op_id) EXCLUDES(mutex_) {
+    // Wait until the loader has finished iterating IntentsDB in order to have the correct bootstrap
+    // state threshold
+    RETURN_NOT_OK(loader_.WaitAllLoaded());
     std::lock_guard lock(mutex_);
     return DoProcessRecentlyAppliedTransactions(
-        retryable_requests_flushed_op_id, false /* persist */);
+        retryable_requests_flushed_op_id, /*persist=*/false);
   }
 
   void SetRetryableRequestsFlushedOpId(const OpId& flushed_op_id) EXCLUDES(mutex_) {
@@ -1521,11 +1701,11 @@ class TransactionParticipant::Impl
   Status ProcessRecentlyAppliedTransactions() EXCLUDES(mutex_) {
     std::lock_guard lock(mutex_);
     return ResultToStatus(DoProcessRecentlyAppliedTransactions(
-        retryable_requests_flushed_op_id_, true /* persist */));
+        retryable_requests_flushed_op_id_, /*persist=*/true));
   }
 
   std::weak_ptr<void> RetainWeak() override {
-    return shared_from_this();
+    return weak_from_this();
   }
 
   void ForceRefreshWaitersForBlocker(const TransactionId& txn_id) {
@@ -1534,12 +1714,126 @@ class TransactionParticipant::Impl
     }
   }
 
+  // If the txn exist in 'transactions_' map, return the current skip_prefix_locks setting.
+  // If the txn is new one, choose whether to enable skip prefix lock based on isolation,
+  // skip_prefix_locks flag, and the fast mode counters.
+  // If the status of txn is undetermined during txn loading, choose slow mode for snapshot
+  // and read committed txn, or wait until the loading finishes for serializable txn.
+  Result<FastModeTransactionScope> ShouldUseFastMode(
+      IsolationLevel isolation, bool skip_prefix_locks, const TransactionId& id) {
+    VLOG_WITH_PREFIX(4) << "Choose skip prefix locks mode. The transaction " << id
+                        << " isolation:" << isolation << "skip_prefix_locks:"
+                        << skip_prefix_locks;
+
+    if (!VERIFY_RESULT(loader_.Completed())) {
+      // transaction loader is still running and we are not sure whether the txn exists in the
+      // participant. In this case, it is always safe to use a slow mode regardless of the current
+      // mode the txn may be using. But for now, we're opting for a conservative approach by waiting
+      // for all transactions to load.
+      VLOG_WITH_PREFIX(4) << "The transaction " << id << " may not have been loaded yet. "
+                          << " isolation:" << isolation
+                          << "skip_prefix_locks:" << skip_prefix_locks;
+      if (!FLAGS_skip_prefix_locks_wait_all_transactions_loaded &&
+          isolation != IsolationLevel::SERIALIZABLE_ISOLATION) {
+        // Use slow mode if the txn is not loaded yet. Instead of wait the txn to be loaded,
+        // we can use slow mode for this operation even if the fast mode is used by previous
+        // operation of the txn in this participant. It is safe because we never overwrite
+        // the mode stored in the intent txn metadata.
+        VLOG_WITH_PREFIX(4) << "Choosing slow mode";
+        return FastModeTransactionScope();
+      } else {
+        VLOG_WITH_PREFIX(4) << "Waiting for all the transactions to be loaded. transaction id: "
+                            << id << " isolation: " << isolation
+                            << " skip_prefix_locks:" << skip_prefix_locks;
+        RETURN_NOT_OK(loader_.WaitAllLoaded());
+        VLOG_WITH_PREFIX(4) << "All the transactions have been loaded";
+        if (PREDICT_FALSE(FLAGS_TEST_skip_prefix_locks_invariance_check) &&
+                          FLAGS_TEST_wait_inactive_transaction_cleanup_sleep_ms > 0) {
+          // sleep for a while so that inactive transactions will be cleaned up in the leader.
+          // This is required to simulate the case where both snapshot and serializable can have
+          // fast mode transactions simultaneously in the unit test.
+          AtomicFlagSleepMs(&FLAGS_TEST_wait_inactive_transaction_cleanup_sleep_ms);
+        }
+      }
+    }
+
+    std::lock_guard lock(mutex_);
+
+    // For the existing transaction we should continue to use its mode.
+    auto it = transactions_.find(id);
+    if (it != transactions_.end()) {
+      VLOG_WITH_PREFIX(4) << "Found the metadata for the transaction " << id
+                          << " metadata:" << (**it).metadata();
+      if (IsFastMode((**it).metadata())) {
+        const auto idx =
+            isolation == IsolationLevel::SERIALIZABLE_ISOLATION ? kSIModeIdx : kRRRCModeIdx;
+        return FastModeTransactionScope(shared_from_this(), idx);
+      }
+      return FastModeTransactionScope();
+    }
+
+    // Check the fast-mode counters to make a decision.
+    switch (isolation) {
+      case IsolationLevel::SNAPSHOT_ISOLATION: FALLTHROUGH_INTENDED;
+      case IsolationLevel::READ_COMMITTED:
+        if (skip_prefix_locks && !HasFastModeSerializableTransactions()) {
+          return FastModeTransactionScope(shared_from_this(), kRRRCModeIdx);
+        }
+        return FastModeTransactionScope();
+      case IsolationLevel::SERIALIZABLE_ISOLATION:
+        if (!skip_prefix_locks && !HasFastModeRRRCTransactions()) {
+          return FastModeTransactionScope(shared_from_this(), kSIModeIdx);
+        }
+        return FastModeTransactionScope();
+      default:
+        break;
+    }
+    LOG(FATAL) << "Should never reach here";
+  }
+
+  void IncrementFastModeCounter(size_t idx) {
+    VLOG_WITH_PREFIX(4) << "Increment fast mode counter. idx:" << idx;
+
+    ++num_fast_mode_transactions_[idx];
+    metric_fast_mode_transactions_[idx]->Increment();
+
+    if (PREDICT_FALSE(FLAGS_TEST_skip_prefix_locks_invariance_check)) {
+      TEST_CheckFastModeCounters();
+    }
+  }
+
+  void DecrementFastModeCounter(size_t idx) {
+    VLOG_WITH_PREFIX(4) << "Decrement fast mode counter. idx:" << idx;
+
+    --num_fast_mode_transactions_[idx];
+  }
+
+  std::pair<uint64_t, uint64_t> GetNumFastModeTransactions() {
+    std::lock_guard lock(mutex_);
+    return std::make_pair(num_fast_mode_transactions_[kSIModeIdx].load(),
+                          num_fast_mode_transactions_[kRRRCModeIdx].load());
+  }
+
+  FastModeTransactionScope CreateFastModeTransactionScope(
+      const TransactionMetadata& metadata) override {
+    if (!IsFastMode(metadata)) {
+      if (metadata.isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
+        metric_slow_mode_si_transactions_->Increment();
+      }
+      return {};
+    }
+    auto idx = metadata.isolation == IsolationLevel::SERIALIZABLE_ISOLATION ? kSIModeIdx
+                                                                            : kRRRCModeIdx;
+    return {shared_from_this(), idx};
+  }
+
  private:
   class AbortCheckTimeTag;
   class StartTimeTag;
+  class FirstWriteTimeTag;
   class ApplyOpIdTag;
 
-  typedef boost::multi_index_container<RunningTransactionPtr,
+  using Transactions = boost::multi_index_container<RunningTransactionPtr,
       boost::multi_index::indexed_by <
           boost::multi_index::hashed_unique <
               boost::multi_index::const_mem_fun <
@@ -1556,11 +1850,11 @@ class TransactionParticipant::Impl
                   RunningTransaction, HybridTime, &RunningTransaction::abort_check_ht>
           >
       >
-  > Transactions;
+  >;
 
   struct AppliedTransactionState {
     OpId apply_op_id;
-    HybridTime start_ht;
+    HybridTime first_write_ht;
   };
 
   using RecentlyAppliedTransactions = boost::multi_index_container<AppliedTransactionState,
@@ -1571,9 +1865,9 @@ class TransactionParticipant::Impl
                   AppliedTransactionState, OpId, &AppliedTransactionState::apply_op_id>
           >,
           boost::multi_index::ordered_non_unique <
-              boost::multi_index::tag<StartTimeTag>,
+              boost::multi_index::tag<FirstWriteTimeTag>,
               boost::multi_index::member <
-                  AppliedTransactionState, HybridTime, &AppliedTransactionState::start_ht>
+                  AppliedTransactionState, HybridTime, &AppliedTransactionState::first_write_ht>
           >
       >,
       MemTrackerAllocator<AppliedTransactionState>
@@ -1626,7 +1920,8 @@ class TransactionParticipant::Impl
         for (const auto& [txn_id, pending_apply] : pending_applies) {
           auto it = transactions_.find(txn_id);
           if (it == transactions_.end()) {
-            LOG_WITH_PREFIX(INFO) << "Unknown transaction for pending apply: " << AsString(txn_id);
+            LOG_WITH_PREFIX(DFATAL)
+                << "Unknown transaction for pending apply: " << AsString(txn_id);
             continue;
           }
 
@@ -1662,7 +1957,7 @@ class TransactionParticipant::Impl
 
   void SetMinRunningHybridTime(HybridTime min_running_ht) REQUIRES(mutex_) {
     min_running_ht_.store(min_running_ht);
-    UpdateMinReplayTxnStartTimeIfNeeded();
+    UpdateMinReplayTxnFirstWriteTimeIfNeeded();
   }
 
   void TransactionsModifiedUnlocked(MinRunningNotifier* min_running_notifier) REQUIRES(mutex_) {
@@ -1791,12 +2086,18 @@ class TransactionParticipant::Impl
     const TransactionId& txn_id = (**it).id();
     const OpId& op_id = (**it).GetApplyOpId();
     if (op_id <= checkpoint_op_id) {
-      if (PREDICT_TRUE(!GetAtomicFlag(&FLAGS_TEST_no_schedule_remove_intents))) {
+      // When time-based intent retention is enabled on a CDCSDK tablet, we skip the per-transaction
+      // intent deletion entirely and rely on the intent SST file cleanup pathway to remove intents
+      // only after they are old enough.
+      const bool cdc_active = checkpoint_op_id != OpId::Max();
+      const bool skip_intent_removal =
+          FLAGS_cdc_enable_time_based_intent_retention && cdc_active;
+      if (PREDICT_TRUE(!FLAGS_TEST_no_schedule_remove_intents) && !skip_intent_removal) {
         (**it).ScheduleRemoveIntents(*it, reason);
       }
     } else {
-      if (!GetAtomicFlag(&FLAGS_cdc_write_post_apply_metadata) ||
-          !GetAtomicFlag(&FLAGS_cdc_immediate_transaction_cleanup)) {
+      if (!FLAGS_cdc_write_post_apply_metadata ||
+          !FLAGS_cdc_immediate_transaction_cleanup) {
         should_remove_transaction = false;
         return {should_remove_transaction, post_apply_metadata_entry};
       }
@@ -1897,13 +2198,14 @@ class TransactionParticipant::Impl
       UniqueLock<std::mutex> lock(mutex_);
       auto it = transactions_.find(id);
       if (it != transactions_.end()) {
-        if ((**it).start_ht() <= ignore_all_transactions_started_before_) {
+        if (FLAGS_consistent_restore &&
+            (**it).start_ht() <= ignore_all_transactions_started_before_) {
           YB_LOG_WITH_PREFIX_EVERY_N_SECS(INFO, 1)
               << "Ignore transaction for '" << reason << "' because of limit: "
               << ignore_all_transactions_started_before_ << ", txn: " << AsString(**it);
           return LockAndFindResult{};
         }
-        return LockAndFindResult{std::move(GetLockForCondition(lock)), it};
+        return LockAndFindResult{.lock = std::move(GetLockForCondition(lock)), .iterator = it};
       }
       recently_removed = WasTransactionRecentlyRemoved(id);
       deadlock_status = GetTransactionDeadlockStatusUnlocked(id);
@@ -1927,7 +2229,7 @@ class TransactionParticipant::Impl
     }
     // Skip this cleanup if CDC is active on this tablet; we defer to full SST file deletion
     // triggered when CDC checkpoint moves.
-    if (!GetAtomicFlag(&FLAGS_cdc_immediate_transaction_cleanup) ||
+    if (!FLAGS_cdc_immediate_transaction_cleanup ||
         latest_checkpoint == OpId::Max()) {
       if (flags.Test(TransactionLoadFlag::kCleanup)) {
         VLOG_WITH_PREFIX(2) << "Schedule cleanup for: " << id;
@@ -1947,10 +2249,13 @@ class TransactionParticipant::Impl
       TransactionMetadata&& metadata,
       TransactionalBatchData&& last_batch_data,
       OneWayBitmap&& replicated_batches,
-      const docdb::ApplyStateWithCommitInfo* pending_apply) override {
-    auto start_time = metadata.start_time;
-    auto replay_start_time = MinReplayTxnStartTime();
-    if (start_time && replay_start_time && start_time < replay_start_time) {
+      const docdb::ApplyStateWithCommitInfo* pending_apply,
+      HybridTime first_write_ht) override {
+    auto replay_write_time = MinReplayTxnFirstWriteTime();
+    if (first_write_ht && replay_write_time && first_write_ht < replay_write_time) {
+      VLOG_WITH_PREFIX(5) << "Skip load of transaction: " << metadata.transaction_id
+                          << " first_write_ht: " << first_write_ht
+                          << " min_replay_txn_first_write_ht: " << replay_write_time;
       return;
     }
 
@@ -1958,7 +2263,8 @@ class TransactionParticipant::Impl
     std::lock_guard lock(mutex_);
     auto txn = std::make_shared<RunningTransaction>(
         std::move(metadata), std::move(last_batch_data), std::move(replicated_batches),
-        participant_context_.Now().AddDelta(1ms * FLAGS_transaction_abort_check_timeout_ms), this);
+        participant_context_.Now().AddDelta(1ms * FLAGS_transaction_abort_check_timeout_ms),
+        first_write_ht, this, metric_aborted_transactions_pending_cleanup_);
     if (pending_apply) {
       VLOG_WITH_PREFIX(4) << "Apply state found for " << txn->id() << ": "
                           << pending_apply->ToString();
@@ -2002,7 +2308,7 @@ class TransactionParticipant::Impl
 
   void RemoveTransaction(
       Transactions::iterator it, RemoveReason reason, MinRunningNotifier* min_running_notifier,
-      const Status& expected_deadlock_status = Status::OK()) REQUIRES(mutex_) {
+      const Status& expected_deadlock_status) REQUIRES(mutex_) {
     auto now = CoarseMonoClock::now();
     CleanupRecentlyRemovedTransactions(now);
     auto& transaction = **it;
@@ -2012,7 +2318,7 @@ class TransactionParticipant::Impl
     LOG_IF_WITH_PREFIX(DFATAL, !recently_removed_transactions_.insert(transaction.id()).second)
         << "Transaction removed twice: " << transaction.id();
     if (transaction.HasRetryableRequestsReplicated()) {
-      AddRecentlyAppliedTransaction(transaction.start_ht(), transaction.GetApplyOpId());
+      AddRecentlyAppliedTransaction(transaction);
     } else {
       VLOG_WITH_PREFIX(2)
           << "Transaction " << transaction.id() << " has no write pairs, not adding to recently "
@@ -2059,7 +2365,7 @@ class TransactionParticipant::Impl
       if ((**it).UpdateStatus(
           info.status_tablet, info.status, info.status_ht, info.coordinator_safe_time,
           info.aborted_subtxn_set, info.expected_deadlock_status, info.pg_session_req_version)) {
-        NotifyAbortedTransactionIncrement(info.transaction_id);
+        metric_aborted_transactions_pending_cleanup_->Increment();
         EnqueueRemoveUnlocked(
             info.transaction_id, RemoveReason::kStatusReceived, &min_running_notifier,
             info.expected_deadlock_status);
@@ -2081,7 +2387,7 @@ class TransactionParticipant::Impl
   Status DoHandlePromoting(tablet::UpdateTxnOperation* operation) {
     const auto& request = *operation->request();
     auto id = VERIFY_RESULT(FullyDecodeTransactionId(request.transaction_id()));
-    return ApplyUpdateTransactionStatusLocation(id, request.tablets().front().ToBuffer());
+    return ApplyUpdateTransactionPromoting(id, request.tablets().front().ToBuffer());
   }
 
   void HandlePromoting(std::unique_ptr<tablet::UpdateTxnOperation> operation, int64_t term) {
@@ -2095,8 +2401,8 @@ class TransactionParticipant::Impl
   }
 
   void HandleApplying(std::unique_ptr<tablet::UpdateTxnOperation> operation, int64_t term) {
-    if (RandomActWithProbability(GetAtomicFlag(
-        &FLAGS_TEST_transaction_ignore_applying_probability))) {
+    TEST_SYNC_POINT("TransactionParticipant::HandleApplying");
+    if (RandomActWithProbability(FLAGS_TEST_transaction_ignore_applying_probability)) {
       VLOG_WITH_PREFIX(2)
           << "TEST: Rejected apply: "
           << FullyDecodeTransactionId(operation->request()->transaction_id());
@@ -2142,7 +2448,7 @@ class TransactionParticipant::Impl
                            "Expected only one tablet during PROMOTING, state received: $0",
                            data.state);
     }
-    return ReplicateUpdateTransactionStatusLocation(id, data.state.tablets().front().ToBuffer());
+    return ReplicateUpdateTransactionPromoting(id, data, data.state.tablets().front().ToBuffer());
   }
 
   Status ReplicatedApplying(const TransactionId& id, const ReplicatedData& data) {
@@ -2164,13 +2470,7 @@ class TransactionParticipant::Impl
       .status_tablet = data.state.tablets().front().ToBuffer(),
       .apply_to_storages = data.apply_to_storages,
     };
-    if (data.apply_to_storages.Any()) {
-      return ProcessApply(apply_data);
-    }
-    if (!data.sealed) {
-      return ProcessCleanup(apply_data, CleanupType::kImmediate);
-    }
-    return Status::OK();
+    return ProcessApply(apply_data);
   }
 
   Status ReplicatedAborted(const TransactionId& id, const ReplicatedData& data) {
@@ -2188,7 +2488,8 @@ class TransactionParticipant::Impl
         .old_status_tablet = {},
       };
       it = transactions_.insert(std::make_shared<RunningTransaction>(
-          metadata, TransactionalBatchData(), OneWayBitmap(), HybridTime::kMax, this)).first;
+          metadata, TransactionalBatchData(), OneWayBitmap(), HybridTime::kMax, HybridTime::kMax,
+          this, metric_aborted_transactions_pending_cleanup_)).first;
       mem_tracker_->Consume(kRunningTransactionSize);
       TransactionsModifiedUnlocked(&min_running_notifier);
     }
@@ -2230,6 +2531,11 @@ class TransactionParticipant::Impl
       }
       CleanTransactionsQueue(&graceful_cleanup_queue_, &min_running_notifier);
       CleanDeadlockedTransactionsMapUnlocked();
+
+      metric_current_fast_mode_si_transactions_->set_value(
+          num_fast_mode_transactions_[kSIModeIdx]);
+      metric_current_fast_mode_rr_rc_transactions_->set_value(
+          num_fast_mode_transactions_[kRRRCModeIdx]);
     }
 
     if (ANNOTATE_UNPROTECTED_READ(FLAGS_transactions_poll_check_aborted)) {
@@ -2338,45 +2644,63 @@ class TransactionParticipant::Impl
     participant_context_.StrandEnqueue(write_metadata_task.get());
   }
 
-  void AddRecentlyAppliedTransaction(HybridTime start_ht, const OpId& apply_op_id)
-      REQUIRES(mutex_) {
+  void AddRecentlyAppliedTransaction(const RunningTransaction& transaction) REQUIRES(mutex_) {
     if (!FLAGS_use_bootstrap_intent_ht_filter) {
       return;
     }
 
-    // We only care about the min start_ht, while cleaning out all entries with apply_op_id less
-    // than progressively higher boundaries, so entries with apply_op_id lower and higher start_ht
-    // than the entry with the lowest start_ht are irrelevant. Likewise, if apply_op_id is higher
-    // and start_ht is lower than the lowest start_ht entry, the lowest start_ht entry is now
-    // irrelevant and can be cleaned up.
+    HybridTime first_write_ht = transaction.first_write_ht();
+    const OpId& apply_op_id = transaction.GetApplyOpId();
+
+    if (!first_write_ht) {
+      // This is possible for transactions that were written to intentsdb before upgrading to a
+      // version that writes this value. We use transaction start_ht in this case, since
+      // start_ht <= first_write_ht, and for this purpose (calculating threshold to use for
+      // bootstrap intent filtering), it's safe to use a lower value (filter fewer transactions).
+      VLOG_WITH_PREFIX(2)
+          << transaction.id() << ": using start_ht (" << transaction.start_ht() << ") instead of "
+          << "first_write_ht for calculating min_replay_txn_first_write_ht because first_write_ht "
+          << "is not set";
+      first_write_ht = transaction.start_ht();
+    }
+
+    // We only care about the min first_write_ht, while cleaning out all entries with apply_op_id
+    // less than progressively higher boundaries, so entries with apply_op_id lower and higher
+    // first_write_ht than the entry with the lowest first_write_ht are irrelevant. Likewise, if
+    // apply_op_id is higher and first_write_ht is lower than the lowest first_write_ht entry, the
+    // lowest first_write_ht entry is now irrelevant and can be cleaned up.
 
     int64_t cleaned = 0;
     if (!recently_applied_.empty()) {
-      auto& index = recently_applied_.get<StartTimeTag>();
+      auto& index = recently_applied_.get<FirstWriteTimeTag>();
 
       auto itr = index.begin();
-      if (start_ht >= itr->start_ht && apply_op_id <= itr->apply_op_id) {
+      if (first_write_ht >= itr->first_write_ht && apply_op_id <= itr->apply_op_id) {
         VLOG_WITH_PREFIX(2)
             << "Not adding recently applied transaction: "
-            << "start_ht=" << start_ht << " (min=" << itr->start_ht << "), "
+            << "first_write_ht=" << first_write_ht << " (min=" << itr->first_write_ht << "), "
             << "apply_op_id=" << apply_op_id << " (min=" << itr->apply_op_id << ")";
         return;
       }
 
       cleaned = EraseElementsUntil(
           index,
-          [start_ht, &apply_op_id](const AppliedTransactionState& state) {
-            return start_ht > state.start_ht || apply_op_id < state.apply_op_id;
+          [first_write_ht, &apply_op_id](const AppliedTransactionState& state) {
+            return first_write_ht > state.first_write_ht || apply_op_id < state.apply_op_id;
           });
     }
 
     VLOG_WITH_PREFIX(2)
         << "Adding recently applied transaction: "
-        << "start_ht=" << start_ht << " apply_op_id=" << apply_op_id
+        << "first_write_ht=" << first_write_ht << " apply_op_id=" << apply_op_id
         << " (cleaned " << cleaned << ")";
-    recently_applied_.insert(AppliedTransactionState{apply_op_id, start_ht});
+    recently_applied_.insert(
+        AppliedTransactionState{.apply_op_id = apply_op_id, .first_write_ht = first_write_ht});
     metric_wal_replayable_applied_transactions_->IncrementBy(1 - static_cast<int64_t>(cleaned));
-    UpdateMinReplayTxnStartTimeIfNeeded();
+    UpdateMinReplayTxnFirstWriteTimeIfNeeded();
+    TEST_SYNC_POINT_CALLBACK(
+        "TransactionParticipant::Impl::AddRecentlyAppliedTransaction",
+        const_cast<TransactionId*>(&transaction.id()));
   }
 
   Result<HybridTime> DoProcessRecentlyAppliedTransactions(
@@ -2385,7 +2709,7 @@ class TransactionParticipant::Impl
     threshold = OpId::MinValid(threshold, retryable_requests_flushed_op_id);
 
     if (!threshold.valid()) {
-      return min_replay_txn_start_ht_.load(std::memory_order_acquire);
+      return min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
     }
 
     auto recently_applied_copy =
@@ -2398,10 +2722,10 @@ class TransactionParticipant::Impl
       VLOG_WITH_PREFIX(1) << "Cleaned recently applied transactions with threshold: " << threshold
                           << ", cleaned " << cleaned
                           << ", remaining " << recently_applied_.size();
-      UpdateMinReplayTxnStartTimeIfNeeded();
+      UpdateMinReplayTxnFirstWriteTimeIfNeeded();
     }
 
-    return GetMinReplayTxnStartTime(recently_applied);
+    return GetMinReplayTxnFirstWriteTime(recently_applied);
   }
 
   int64_t CleanRecentlyAppliedTransactions(
@@ -2417,31 +2741,161 @@ class TransactionParticipant::Impl
         });
   }
 
-  HybridTime GetMinReplayTxnStartTime(RecentlyAppliedTransactions& recently_applied) {
+  HybridTime GetMinReplayTxnFirstWriteTime(RecentlyAppliedTransactions& recently_applied) {
     if (!FLAGS_use_bootstrap_intent_ht_filter) {
       return HybridTime::kInvalid;
+    }
+    // Return the existing atomic which reflects the last validly-computed (transactions_loaded_=
+    // true) value, or HybridTime::kInvalid if none yet, both safe.
+    if (!transactions_loaded_) {
+      return min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
     }
 
     auto min_running_ht = min_running_ht_.load(std::memory_order_acquire);
     auto applied_min_ht = recently_applied.empty()
         ? HybridTime::kMax
-        : (*recently_applied.get<StartTimeTag>().begin()).start_ht;
+        : (*recently_applied.get<FirstWriteTimeTag>().begin()).first_write_ht;
 
     applied_min_ht.MakeAtMost(min_running_ht);
+    // It is possible for the calculated value to be less than the current value, because we use
+    // min_running_ht to account for active transactions, and this can decrease after restart. But
+    // this is because min_running_ht is actually a conservative estimate for
+    // min(active txn first_write_ht) which does not decrease. So any previous value is also safe.
+    if (auto current_ht = min_replay_txn_first_write_ht_.load(std::memory_order_acquire);
+        current_ht && current_ht != HybridTime::kMax) {
+      applied_min_ht.MakeAtLeast(current_ht);
+    }
     return applied_min_ht;
   }
 
-  void UpdateMinReplayTxnStartTimeIfNeeded() REQUIRES(mutex_) {
+  void UpdateMinReplayTxnFirstWriteTimeIfNeeded() REQUIRES(mutex_) {
     if (!transactions_loaded_) {
       return;
     }
 
-    if (min_replay_txn_start_ht_callback_) {
-      auto ht = GetMinReplayTxnStartTime(recently_applied_);
-      if (min_replay_txn_start_ht_.exchange(ht, std::memory_order_acq_rel) != ht) {
-        min_replay_txn_start_ht_callback_(ht);
+    if (min_replay_txn_first_write_ht_callback_) {
+      auto ht = GetMinReplayTxnFirstWriteTime(recently_applied_);
+      if (min_replay_txn_first_write_ht_.exchange(ht, std::memory_order_acq_rel) != ht) {
+        min_replay_txn_first_write_ht_callback_(ht);
       }
     }
+  }
+
+  bool HasFastModeSerializableTransactions() {
+    return num_fast_mode_transactions_[kSIModeIdx] > 0;
+  }
+
+  bool HasFastModeRRRCTransactions() {
+    return num_fast_mode_transactions_[kRRRCModeIdx] > 0;
+  }
+
+  // Checks to ensure both Serialiable and RR/RC should not have active transactions
+  // simultaneously.
+  void TEST_CheckFastModeCounters() {
+    // A lock should already b acquired
+    CHECK(!mutex_.try_lock());
+    LOG(INFO) << "fast_mode_rr_rc_transactions size=" << num_fast_mode_transactions_[kRRRCModeIdx]
+              << ",fast_mode_si_transactions size:" << num_fast_mode_transactions_[kSIModeIdx];
+    if (HasFastModeSerializableTransactions() && HasFastModeRRRCTransactions()) {
+      LOG(INFO) << "Both Serialiable and RR/RC have fast mode transactions";
+    }
+    int num_active_rr_rc = 0;
+    int num_active_si = 0;
+    for (const auto& transaction : transactions_) {
+      auto& metadata = transaction->metadata();
+      if (!IsFastMode(metadata)) {
+        continue;
+      }
+      bool inactive = CHECK_RESULT(TEST_IsTransactionInactive(metadata));
+      if (metadata.isolation == IsolationLevel::SERIALIZABLE_ISOLATION) {
+        num_active_si += inactive ? 0 : 1;
+      } else {
+        num_active_rr_rc += inactive ? 0 : 1;
+      }
+      VLOG(1) << "transaction: " << metadata.ToString() << ". inactive:" << inactive;
+    }
+    CHECK(num_active_rr_rc == 0 || num_active_si == 0)
+        << "both Serialiable and RR/RC have active fast mode transactions."
+        << "num_active_rr_rc=" << num_active_rr_rc << ", num_active_si=" << num_active_si;
+
+  }
+
+  Result<std::vector<TabletId>> TEST_GetAllStatusTablets() {
+    LOG_WITH_PREFIX(INFO) << "TEST_GetAllStatusTablets";
+    auto client = VERIFY_RESULT(participant_context_.client());
+    CloudInfoPB placement;
+    auto tablets_result = VERIFY_RESULT(client->GetTransactionStatusTablets(placement));
+
+    std::vector<TabletId> all_tablets;
+    all_tablets.reserve(
+        tablets_result.global_tablets.size() +
+        tablets_result.region_local_tablets.size());
+
+    // Add global tablets
+    all_tablets.insert(all_tablets.end(),
+        tablets_result.global_tablets.begin(),
+        tablets_result.global_tablets.end());
+
+    // Add placement-local tablets
+    all_tablets.insert(all_tablets.end(),
+        tablets_result.region_local_tablets.begin(),
+        tablets_result.region_local_tablets.end());
+
+    return all_tablets;
+  }
+
+  Result<bool> TEST_IsTransactionInactive(const TransactionMetadata& metadata) {
+    VLOG(1) << "Checking transaction: " << metadata;
+    auto it = transactions_.find(metadata.transaction_id);
+    if (it != transactions_.end()) {
+      auto& txn = **it;
+      // If transaction is aborted or has a valid commit time, it's inactive
+      if (txn.WasAborted() || txn.local_commit_time().is_valid()) {
+        return true;
+      }
+    }
+
+    // Transaction not found locally, check if it was recently removed
+    if (recently_removed_transactions_.count(metadata.transaction_id) != 0) {
+      // Transaction was recently removed, so it's inactive
+      return true;
+    }
+
+    LOG(INFO) << "Checking status tablet";
+    Result<bool> inactive = true;
+    TransactionStatusResolver resolver(
+        &participant_context_, &rpcs_, FLAGS_max_transactions_in_status_request,
+        [&inactive](const std::vector<TransactionStatusInfo>& status_infos) {
+          if (status_infos.empty()) {
+            LOG(INFO) << "the transaction doesn't exist";
+            return;
+          }
+
+          // We should only get one status info for our single transaction
+          const auto& info = status_infos[0];
+          bool is_active = (info.status == TransactionStatus::CREATED ||
+                            info.status == TransactionStatus::PENDING);
+          LOG(INFO) << "the transaction status: " << info.status;
+          if (is_active) {
+            inactive = !is_active;
+          }
+        });
+
+    if (!metadata.status_tablet.empty()) {
+      resolver.Add(metadata.status_tablet, metadata.transaction_id);
+    } else {
+      auto v = VERIFY_RESULT(TEST_GetAllStatusTablets());
+      for (auto& status_tablet : v) {
+        LOG(INFO) << "list status_tablet=" << status_tablet;
+        resolver.Add(status_tablet, metadata.transaction_id);
+      }
+    }
+    LOG(INFO) << "Starting status tablet check";
+    resolver.Start(CoarseMonoClock::now() + 1s * FLAGS_transaction_abort_check_timeout_ms);
+    RETURN_NOT_OK(resolver.ResultFuture().get());
+    LOG(INFO) << "the transaction is inactive:" << inactive << ", metadata:" << metadata.ToString();
+    resolver.Shutdown();
+    return inactive;
   }
 
   struct ImmediateCleanupQueueEntry {
@@ -2484,7 +2938,8 @@ class TransactionParticipant::Impl
 
   Transactions transactions_;
   // Ids of running requests, stored in increasing order.
-  std::deque<int64_t> running_requests_;
+  std::deque<int64_t> running_requests_ GUARDED_BY(mutex_);
+  bool running_requests_closed_ = false;
   // Ids of complete requests, minimal request is on top.
   // Contains only ids greater than first running request id, otherwise entry is removed
   // from both collections.
@@ -2498,8 +2953,8 @@ class TransactionParticipant::Impl
   std::deque<GracefulCleanupQueueEntry> graceful_cleanup_queue_ GUARDED_BY(mutex_);
 
   // Information about recently applied transactions that are still needed at bootstrap time, used
-  // to calculate min_replay_txn_start_ht (lowest start_ht of any transaction which may be
-  // read during bootstrap log replay).
+  // to calculate min_replay_txn_first_write_ht (lowest first_write_ht of any transaction which may
+  // not be applied and flushed).
   RecentlyAppliedTransactions recently_applied_ GUARDED_BY(mutex_);
 
   // Retryable requests flushed_op_id, used to calculate bootstrap_start_op_id. A copy is held
@@ -2546,6 +3001,10 @@ class TransactionParticipant::Impl
   scoped_refptr<Counter> metric_transaction_not_found_;
   scoped_refptr<EventStats> metric_conflict_resolution_latency_;
   scoped_refptr<EventStats> metric_conflict_resolution_num_keys_scanned_;
+  std::array<scoped_refptr<Counter>, 2> metric_fast_mode_transactions_;
+  scoped_refptr<Counter> metric_slow_mode_si_transactions_;
+  scoped_refptr<AtomicGauge<uint64_t>> metric_current_fast_mode_si_transactions_;
+  scoped_refptr<AtomicGauge<uint64_t>> metric_current_fast_mode_rr_rc_transactions_;
 
   TransactionLoader loader_;
   std::atomic<bool> closing_{false};
@@ -2553,11 +3012,11 @@ class TransactionParticipant::Impl
   CountDownLatch shutdown_latch_{1};
 
   std::atomic<HybridTime> min_running_ht_{HybridTime::kInvalid};
-  std::atomic<HybridTime> min_replay_txn_start_ht_{HybridTime::kInvalid};
+  std::atomic<HybridTime> min_replay_txn_first_write_ht_{HybridTime::kInvalid};
   std::atomic<CoarseTimePoint> next_check_min_running_{CoarseTimePoint()};
   HybridTime waiting_for_min_running_ht_ = HybridTime::kMax;
   std::atomic<bool> shutdown_done_{false};
-  std::function<void(HybridTime)> min_replay_txn_start_ht_callback_ GUARDED_BY(mutex_);
+  std::function<void(HybridTime)> min_replay_txn_first_write_ht_callback_ GUARDED_BY(mutex_);
 
   LRUCache<TransactionId> cleanup_cache_{FLAGS_transactions_cleanup_cache_size};
 
@@ -2587,6 +3046,20 @@ class TransactionParticipant::Impl
   std::mutex pending_applies_mutex_;
   std::vector<std::pair<TabletId, TransactionId>> pending_applies_
       GUARDED_BY(pending_applies_mutex_);
+
+  struct DeferredApplyIntentsTask {
+    TransactionId transaction_id;
+    TransactionApplyData apply_data;
+    docdb::ApplyTransactionState apply_state;
+  };
+  bool started_ GUARDED_BY(mutex_) = false;
+  std::vector<DeferredApplyIntentsTask> deferred_apply_intents_tasks_ GUARDED_BY(mutex_);
+
+  // Counters for fast mode transactions. The first counter tracks serializable transactions, and
+  // the second tracks RR/RC transactions. Each counter is incremented by one for every running fast
+  // mode transaction or operation within such a transaction, and decremented by one when the
+  // transaction or operation completes.
+  std::array<std::atomic<int64_t>, 2> num_fast_mode_transactions_{0, 0};
 };
 
 TransactionParticipant::TransactionParticipant(
@@ -2603,8 +3076,18 @@ void TransactionParticipant::Start() {
   impl_->Start();
 }
 
-Result<bool> TransactionParticipant::Add(const TransactionMetadata& metadata) {
-  return impl_->Add(metadata);
+Result<bool> TransactionParticipant::Add(
+    const TransactionMetadata& metadata, HybridTime batch_write_ht) {
+  return impl_->Add(metadata, batch_write_ht);
+}
+
+Result<FastModeTransactionScope> TransactionParticipant::ShouldUseFastMode(
+    IsolationLevel isolation, bool skip_prefix_locks, const TransactionId& id) {
+  return impl_->ShouldUseFastMode(isolation, skip_prefix_locks, id);
+}
+
+std::pair<uint64_t, uint64_t> TransactionParticipant::GetNumFastModeTransactions() {
+  return impl_->GetNumFastModeTransactions();
 }
 
 Result<TransactionMetadata> TransactionParticipant::PrepareMetadata(
@@ -2647,8 +3130,8 @@ void TransactionParticipant::RequestStatusAt(const StatusRequest& request) {
   return impl_->RequestStatusAt(request);
 }
 
-Result<int64_t> TransactionParticipant::RegisterRequest() {
-  return impl_->RegisterRequest();
+Result<int64_t> TransactionParticipant::RegisterRequest(bool allow_when_closing) {
+  return impl_->RegisterRequest(allow_when_closing);
 }
 
 void TransactionParticipant::UnregisterRequest(int64_t request) {
@@ -2705,12 +3188,12 @@ TransactionParticipantContext* TransactionParticipant::context() const {
   return impl_->participant_context();
 }
 
-void TransactionParticipant::SetMinReplayTxnStartTimeLowerBound(HybridTime start_ht) {
-  impl_->SetMinReplayTxnStartTimeLowerBound(start_ht);
+void TransactionParticipant::SetMinReplayTxnFirstWriteTimeLowerBound(HybridTime hybrid_time) {
+  impl_->SetMinReplayTxnFirstWriteTimeLowerBound(hybrid_time);
 }
 
-HybridTime TransactionParticipant::MinReplayTxnStartTime() const {
-  return impl_->MinReplayTxnStartTime();
+HybridTime TransactionParticipant::MinReplayTxnFirstWriteTime() const {
+  return impl_->MinReplayTxnFirstWriteTime();
 }
 
 HybridTime TransactionParticipant::MinRunningHybridTime() const {
@@ -2727,6 +3210,10 @@ Status TransactionParticipant::ResolveIntents(HybridTime resolve_at, CoarseTimeP
 
 size_t TransactionParticipant::GetNumRunningTransactions() const {
   return impl_->GetNumRunningTransactions();
+}
+
+bool TransactionParticipant::AllTransactionsLoaded() const {
+  return impl_->AllTransactionsLoaded();
 }
 
 OneWayBitmap TransactionParticipant::TEST_TransactionReplicatedBatches(
@@ -2759,8 +3246,10 @@ std::string TransactionParticipant::DumpTransactions() const {
 }
 
 Status TransactionParticipant::StopActiveTxnsPriorTo(
-    HybridTime cutoff, CoarseTimePoint deadline, TransactionId* exclude_txn_id) {
-  return impl_->StopActiveTxnsPriorTo(cutoff, deadline, exclude_txn_id);
+    OnlyAbortTxnsNotUsingTableLocks only_abort_txns_not_using_table_locks, HybridTime cutoff,
+    CoarseTimePoint deadline, TransactionId* exclude_txn_id) {
+  return impl_->StopActiveTxnsPriorTo(
+      only_abort_txns_not_using_table_locks, cutoff, deadline, exclude_txn_id);
 }
 
 Result<HybridTime> TransactionParticipant::WaitForSafeTime(
@@ -2772,9 +3261,9 @@ void TransactionParticipant::IgnoreAllTransactionsStartedBefore(HybridTime limit
   impl_->IgnoreAllTransactionsStartedBefore(limit);
 }
 
-Status TransactionParticipant::UpdateTransactionStatusLocation(
+Status TransactionParticipant::UpdateTransactionPromoting(
       const TransactionId& transaction_id, const TabletId& new_status_tablet) {
-  return impl_->ApplyUpdateTransactionStatusLocation(transaction_id, new_status_tablet);
+  return impl_->ApplyUpdateTransactionPromoting(transaction_id, new_status_tablet);
 }
 
 const TabletId& TransactionParticipant::tablet_id() const {
@@ -2824,9 +3313,9 @@ void TransactionParticipant::RecordConflictResolutionScanLatency(MonoDelta laten
   impl_->RecordConflictResolutionScanLatency(latency);
 }
 
-void TransactionParticipant::SetMinReplayTxnStartTimeUpdateCallback(
+void TransactionParticipant::SetMinReplayTxnFirstWriteTimeUpdateCallback(
     std::function<void(HybridTime)> callback) {
-  impl_->SetMinReplayTxnStartTimeUpdateCallback(std::move(callback));
+  impl_->SetMinReplayTxnFirstWriteTimeUpdateCallback(std::move(callback));
 }
 
 Result<HybridTime> TransactionParticipant::SimulateProcessRecentlyAppliedTransactions(
@@ -2846,5 +3335,40 @@ void TransactionParticipant::ForceRefreshWaitersForBlocker(const TransactionId& 
   return impl_->ForceRefreshWaitersForBlocker(txn_id);
 }
 
-}  // namespace tablet
-}  // namespace yb
+FastModeTransactionScope::FastModeTransactionScope(
+    std::shared_ptr<TransactionParticipant::Impl> participant, size_t idx)
+    : participant_(std::move(participant)), idx_(idx) {
+  participant_->IncrementFastModeCounter(idx_);
+}
+
+FastModeTransactionScope::FastModeTransactionScope(const FastModeTransactionScope& rhs)
+    : participant_(rhs.participant_), idx_(rhs.idx_) {
+  participant_->IncrementFastModeCounter(idx_);
+}
+
+FastModeTransactionScope::FastModeTransactionScope(FastModeTransactionScope&& rhs)
+    : participant_(std::move(rhs.participant_)), idx_(rhs.idx_) {
+}
+
+void FastModeTransactionScope::operator=(const FastModeTransactionScope& rhs) {
+  Reset();
+  participant_ = rhs.participant_;
+  idx_ = rhs.idx_;
+  participant_->IncrementFastModeCounter(idx_);
+}
+
+void FastModeTransactionScope::operator=(FastModeTransactionScope&& rhs) {
+  Reset();
+  participant_ = std::move(rhs.participant_);
+  idx_ = rhs.idx_;
+}
+
+void FastModeTransactionScope::Reset() {
+  if (!participant_) {
+    return;
+  }
+  participant_->DecrementFastModeCounter(idx_);
+  participant_ = nullptr;
+}
+
+} // namespace yb::tablet

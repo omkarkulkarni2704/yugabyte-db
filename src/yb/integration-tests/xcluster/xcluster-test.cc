@@ -48,7 +48,6 @@
 
 #include "yb/gutil/stl_util.h"
 #include "yb/gutil/strings/join.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/cdc_test_util.h"
 #include "yb/integration-tests/cluster_itest_util.h"
@@ -84,7 +83,7 @@
 #include "yb/util/curl_util.h"
 #include "yb/util/faststring.h"
 #include "yb/util/flags.h"
-#include "yb/util/jsonreader.h"
+#include "yb/util/json_document.h"
 #include "yb/util/metrics.h"
 #include "yb/util/random.h"
 #include "yb/util/status_log.h"
@@ -115,9 +114,12 @@ DECLARE_uint32(cdc_wal_retention_time_secs);
 DECLARE_string(certs_dir);
 DECLARE_string(certs_for_cdc_dir);
 DECLARE_bool(check_bootstrap_required);
+DECLARE_uint32(client_request_id_shards);
 DECLARE_uint64(consensus_max_batch_size_bytes);
 DECLARE_bool(enable_automatic_tablet_splitting);
 DECLARE_bool(enable_load_balancing);
+DECLARE_bool(enable_quiescent_tablets);
+DECLARE_int32(quiescent_tablet_idle_sec);
 DECLARE_bool(enable_ysql);
 DECLARE_uint32(external_intent_cleanup_secs);
 DECLARE_int32(global_log_cache_size_limit_mb);
@@ -128,6 +130,7 @@ DECLARE_uint64(log_segment_size_bytes);
 DECLARE_int64(log_stop_retaining_min_disk_mb);
 DECLARE_uint32(replication_failure_delay_exponent);
 DECLARE_int64(rpc_throttle_threshold_bytes);
+DECLARE_int32(tablet_report_limit);
 DECLARE_int32(transaction_table_num_tablets);
 DECLARE_int32(transaction_table_num_tablets);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
@@ -605,7 +608,8 @@ class XClusterTestNoParam : public XClusterYcqlTestBase {
     LOG(INFO) << (delete_op ? "Deleting" : "Inserting") << " transactional batch of key range ["
               << start << ", " << end << ") into" << table->name().ToString();
     for (uint32_t i = start; i < end; i++) {
-      auto op = delete_op ? table_handle.NewDeleteOp() : table_handle.NewInsertOp();
+      auto op = delete_op ? table_handle.NewDeleteOp(session->arena())
+                          : table_handle.NewInsertOp(session->arena());
       int32_t key = i;
       auto req = op->mutable_request();
       QLAddInt32HashValue(req, key);
@@ -616,6 +620,9 @@ class XClusterTestNoParam : public XClusterYcqlTestBase {
 
 };
 
+// Runs each test with both transactional and non-transactional tables. Tests that don't need both,
+// such as tests that never write data, should use the XClusterTestNoParam fixture so they only run
+// once.
 class XClusterTest : public XClusterTestNoParam,
                      public testing::WithParamInterface<XClusterTestParams> {
  public:
@@ -636,7 +643,7 @@ TEST_P(XClusterTest, SetupUniverseReplicationWithTLSEncryption) {
   ASSERT_OK(TestSetupUniverseReplication(EnableTLSEncryption::kTrue));
 }
 
-TEST_P(XClusterTest, SetupUniverseReplicationErrorChecking) {
+TEST_F_EX(XClusterTest, SetupUniverseReplicationErrorChecking, XClusterTestNoParam) {
   ASSERT_OK(SetUpWithParams({1}, 1));
   rpc::RpcController rpc;
   auto master_proxy = std::make_shared<master::MasterReplicationProxy>(
@@ -964,7 +971,7 @@ TEST_P(XClusterTest, SetupUniverseReplicationWithProducerBootstrapId) {
 }
 
 // Test for #2250 to verify that replication for tables with the same prefix gets set up correctly.
-TEST_P(XClusterTest, SetupUniverseReplicationMultipleTables) {
+TEST_F_EX(XClusterTest, SetupUniverseReplicationMultipleTables, XClusterTestNoParam) {
   // Setup the two clusters without any tables.
   ASSERT_OK(SetUpWithParams({}, 1));
 
@@ -998,7 +1005,7 @@ TEST_P(XClusterTest, SetupUniverseReplicationMultipleTables) {
   ASSERT_OK(DeleteUniverseReplication());
 }
 
-TEST_P(XClusterTest, SetupUniverseReplicationLargeTableCount) {
+TEST_F_EX(XClusterTest, SetupUniverseReplicationLargeTableCount, XClusterTestNoParam) {
   if (IsSanitizer()) {
     LOG(INFO) << "Skipping slow test";
     return;
@@ -1133,7 +1140,7 @@ TEST_P(XClusterTest, SetupUniverseReplicationBootstrapStateUpdate) {
   ASSERT_OK(DeleteUniverseReplication());
 }
 
-TEST_P(XClusterTest, BootstrapAndSetupLargeTableCount) {
+TEST_F_EX(XClusterTest, BootstrapAndSetupLargeTableCount, XClusterTestNoParam) {
   if (IsSanitizer()) {
     LOG(INFO) << "Skipping slow test";
     return;
@@ -1225,7 +1232,7 @@ TEST_P(XClusterTest, BootstrapAndSetupLargeTableCount) {
   ASSERT_TRUE(passed_test);
 }
 
-TEST_P(XClusterTest, PollWithConsumerRestart) {
+TEST_F_EX(XClusterTest, PollWithConsumerRestart, XClusterTestNoParam) {
   // Avoid long delays with node failures so we can run with more aggressive test timing
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_failure_delay_exponent) = 7;  // 2^7 == 128ms
 
@@ -1541,7 +1548,7 @@ TEST_F(XClusterTestTransactionalOnly, UpdateWithinTransaction) {
   session->SetTransaction(nullptr);
   client::TableHandle table_handle;
   ASSERT_OK(table_handle.Open(producer_table_->name(), producer_client()));
-  auto op = table_handle.NewInsertOp();
+  auto op = table_handle.NewInsertOp(session->arena());
   auto req = op->mutable_request();
   QLAddInt32HashValue(req, 0);
   ASSERT_OK(session->TEST_ApplyAndFlush(op));
@@ -1641,7 +1648,7 @@ TEST_F(XClusterTestTransactionalOnly, CleanupAbortedTransactions) {
       MonoDelta::FromSeconds(kRpcTimeout), "Consumer cluster created intents"));
   ASSERT_OK(consumer_cluster()->FlushTablets());
   // Then, set timeout to 0 and make sure we do cleanup on the next compaction.
-  SetAtomicFlag(0, &FLAGS_external_intent_cleanup_secs);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_external_intent_cleanup_secs) = 0;
   ASSERT_OK(InsertIntentsOnProducer(session, kNumRecordsPerBatch, kNumRecordsPerBatch * 2));
   // Wait for records to be replicated.
   ASSERT_OK(WaitFor(
@@ -1837,7 +1844,7 @@ TEST_P(XClusterTest, BiDirectionalWritesWithLargeBatches) {
   ASSERT_OK(VerifyNumRecordsOnProducer(2 * kNumRowsToWrite));
 }
 
-TEST_P(XClusterTest, AlterUniverseReplicationMasters) {
+TEST_F_EX(XClusterTest, AlterUniverseReplicationMasters, XClusterTestNoParam) {
   // Tablets = Servers + 1 to stay simple but ensure round robin gives a tablet to everyone.
   uint32_t t_count = 2;
   int master_count = 3;
@@ -2128,7 +2135,7 @@ TEST_F_EX(XClusterTest, ToggleReplicationEnabled, XClusterTestNoParam) {
   ASSERT_OK(VerifyReplicationError(consumer_table_->id(), stream_id, std::nullopt));
 }
 
-TEST_P(XClusterTest, TestDeleteUniverse) {
+TEST_F_EX(XClusterTest, TestDeleteUniverse, XClusterTestNoParam) {
   uint32_t replication_factor = NonTsanVsTsan(3, 1);
 
   ASSERT_OK(SetUpWithParams({8, 4}, {6, 6}, replication_factor));
@@ -2151,7 +2158,7 @@ TEST_P(XClusterTest, TestDeleteUniverse) {
   ASSERT_OK(CorrectlyPollingAllTablets(0));
 }
 
-TEST_P(XClusterTest, TestWalRetentionSet) {
+TEST_F_EX(XClusterTest, TestWalRetentionSet, XClusterTestNoParam) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_wal_retention_time_secs) = 8 * 3600;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
 
@@ -2247,7 +2254,7 @@ TEST_P(XClusterTest, TestAlterDDLBasic) {
 
     LOG(INFO) << "Writing " << end - start << " inserts";
     for (uint32_t i = start; i < end; i++) {
-      auto op = table_handle.NewInsertOp();
+      auto op = table_handle.NewInsertOp(session->arena());
       auto req = op->mutable_request();
       QLAddInt32HashValue(req, i);
       table_handle.AddStringColumnValue(req, "contact_name", "YugaByte");
@@ -2320,7 +2327,7 @@ TEST_P(XClusterTest, TestAlterDDLWithRestarts) {
 
     LOG(INFO) << "Writing " << end - start << " inserts";
     for (uint32_t i = start; i < end; i++) {
-      auto op = table_handle.NewInsertOp();
+      auto op = table_handle.NewInsertOp(session->arena());
       auto req = op->mutable_request();
       QLAddInt32HashValue(req, i);
       table_handle.AddStringColumnValue(req, "contact_name", "YugaByte");
@@ -2341,17 +2348,17 @@ TEST_P(XClusterTest, TestAlterDDLWithRestarts) {
   {
     auto tablet_ids = ListTabletIdsForTable(consumer_cluster(), consumer_table_->id());
     ASSERT_EQ(tablet_ids.size(), 1);
-    auto old_ts = FindTabletLeader(consumer_cluster(), *tablet_ids.begin());
+    auto old_ts = GetLeaderForTablet(consumer_cluster(), *tablet_ids.begin());
     old_ts->Shutdown();
     const auto deadline = CoarseMonoClock::Now() + 10s * kTimeMultiplier;
     ASSERT_OK(WaitUntilTabletHasLeader(consumer_cluster(), *tablet_ids.begin(), deadline));
     decltype(old_ts) new_ts = nullptr;
     ASSERT_OK(WaitFor(
         [&]() -> Result<bool> {
-          new_ts = FindTabletLeader(consumer_cluster(), *tablet_ids.begin());
+          new_ts = GetLeaderForTablet(consumer_cluster(), *tablet_ids.begin());
           return new_ts != nullptr;
         },
-        MonoDelta::FromSeconds(10), "FindTabletLeader"));
+        MonoDelta::FromSeconds(10), "GetLeaderForTablet"));
     ASSERT_NE(old_ts, new_ts);
   }
 
@@ -2395,7 +2402,7 @@ TEST_P(XClusterTest, ApplyOperationsRandomFailures) {
   ASSERT_OK(CorrectlyPollingAllTablets(5));
   ASSERT_OK(CorrectlyPollingAllTablets(producer_cluster(), 3));
 
-  SetAtomicFlag(0.25, &FLAGS_TEST_respond_write_failed_probability);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_respond_write_failed_probability) = 0.25;
 
   // Write 1000 entries to each cluster.
   Status t1_s, t2_s;
@@ -2455,7 +2462,7 @@ TEST_P(XClusterTest, TestInsertDeleteWorkloadWithRestart) {
   ASSERT_OK(DeleteUniverseReplication());
 }
 
-TEST_P(XClusterTest, TestDeleteCDCStreamWithMissingStreams) {
+TEST_F_EX(XClusterTest, TestDeleteCDCStreamWithMissingStreams, XClusterTestNoParam) {
   uint32_t replication_factor = NonTsanVsTsan(3, 1);
 
   ASSERT_OK(SetUpWithParams({8, 4}, {6, 6}, replication_factor));
@@ -2512,7 +2519,7 @@ TEST_P(XClusterTest, TestDeleteCDCStreamWithMissingStreams) {
   ASSERT_OK(CorrectlyPollingAllTablets(0));
 }
 
-TEST_P(XClusterTest, TestAlterWhenProducerIsInaccessible) {
+TEST_F_EX(XClusterTest, TestAlterWhenProducerIsInaccessible, XClusterTestNoParam) {
   ASSERT_OK(SetUpWithParams({1}, 1));
 
   ASSERT_OK(SetupReplication());
@@ -2543,7 +2550,7 @@ TEST_P(XClusterTest, TestAlterWhenProducerIsInaccessible) {
   ASSERT_FALSE(is_done.status().ok());
 }
 
-TEST_P(XClusterTest, TestFailedUniverseDeletion) {
+TEST_F_EX(XClusterTest, TestFailedUniverseDeletion, XClusterTestNoParam) {
   ASSERT_OK(SetUpWithParams({8, 4}, {6, 6}, 3));
 
   auto master_proxy = std::make_shared<master::MasterReplicationProxy>(
@@ -2576,7 +2583,7 @@ TEST_P(XClusterTest, TestFailedUniverseDeletion) {
   ASSERT_TRUE(StatusFromPB(new_resp.error().status()).IsNotFound());
 }
 
-TEST_P(XClusterTest, TestFailedDeleteOnRestart) {
+TEST_F_EX(XClusterTest, TestFailedDeleteOnRestart, XClusterTestNoParam) {
   // Setup the consumer and producer cluster.
   ASSERT_OK(SetUpWithParams({8, 4}, {6, 6}, 3));
 
@@ -2624,7 +2631,7 @@ TEST_P(XClusterTest, TestFailedDeleteOnRestart) {
   ASSERT_TRUE(new_resp.has_error());
 }
 
-TEST_P(XClusterTest, TestFailedAlterUniverseOnRestart) {
+TEST_F_EX(XClusterTest, TestFailedAlterUniverseOnRestart, XClusterTestNoParam) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_exit_unfinished_merging) = true;
 
   // Setup the consumer and producer cluster.
@@ -2677,7 +2684,7 @@ TEST_P(XClusterTest, TestFailedAlterUniverseOnRestart) {
   ASSERT_TRUE(StatusFromPB(new_resp.error().status()).IsNotFound());
 }
 
-TEST_P(XClusterTest, TestAlterUniverseRemoveTableAndDrop) {
+TEST_F_EX(XClusterTest, TestAlterUniverseRemoveTableAndDrop, XClusterTestNoParam) {
   // Create 2 tables and start replication.
   ASSERT_OK(SetUpWithParams({1, 1}, 1));
 
@@ -3060,6 +3067,10 @@ TEST_F_EX(XClusterTest, TestPrematureLogGC, XClusterTestNoParam) {
   // Disable the disk space GC policy.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_stop_retaining_min_disk_mb) = 0;
 
+  // The test expects each write batch to let the WAL before it be GCed, which holds only when all
+  // batches share one client id.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_client_request_id_shards) = 1;
+
   constexpr int kNTabletsPerTable = 1;
   constexpr int kReplicationFactor = 1;
   std::vector<uint32_t> tables_vector = {kNTabletsPerTable};
@@ -3087,9 +3098,12 @@ TEST_F_EX(XClusterTest, TestPrematureLogGC, XClusterTestNoParam) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_stop_retaining_min_disk_mb) =
       std::numeric_limits<int64_t>::max();
 
-  // Write another batch of records.
+  // Write two batches of records. The first batch will be GCed,
+  // the second batch will not be GCed due to it will be in the last segment.
   ASSERT_OK(InsertRowsInProducer(kNumWriteRecords, 2 * kNumWriteRecords));
   ASSERT_OK(VerifyNumRecordsOnProducer(2 * kNumWriteRecords));
+  ASSERT_OK(InsertRowsInProducer(2 *kNumWriteRecords, 3 * kNumWriteRecords));
+  ASSERT_OK(VerifyNumRecordsOnProducer(3 * kNumWriteRecords));
 
   // Unflushed WAL segments can not be garbage collected. Flush all tablets WALs now.
   ASSERT_OK(
@@ -3228,6 +3242,9 @@ TEST_F_EX(XClusterTest, LeaderFailoverTest, XClusterTestNoParam) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_min_seconds_to_retain) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_wal_retention_time_secs) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  // The test expects each write to let the WAL before it be GCed, which holds only when all
+  // writes share one client id.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_client_request_id_shards) = 1;
 
   const uint32_t kReplicationFactor = 3, kTabletCount = 1, kNumMasters = 1, kNumTservers = 3;
   ASSERT_OK(SetUpWithParams(
@@ -3258,7 +3275,8 @@ TEST_F_EX(XClusterTest, LeaderFailoverTest, XClusterTestNoParam) {
 
   itest::TServerDetails* old_ts = nullptr;
   ASSERT_OK(FindTabletLeader(ts_map, consumer_tablet_id, kTimeout, &old_ts));
-  tserver::MiniTabletServer* old_tserver = FindTabletLeader(consumer_cluster(), consumer_tablet_id);
+  auto* old_tserver =
+      GetLeaderForTablet(consumer_cluster(), consumer_tablet_id);
 
   itest::TServerDetails* new_ts = nullptr;
   for (auto& [ts_id, ts_details] : ts_map) {
@@ -3309,7 +3327,8 @@ TEST_F_EX(XClusterTest, LeaderFailoverTest, XClusterTestNoParam) {
 
   ASSERT_OK(insert_rows_and_verify());
 
-  tserver::MiniTabletServer* new_tserver = FindTabletLeader(consumer_cluster(), consumer_tablet_id);
+  auto* new_tserver =
+      GetLeaderForTablet(consumer_cluster(), consumer_tablet_id);
   auto& new_consumer =
       *dynamic_cast<tserver::XClusterConsumer*>(new_tserver->server()->GetXClusterConsumer());
 
@@ -3322,14 +3341,15 @@ TEST_F_EX(XClusterTest, LeaderFailoverTest, XClusterTestNoParam) {
   ASSERT_OK(VerifyReplicationError(consumer_table_->id(), stream_id, std::nullopt));
 
   ASSERT_OK(insert_rows_and_verify());
+  ASSERT_OK(insert_rows_and_verify());
 
   // GC log on producer.
   // Note: Ideally cdc checkpoint should advance but we do not see that with our combination of
   // flags so disable FLAGS_enable_log_retention_by_op_idx for the duration of the flush instead.
-  SetAtomicFlag(false, &FLAGS_enable_log_retention_by_op_idx);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = false;
   SleepFor(2s * kTimeMultiplier);
   ASSERT_OK(FlushProducerTabletsAndGCLog());
-  SetAtomicFlag(true, &FLAGS_enable_log_retention_by_op_idx);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_log_retention_by_op_idx) = true;
 
   // Failback to old tserver.
   ASSERT_OK(itest::LeaderStepDown(new_ts, consumer_tablet_id, old_ts, kTimeout));
@@ -3345,31 +3365,21 @@ TEST_F_EX(XClusterTest, LeaderFailoverTest, XClusterTestNoParam) {
   ASSERT_OK(insert_rows_and_verify());
 }
 
-Status VerifyMetaCacheObjectIsValid(
-    const rapidjson::Value* object, const JsonReader& json_reader,  const char* member_name) {
-  const rapidjson::Value* meta_cache = nullptr;
-  EXPECT_OK(json_reader.ExtractObject(object, member_name, &meta_cache));
-  EXPECT_TRUE(meta_cache->HasMember("tablets"));
-  std::vector<const rapidjson::Value*> tablets;
-  return json_reader.ExtractObjectArray(meta_cache, "tablets", &tablets);
+Status VerifyMetaCacheObjectIsValid(const JsonValue& object, std::string_view member_name) {
+  return ResultToStatus(object[member_name]["tablets"].GetArray());
 }
 
 Status VerifyMetaCacheWithXClusterConsumerSetUp(const std::string& produced_json) {
-  JsonReader json_reader(produced_json);
-  RETURN_NOT_OK(json_reader.Init());
-  const rapidjson::Value* object = nullptr;
-  RETURN_NOT_OK(json_reader.ExtractObject(json_reader.root(), nullptr, &object));
-  SCHECK_EQ(
-      CHECK_NOTNULL(object)->GetType(), rapidjson::kObjectType, IllegalState, "Not an JSON object");
+  JsonDocument doc;
+  auto root = VERIFY_RESULT(doc.Parse(produced_json));
 
-  RETURN_NOT_OK(VerifyMetaCacheObjectIsValid(object, json_reader, "MainMetaCache"));
+  RETURN_NOT_OK(VerifyMetaCacheObjectIsValid(root, "MainMetaCache"));
   bool found_xcluster_member = false;
-  for (auto it = object->MemberBegin(); it != object->MemberEnd(); ++it) {
-    std::string member_name = it->name.GetString();
+  for (const auto& [member_name, _] : VERIFY_RESULT(root.GetObject())) {
     if (member_name.starts_with(client::XClusterRemoteClientHolder::kClientName)) {
       found_xcluster_member = true;
     }
-    RETURN_NOT_OK(VerifyMetaCacheObjectIsValid(object, json_reader, member_name.c_str()));
+    RETURN_NOT_OK(VerifyMetaCacheObjectIsValid(root, member_name));
   }
   SCHECK_FORMAT(
       found_xcluster_member, IllegalState, "No member name starting with $0 found",
@@ -3729,6 +3739,36 @@ TEST_F_EX(XClusterTest, IsBootstrapRequired, XClusterTestNoParam) {
   ASSERT_TRUE(ASSERT_RESULT(producer_client()->IsBootstrapRequired({producer_table_->id()})));
 }
 
+// A table whose tablets replaced their WAL with a quiescent marker is bootstrapped at the marker
+// and replicates the writes made after it.
+TEST_F_EX(XClusterTest, BootstrapQuiescentTablets, XClusterTestNoParam) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_quiescent_tablets) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_quiescent_tablet_idle_sec) = 1;
+  const uint32_t kReplicationFactor = 3, kTabletCount = 2, kNumMasters = 1, kNumTservers = 3;
+  ASSERT_OK(SetUpWithParams(
+      {kTabletCount}, {kTabletCount}, kReplicationFactor, kNumMasters, kNumTservers));
+  ASSERT_OK(InsertRowsInProducer(0, 100));
+  ASSERT_OK(WaitFor([this]() {
+    auto peers = ListTableActiveTabletPeers(producer_cluster(), producer_table_->id());
+    if (peers.size() != kTabletCount * kReplicationFactor) {
+      return false;
+    }
+    for (const auto& peer : peers) {
+      if (!peer->IsQuiescent()) {
+        return false;
+      }
+    }
+    return true;
+  }, 30s * kTimeMultiplier, "Producer tablets quiescent"));
+
+  auto bootstrap_ids = ASSERT_RESULT(
+      BootstrapProducer(producer_cluster(), producer_client(), producer_tables_));
+  ASSERT_OK(SetupUniverseReplication(producer_tables_, bootstrap_ids));
+  ASSERT_OK(CorrectlyPollingAllTablets(kTabletCount));
+  ASSERT_OK(InsertRowsInProducer(100, 200));
+  ASSERT_OK(VerifyNumRecordsOnConsumer(100));
+}
+
 TEST_F_EX(XClusterTest, TestStats, XClusterTestNoParam) {
   const uint32_t kReplicationFactor = 1, kTabletCount = 1, kNumMasters = 1, kNumTservers = 1;
   ASSERT_OK(SetUpWithParams(
@@ -3873,6 +3913,48 @@ TEST_F_EX(XClusterTest, ReplicationErrorAfterMasterFailover, XClusterTestNoParam
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_heartbeat_metrics_interval_ms) =
       short_metric_report_interval_ms;
   ASSERT_OK(VerifyReplicationError(consumer_table_->id(), stream_id, std::nullopt));
+}
+
+// A new master leader must learn the status of every healthy poller even when the tserver's
+// one-time status report arrives on a full tablet report heartbeat.
+TEST_F_EX(XClusterTest, ReplicationErrorLostDuringFullTabletReport, XClusterTestNoParam) {
+  constexpr uint32_t kNumTablets = 32;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_heartbeat_interval_ms) = 100;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tserver_heartbeat_metrics_interval_ms) = 1;
+
+  ASSERT_OK(SetUpWithParams(
+      {kNumTablets}, {kNumTablets}, /* replication_factor */ 1, /* num_masters */ 3,
+      /* num_tservers */ 1));
+  ASSERT_OK(SetupReplication());
+  ASSERT_OK(CorrectlyPollingAllTablets(kNumTablets));
+  const auto stream_id = ASSERT_RESULT(GetCDCStreamID(producer_table_->id()));
+  ASSERT_OK(VerifyReplicationError(consumer_table_->id(), stream_id, std::nullopt));
+
+  // One tablet per full-report chunk, so the report spans many heartbeats.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_tablet_report_limit) = 1;
+
+  auto xcluster_consumer =
+      consumer_cluster()->mini_tablet_server(0)->server()->GetXClusterConsumer();
+  const auto errors_before = xcluster_consumer->TEST_metric_replication_error_count()->value();
+
+  auto* old_leader = ASSERT_RESULT(consumer_cluster()->GetLeaderMiniMaster());
+  ASSERT_OK(consumer_cluster()->StepDownMasterLeader());
+  // Step down can be delayed until the protege catches up, and the old leader still has every
+  // status, so the checks below must not reach it.
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        return VERIFY_RESULT(consumer_cluster()->GetLeaderMiniMaster()) != old_leader;
+      },
+      30s * kTimeMultiplier, "Master leader changes"));
+  // Returns only after the new leader has the tserver's complete full tablet report.
+  ASSERT_OK(consumer_cluster()->WaitForAllTabletServers());
+
+  // The new leader must still learn every poller's status.
+  ASSERT_OK(VerifyReplicationError(consumer_table_->id(), stream_id, std::nullopt, 20));
+
+  // No poller changed state, so the new leader got the statuses from the one-time report.
+  ASSERT_EQ(errors_before, xcluster_consumer->TEST_metric_replication_error_count()->value());
+  ASSERT_EQ(kNumTablets, xcluster_consumer->TEST_ListPollers().size());
 }
 
 // Make sure we get SOURCE_UNREACHABLE when the source universe is not reachable.
@@ -4069,6 +4151,13 @@ TEST_F_EX(XClusterTest, TestYbAdmin, XClusterTestNoParam) {
   ASSERT_STR_CONTAINS(result, xcluster::ShortReplicationType(XCLUSTER_NON_TRANSACTIONAL));
   ASSERT_STR_CONTAINS(result, producer_tables_[0]->id());
   ASSERT_STR_CONTAINS(result, producer_tables_[1]->id());
+
+  auto verify = CallAdmin(consumer_cluster(), "verify_xcluster_group", kReplicationGroupId);
+  ASSERT_NOK(verify);
+  ASSERT_STR_CONTAINS(
+      verify.status().ToString(),
+      "requires automatic-mode xCluster, because its certified safe time distinguishes replication "
+      "lag from divergence");
 
   ASSERT_OK(DeleteUniverseReplication());
 

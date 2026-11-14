@@ -2,8 +2,10 @@ package ybactlstate
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/spf13/viper"
+	"github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/common"
 	log "github.com/yugabyte/yugabyte-db/managed/yba-installer/pkg/logging"
 )
 
@@ -24,13 +26,50 @@ func (s State) ValidateReconfig() error {
 	if viper.GetBool("postgres.install.ldap_enabled") != s.Postgres.LdapEnabled {
 		return fmt.Errorf("cannot change postgres ldap configuration")
 	}
-	// Check none of the installed services are changing:
-	if s.Services.PerfAdvisor != viper.GetBool("perfAdvisor.enabled") {
-		return fmt.Errorf("cannot change perf advisor service from %t", s.Services.PerfAdvisor)
+
+	if viper.GetBool("as_root") != s.Config.AsRoot {
+		return fmt.Errorf("cannot change as_root from %t", s.Config.AsRoot)
 	}
-	// Platform is enabled only if perf advisor is false.
-	if s.Services.Platform != (!viper.GetBool("perfAdvisor.enabled")) {
-		return fmt.Errorf("cannot change platform service from %t", s.Services.Platform)
+
+	if viper.GetBool("fips.enabled") != s.Config.FipsEnabled {
+		return fmt.Errorf("cannot change fips.enabled from %t: an existing YugabyteDB Anywhere "+
+			"cannot be converted to or from FIPS mode. Set fips.enabled back to %t in %s",
+			s.Config.FipsEnabled, s.Config.FipsEnabled, common.InputFile())
+	}
+
+	if err := ValidatePrometheusScrapeConfig(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ValidateReinstall is called before installing over a soft-cleaned install. Its data is still in
+// place, so FIPS mode cannot change any more than it can on a running install.
+func (s State) ValidateReinstall() error {
+	if s.CurrentStatus != SoftCleanStatus || viper.GetBool("fips.enabled") == s.Config.FipsEnabled {
+		return nil
+	}
+	return fmt.Errorf("fips.enabled is %t, but the data kept by the previous yba-ctl clean "+
+		"belongs to an install with fips.enabled %t. Install with fips.enabled: %t, or remove "+
+		"that data first with yba-ctl clean --all",
+		!s.Config.FipsEnabled, s.Config.FipsEnabled, s.Config.FipsEnabled)
+}
+
+// ValidatePrometheusScrapeConfig validates the prometheus scrape config.
+// It checks that the scrape timeout is less than the scrape interval.
+func ValidatePrometheusScrapeConfig() error {
+	// Parse the scrape timeout and interval.
+	scrapeTimeout, err := time.ParseDuration(viper.GetString("prometheus.scrapeTimeout"))
+	if err != nil {
+		return fmt.Errorf("cannot parse prometheus scrape timeout: %s", err.Error())
+	}
+	scrapeInterval, err := time.ParseDuration(viper.GetString("prometheus.scrapeInterval"))
+	if err != nil {
+		return fmt.Errorf("cannot parse prometheus scrape interval: %s", err.Error())
+	}
+	if scrapeTimeout > scrapeInterval {
+		return fmt.Errorf("prometheus scrape timeout must be less than scrape interval")
 	}
 
 	return nil

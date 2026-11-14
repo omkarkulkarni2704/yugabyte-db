@@ -51,6 +51,7 @@
 
 #include "yb/tablet/operations/operation.h"
 
+#include "yb/util/dist_trace.h"
 #include "yb/util/status_fwd.h"
 #include "yb/util/lockfree.h"
 #include "yb/util/trace.h"
@@ -168,6 +169,7 @@ class OperationDriver : public RefCountedThreadSafe<OperationDriver>,
   const ash::WaitStateInfoPtr& wait_state() const { return wait_state_; }
 
   Status AddedToLeader(const OpId& op_id, const OpId& committed_op_id) override;
+  void SubmittedToLeaderQueue() override;
 
   bool is_leader_side() {
     // TODO: switch state to an atomic.
@@ -268,6 +270,9 @@ class OperationDriver : public RefCountedThreadSafe<OperationDriver>,
   scoped_refptr<Trace> trace_;
   const ash::WaitStateInfoPtr wait_state_;
 
+  // OpenTelemetry trace context of the submitting thread
+  const dist_trace::TraceParent otel_parent_;
+
   const MonoTime start_time_;
 
   ReplicationState replication_state_;
@@ -276,8 +281,6 @@ class OperationDriver : public RefCountedThreadSafe<OperationDriver>,
   // The system monotonic time when the operation was prepared.
   // This is used for debugging only, not any actual operation ordering.
   MicrosecondsInt64 prepare_physical_hybrid_time_ = 0;
-
-  TableType table_type_;
 
   MvccManager* mvcc_ = nullptr;
   HybridTime propagated_safe_time_;

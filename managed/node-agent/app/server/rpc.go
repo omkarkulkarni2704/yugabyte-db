@@ -5,6 +5,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/fips140"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"node-agent/util"
 	"os"
 	"path/filepath"
+	"time"
 
 	"node-agent/cmux"
 
@@ -26,7 +28,15 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+)
+
+var (
+	// Enforcement policy for keepalive.
+	// Clients should set keepalive time to a value greater than this minimum.
+	minKeepaliveTime           = 30 * time.Second
+	loadedCertExpirySecs int64 = 1
 )
 
 // RPCServer is the struct for gRPC server.
@@ -69,6 +79,14 @@ func NewRPCServer(
 			util.FileLogger().Errorf(ctx, "Error in loading TLS credentials: %s", err)
 			return nil, err
 		}
+		// Find the expiry seconds for the server certificate on startup.
+		certExpirySecs, err := util.CertExpirySecs(&config.Certificates[0])
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in getting server cert expiry: %s", err)
+			return nil, err
+		}
+		// Store it globally for the RPC server to use.
+		loadedCertExpirySecs = certExpirySecs
 		tlsConfig = config
 	}
 	listener, err := net.Listen("tcp", serverConfig.Address)
@@ -96,6 +114,10 @@ func NewRPCServer(
 	mux := cmux.New(listener)
 	mListener := mux.Match(cmux.HTTP1())
 	gListener := mux.Match(cmux.Any())
+	serverOpts = append(serverOpts, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             minKeepaliveTime,
+		PermitWithoutStream: false,
+	}))
 	serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
 	serverOpts = append(serverOpts, grpc.ChainStreamInterceptor(streamInterceptors...))
 	gServer := grpc.NewServer(serverOpts...)
@@ -204,18 +226,32 @@ func (server *RPCServer) Stop() {
 	server.listener = nil
 }
 
+func toGrpcErrorIfNeeded(code codes.Code, err error) error {
+	if err == nil {
+		return err
+	}
+	_, ok := status.FromError(err)
+	if ok {
+		return err
+	}
+	return status.Error(code, err.Error())
+}
+
 /* Implementation of gRPC methods start here. */
 
 // Ping handles ping request.
 func (server *RPCServer) Ping(ctx context.Context, in *pb.PingRequest) (*pb.PingResponse, error) {
 	util.FileLogger().Debugf(ctx, "Received ping")
 	config := util.CurrentConfig()
+	_, err := os.Stat(task.RootNodeExporterUnit)
 	return &pb.PingResponse{
 		ServerInfo: &pb.ServerInfo{
-			Version:       config.String(util.PlatformVersionKey),
-			RestartNeeded: config.Bool(util.NodeAgentRestartKey),
-			Offloadable:   util.IsPexEnvAvailable(),
-			Compressor:    gzip.Name,
+			Version:              config.String(util.PlatformVersionKey),
+			RestartNeeded:        config.Bool(util.NodeAgentRestartKey),
+			Compressor:           gzip.Name,
+			CertExpirySecs:       loadedCertExpirySecs,
+			RootNodeExporterUnit: err == nil,
+			FipsEnabled:          fips140.Enabled(),
 		},
 	}, nil
 }
@@ -271,7 +307,7 @@ func (server *RPCServer) SubmitTask(
 		shellTask := task.NewShellTaskWithUser("RemoteCommand", username, cmd[0], cmd[1:])
 		err := task.GetTaskManager().Submit(ctx, taskID, shellTask)
 		if err != nil {
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		return res, nil
 	}
@@ -282,14 +318,14 @@ func (server *RPCServer) SubmitTask(
 		err := util.ConvertType(preflightCheckInput, &preflightCheckParam)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in preflight input conversion - %s", err.Error())
-			return res, status.Error(codes.InvalidArgument, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.InvalidArgument, err)
 		}
 		preflightCheckHandler := task.NewPreflightCheckHandler(preflightCheckParam)
 		err = task.GetTaskManager().
 			Submit(ctx, taskID, preflightCheckHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running preflight check - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		return res, nil
 	}
@@ -299,7 +335,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, downloadSoftwareHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running download software - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -310,7 +346,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, installSoftwareHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running install software - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -322,7 +358,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, serverControlHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running server control - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -339,7 +375,7 @@ func (server *RPCServer) SubmitTask(
 			if err2 != nil {
 				util.FileLogger().
 					Errorf(ctx, "Error in running configure handler - %s", err2.Error())
-				return res, status.Error(codes.Internal, err2.Error())
+				return res, toGrpcErrorIfNeeded(codes.Internal, err2)
 			}
 			res.TaskId = taskID
 			return res, nil
@@ -357,7 +393,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, serverGFlagsHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running server gflags - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -368,7 +404,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, installYbcHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running install ybc - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -379,7 +415,7 @@ func (server *RPCServer) SubmitTask(
 		err := task.GetTaskManager().Submit(ctx, taskID, configureServerHandler)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in running configure server - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -394,7 +430,37 @@ func (server *RPCServer) SubmitTask(
 		if err != nil {
 			util.FileLogger().
 				Errorf(ctx, "Error in running install otel collector - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
+	configureCloudFederationInput := req.GetConfigureCloudFederationInput()
+	if configureCloudFederationInput != nil {
+		configureCloudFederationHandler := task.NewConfigureCloudFederationHandler(
+			configureCloudFederationInput,
+			username,
+		)
+		err := task.GetTaskManager().Submit(ctx, taskID, configureCloudFederationHandler)
+		if err != nil {
+			util.FileLogger().
+				Errorf(ctx, "Error in running configure cloud federation - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
+	configureNodeExporterInput := req.GetConfigureNodeExporterInput()
+	if configureNodeExporterInput != nil {
+		configureNodeExporterHandler := task.NewConfigureNodeExporterHandler(
+			configureNodeExporterInput,
+			username,
+		)
+		err := task.GetTaskManager().Submit(ctx, taskID, configureNodeExporterHandler)
+		if err != nil {
+			util.FileLogger().
+				Errorf(ctx, "Error in running configure node exporter - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -409,7 +475,7 @@ func (server *RPCServer) SubmitTask(
 		if err != nil {
 			util.FileLogger().
 				Errorf(ctx, "Error in running setup cGroup - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
@@ -424,12 +490,45 @@ func (server *RPCServer) SubmitTask(
 		if err != nil {
 			util.FileLogger().
 				Errorf(ctx, "Error in running destroy server - %s", err.Error())
-			return res, status.Error(codes.Internal, err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		res.TaskId = taskID
 		return res, nil
 	}
-	return res, status.Error(codes.Unimplemented, "Unknown task")
+	ynpPreflightCheckInput := req.GetYnpPreflightCheckInput()
+	if ynpPreflightCheckInput != nil {
+		ynpPreflightCheckHandler := task.NewYnpPreflightCheckHandler(ynpPreflightCheckInput)
+		err := task.GetTaskManager().Submit(ctx, taskID, ynpPreflightCheckHandler)
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in running YNP preflight check - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
+	rotateSshKeyInput := req.GetRotateSshKeyInput()
+	if rotateSshKeyInput != nil {
+		rotateSshKeyHandler := task.NewRotateSSHKeyHandler(rotateSshKeyInput, username)
+		err := task.GetTaskManager().Submit(ctx, taskID, rotateSshKeyHandler)
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in running rotate SSH key - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
+	healthCheckInput := req.GetHealthCheckInput()
+	if healthCheckInput != nil {
+		healthCheckHandler := task.NewHealthCheckerHandler(healthCheckInput, username)
+		err := task.GetTaskManager().Submit(ctx, taskID, healthCheckHandler)
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error in running health check - %s", err.Error())
+			return res, toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		res.TaskId = taskID
+		return res, nil
+	}
+	return res, toGrpcErrorIfNeeded(codes.Unimplemented, errors.New("Unknown task"))
 }
 
 // DescribeTask describes a submitted task.
@@ -475,7 +574,7 @@ func (server *RPCServer) DescribeTask(
 			return nil
 		})
 	if err != nil && err != io.EOF {
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	return nil
 }
@@ -487,7 +586,7 @@ func (server *RPCServer) AbortTask(
 ) (*pb.AbortTaskResponse, error) {
 	taskID, err := task.GetTaskManager().Abort(ctx, req.GetTaskId())
 	if err != nil {
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	return &pb.AbortTaskResponse{TaskId: taskID}, nil
 }
@@ -498,7 +597,7 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 	req, err := stream.Recv()
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Error in receiving file info - %s", err.Error())
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	fileInfo := req.GetFileInfo()
 	filename := fileInfo.GetFilename()
@@ -506,7 +605,7 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 	chmod := req.GetChmod()
 	userDetail, err := util.UserInfo(username)
 	if err != nil {
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	util.FileLogger().Debugf(ctx, "Using user: %s, uid: %d, gid: %d",
 		userDetail.User.Username, userDetail.UserID, userDetail.GroupID)
@@ -514,24 +613,21 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 		filename = filepath.Join(userDetail.User.HomeDir, filename)
 	}
 	if chmod == 0 {
-		// Do not care about file perm.
-		// Set the default file mode in golang.
+		// Set the default file mode.
 		chmod = 0666
-	} else {
-		// Get stat to remove the file if it exists because OpenFile does not change perm of
-		// existing files. It simply truncates.
-		err = removeFileIfPresent(filename)
-		if err != nil {
-			util.FileLogger().Errorf(
-				ctx, "Error in deleting existing file %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
-		}
-		util.FileLogger().Infof(ctx, "Setting file permission for %s to %o", filename, chmod)
 	}
+	// Remove the file if it already exists.
+	err = removeFileIfPresent(filename)
+	if err != nil {
+		util.FileLogger().Errorf(
+			ctx, "Error in deleting existing file %s - %s", filename, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
+	}
+	util.FileLogger().Infof(ctx, "Setting file permission for %s to %o", filename, chmod)
 	file, err := os.OpenFile(filename, os.O_TRUNC|os.O_RDWR|os.O_CREATE, fs.FileMode(chmod))
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Error in creating file %s - %s", filename, err.Error())
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	defer file.Close()
 	if !userDetail.IsCurrent {
@@ -539,7 +635,7 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 		if err != nil {
 			util.FileLogger().
 				Errorf(ctx, "Error in changing file owner %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 	}
 	// Flushes 4K bytes by default.
@@ -553,11 +649,11 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 			}
 			util.FileLogger().
 				Errorf(ctx, "Error in flushing data to file %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in reading from stream - %s", err.Error())
-			return status.Error(codes.Internal, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		chunk := req.GetChunkData()
 		size := len(chunk)
@@ -565,14 +661,14 @@ func (server *RPCServer) UploadFile(stream pb.NodeAgent_UploadFileServer) error 
 		_, err = writer.Write(chunk)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Error in writing to file %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 	}
 	res := &pb.UploadFileResponse{}
 	err = stream.SendAndClose(res)
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Error in sending response - %s", err.Error())
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	return nil
 }
@@ -589,7 +685,7 @@ func (server *RPCServer) DownloadFile(
 		username := in.GetUser()
 		userDetail, err := util.UserInfo(username)
 		if err != nil {
-			return status.Error(codes.Internal, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
 		}
 		util.FileLogger().Debugf(ctx, "Using user: %s, uid: %d, gid: %d",
 			userDetail.User.Username, userDetail.UserID, userDetail.GroupID)
@@ -598,25 +694,28 @@ func (server *RPCServer) DownloadFile(
 	file, err := os.Open(filename)
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Error in opening file %s - %s", filename, err.Error())
-		return status.Error(codes.Internal, err.Error())
+		return toGrpcErrorIfNeeded(codes.Internal, err)
 	}
 	defer file.Close()
 	// Reads 4K bytes by default.
 	reader := bufio.NewReader(file)
 	for {
 		n, err := reader.Read(res.ChunkData)
+		if err != nil && err != io.EOF {
+			util.FileLogger().Errorf(ctx, "Error in reading file %s - %s", filename, err.Error())
+			return toGrpcErrorIfNeeded(codes.Internal, err)
+		}
+		if n > 0 {
+			res.ChunkData = res.ChunkData[:n]
+			sendErr := stream.Send(res)
+			if sendErr != nil {
+				util.FileLogger().
+					Errorf(ctx, "Error in sending file %s - %s", filename, sendErr.Error())
+				return toGrpcErrorIfNeeded(codes.Internal, sendErr)
+			}
+		}
 		if err == io.EOF {
 			break
-		}
-		if err != nil {
-			util.FileLogger().Errorf(ctx, "Error in reading file %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
-		}
-		res.ChunkData = res.ChunkData[:n]
-		err = stream.Send(res)
-		if err != nil {
-			util.FileLogger().Errorf(ctx, "Error in sending file %s - %s", filename, err.Error())
-			return status.Error(codes.Internal, err.Error())
 		}
 	}
 	return nil

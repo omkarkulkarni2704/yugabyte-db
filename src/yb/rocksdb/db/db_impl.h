@@ -36,6 +36,7 @@
 #include "yb/gutil/thread_annotations.h"
 
 #include "yb/rocksdb/db.h"
+#include "yb/rocksdb/db/background_error.h"
 #include "yb/rocksdb/db/column_family.h"
 #include "yb/rocksdb/db/compaction.h"
 #include "yb/rocksdb/db/dbformat.h"
@@ -60,6 +61,11 @@
 #include "yb/rocksdb/util/stop_watch.h"
 #include "yb/rocksdb/util/thread_local.h"
 
+namespace yb {
+class Cgroup;
+class PriorityThreadPoolSuspender;
+}  // namespace yb
+
 namespace rocksdb {
 
 class MemTable;
@@ -73,13 +79,6 @@ class FileNumbersProvider;
 struct JobContext;
 struct ExternalSstFileInfo;
 struct RocksDBPriorityThreadPoolMetrics;
-
-namespace internal {
-
-constexpr int kTopDiskCompactionPriority = 100;
-constexpr int kShuttingDownPriority = 200;
-
-} // namespace internal
 
 class DBImpl : public DB {
  public:
@@ -172,6 +171,11 @@ class DBImpl : public DB {
                               const int output_level,
                               const int output_path_id = -1) override;
 
+  using DB::ScheduleDBPathMove;
+  Status ScheduleDBPathMove(
+      ColumnFamilyHandle* column_family, uint64_t file_number, uint32_t target_path_id,
+      DBPathMoveCompactionCallback callback) override;
+
   virtual Status PauseBackgroundWork() override;
   virtual Status ContinueBackgroundWork() override;
 
@@ -184,8 +188,8 @@ class DBImpl : public DB {
       const std::unordered_map<std::string, std::string>& options_map,
       bool dump_options = true) override;
 
-  // Set whether DB should be flushed on shutdown.
-  void SetDisableFlushOnShutdown(bool disable_flush_on_shutdown) override;
+  // Disable memtable flush on shutdown.
+  void SetDisableFlushOnShutdown() override;
   void StartShutdown() override;
 
   using DB::NumberLevels;
@@ -208,6 +212,7 @@ class DBImpl : public DB {
                        ColumnFamilyHandle* column_family) override;
   using DB::WaitForFlush;
   virtual Status WaitForFlush(ColumnFamilyHandle* column_family) override;
+  virtual Status UpdateFrontiers(const yb::storage::UserFrontiers& frontiers) override;
   virtual Status SyncWAL() override;
 
   virtual SequenceNumber GetLatestSequenceNumber() const override;
@@ -218,9 +223,9 @@ class DBImpl : public DB {
   virtual Status EnableFileDeletions(bool force) override;
   virtual int IsFileDeletionsEnabled() const;
   // All the returned filenames start with "/"
-  virtual Status GetLiveFiles(std::vector<std::string>&,
-                              uint64_t* manifest_file_size,
-                              bool flush_memtable = true) override;
+  virtual Status GetLiveFiles(
+      std::vector<std::string>&, uint64_t* manifest_file_size, bool flush_memtable,
+      FlushReason flush_reason) override;
   virtual Status GetSortedWalFiles(VectorLogPtr* files) override;
 
   virtual Status GetUpdatesSince(
@@ -232,19 +237,19 @@ class DBImpl : public DB {
                             const Slice* begin, const Slice* end);
 
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) override;
+  void GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out) override;
+  size_t EvictTableReaders() override;
 
-  UserFrontierPtr GetFlushedFrontier() override;
+  yb::storage::FrontierInfo GetFrontiers(yb::storage::FrontierKinds kinds) override;
 
   Status ModifyFlushedFrontier(
-      UserFrontierPtr frontier,
+      yb::storage::UserFrontierPtr frontier,
       FrontierModificationMode mode) override;
 
   FlushAbility GetFlushAbility() override;
 
-  UserFrontierPtr GetMutableMemTableFrontier(UpdateUserValueType type) override;
-
-  // Calculates specified frontier_type for all mem tables (active and immutable).
-  UserFrontierPtr CalcMemTableFrontier(UpdateUserValueType frontier_type) override;
+  yb::storage::UserFrontierPtr GetMutableMemTableFrontier(
+      yb::storage::UpdateUserValueType type) override;
 
   // Obtains the meta data of the specified column family of the DB.
   // STATUS(NotFound, "") will be returned if the current DB does not have
@@ -412,7 +417,11 @@ class DBImpl : public DB {
 
   Cache* TEST_table_cache() { return table_cache_.get(); }
 
-  WriteController& TEST_write_controler() { return write_controller_; }
+  WriteController& TEST_write_controller() { return write_controller_; }
+
+  // Forces writes to the default column family to stop until this DB is destroyed. Used in tests to
+  // simulate a write stall that never clears.
+  void TEST_StopWrites();
 
   // Return maximum background compaction alowed to be scheduled based on
   // compaction status.
@@ -499,10 +508,12 @@ class DBImpl : public DB {
   // And max seqno of imported database is less that active seqno of destination db.
   Status Import(const std::string& source_dir) override;
 
-  bool AreWritesStopped();
+  bool AreWritesStopped() override;
   bool NeedsDelay() override;
 
-  Result<std::string> GetMiddleKey() override;
+  Result<std::string> GetMiddleKey(Slice lower_bound_key) override;
+
+  std::unique_ptr<PinnedVersion> PinCurrentVersion() override;
 
   void SetAllowCompactionFailures(AllowCompactionFailures allow_compaction_failures) override;
 
@@ -511,6 +522,21 @@ class DBImpl : public DB {
 
   // Used in testing to make the old memtable immutable and start writing to a new one.
   void TEST_SwitchMemtable() override;
+
+  // Used in testing to replace current exclude_from_compaction functor. Returns current functor.
+  CompactionFileExcluderPtr TEST_SetExcludeFromCompaction(
+      ColumnFamilyHandle* column_family,
+      CompactionFileExcluderPtr exclude_from_compaction);
+
+  CompactionFileExcluderPtr TEST_SetExcludeFromCompaction(
+      CompactionFileExcluderPtr exclude_from_compaction) {
+    return TEST_SetExcludeFromCompaction(DefaultColumnFamily(), std::move(exclude_from_compaction));
+  }
+
+  DBOptions& TEST_db_options() { return const_cast<DBOptions&>(db_options_); }
+
+  void SetTaskCgroup(yb::Cgroup* cgroup) { task_cgroup_ = cgroup; }
+  yb::Cgroup* task_cgroup() const { return task_cgroup_; }
 
  protected:
   Env* const env_;
@@ -545,9 +571,9 @@ class DBImpl : public DB {
   Status RenameTempFileToOptionsFile(const std::string& file_name);
   Status DeleteObsoleteOptionsFiles();
 
-  void NotifyOnFlushCompleted(ColumnFamilyData* cfd, FileMetaData* file_meta,
-                              const MutableCFOptions& mutable_cf_options,
-                              int job_id, TableProperties prop);
+  void NotifyOnFlushCompleted(
+      ColumnFamilyData* cfd, FileMetaData* file_meta, const MutableCFOptions& mutable_cf_options,
+      int job_id, TableProperties prop, FlushReason flush_reason);
 
   void NotifyOnCompactionCompleted(ColumnFamilyData* cfd,
                                    Compaction *c, const Status &st,
@@ -577,14 +603,24 @@ class DBImpl : public DB {
 
   class ThreadPoolTask;
 
+  class CompactionTaskBase;
+  friend class CompactionTaskBase;
+
   class CompactionTask;
   friend class CompactionTask;
 
   class FlushTask;
   friend class FlushTask;
 
+  struct DBPathMoveCompactionContext;
+
+  class DBPathMoveCompactionTask;
+  friend class DBPathMoveCompactionTask;
+
   class TaskPriorityUpdater;
   friend class TaskPriorityUpdater;
+
+  class PinnedVersionImpl;
 
   Status NewDB();
 
@@ -605,7 +641,8 @@ class DBImpl : public DB {
   // log-file/memtable and writes a new descriptor iff successful.
   Result<FileNumbersHolder> FlushMemTableToOutputFile(
       ColumnFamilyData* cfd, const MutableCFOptions& mutable_cf_options,
-      bool* made_progress, JobContext* job_context, LogBuffer* log_buffer);
+      FlushReason flush_reason_for_job, bool* made_progress, JobContext* job_context,
+      LogBuffer* log_buffer);
 
   // REQUIRES: log_numbers are sorted in ascending order
   Status RecoverLogFiles(const std::vector<uint64_t>& log_numbers,
@@ -625,7 +662,7 @@ class DBImpl : public DB {
 
   Status ScheduleFlushes(WriteContext* context);
 
-  Status SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context);
+  Status SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context, FlushReason flush_reason);
 
   // Force current memtable contents to be flushed.
   Status FlushMemTable(ColumnFamilyData* cfd, const FlushOptions& options);
@@ -639,10 +676,31 @@ class DBImpl : public DB {
       const int output_level, int output_path_id, JobContext* job_context,
       LogBuffer* log_buffer);
 
+  // Looks up the SST a db path move was scheduled for and, if it is still live, not held by any
+  // compaction and not already on target_path_id, claims it the way a compaction claims its
+  // inputs: marks it being_compacted and takes a ref on the version it was found in, so the
+  // FileMetaData stays valid while the move runs with mutex_ released. Fills in `context` only on
+  // success. Called by DBPathMoveCompactionTask when it starts running, never when it is
+  // scheduled. Caller must hold mutex_.
+  Status PickDBPathMoveCompaction(
+      ColumnFamilyData* cfd, uint64_t file_number, uint32_t target_path_id,
+      DBPathMoveCompactionContext& context);
+
+  // Performs the copy and the MANIFEST update for a picked db path move. Runs on a background
+  // thread and acquires mutex_ itself; must be called without it held. Always ends with
+  // ReleaseDBPathMoveCompaction, whether or not the move completed.
+  Status ExecuteDBPathMoveCompaction(
+      const DBPathMoveCompactionContext& context, yb::PriorityThreadPoolSuspender* suspender);
+
+  // Undoes PickDBPathMoveCompaction: clears the being_compacted claim on the source file and drops
+  // the version ref, like Compaction::ReleaseCompactionFiles plus ~Compaction. Called exactly once
+  // per successful pick, on every outcome. Caller must hold mutex_.
+  void ReleaseDBPathMoveCompaction(const DBPathMoveCompactionContext& context);
+
   ColumnFamilyData* GetColumnFamilyDataByName(const std::string& cf_name);
 
   void MaybeScheduleFlushOrCompaction();
-  void SchedulePendingFlush(ColumnFamilyData* cfd);
+  void SchedulePendingFlush(ColumnFamilyData* cfd, FlushReason reason);
   void SchedulePendingCompaction(ColumnFamilyData* cfd);
   static void BGWorkCompaction(void* arg);
   static void BGWorkFlush(void* db);
@@ -688,8 +746,8 @@ class DBImpl : public DB {
   std::unique_ptr<Compaction> PopFirstFromSmallCompactionQueue();
   std::unique_ptr<Compaction> PopFirstFromLargeCompactionQueue();
   bool IsEmptyCompactionQueue();
-  void AddToFlushQueue(ColumnFamilyData* cfd);
-  ColumnFamilyData* PopFirstFromFlushQueue();
+  void AddToFlushQueue(ColumnFamilyData* cfd, FlushReason reason);
+  ColumnFamilyData* PopFirstFromFlushQueue(FlushReason* flush_reason_out = nullptr);
 
   // Compaction is marked as large based on options, so cannot be static or free function.
   CompactionSizeKind GetCompactionSizeKind(const Compaction& compaction);
@@ -903,7 +961,7 @@ class DBImpl : public DB {
   // compaction and flush threads we need to schedule. This scheduling is done
   // in MaybeScheduleFlushOrCompaction()
   // invariant(column family present in flush_queue_ <==>
-  // ColumnFamilyData::pending_flush_ == true)
+  // ColumnFamilyData::pending_flush())
   std::deque<ColumnFamilyData*> flush_queue_;
   // invariant(number of column families in compaction_queue_ ==
   // ColumnFamilyData::num_pending_compactions_)
@@ -918,7 +976,9 @@ class DBImpl : public DB {
 
   // Those tasks are managed by thread pool.
   // And we remove them from this set, when they are processed/aborted by thread pool.
-  std::unordered_set<CompactionTask*> compaction_tasks_;
+  // Holds both regular compactions and db path move compactions, so that shutdown, the exclusive
+  // manual-compaction barrier and priority updates account for db path moves too.
+  std::unordered_set<ThreadPoolTask*> compaction_tasks_;
 
   // stores the total number of compactions that are currently running
   int num_total_running_compactions_;
@@ -963,7 +1023,7 @@ class DBImpl : public DB {
   };
 
   // Have we encountered a background error in paranoid mode?
-  Status bg_error_;
+  BackgroundError bg_error_;
 
   // shall we disable deletion of obsolete files
   // if 0 the deletion is enabled.
@@ -1035,20 +1095,20 @@ class DBImpl : public DB {
   // job_context which can have new_superversion already
   // allocated.
   void InstallSuperVersionAndScheduleWorkWrapper(
-      ColumnFamilyData* cfd, JobContext* job_context,
-      const MutableCFOptions& mutable_cf_options);
+      ColumnFamilyData* cfd, JobContext* job_context, const MutableCFOptions& mutable_cf_options,
+      FlushReason flush_reason);
 
   // All ColumnFamily state changes go through this function. Here we analyze
   // the new state and we schedule background work if we detect that the new
   // state needs flush or compaction.
   std::unique_ptr<SuperVersion> InstallSuperVersionAndScheduleWork(
-      ColumnFamilyData* cfd, SuperVersion* new_sv,
-      const MutableCFOptions& mutable_cf_options);
+      ColumnFamilyData* cfd, SuperVersion* new_sv, const MutableCFOptions& mutable_cf_options,
+      FlushReason flush_reason);
 
   using DB::GetPropertiesOfAllTables;
-  virtual Status GetPropertiesOfAllTables(ColumnFamilyHandle* column_family,
-                                          TablePropertiesCollection* props)
-      override;
+  virtual Status GetPropertiesOfAllTables(
+      ColumnFamilyHandle* column_family, TablePropertiesCollection* props,
+      TablePropertiesErrorHandling error_handling = TablePropertiesErrorHandling::kFail) override;
   virtual Status GetPropertiesOfTablesInRange(
       ColumnFamilyHandle* column_family, const Range* range, std::size_t n,
       TablePropertiesCollection* props) override;
@@ -1077,6 +1137,8 @@ class DBImpl : public DB {
   bool ShouldntRunManualCompaction(ManualCompaction* m);
   bool HaveManualCompaction(ColumnFamilyData* cfd);
   bool MCOverlap(ManualCompaction* m, ManualCompaction* m1);
+
+  [[maybe_unused]] yb::Cgroup* task_cgroup_ = nullptr;
 };
 
 // Sanitize db options.  The caller should delete result.info_log if

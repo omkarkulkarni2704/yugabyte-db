@@ -32,6 +32,7 @@
 #include "executor/ybModifyTable.h"
 #include "optimizer/ybplan.h"
 #include "pg_yb_utils.h"
+#include "yb/yql/pggate/ybc_dist_trace.h"
 
 
 /*
@@ -101,6 +102,7 @@ CreateQueryDesc(PlannedStmt *plannedstmt,
 	qd->planstate = NULL;
 	qd->totaltime = NULL;
 	qd->yb_query_stats = NULL;
+	qd->yb_skip_finish_capture = false;
 
 	/* not yet executed */
 	qd->already_executed = false;
@@ -828,13 +830,7 @@ PortalRun(Portal portal, long count, bool isTopLevel, bool run_once,
 		 * earlier execution).
 		 */
 		if (isTopLevel)
-		{
-			YbcFlushDebugContext yb_debug_context = {
-				.reason = YB_END_OF_TOP_LEVEL_STMT,
-			};
-
-			YBFlushBufferedOperations(&yb_debug_context);
-		}
+			YBFlushBufferedOperations(YBCMakeFlushDebugContextEndOfTopLevelStmt());
 	}
 	PG_CATCH();
 	{
@@ -1040,8 +1036,8 @@ FillPortalStore(Portal portal, bool isTopLevel)
 									portal->holdStore,
 									portal->holdContext,
 									false,
-									NULL,
-									NULL);
+									portal->tupDesc,
+									gettext_noop("query result type does not match portal result type"));
 
 	switch (portal->strategy)
 	{
@@ -1260,6 +1256,7 @@ PortalRunMulti(Portal portal,
 			 * process a plannable query.
 			 */
 			TRACE_POSTGRESQL_QUERY_EXECUTE_START();
+			YB_DIST_TRACE_START_SPAN("execute");
 
 			if (log_executor_stats)
 				ResetUsage();
@@ -1324,6 +1321,7 @@ PortalRunMulti(Portal portal,
 			if (log_executor_stats)
 				ShowUsage("EXECUTOR STATISTICS");
 
+			YB_DIST_TRACE_END_SPAN();
 			TRACE_POSTGRESQL_QUERY_EXECUTE_DONE();
 		}
 		else

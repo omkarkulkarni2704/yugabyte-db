@@ -7,7 +7,6 @@ package readreplica
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -81,15 +80,9 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 					universeName + " (" + universeUUID + ") to delete")
 			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 		}
-		var cluster ybaclient.Cluster
-		for _, c := range clusters {
-			if strings.EqualFold(c.GetClusterType(), util.ReadReplicaClusterType) {
-				cluster = c
-				break
-			}
-		}
+		cluster, rrIndex := util.FindClusterByType(clusters, util.ReadReplicaClusterType)
 
-		if len(cluster.GetUuid()) == 0 {
+		if rrIndex < 0 {
 			err := fmt.Errorf(
 				"No Read replica cluster found in universe " +
 					universeName + " (" + universeUUID + ") to delete")
@@ -106,11 +99,10 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 
 		rTask, response, err := deleteRR.Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
-				response, err,
-				"Universe", "Delete Read Only Cluster")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Delete Read Only Cluster")
 		}
+
+		util.CheckTaskAfterCreation(rTask)
 
 		msg := fmt.Sprintf("The read replica from universe %s is being deleted",
 			formatter.Colorize(universeName, formatter.GreenColor))
@@ -129,9 +121,7 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 				formatter.Colorize(universeName, formatter.GreenColor), universeUUID)
 			universeData, response, err := authAPI.ListUniverses().Name(universeName).Execute()
 			if err != nil {
-				errMessage := util.ErrorFromHTTPResponse(response, err,
-					"Universe", "Create - Fetch Universe")
-				logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+				util.FatalHTTPError(response, err, "Universe", "Create - Fetch Universe")
 			}
 
 			universesCtx := formatter.Context{
@@ -149,7 +139,7 @@ var DeleteReadReplicaUniverseCmd = &cobra.Command{
 			Output:  os.Stdout,
 			Format:  ybatask.NewTaskFormat(viper.GetString("output")),
 		}
-		ybatask.Write(taskCtx, []ybaclient.YBPTask{rTask})
+		ybatask.Write(taskCtx, []ybaclient.YBPTask{*rTask})
 	},
 }
 

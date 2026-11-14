@@ -4,6 +4,14 @@
 -- jsonb.  Operators taken from
 -- <https://www.postgresql.org/docs/current/functions-json.html>.
 --
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (costs off)'
 -- Always choose index scan.
 SET enable_seqscan = off;
 SET yb_test_ybgin_disable_cost_factor = 0.5;
@@ -15,8 +23,13 @@ INSERT INTO jsonbs (j) VALUES ('{"aaa":[-1,2.5,"5"], "date":"2021-06-30"}');
 DROP INDEX jsonbs_j_idx;
 CREATE INDEX ON jsonbs USING ybgin (j);
 -- jsonpath: number + number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -27,8 +40,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: + number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
                       QUERY PLAN                       
 -------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -39,8 +57,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number - number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -51,8 +74,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: - number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
                          QUERY PLAN                          
 -------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -63,8 +91,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number * number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -75,8 +108,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number / number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -87,8 +125,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number % number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -99,8 +142,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . type()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
                           QUERY PLAN                          
 --------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -111,8 +159,13 @@ SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . size()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -123,8 +176,13 @@ SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . double()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -135,8 +193,13 @@ SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . ceiling()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
                            QUERY PLAN                           
 ----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -147,8 +210,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . floor()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
                           QUERY PLAN                          
 --------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -159,8 +227,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . abs()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
                          QUERY PLAN                         
 ------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -171,8 +244,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . datetime()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
                                     QUERY PLAN                                    
 ----------------------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -189,8 +267,13 @@ DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value == value
 -- (skip this)
 -- jsonpath: value != value
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
                       QUERY PLAN                      
 ------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -209,8 +292,13 @@ DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value >= value
 -- (skip this)
 -- jsonpath: boolean && boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -221,8 +309,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: boolean || boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -233,8 +326,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 3.
 -- jsonpath: ! boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -245,8 +343,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: boolean is unknown
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? ((@ == "1") is unknown)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? ((@ == "1") is unknown)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? ((@ == "1") is unknown)';
                              QUERY PLAN                              
 ---------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -257,8 +360,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? ((@ == "1") is unknown)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: string like_regex string
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -269,8 +377,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: string starts with string
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -281,8 +394,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: exists ( path_expression )
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
                                 QUERY PLAN                                
 --------------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -299,8 +417,13 @@ DETAIL:  ybgin index method does not support non-default search mode: all.
 DROP INDEX jsonbs_j_idx;
 CREATE INDEX ON jsonbs USING ybgin (j jsonb_path_ops);
 -- jsonpath: number + number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -311,8 +434,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ + 2 == 4)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: + number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
                       QUERY PLAN                       
 -------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -323,8 +451,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (+@ == 5)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number - number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -335,8 +468,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ - 2 == 3)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: - number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
                          QUERY PLAN                          
 -------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -347,8 +485,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa.bbb[*] ? (-@ < -3)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number * number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -359,8 +502,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ * 2 == 4)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number / number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -371,8 +519,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ / 2 == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: number % number
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
                         QUERY PLAN                        
 ----------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -383,8 +536,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ % 2 == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . type()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
                           QUERY PLAN                          
 --------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -395,8 +553,13 @@ SELECT * FROM jsonbs WHERE j @? '$[*] ? (@.type() == "string")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . size()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -407,8 +570,13 @@ SELECT * FROM jsonbs WHERE j @@ '$.aaa.size() == 3';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . double()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -419,8 +587,13 @@ SELECT * FROM jsonbs WHERE j @@ '$.double() * 3 == 9';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . ceiling()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
                            QUERY PLAN                           
 ----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -431,8 +604,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.ceiling() == 2)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . floor()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
                           QUERY PLAN                          
 --------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -443,8 +621,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.floor() == 2)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . abs()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
                          QUERY PLAN                         
 ------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -455,8 +638,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@.abs() == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value . datetime()
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.date.datetime() < "2021-07-01".datetime()';
                                     QUERY PLAN                                    
 ----------------------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -473,8 +661,13 @@ DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value == value
 -- (skip this)
 -- jsonpath: value != value
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != 1)';
                       QUERY PLAN                      
 ------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -493,8 +686,13 @@ DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: value >= value
 -- (skip this)
 -- jsonpath: boolean && boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
                             QUERY PLAN                             
 -------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -505,8 +703,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ != -1 && @ != 2.5)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: boolean || boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -517,8 +720,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == -1 || @ == 1)';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 2.
 -- jsonpath: ! boolean
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
                        QUERY PLAN                       
 --------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -529,18 +737,28 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (!(@ > 0))';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: boolean is unknown
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
 ERROR:  syntax error at or near " " of jsonpath input
-LINE 2: SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
-                                        ^
+LINE 1: ...PLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ...
+                                                             ^
 SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
 ERROR:  syntax error at or near " " of jsonpath input
 LINE 1: SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ is unknown)';
                                         ^
 -- jsonpath: string like_regex string
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -551,8 +769,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ like_regex "^[4-7]+$")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: string starts with string
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
                            QUERY PLAN                            
 -----------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs
@@ -563,8 +786,13 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ starts with "5")';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
 -- jsonpath: exists ( path_expression )
-EXPLAIN (costs off)
-SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.* ? (exists (@ ? (@[*] < 0 || @[*] > 5)))';
                                 QUERY PLAN                                
 --------------------------------------------------------------------------
  Index Scan using jsonbs_j_idx on jsonbs

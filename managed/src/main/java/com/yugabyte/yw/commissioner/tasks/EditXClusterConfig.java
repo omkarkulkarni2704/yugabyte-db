@@ -5,14 +5,19 @@ import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
+import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
 import com.yugabyte.yw.common.DrConfigStates.SourceUniverseState;
 import com.yugabyte.yw.common.DrConfigStates.State;
 import com.yugabyte.yw.common.DrConfigStates.TargetUniverseState;
 import com.yugabyte.yw.common.XClusterUniverseService;
+import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.common.table.TableInfoUtil;
+import com.yugabyte.yw.controllers.XClusterConfigController;
 import com.yugabyte.yw.forms.XClusterConfigEditFormData;
+import com.yugabyte.yw.forms.XClusterConfigTaskParams;
+import com.yugabyte.yw.models.DrConfig;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Restore;
 import com.yugabyte.yw.models.Universe;
@@ -32,7 +37,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.util.CollectionUtils;
+import org.apache.commons.collections4.CollectionUtils;
 import org.yb.CommonTypes;
 import org.yb.master.MasterDdlOuterClass;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
@@ -42,12 +47,15 @@ import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
 @Retryable
 public class EditXClusterConfig extends CreateXClusterConfig {
 
+  private final OperatorStatusUpdater kubernetesStatus;
+
   @Inject
   protected EditXClusterConfig(
       BaseTaskDependencies baseTaskDependencies,
       XClusterUniverseService xClusterUniverseService,
       OperatorStatusUpdaterFactory operatorStatusUpdaterFactory) {
     super(baseTaskDependencies, xClusterUniverseService, operatorStatusUpdaterFactory);
+    this.kubernetesStatus = operatorStatusUpdaterFactory.create();
   }
 
   @Override
@@ -59,14 +67,15 @@ public class EditXClusterConfig extends CreateXClusterConfig {
     Universe targetUniverse = Universe.getOrBadRequest(xClusterConfig.getTargetUniverseUUID());
     XClusterConfigEditFormData editFormData = taskParams().getEditFormData();
 
-    // Lock the source universe.
-    lockAndFreezeUniverseForUpdate(
-        sourceUniverse.getUniverseUUID(), sourceUniverse.getVersion(), null /* Txn callback */);
+    boolean taskSucceeded = false;
     try {
-      // Lock the target universe.
+      // Lock the source universe.
       lockAndFreezeUniverseForUpdate(
-          targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
+          sourceUniverse.getUniverseUUID(), sourceUniverse.getVersion(), null /* Txn callback */);
       try {
+        // Lock the target universe.
+        lockAndFreezeUniverseForUpdate(
+            targetUniverse.getUniverseUUID(), targetUniverse.getVersion(), null /* Txn callback */);
 
         // Check Auto flags on source and target universes while resuming xCluster.
         if (editFormData.status != null && editFormData.status.equals("Running")) {
@@ -96,6 +105,30 @@ public class EditXClusterConfig extends CreateXClusterConfig {
         } else if (editFormData.status != null) {
           createSetReplicationPausedTask(xClusterConfig, editFormData.status)
               .setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
+
+          if (xClusterConfig.isUsedForDr()) {
+            TaskExecutor.SubTaskGroup stateUpdate;
+
+            if ("Paused".equals(editFormData.status)) {
+              stateUpdate =
+                  createSetDrStatesTask(
+                      xClusterConfig,
+                      State.Paused,
+                      SourceUniverseState.ReplicationPaused,
+                      TargetUniverseState.ReplicationPaused,
+                      null /* keyspacePending */);
+            } else {
+              stateUpdate =
+                  createSetDrStatesTask(
+                      xClusterConfig,
+                      State.Replicating,
+                      SourceUniverseState.ReplicatingData,
+                      TargetUniverseState.ReceivingData,
+                      null /* keyspacePending */);
+            }
+
+            stateUpdate.setSubTaskGroupType(UserTaskDetails.SubTaskGroupType.ConfigureUniverse);
+          }
         } else if (editFormData.sourceRole != null || editFormData.targetRole != null) {
           createChangeXClusterRoleTask(
                   taskParams().getXClusterConfig(),
@@ -108,6 +141,35 @@ public class EditXClusterConfig extends CreateXClusterConfig {
             throw new IllegalArgumentException(
                 "The tables cannot be provided for DB scoped replication");
           }
+          // When the params were submitted via the deferred constructor (both table-id sets are
+          // null), compute the add/remove table sets and fetch table info from both universes
+          // here, under the source/target universe locks, instead of synchronously in the
+          // controller. This also performs the in-DB table bookkeeping writes
+          // (addTablesIfNotExist, etc.). When the sets were precomputed by the caller they are
+          // used as-is.
+          //
+          // The computation is re-run on every attempt (including retries) and the results are
+          // only kept in memory (mergeComputedSetTablesParams does not persist), so the stored
+          // task params never change across a retry. Because a retry recomputes the diff against
+          // the now partially-applied config, the state-dependent request validations ("no change"
+          // / "remove all") are only enforced on the first attempt; previousTaskUUID is null on
+          // the first run and set on retries.
+          if (taskParams().getTableIdsToAdd() == null
+              && taskParams().getTableIdsToRemove() == null) {
+            XClusterConfigTaskParams computed =
+                XClusterConfigController.getSetTablesTaskParams(
+                    ybService,
+                    xClusterConfig,
+                    sourceUniverse,
+                    targetUniverse,
+                    editFormData.tables,
+                    editFormData.bootstrapParams,
+                    editFormData.autoIncludeIndexTables,
+                    false /* dryRun */,
+                    taskParams().getPreviousTaskUUID() == null /* validateRequestedChange */);
+            taskParams().mergeComputedSetTablesParams(computed);
+          }
+
           if (!CollectionUtils.isEmpty(taskParams().getTableInfoList())) {
             createSubTaskToAddTables(xClusterConfig);
           }
@@ -150,16 +212,20 @@ public class EditXClusterConfig extends CreateXClusterConfig {
         // Unlock the target universe.
         unlockUniverseForUpdate(targetUniverse.getUniverseUUID());
       }
+      taskSucceeded = true;
     } catch (Exception e) {
       log.error("{} hit error : {}", getName(), e.getMessage());
       xClusterConfig.updateStatus(XClusterConfigStatusType.Running);
       if (editFormData.tables != null) {
-        // Set tables in updating status to failed.
+        // Set tables in updating status to failed. The table-id sets may not have been computed
+        // yet if the task failed before or during the deferred set-tables computation.
+        Set<String> tableIdsToRemove =
+            Objects.requireNonNullElse(taskParams().getTableIdsToRemove(), Collections.emptySet());
         Set<String> tablesInPendingStatus =
             xClusterConfig.getTableIdsInStatus(
                 Stream.concat(
                         getTableIds(taskParams().getTableInfoList()).stream(),
-                        taskParams().getTableIdsToRemove().stream())
+                        tableIdsToRemove.stream())
                     .collect(Collectors.toSet()),
                 X_CLUSTER_TABLE_CONFIG_PENDING_STATUS_LIST);
         xClusterConfig.updateStatusForTables(
@@ -185,6 +251,12 @@ public class EditXClusterConfig extends CreateXClusterConfig {
     } finally {
       // Unlock the source universe.
       unlockUniverseForUpdate(sourceUniverse.getUniverseUUID());
+      if (xClusterConfig.isUsedForDr()) {
+        DrConfig drConfig = xClusterConfig.getDrConfig();
+        drConfig.refresh();
+        String message = taskSucceeded ? "Task Succeeded" : "Task Failed";
+        kubernetesStatus.updateDrConfigStatus(drConfig, message, getUserTaskUUID());
+      }
     }
 
     log.info("Completed {}", getName());

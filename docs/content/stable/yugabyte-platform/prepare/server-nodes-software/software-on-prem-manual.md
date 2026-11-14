@@ -3,7 +3,9 @@ title: Legacy manual on-premises node provisioning
 headerTitle: Legacy provisioning
 linkTitle: Legacy provisioning
 description: How to provision on-premises provider nodes using legacy manual method.
-headContent: How to meet the software prerequisites for database nodes
+headContent: Prepare a VM for deploying universes on-premises
+aliases:
+    - /stable/yugabyteplatform/prepare/server-nodes-software/software-on-premmanual/
 menu:
   stable_yugabyte-platform:
     identifier: software-on-prem-4-manual
@@ -12,7 +14,9 @@ menu:
 type: docs
 ---
 
-Legacy provisioning of on-premises nodes is deprecated. Provision your nodes using the [node agent script](../software-on-prem/).
+{{< warning title="Legacy provisioning deprecated" >}}
+Fully manual provisioning is deprecated. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). Existing universes provisioned this way continue to work, and you can upgrade YugabyteDB Anywhere to v2025.2 and later without moving them. For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
+{{< /warning >}}
 
 <ul class="nav nav-tabs-alt nav-tabs-yb">
   <li>
@@ -25,13 +29,6 @@ Legacy provisioning of on-premises nodes is deprecated. Provision your nodes usi
     <a href="../software-on-prem-auto/" class="nav-link">
       <i class="fa-regular fa-wand-magic-sparkles"></i>
       Automatic
-    </a>
-  </li>
-
-  <li>
-    <a href="../software-on-prem-assist/" class="nav-link">
-      <i class="fa-regular fa-scroll"></i>
-      Assisted manual
     </a>
   </li>
 
@@ -70,7 +67,9 @@ For each node VM, perform the following:
 - [Install systemd-related database service unit files](#install-systemd-related-database-service-unit-files)
 - [Install the node agent](#install-node-agent)
 
-After you have provisioned the nodes, you can proceed to [Add instances to the on-prem provider](../../../configure-yugabyte-platform/on-premises-nodes/#add-instances).
+After you have provisioned the VM, reboot the system.
+
+You can then proceed to [Add the instance to the on-prem provider](../../../configure-yugabyte-platform/on-premises-nodes/#add-instances).
 
 {{<note title="Root-level systemd or cron">}}
 The following instructions use user-level systemd to provide the necessary access to system resources. Versions prior to v2.20 use root-level systemd or cron. If you have previously provisioned nodes for this provider using either root-level systemd or cron, you should use the same steps, as all nodes in a provider need to be provisioned in the same way. For instructions on provisioning using root-level systemd or cron, see the [instructions for v2.18](https://docs-archive.yugabyte.com/v2.18/yugabyte-platform/configure-yugabyte-platform/set-up-cloud-provider/on-premises-manual/).
@@ -104,6 +103,8 @@ A local Network Time Protocol (NTP) server or equivalent must be available.
 
 Ensure an NTP-compatible time service client is installed in the node OS (chrony is installed by default in the standard AlmaLinux 8 instance used in this example). Then, configure the time service client to use the available time server. The procedure includes this step and assumes chrony is the installed client.
 
+For the settings that matter for clock skew, and how to verify synchronization, refer to [Set up time synchronization](../../../../deploy/manual-deployment/system-config/#set-up-time-synchronization).
+
 ## Open incoming TCP/IP ports
 
 Database servers need incoming TCP/IP access enabled for communications between themselves and YugabyteDB Anywhere.
@@ -121,7 +122,7 @@ Physical nodes (or cloud instances) are installed with a standard AlmaLinux 8 se
 1. Add the following line to the `/etc/chrony.conf` file:
 
     ```text
-    server <your-time-server-IP-address> prefer iburst
+    server <your-time-server-IP-address> prefer iburst minpoll 4 maxpoll 4
     ```
 
     Then run the following command:
@@ -217,6 +218,28 @@ Physical nodes (or cloud instances) are installed with a standard AlmaLinux 8 se
         sysctl vm.max_map_count
         ```
 
+    1. Configure the parameter `vm.overcommit_memory` as follows:
+
+        ```sh
+        sudo sysctl -w vm.overcommit_memory=1
+        sudo bash -c 'sysctl vm.overcommit_memory=1 >> /etc/sysctl.conf'
+        ```
+
+        With `1`, the kernel doesn't refuse memory requests based on its estimate of free memory. If a node runs out of memory, the Linux OOM killer handles it.
+
+        {{< warning title="ARM nodes that use 64 KiB memory pages" >}}
+Setting `vm.overcommit_memory=1` is especially important on ARM (aarch64) nodes whose Linux kernel uses 64 KiB memory pages and is older than version 5.2. With the default setting (`0`), these kernels can refuse a memory request while about 8% of the node's memory is still free or in the page cache, and the YugabyteDB process that made the request stops. This happens because, with transparent hugepages enabled, a kernel that uses 64 KiB pages keeps a much larger memory reserve.
+
+This applies to:
+
+- Red Hat Enterprise Linux 8 for ARM and distributions based on it, including AlmaLinux 8, Rocky Linux 8, CentOS Stream 8, and Oracle Linux 8 with the Red Hat Compatible Kernel. Their ARM kernel always uses 64 KiB pages.
+- Any other kernel older than 5.2 that was built with 64 KiB pages.
+
+Kernels 5.2 and later don't refuse requests this way, even with 64 KiB pages. This includes the optional `kernel-64k` kernel for Red Hat Enterprise Linux 9 and distributions based on it, the Unbreakable Enterprise Kernel Release 6 for ARM, and Ubuntu's `-64k` kernels.
+
+To check a node, run `getconf PAGESIZE`, which prints `65536` on a kernel that uses 64 KiB pages, and `uname -r`, which prints the kernel version.
+        {{< /warning >}}
+
 1. Perform the following to prepare and mount the data volume (separate partition for database data):
 
     - List the available storage volumes, as follows:
@@ -259,7 +282,7 @@ sudo mkdir -p /new_tmp; sudo chown yugabyte:yugabyte -R /new_tmp
 
 In addition, after you create the [on-premises provider](../../../configure-yugabyte-platform/on-premises-provider/), set the [provider runtime configuration](../../../administer-yugabyte-platform/manage-runtime-config/) flag `yb.filepaths.remoteTmpDirectory` to `/new_tmp`.
 
-Finally, when creating universes using the provider, set YB-Master and YB-TServer [configuration flag](../../../manage-deployments/edit-config-flags/) `tmp_dir` to the custom `/new_tmp` directory.
+Finally, when creating universes using the provider, set YB-Master and YB-TServer [configuration flag](../../../scale-deployments/edit-config-flags/) `tmp_dir` to the custom `/new_tmp` directory.
 
 ## Install Prometheus Node Exporter
 
@@ -450,7 +473,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte logs
-    Wants=yb-zip_purge_yb_logs.timer
 
     [Service]
     Type=oneshot
@@ -466,7 +488,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte logs
-    Requires=yb-zip_purge_yb_logs.service
 
     [Timer]
     Unit=yb-zip_purge_yb_logs.service
@@ -482,7 +503,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte clean cores
-    Wants=yb-clean_cores.timer
 
     [Service]
     Type=oneshot
@@ -536,7 +556,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte clean cores
-    Requires=yb-clean_cores.service
 
     [Timer]
     Unit=yb-clean_cores.service
@@ -552,7 +571,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte collect metrics
-    Wants=yb-collect_metrics.timer
 
     [Service]
     Type=oneshot
@@ -560,7 +578,6 @@ You can install systemd-specific database service unit files, as follows:
     ExecStart=/bin/bash /home/yugabyte/bin/collect_metrics_wrapper.sh
 
     [Install]
-    WantedBy=multi-user.target
     ```
 
     `yb-collect_metrics.timer`
@@ -568,7 +585,6 @@ You can install systemd-specific database service unit files, as follows:
     ```properties
     [Unit]
     Description=Yugabyte collect metrics
-    Requires=yb-collect_metrics.service
 
     [Timer]
     Unit=yb-collect_metrics.service
@@ -623,9 +639,9 @@ You must reboot the system for these two settings to take effect.
 
 ## Install node agent
 
-The YugabyteDB Anywhere node agent is used to manage communication between YugabyteDB Anywhere and the node. When node agent is installed, YugabyteDB Anywhere no longer requires SSH or sudo access to nodes. For more information, refer to [Node agent](/preview/faq/yugabyte-platform/#node-agent) FAQ.
+The YugabyteDB Anywhere node agent is used to manage communication between YugabyteDB Anywhere and the node. When node agent is installed, YugabyteDB Anywhere no longer requires SSH or sudo access to nodes. For more information, refer to [Node agent](/stable/faq/yugabyte-platform/#node-agent) FAQ.
 
-For automated and assisted manual provisioning, node agents are installed onto instances automatically when adding instances, or when running the pre-provisioning script using the `--install_node_agent` flag.
+(For legacy automatic and legacy assisted manual provisioning, node agents are installed onto instances automatically when adding instances.)
 
 Use the following procedure to install node agent for fully manual provisioning.
 

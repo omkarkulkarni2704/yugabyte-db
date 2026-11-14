@@ -4,20 +4,29 @@ package com.yugabyte.yw.commissioner.tasks.upgrade;
 
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThat;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesWaitForPod;
 import com.yugabyte.yw.common.RegexMatcher;
+import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.forms.KubernetesGFlagsUpgradeParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.TaskInfo;
+import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.util.List;
 import java.util.Map;
@@ -109,13 +118,7 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
     setFollowerLagMock();
     this.gFlagsKubernetesUpgrade =
         new GFlagsKubernetesUpgrade(
-            mockBaseTaskDependencies,
-            mockGFlagsValidation,
-            null,
-            mockOperatorStatusUpdaterFactory,
-            null,
-            null,
-            null);
+            mockBaseTaskDependencies, null, mockOperatorStatusUpdaterFactory, null, null, null);
   }
 
   private TaskInfo submitTask(KubernetesGFlagsUpgradeParams taskParams) {
@@ -243,7 +246,8 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
             expectedConfig.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull());
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -265,6 +269,52 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
   }
 
   @Test
+  public void testGFlagUpgradeSavesReadReplicaGFlags() throws Exception {
+    setupUniverseSingleAZ(false, false);
+    addReadReplicaCluster();
+    // The read replica node is a YSQL server: WaitForServer(YSQLSERVER) queries it.
+    when(mockYsqlQueryExecutor.executeQueryInNodeShell(
+            any(), any(), any(), anyBoolean(), anyBoolean()))
+        .thenReturn(Json.newObject());
+    defaultUniverse =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              UniverseDefinitionTaskParams details = u.getUniverseDetails();
+              details.getPrimaryCluster().userIntent.specificGFlags =
+                  SpecificGFlags.construct(Map.of(), Map.of());
+              details.getReadOnlyClusters().get(0).userIntent.specificGFlags =
+                  SpecificGFlags.constructInherited();
+              u.setUniverseDetails(details);
+            });
+
+    KubernetesGFlagsUpgradeParams taskParams = new KubernetesGFlagsUpgradeParams();
+    taskParams.setUniverseUUID(defaultUniverse.getUniverseUUID());
+    taskParams.clusters = defaultUniverse.getUniverseDetails().clusters;
+    taskParams.getReadOnlyClusters().get(0).userIntent.specificGFlags =
+        SpecificGFlags.construct(Map.of(), Map.of("tserver-flag", "t1"));
+    taskParams.nodePrefix = NODE_PREFIX;
+    // Adding the read replica bumped the universe version past what submitTask expects.
+    taskParams.expectedUniverseVersion = -1;
+    taskParams.sleepAfterMasterRestartMillis = 5;
+    taskParams.sleepAfterTServerRestartMillis = 5;
+    TaskInfo taskInfo =
+        waitForTask(commissioner.submit(TaskType.GFlagsKubernetesUpgrade, taskParams));
+
+    assertEquals(taskInfo.getErrorMessage(), Success, taskInfo.getTaskState());
+    SpecificGFlags readReplicaGFlags =
+        Universe.getOrBadRequest(defaultUniverse.getUniverseUUID())
+            .getUniverseDetails()
+            .getReadOnlyClusters()
+            .get(0)
+            .userIntent
+            .specificGFlags;
+    assertFalse(readReplicaGFlags.isInheritFromPrimary());
+    assertEquals(
+        Map.of("tserver-flag", "t1"), readReplicaGFlags.getGFlags(null, ServerType.TSERVER));
+  }
+
+  @Test
   public void testGflagsUpgradeRetries() {
     setupUniverseMultiAZ(false, false);
     gFlagsKubernetesUpgrade.setUserTaskUUID(UUID.randomUUID());
@@ -283,6 +333,45 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
         TaskType.GFlagsKubernetesUpgrade,
         taskParams);
     checkUniverseNodesStates(taskParams.getUniverseUUID());
+  }
+
+  @Test
+  public void testValidateGFlagsSkippedOnRetry() {
+    setupUniverseSingleAZ(false, false);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        universe ->
+            universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion =
+                "2024.2.0.0-b1");
+    defaultUniverse = Universe.getOrBadRequest(defaultUniverse.getUniverseUUID());
+
+    KubernetesGFlagsUpgradeParams firstTry = newK8sGFlagsPrecheckParams();
+    TaskInfo firstInfo = submitTask(firstTry);
+    assertEquals(Success, firstInfo.getTaskState());
+    assertTrue(
+        firstInfo.getSubTasks().stream().anyMatch(t -> t.getTaskType() == TaskType.ValidateGFlags));
+    assertTrue(
+        firstInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckNodesAreSafeToTakeDown));
+
+    KubernetesGFlagsUpgradeParams retry = newK8sGFlagsPrecheckParams();
+    retry.setPreviousTaskUUID(firstInfo.getUuid());
+    TaskInfo retryInfo = submitTask(retry);
+    assertEquals(Success, retryInfo.getTaskState());
+    assertTrue(
+        retryInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.ValidateGFlags));
+    assertTrue(
+        retryInfo.getSubTasks().stream()
+            .anyMatch(t -> t.getTaskType() == TaskType.CheckNodesAreSafeToTakeDown));
+  }
+
+  private KubernetesGFlagsUpgradeParams newK8sGFlagsPrecheckParams() {
+    KubernetesGFlagsUpgradeParams taskParams = new KubernetesGFlagsUpgradeParams();
+    taskParams.masterGFlags = ImmutableMap.of("master-flag", "m1");
+    taskParams.tserverGFlags = ImmutableMap.of("tserver-flag", "t1");
+    taskParams.runOnlyPrechecks = true;
+    return taskParams;
   }
 
   @Test
@@ -312,7 +401,8 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
             expectedConfig.capture(),
             expectedNodePrefix.capture(),
             expectedNamespace.capture(),
-            expectedOverrideFile.capture());
+            expectedOverrideFile.capture(),
+            isNull());
     verify(mockKubernetesManager, times(6))
         .getPodObject(
             expectedConfig.capture(), expectedNodePrefix.capture(), expectedPodName.capture());
@@ -331,5 +421,43 @@ public class GFlagsKubernetesUpgradeTest extends KubernetesUpgradeTaskTest {
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertTaskSequence(subTasksByPosition, UPGRADE_TASK_SEQUENCE, createUpgradeResult(false));
     assertEquals(Success, taskInfo.getTaskState());
+  }
+
+  /**
+   * Verifies that when the universe has K8s-style node names, YSQL enabled, and isYsqlServer true
+   * on nodes, the upgrade creates WaitForServer(YSQLSERVER) tasks (see KubernetesTaskBase
+   * createKubernetesWaitForPodTasks around line 1325).
+   */
+  @Test
+  public void testGFlagUpgradeSingleAZWithYSQLCreatesWaitForYSQLServerTasks() {
+    setupUniverseK8sSingleAZWithYSQL(false, false);
+    gFlagsKubernetesUpgrade.setUserTaskUUID(UUID.randomUUID());
+
+    // WaitForServer(YSQLSERVER) calls ysqlQueryExecutor.executeQueryInNodeShell; stub success.
+    when(mockYsqlQueryExecutor.executeQueryInNodeShell(
+            any(), any(), any(), anyBoolean(), anyBoolean()))
+        .thenReturn(Json.newObject());
+
+    KubernetesGFlagsUpgradeParams taskParams = new KubernetesGFlagsUpgradeParams();
+    taskParams.masterGFlags = ImmutableMap.of("master-flag", "m1");
+    taskParams.tserverGFlags = ImmutableMap.of("tserver-flag", "t1");
+    TaskInfo taskInfo = submitTask(taskParams);
+
+    assertEquals(Success, taskInfo.getTaskState());
+    long ysqlWaitCount =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.WaitForServer)
+            .filter(
+                t ->
+                    "YSQLSERVER"
+                        .equals(
+                            t.getTaskParams().has("serverType")
+                                ? t.getTaskParams().get("serverType").asText()
+                                : null))
+            .count();
+    assertTrue(
+        "Expected at least one WaitForServer(YSQLSERVER) task when YSQL is enabled and nodes have "
+            + "K8s names and isYsqlServer=true",
+        ysqlWaitCount >= 1);
   }
 }

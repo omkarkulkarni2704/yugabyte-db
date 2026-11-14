@@ -5,9 +5,7 @@ import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_NFS;
 import com.google.inject.Inject;
 import com.yugabyte.yw.commissioner.AbstractTaskBase;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.ShellResponse;
-import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.customer.config.CustomerConfigService;
 import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
@@ -30,8 +28,6 @@ public class BackupPreflightValidate extends AbstractTaskBase {
 
   private final CustomerConfigService configService;
   private final UniverseTableHandler tableHandler;
-  private final NodeUniverseManager nodeUniverseManager;
-  private final RuntimeConfGetter confGetter;
   private final String FREE_SPACE_CMD = "df -P %s | tail -n1 ";
   private final String PRECHECK_FAILED_MSG = "NFS space precheck failed. ";
 
@@ -44,8 +40,14 @@ public class BackupPreflightValidate extends AbstractTaskBase {
     }
 
     public Params(BackupTableParams backupTableParams, boolean ybcBackup) {
+      this(backupTableParams, ybcBackup, true);
+    }
+
+    public Params(
+        BackupTableParams backupTableParams, boolean ybcBackup, boolean validateStorageConfig) {
       this.backupTableParams = backupTableParams;
       this.ybcBackup = ybcBackup;
+      this.validateStorageConfig = validateStorageConfig;
       this.storageConfigUUID = backupTableParams.storageConfigUUID;
       this.customerUUID = backupTableParams.customerUuid;
       this.universeUUID = backupTableParams.getUniverseUUID();
@@ -55,6 +57,7 @@ public class BackupPreflightValidate extends AbstractTaskBase {
     public UUID customerUUID;
     public UUID universeUUID;
     public boolean ybcBackup;
+    public boolean validateStorageConfig = true;
     public BackupTableParams backupTableParams;
   }
 
@@ -67,14 +70,10 @@ public class BackupPreflightValidate extends AbstractTaskBase {
   public BackupPreflightValidate(
       BaseTaskDependencies baseTaskDependencies,
       CustomerConfigService configService,
-      UniverseTableHandler tableHandler,
-      RuntimeConfGetter confGetter,
-      NodeUniverseManager nodeUniverseManager) {
+      UniverseTableHandler tableHandler) {
     super(baseTaskDependencies);
     this.configService = configService;
     this.tableHandler = tableHandler;
-    this.nodeUniverseManager = nodeUniverseManager;
-    this.confGetter = confGetter;
   }
 
   @Override
@@ -83,7 +82,9 @@ public class BackupPreflightValidate extends AbstractTaskBase {
       CustomerConfig storageConfig =
           configService.getOrBadRequest(taskParams().customerUUID, taskParams().storageConfigUUID);
       Universe universe = Universe.getOrBadRequest(taskParams().universeUUID);
-      backupHelper.validateStorageConfigForBackupOnUniverse(storageConfig, universe);
+      if (taskParams().validateStorageConfig) {
+        backupHelper.validateStorageConfigForBackupOnUniverse(storageConfig, universe);
+      }
 
       if (confGetter.getConfForScope(universe, UniverseConfKeys.enableNfsBackupPrecheck)) {
         try {
@@ -94,8 +95,7 @@ public class BackupPreflightValidate extends AbstractTaskBase {
           if (e.getMessage().contains(PRECHECK_FAILED_MSG)) {
             throw e;
           } else {
-            log.error("Error while running NFS precheck on universe: {}", universe.getName());
-            e.printStackTrace();
+            log.error("Error while running NFS precheck on universe: {}", universe.getName(), e);
           }
         }
       }

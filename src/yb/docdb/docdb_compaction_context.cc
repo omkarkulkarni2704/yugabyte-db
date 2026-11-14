@@ -20,6 +20,7 @@
 #include "yb/dockv/doc_key.h"
 #include "yb/dockv/doc_ttl_util.h"
 #include "yb/docdb/key_bounds.h"
+#include "yb/dockv/doc_vector_id.h"
 #include "yb/dockv/packed_row.h"
 #include "yb/dockv/packed_value.h"
 #include "yb/docdb/pgsql_operation.h"
@@ -33,6 +34,7 @@
 #include "yb/util/fast_varint.h"
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
+#include "yb/util/metrics.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/util/string_util.h"
@@ -50,12 +52,39 @@ DECLARE_uint64(ysql_packed_row_size_limit);
 DEFINE_test_flag(bool, keep_intent_doc_ht, false,
                  "Whether to keep intent doc hybrid time when packing column during compaction.");
 
+DEFINE_RUNTIME_bool(docdb_keep_unmerged_column_tombstones_over_packed_row, true,
+    "During compaction, keep a column tombstone that was not merged into the packed row it "
+    "shadows when that packed row participates in the same compaction (e.g. the merge is "
+    "skipped because packed row is disabled via flags). Setting this to false reverts to the "
+    "old behavior of garbage-collecting such tombstones, which resurrects deleted column "
+    "values.");
+
+METRIC_DEFINE_counter(tablet, docdb_column_tombstones_kept_unmerged,
+    "Unmerged Column Tombstones Kept over Packed Row",
+    yb::MetricUnit::kKeys,
+    "Number of times compaction kept a column tombstone over the packed row it shadows because "
+    "the tombstone could not be merged into that row. Every later compaction that sees the same "
+    "tombstone counts it again, so this tracks compaction activity rather than how many "
+    "tombstones are stuck. Only a compaction whose input includes the packed row can count, so a "
+    "flat series on its own is not proof of health. The intended check is comparative: once "
+    "packing is enabled and a full compaction has completed, this should stop incrementing.");
+
+METRIC_DEFINE_counter(tablet, docdb_column_tombstones_dropped_unmerged,
+    "Unmerged Column Tombstones Dropped over Packed Row",
+    yb::MetricUnit::kKeys,
+    "Number of times compaction dropped a column tombstone over the packed row it shadows "
+    "without merging it into that row, resurrecting the deleted column value. Only non-zero "
+    "when docdb_keep_unmerged_column_tombstones_over_packed_row is false. Counts decisions and "
+    "has the same coverage limits as docdb_column_tombstones_kept_unmerged.");
+
 namespace yb::docdb {
 
 using dockv::Expiration;
 using dockv::ValueControlFields;
 
 namespace {
+
+YB_STRONGLY_TYPED_BOOL(RepackAllowed);
 
 struct OverwriteData {
   EncodedDocHybridTime encoded_doc_ht;
@@ -111,7 +140,28 @@ class LazyHybridTime {
   std::optional<Result<HybridTime>> value_;
 };
 
-constexpr auto kUnlimitedTail = std::numeric_limits<ssize_t>::min();
+Result<CompactionSchemaInfo> GetCompactionSchemaInfoForCoprefix(
+    SchemaPackingProvider* schema_packing_provider, Slice coprefix,
+    HistoryCutoff history_cutoff) {
+  SCHECK_NOTNULL(schema_packing_provider);
+  HybridTime chosen_ht = GetHistoryCutoffForKey(coprefix, history_cutoff);
+  if (coprefix.empty()) {
+    return schema_packing_provider->CotablePacking(
+        Uuid::Nil(), kLatestSchemaVersion, chosen_ht);
+  } else if (coprefix.TryConsumeByte(dockv::KeyEntryTypeAsChar::kColocationId)) {
+    if (coprefix.size() != sizeof(ColocationId)) {
+      return STATUS_FORMAT(Corruption, "Wrong colocation size: $0", coprefix.ToDebugHexString());
+    }
+    uint32_t colocation_id = BigEndian::Load32(coprefix.data());
+    return schema_packing_provider->ColocationPacking(
+        colocation_id, kLatestSchemaVersion, chosen_ht);
+  } else if (coprefix.TryConsumeByte(dockv::KeyEntryTypeAsChar::kTableId)) {
+    auto cotable_id = VERIFY_RESULT(Uuid::FromComparable(coprefix));
+    return schema_packing_provider->CotablePacking(
+        cotable_id, kLatestSchemaVersion, chosen_ht);
+  }
+  return STATUS_FORMAT(Corruption, "Wrong coprefix: $0", coprefix.ToDebugHexString());
+}
 
 class PackedRowData {
  public:
@@ -129,8 +179,33 @@ class PackedRowData {
     return active_coprefix_missing_schema_;
   }
 
+  bool active_coprefix_missing_schema_has_table_tombstone() const {
+    return active_coprefix_missing_schema_has_table_tombstone_;
+  }
+
+  void set_active_coprefix_missing_schema_has_table_tombstone() {
+    active_coprefix_missing_schema_has_table_tombstone_ = true;
+  }
+
   bool can_start_packing() const {
     return new_packing_.packed_row_version.has_value();
+  }
+
+  bool repack_allowed() const {
+    return active() && repack_allowed_;
+  }
+
+  // Whether the active row is being built from individual columns (StartPacking), as opposed to
+  // being picked up from an existing packed row (ProcessPackedRow). Only meaningful while a row
+  // is active.
+  bool packing_from_individual_columns() const {
+    DCHECK(active());
+    return packing_from_individual_columns_;
+  }
+
+  // Write time of the active packed row.
+  const EncodedDocHybridTime& packed_row_doc_ht() const {
+    return encoded_doc_ht_;
   }
 
   bool ColumnDeleted(ColumnId column_id) const {
@@ -166,11 +241,14 @@ class PackedRowData {
 
   Status ProcessPackedRow(
       Slice internal_key, size_t doc_key_size, Slice full_value, size_t control_fields_size,
-      const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial) {
+      const ValueControlFields& control_fields, Slice intent_doc_ht,
+      const EncodedDocHybridTime& encoded_row_doc_ht, size_t new_doc_key_serial,
+      RepackAllowed repack_allowed) {
     VLOG_WITH_FUNC(4)
         << "Key: " << internal_key.ToDebugHexString() << ", full_value: "
         << full_value.ToDebugHexString() << ", control_fields_size: " << control_fields_size
-        << ", row_doc_ht: " << encoded_row_doc_ht.ToString();
+        << ", row_doc_ht: " << encoded_row_doc_ht.ToString() << ", repack_allowed: "
+     << repack_allowed;
     RSTATUS_DCHECK(!active(), Corruption, Format(
         "Double packed rows: $0, $1", key_.AsSlice().ToDebugHexString(),
         internal_key.ToDebugHexString()));
@@ -178,13 +256,21 @@ class PackedRowData {
     RETURN_NOT_OK(UsedSchemaVersion(new_packing_.schema_version));
 
     InitKey(internal_key, doc_key_size, new_doc_key_serial);
-    control_fields_size_ = control_fields_size;
+
+    // The control fields of the row being repacked carry over, unless a newer liveness entry
+    // replaces the CDR stamp among them (ProcessLivenessColumn). They are kept decoded and encoded
+    // only when the packer is created, so replacing a field does not depend on the encoding.
+    row_control_fields_ = control_fields;
+    row_intent_doc_ht_.Assign(intent_doc_ht);
+    row_cdr_doc_ht_ = encoded_row_doc_ht;
     encoded_doc_ht_ = encoded_row_doc_ht;
+    repack_allowed_ = repack_allowed;
+    packing_from_individual_columns_ = false;
 
     old_value_.Assign(full_value);
     old_value_slice_ = old_value_.AsSlice().WithoutPrefix(control_fields_size);
-    std::tie(old_packing_.packed_row_version, old_schema_version_) = VERIFY_RESULT(ParseValueHeader(
-        &old_value_slice_));
+    std::tie(old_packing_.packed_row_version, old_schema_version_) =
+        VERIFY_RESULT(ParseValueHeader(&old_value_slice_));
     if (old_schema_version_ < new_packing_.schema_version) {
       return StartRepacking();
     }
@@ -198,23 +284,44 @@ class PackedRowData {
   Status StartPacking(
       const Slice& internal_key, size_t doc_key_size,
       const EncodedDocHybridTime& encoded_doc_ht,
-      size_t new_doc_key_serial) {
+      size_t new_doc_key_serial,
+      const ValueControlFields& liveness_control_fields) {
     RETURN_NOT_OK(UsedSchemaVersion(new_packing_.schema_version));
 
     InitKey(internal_key, doc_key_size, new_doc_key_serial);
-    control_fields_size_ = 0;
+
+    // The liveness column has the CDR stamp for a row that is not packed, so the stamp has
+    // to move onto the packed row or it will be lost at the first compaction.
+    row_control_fields_ = {};
+    row_control_fields_.cdr_metadata = liveness_control_fields.cdr_metadata;
+    row_intent_doc_ht_.Reset();
+    row_cdr_doc_ht_ = encoded_doc_ht;
     encoded_doc_ht_ = encoded_doc_ht;
     old_value_slice_ = Slice();
+    repack_allowed_ = true;
+    packing_from_individual_columns_ = true;
     return InitPacker();
   }
 
-  void InitKey(
-      const Slice& internal_key, size_t doc_key_size, size_t new_doc_key_serial) {
-    doc_key_serial_ = new_doc_key_serial;
-    key_.Assign(internal_key.cdata(), doc_key_size);
-    memcpy(
-        last_internal_component_, internal_key.end() - rocksdb::kLastInternalComponentSize,
-        sizeof(last_internal_component_));
+  Status ProcessLivenessColumn(
+      const EncodedDocHybridTime& doc_ht, const ValueControlFields& control_fields) {
+    if (doc_ht <= row_cdr_doc_ht_) {
+      return Status::OK();
+    }
+    row_cdr_doc_ht_ = doc_ht;
+
+    if (row_control_fields_.cdr_metadata == control_fields.cdr_metadata) {
+      return Status::OK();
+    }
+    row_control_fields_.cdr_metadata = control_fields.cdr_metadata;
+
+    // Resetting the packer is safe only before any column is packed: liveness entries sort ahead
+    // of every column entry of the row.
+    RSTATUS_DCHECK(
+        !packing_started_ || PackerBase(&*packer_).Empty(), IllegalState,
+        "Liveness column processed after packing other columns");
+    packer_.reset();
+    return packing_started_ ? InitPacker() : StartRepacking();
   }
 
   // Returns true if column was processed. Otherwise caller should handle this column.
@@ -271,11 +378,9 @@ class PackedRowData {
     }
     if (control_fields_copy) {
       control_fields_buffer_.clear();
-      if (PREDICT_FALSE(FLAGS_TEST_keep_intent_doc_ht) && !intent_doc_ht.empty()) {
-        control_fields_buffer_.PushBack(dockv::KeyEntryTypeAsChar::kHybridTime);
-        control_fields_buffer_.Append(intent_doc_ht);
-      }
-      control_fields_copy->AppendEncoded(&control_fields_buffer_);
+      control_fields_copy->AppendEncodedWithIntentDocHt(
+          PREDICT_FALSE(FLAGS_TEST_keep_intent_doc_ht) ? intent_doc_ht : Slice(),
+          &control_fields_buffer_);
       dockv::PackedValueV1 value_v1(value.WithoutPrefix(encoded_control_fields_size));
       return std::visit([this, column_id, value_v1, tail_size](auto& packer) {
         return packer.AddValue(column_id, control_fields_buffer_.AsSlice(), value_v1, tail_size);
@@ -329,6 +434,9 @@ class PackedRowData {
         LOG(DFATAL) << "Attempted to start V2 packing without data type";
         packed_row_version = dockv::PackedRowVersion::kV1;
       }
+      control_fields_buffer_.clear();
+      row_control_fields_.AppendEncodedWithIntentDocHt(
+          row_intent_doc_ht_.AsSlice(), &control_fields_buffer_);
       switch (packed_row_version) {
         case dockv::PackedRowVersion::kV1:
           InitPackerHelper<dockv::RowPackerV1>();
@@ -348,7 +456,10 @@ class PackedRowData {
   void InitPackerHelper() {
     packer_.emplace(
         std::in_place_type_t<Packer>(), new_packing_.schema_version, *new_packing_.schema_packing,
-        new_packing_.pack_limit(), old_value_.AsSlice().Prefix(control_fields_size_));
+        new_packing_.pack_limit(), control_fields_buffer_.AsSlice(),
+        /* is_update= */ false,
+        new_packing_.table_owns_vector_reverse_mapping
+            ? dockv::VectorValueFormat::kTyped : dockv::VectorValueFormat::kLegacy);
   }
 
   Status Flush() {
@@ -391,7 +502,7 @@ class PackedRowData {
             dockv::PackerBase(&*packer_).NextColumnData()).missing_value;
         return CheckPackOldValueResult(
             column_id, std::visit([column_id, missing_value](auto& packer) {
-          return packer.AddValue(column_id, missing_value, kUnlimitedTail);
+          return packer.AddValue(column_id, missing_value, dockv::kUnlimitedTail);
         }, *packer_));
       }
       return DoPackOldValue(column_id, decoder.FetchValue(decoder.GetPackedIndex(column_id)));
@@ -409,7 +520,7 @@ class PackedRowData {
     VLOG(4) << "Keep value for column " << column_id << ": " << column_value->ToDebugHexString();
     // Use min ssize_t value to be sure that packing always succeed.
     return CheckPackOldValueResult(column_id, std::visit([column_id, column_value](auto& packer) {
-      return packer.AddValue(column_id, column_value, kUnlimitedTail);
+      return packer.AddValue(column_id, column_value, dockv::kUnlimitedTail);
     }, *packer_));
   }
 
@@ -453,6 +564,8 @@ class PackedRowData {
     }
     RETURN_NOT_OK(Flush());
 
+    active_coprefix_missing_schema_has_table_tombstone_ = false;
+
     auto packing = GetCompactionSchemaInfo(coprefix);
     if (!packing.ok()) {
       if (packing.status().IsNotFound()) {
@@ -470,37 +583,31 @@ class PackedRowData {
   }
 
   Result<CompactionSchemaInfo> GetCompactionSchemaInfo(Slice coprefix) {
-    HybridTime chosen_ht = GetHistoryCutoffForKey(coprefix, history_cutoff_);
-    if (coprefix.empty()) {
-      return schema_packing_provider_->CotablePacking(
-          Uuid::Nil(), kLatestSchemaVersion, chosen_ht);
-    } else if (coprefix.TryConsumeByte(dockv::KeyEntryTypeAsChar::kColocationId)) {
-      if (coprefix.size() != sizeof(ColocationId)) {
-        return STATUS_FORMAT(Corruption, "Wrong colocation size: $0", coprefix.ToDebugHexString());
-      }
-      uint32_t colocation_id = BigEndian::Load32(coprefix.data());
-      return schema_packing_provider_->ColocationPacking(
-          colocation_id, kLatestSchemaVersion, chosen_ht);
-    } else if (coprefix.TryConsumeByte(dockv::KeyEntryTypeAsChar::kTableId)) {
-      auto cotable_id = VERIFY_RESULT(Uuid::FromComparable(coprefix));
-      return schema_packing_provider_->CotablePacking(
-          cotable_id, kLatestSchemaVersion, chosen_ht);
-    } else {
-      return STATUS_FORMAT(Corruption, "Wrong coprefix: $0", coprefix.ToDebugHexString());
-    }
+    return GetCompactionSchemaInfoForCoprefix(
+        schema_packing_provider_, coprefix, history_cutoff_);
   }
 
  private:
+  void InitKey(Slice internal_key, size_t doc_key_size, size_t new_doc_key_serial) {
+    doc_key_serial_ = new_doc_key_serial;
+    key_.Assign(internal_key.cdata(), doc_key_size);
+    memcpy(
+        last_internal_component_, internal_key.end() - rocksdb::kLastInternalComponentSize,
+        sizeof(last_internal_component_));
+  }
+
   PackedRowFeed& feed_;
   SchemaPackingProvider* schema_packing_provider_; // Owned externally.
 
-  size_t control_fields_size_ = 0;
+  ValueControlFields row_control_fields_;
+  EncodedDocHybridTime row_intent_doc_ht_;
+  EncodedDocHybridTime row_cdr_doc_ht_;
   size_t doc_key_serial_ = std::numeric_limits<size_t>::max();
   KeyBuffer key_;
   EncodedDocHybridTime encoded_doc_ht_;
   char last_internal_component_[rocksdb::kLastInternalComponentSize];
 
-  // All old_ fields are releated to original row packing.
+  // All old_ fields are related to original row packing.
   // I.e. row state that had place before the compaction.
   ValueBuffer old_value_;
   ValueBuffer control_fields_buffer_;
@@ -510,6 +617,9 @@ class PackedRowData {
   dockv::PackedRowDecoderVariant old_row_decoder_;
 
   bool packing_started_ = false; // Whether we have started packing the row.
+  bool repack_allowed_ = false;
+  // See packing_from_individual_columns().
+  bool packing_from_individual_columns_ = false;
 
   // Use fake coprefix as default value.
   // So we will trigger table change on the first record.
@@ -517,6 +627,11 @@ class PackedRowData {
 
   // True if the active coprefix is for a table that does not exist.
   bool active_coprefix_missing_schema_ = false;
+
+  // True if a table-level tombstone has been seen for the current missing-schema coprefix.
+  // When set, row-level tombstones for this coprefix are redundant and can be dropped.
+  // Otherwise, we keep the row-level tombstones to not reveal older data for this coprefix.
+  bool active_coprefix_missing_schema_has_table_tombstone_ = false;
 
   CompactionSchemaInfo new_packing_;
   std::optional<dockv::RowPackerVariant> packer_;
@@ -536,16 +651,229 @@ class PackedRowData {
   UsedSchemaVersionsMap::iterator used_schema_versions_it_ = used_schema_versions_.end();
 };
 
+class VectorMetadataFilter {
+ public:
+  VectorMetadataFilter(
+      rocksdb::CompactionReason compaction_reason,
+      const KeyBounds* key_bounds,
+      SchemaPackingProvider* schema_packing_provider,
+      HistoryCutoff history_cutoff,
+      DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider)
+      : compaction_reason_(compaction_reason),
+        key_bounds_(key_bounds),
+        schema_packing_provider_(schema_packing_provider),
+        history_cutoff_(history_cutoff),
+        iterator_provider_(vector_metadata_iterator_provider) {
+    VLOG(1) << "VectorMetadataFilter: compaction_reason: " << compaction_reason_
+            << ", key_bounds: " << (key_bounds_ ? key_bounds_->ToString() : "none")
+            << ", schema_packing_provider: " << (schema_packing_provider_ != nullptr)
+            << ", iterator_provider: " << (iterator_provider_ != nullptr);
+  }
+
+  // Discards reverse mappings whose ybctid is outside tablet key bounds. Runs for every
+  // compaction reason so parent-inherited entries on split children get cleaned up eagerly,
+  // not only during the async post-split compaction. Tombstone -> live-entry lookup remains
+  // post-split-only (see DoFilter).
+  Result<rocksdb::FilterDecision> Filter(Slice key, Slice value) {
+    DCHECK(key.starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata));
+
+    auto decision = DoFilter(key, value);
+    VLOG_WITH_FUNC(4)
+        << "key: " << key.ToDebugHexString() << ", "
+        << "value: " << value.ToDebugHexString() << ", "
+        << "decision: " << decision;
+    return decision;
+  }
+
+  // Discards the entry if (1) colocation is gone or (2) vector column was deleted.
+  Result<rocksdb::FilterDecision> FilterRetained(Slice key, Slice value) {
+    DCHECK(key.starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata));
+
+    if (!schema_packing_provider_) {
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    // Tombstones are passed through the standard Feed overwrite/retention flow.
+    // Legacy raw ybctid values have no packing association - leave them alone.
+    if (value.starts_with(dockv::ValueEntryTypeAsChar::kTombstone) ||
+        !value.starts_with(dockv::KeyEntryTypeAsChar::kVectorIndexMetadata)) {
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    auto decision = DoFilterRetained(value);
+    VLOG_WITH_FUNC(4)
+        << "key: " << key.ToDebugHexString() << ", "
+        << "value: " << value.ToDebugHexString() << ", "
+        << "decision: " << decision;
+    return decision;
+  }
+
+ private:
+  bool HasKeyBounds() const {
+    return key_bounds_ && key_bounds_->IsInitialized();
+  }
+
+  bool IsPostSplitCompaction() const {
+    return compaction_reason_ == rocksdb::CompactionReason::kPostSplitCompaction;
+  }
+
+  rocksdb::FilterDecision DoFilterYbctid(Slice ybctid) {
+    DCHECK(HasKeyBounds());
+
+    // Discarding an out-of-bounds live entry is safe in any compaction reason: tablet key bounds
+    // never re-expand after a split and the child never serves the sibling's rows. Reverse-mapping
+    // keys sit outside the row-coprefix regions covered by GetLiveRanges() and are therefore
+    // included in every compaction's live ranges, so a non-post-split compaction may legitimately
+    // observe parent-inherited entries for the sibling's range before the async post-split
+    // compaction runs (or if it is skipped once rocksdb_parent_data_compacted is set).
+    return IsWithinBounds(key_bounds_, ybctid)
+        ? rocksdb::FilterDecision::kKeep : rocksdb::FilterDecision::kDiscard;
+  }
+
+  Result<rocksdb::FilterDecision> DoFilterValue(Slice value) {
+    auto decoded = VERIFY_RESULT(dockv::EncodedDocVectorMetaValue::Decode(value));
+
+    // Sanity checks:
+    // 1. The caller guarantees value is not a tombstone.
+    // 2. Post-split compaction is not used for colocated tables.
+    DCHECK(!decoded.IsTombstone()) << "Unexpected tombstone while filtering reverse mapping value";
+    DCHECK(!IsPostSplitCompaction() || decoded.table_key_prefix.empty());
+
+    return DoFilterYbctid(decoded.ybctid);
+  }
+
+  Result<rocksdb::FilterDecision> DoFilter(Slice key, Slice value) {
+    if (!HasKeyBounds()) {
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    if (!value.starts_with(dockv::ValueEntryTypeAsChar::kTombstone)) {
+      return DoFilterValue(value);
+    }
+
+    // Tombstones are left to the standard Feed flow. Only post-split needs the corresponding
+    // live value's ybctid so DoFilterValue can apply key-bounds filtering.
+    if (!iterator_provider_ || !IsPostSplitCompaction()) {
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    // Special handling for the tombstoned entries: need to find entry's corresponding ybctid.
+    RETURN_NOT_OK(EnsureIteratorCreated());
+
+    // Seek for the next record.
+    dockv::KeyBytes next_key { key, dockv::KeyEntryTypeAsChar::kMaxByte };
+    iterator()->Seek(next_key.AsSlice(), SeekFilter::kAll);
+    const auto& entry = VERIFY_RESULT_REF(iterator()->Fetch());
+
+    // Make sure extracted entry matches the specified key.
+    if (!entry.key.starts_with(key.Prefix(dockv::kEncodedDocVectorKeyStaticSize))) {
+      // Single tombstone with no vector_id -> ybctid mapping left in the tablet: safe to drop
+      // as the mapping pair has been already dropped somewhere in the past, otherwise it should
+      // have been found by the Seek() above.
+      VLOG_WITH_FUNC(2)
+          << "Discarding orphaned vector index reverse mapping tombstone"
+          << ", expected: " << key.Prefix(dockv::kEncodedDocVectorKeyStaticSize).ToDebugHexString()
+          << ", located: " << entry.key.ToDebugHexString();
+      return rocksdb::FilterDecision::kDiscard;
+    }
+
+    return DoFilterValue(entry.value);
+  }
+
+  Result<rocksdb::FilterDecision> DoFilterRetained(Slice value) {
+    auto decoded = VERIFY_RESULT(dockv::EncodedDocVectorMetaValue::Decode(value));
+
+    // Sanity checks: caller already filters out legacy / tombstone values.
+    if (decoded.IsTombstone()) {
+      LOG(DFATAL) << "Unexpected tombstone while filtering reverse mapping value: "
+                  << value.ToDebugHexString();
+      return rocksdb::FilterDecision::kKeep;
+    }
+    if (decoded.column_id == kInvalidColumnId) {
+      LOG(DFATAL) << "Unexpected invalid column id in V1 vector reverse mapping: "
+                  << value.ToDebugHexString();
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    // TODO(vector_index): Vector reverse-mapping keys sort by vector_id, so table_key_prefix
+    // (which lives in the value) does not cluster the way it does for row keys. Still, for
+    // a tablet with a single V1-owning table every entry carries the same coprefix, and even
+    // in the multi-coprefix case the last-seen coprefix's packing could be cached to avoid
+    // repeated provider lookups.
+    auto packing = GetCompactionSchemaInfoForCoprefix(
+        schema_packing_provider_, decoded.table_key_prefix, history_cutoff_);
+    if (!packing.ok()) {
+      if (packing.status().IsNotFound()) {
+        // Indexed table / colocation is gone.
+        // TODO(vector_index): xCluster DDL may replicate colocated data before the table exists
+        // locally (same "upcoming table" case as SubDocKey missing-schema handling / #28314). For
+        // those coprefixes packing is also NotFound, but rows must be kept. Align reverse-mapping
+        // GC with that path later if V1 reverse mappings can appear in that window.
+        return rocksdb::FilterDecision::kDiscard;
+      }
+
+      // Any non-NotFound failure here would otherwise abort the entire compaction. Hence, using
+      // a DFATAL and keep the record: GC will retry on the next compaction.
+      LOG(DFATAL) << "Unexpected packing lookup failure for V1 reverse mapping, coprefix: "
+                  << decoded.table_key_prefix.ToDebugHexString()
+                  << ", status: " << packing.status();
+      return rocksdb::FilterDecision::kKeep;
+    }
+
+    if (packing->deleted_cols.contains(decoded.column_id)) {
+      return rocksdb::FilterDecision::kDiscard;
+    }
+
+    return rocksdb::FilterDecision::kKeep;
+  }
+
+  Status EnsureIteratorCreated() {
+    if (iterator()) {
+      return Status::OK();
+    }
+    SCHECK_NOTNULL(iterator_provider_);
+    iterator_holder_ =
+        VERIFY_RESULT(iterator_provider_->CreateVectorMetadataIterator(
+            ReadHybridTime::Max(), nullptr));
+    SCHECK_NOTNULL(iterator());
+    return Status::OK();
+  }
+
+  inline IntentAwareIterator* iterator() {
+    return iterator_holder_.iter.get();
+  }
+
+  rocksdb::CompactionReason compaction_reason_;
+  const KeyBounds* key_bounds_;
+  SchemaPackingProvider* schema_packing_provider_;
+  HistoryCutoff history_cutoff_;
+  DocVectorMetadataIteratorProvider* iterator_provider_;
+  IntentAwareIteratorWithBounds iterator_holder_;
+};
+
+std::unique_ptr<VectorMetadataFilter> CreateVectorMetadataFilter(
+    rocksdb::CompactionReason compaction_reason,
+    const KeyBounds* key_bounds,
+    SchemaPackingProvider* schema_packing_provider,
+    HistoryCutoff history_cutoff,
+    DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider) {
+  return std::make_unique<VectorMetadataFilter>(
+      compaction_reason, key_bounds, schema_packing_provider, history_cutoff,
+      vector_metadata_iterator_provider);
+}
+
 class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed {
  public:
   DocDBCompactionFeed(
+      rocksdb::CompactionReason compaction_reason,
       rocksdb::CompactionFeed* next_feed,
       const HistoryRetentionDirective& retention,
-      HybridTime min_input_hybrid_time,
-      HybridTime min_other_data_ht,
+      const CompactionHybridTimeConstraints& hybrid_time_limits,
       rocksdb::BoundaryValuesExtractor* boundary_extractor,
       const KeyBounds* key_bounds,
-      SchemaPackingProvider* schema_packing_provider)
+      SchemaPackingProvider* schema_packing_provider,
+      DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider,
+      const CompactionMetrics& metrics)
       : next_feed_(*next_feed),
         retention_directive_(retention),
         // Use max write id, to be sure that entries with hybrid time equals to history cutoff
@@ -556,13 +884,24 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
         // matching hybrid time.
         encoded_min_other_data_ht_(
             retention_directive_.retain_delete_markers_in_major_compaction
-                ? HybridTime::kMin : min_other_data_ht,
+                ? HybridTime::kMin : hybrid_time_limits.other_min,
             kMinWriteId),
-        could_change_key_range_(
-            !CanHaveOtherDataBefore(EncodedDocHybridTime(min_input_hybrid_time, kMinWriteId))),
+        encoded_repack_min_ht_(hybrid_time_limits.repack_range_min, kMaxWriteId),
+        encoded_repack_max_ht_(hybrid_time_limits.repack_range_max, kMinWriteId),
+        could_change_key_range_(!CanHaveOtherDataBefore(
+            EncodedDocHybridTime(hybrid_time_limits.input_min, kMinWriteId))),
         boundary_extractor_(boundary_extractor),
-        packed_row_(this, schema_packing_provider,
-                    retention_directive_.history_cutoff) {
+        packed_row_(this, schema_packing_provider, retention_directive_.history_cutoff),
+        vector_metadata_filter_(CreateVectorMetadataFilter(
+            compaction_reason, key_bounds_, schema_packing_provider,
+            retention_directive_.history_cutoff, vector_metadata_iterator_provider)),
+        metrics_(metrics) {
+    // TODO: switch this to VLOG if it becomes too chatty.
+    LOG(DETAIL)
+        << "DocDB compaction feed, min_other_data_ht: " << encoded_min_other_data_ht_.ToString()
+        << ", history_cutoff = " << retention_directive_.history_cutoff
+        << ", repack range: " << encoded_repack_min_ht_.ToString()
+        << " - " << encoded_repack_max_ht_.ToString();
   }
 
   Status Feed(const Slice& internal_key, const Slice& value) override;
@@ -626,10 +965,16 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
     return next_feed_.Flush();
   }
 
+  void CompactionFinished() {
+    // Vector index metadata filter may hold an iterator to the Rocks DB. The iterator
+    // must be freed while the compaction is being finished and DB mutex is unheld.
+    vector_metadata_filter_.reset();
+  }
+
  private:
-  // Assigns prev_subdoc_key_ from memory addressed by data. The length of key is taken from
+  // Assigns prev_key_ from memory addressed by data. The length of key is taken from
   // sub_key_ends_ and same_bytes are reused.
-  void AssignPrevSubDocKey(const char* data, size_t same_bytes);
+  void AssignPrevKey(const char* data, size_t same_bytes);
 
   Status PassToNextFeed(const Slice& key, const Slice& value, size_t doc_key_serial) {
     if (last_passed_doc_key_serial_ != doc_key_serial) {
@@ -647,8 +992,8 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
     }
     user_values_.clear();
     RETURN_NOT_OK(boundary_extractor_->Extract(rocksdb::ExtractUserKey(key), &user_values_));
-    rocksdb::UpdateUserValues(user_values_, rocksdb::UpdateUserValueType::kSmallest, &smallest_);
-    rocksdb::UpdateUserValues(user_values_, rocksdb::UpdateUserValueType::kLargest, &largest_);
+    rocksdb::UpdateUserValues(user_values_, storage::UpdateUserValueType::kSmallest, &smallest_);
+    rocksdb::UpdateUserValues(user_values_, storage::UpdateUserValueType::kLargest, &largest_);
     return Status::OK();
   }
 
@@ -693,13 +1038,15 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
   EncodedHistoryCutoff encoded_history_cutoff_information_;
   const KeyBounds* key_bounds_;
   const EncodedDocHybridTime encoded_min_other_data_ht_;
+  const EncodedDocHybridTime encoded_repack_min_ht_;
+  const EncodedDocHybridTime encoded_repack_max_ht_;
   const bool could_change_key_range_;
   rocksdb::BoundaryValuesExtractor* boundary_extractor_;
   ValueBuffer new_value_buffer_;
 
-  std::vector<char> prev_subdoc_key_;
+  std::vector<char> prev_key_;
 
-  // Result of DecodeDocKeyAndSubKeyEnds for prev_subdoc_key_.
+  // Result of DecodeMetaSubKeyEnds() or DecodeDocKeyAndSubKeyEnds() for prev_key_.
   boost::container::small_vector<size_t, 16> sub_key_ends_;
 
   size_t last_passed_doc_key_serial_ = 0;
@@ -749,7 +1096,6 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
 
   // We use this to only log a message that the feed is being used once on the first call to
   // the Filter function.
-  bool feed_usage_logged_ = false;
   bool within_merge_block_ = false;
 
   PackedRowData packed_row_;
@@ -764,31 +1110,76 @@ class DocDBCompactionFeed : public rocksdb::CompactionFeed, public PackedRowFeed
 
   PendingEntry* first_pending_row_ = nullptr;
   PendingEntry** last_pending_row_next_ = &first_pending_row_;
+
+  std::unique_ptr<VectorMetadataFilter> vector_metadata_filter_;
+
+  const CompactionMetrics metrics_;
 };
 
 // ------------------------------------------------------------------------------------------------
 
-Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) {
-  if (!feed_usage_logged_) {
-    // TODO: switch this to VLOG if it becomes too chatty.
-    LOG(INFO) << "DocDB compaction feed, min_other_data_ht: "
-              << encoded_min_other_data_ht_.ToString()
-              << ", history_cutoff = " << retention_directive_.history_cutoff;
-    feed_usage_logged_ = true;
+namespace {
+
+inline bool IsMetaKey(dockv::KeyEntryType key_type) {
+  // Checking for regular db meta keys only since it is not expected DocDBCompactionFeed
+  // to be used for intents db.
+  return dockv::IsRegularDBMetaKeyType(key_type);
+}
+
+Result<size_t> DecodeMetaKeySize(Slice key) {
+  switch (dockv::DecodeKeyEntryType(key)) {
+    case yb::dockv::KeyEntryType::kVectorIndexMetadata:
+      return dockv::EncodedDocVectorKeySize(key);
+
+    case dockv::KeyEntryType::kTransactionApplyState:
+      // It could be handled by DocKey since it matches its expected structure.
+      return dockv::DocKey::EncodedSize(key, dockv::DocKeyPart::kWholeDocKey);
+
+    default: {
+      auto status = STATUS_FORMAT(
+          InvalidArgument, "Unexpected meta key $0", key.ToDebugHexString());
+      LOG_WITH_FUNC(DFATAL) << status;
+      return status;
+    }
+  }
+}
+
+// A caller must take care the `key` is a MetaKey.
+Status DecodeMetaSubKeyEnds(Slice key, boost::container::small_vector_base<size_t>& out) {
+  // Sanity checks for input args.
+  DCHECK(IsMetaKey(dockv::DecodeKeyEntryType(key)));
+
+  if (out.empty()) {
+    const auto size = VERIFY_RESULT(DecodeMetaKeySize(key));
+    out.push_back(size);
+  } else {
+    // It is supposed that if `out` contains more than zero elements, then the first one should
+    // match corresponding meta key and it is not expected to have any meta sub keys as of now.
+    // Let's make a DEBUG only sanity check for the scenario.
+    DCHECK_EQ(out.size(), 1);
+    DCHECK_EQ(out.front(), VERIFY_RESULT(DecodeMetaKeySize(key)));
   }
 
-  auto key = internal_key.WithoutSuffix(rocksdb::kLastInternalComponentSize);
+  return Status::OK();
+}
+
+} // namespace
+
+Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) {
+  const auto key = internal_key.WithoutSuffix(rocksdb::kLastInternalComponentSize);
+  const auto key_type = dockv::DecodeKeyEntryType(key);
+  const auto is_sub_doc_key = !IsMetaKey(key_type);
 
   VLOG(4) << "Feed: " << internal_key.ToDebugHexString() << "/"
           << dockv::SubDocKey::DebugSliceToString(key) << " => " << value.ToDebugHexString();
 
-  // TODO(vector_index) implement better handing for vector index metadata, it's kept in SST now.
-  if (dockv::DecodeKeyEntryType(key) == dockv::KeyEntryType::kVectorIndexMetadata) {
-    return ForwardToNextFeed(internal_key, value);
+  // Just remove intent records from regular DB, because it was a beta feature.
+  // Currently intents are stored in separate DB. Added for backward compatibility.
+  if (key_type == dockv::KeyEntryType::kObsoleteIntentPrefix) {
+    return Status::OK();
   }
 
-  if (!IsWithinBounds(key_bounds_, key) &&
-      dockv::DecodeKeyEntryType(key) != dockv::KeyEntryType::kTransactionApplyState) {
+  if (is_sub_doc_key && !IsWithinBounds(key_bounds_, key)) {
     // If we reach this point, then we're processing a record which should have been excluded by
     // proper use of GetLiveRanges(). We include this as a sanity check, but we should never get
     // here.
@@ -798,14 +1189,15 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     return Status::OK();
   }
 
-  // Just remove intent records from regular DB, because it was beta feature.
-  // Currently intents are stored in separate DB.
-  if (dockv::DecodeKeyEntryType(key) == dockv::KeyEntryType::kObsoleteIntentPrefix) {
+  // Filtering vector index reverse mapping records whose ybctid is out of key_bounds.
+  if (key_type == dockv::KeyEntryType::kVectorIndexMetadata &&
+      VERIFY_RESULT(vector_metadata_filter_->Filter(key, value)) ==
+          rocksdb::FilterDecision::kDiscard) {
     return Status::OK();
   }
 
   auto same_bytes = strings::MemoryDifferencePos(
-      key.data(), prev_subdoc_key_.data(), std::min(key.size(), prev_subdoc_key_.size()));
+      key.data(), prev_key_.data(), std::min(key.size(), prev_key_.size()));
 
   // The number of initial components (including cotable_id, document key and subkeys) that this
   // SubDocKey shares with previous one. This does not care about the hybrid_time field.
@@ -825,23 +1217,28 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
 
   VLOG_WITH_FUNC(4) << "num_shared_components: " << num_shared_components << ", overwrite: "
                     << AsString(overwrite_);
-  // First component is cotable and second component doc_key, so num_shared_components <= 1 means
-  // new row.
-  if (num_shared_components <= 1) {
-    VLOG_WITH_FUNC(4) << "Flush on num_shared_components: " << num_shared_components;
+
+  // Check if a key has been changed. It depends on the type of the record:
+  // - for SubDocKey, the first component is a cotable and the second component is a DocKey,
+  //   so num_shared_components < 2 means a new row (same cotable does not mean the same row).
+  // - for MetaKey, only two types are supported: kVectorReverseMapping and kTransactionApplyState,
+  //   both consist of a single component (Id), so num_shared_components < 1 means a new row.
+  if (num_shared_components < (is_sub_doc_key ? 2 : 1)) {
+    VLOG_WITH_FUNC(4) << "Flush on new key, num_shared_components: " << num_shared_components;
     RETURN_NOT_OK(packed_row_.Flush());
     ++doc_key_serial_;
   }
 
   sub_key_ends_.resize(num_shared_components);
 
-  RETURN_NOT_OK(dockv::SubDocKey::DecodeDocKeyAndSubKeyEnds(key, &sub_key_ends_));
-  RETURN_NOT_OK(packed_row_.UpdateCoprefix(key.Prefix(sub_key_ends_[0])));
+  if (is_sub_doc_key) {
+    RETURN_NOT_OK(dockv::SubDocKey::DecodeDocKeyAndSubKeyEnds(key, &sub_key_ends_));
+    VLOG_WITH_FUNC(4) << "SubDocKey sub_key_ends: " << AsString(sub_key_ends_);
 
-  bool key_contains_cotable_prefix = false;
-  if (key[0] == dockv::KeyEntryTypeAsChar::kTableId) {
-    VLOG(4) << "Key " << key.ToDebugHexString() << " contains cotable prefix";
-    key_contains_cotable_prefix = true;
+    RETURN_NOT_OK(packed_row_.UpdateCoprefix(key.Prefix(sub_key_ends_[0])));
+  } else {
+    RETURN_NOT_OK(DecodeMetaSubKeyEnds(key, sub_key_ends_));
+    VLOG_WITH_FUNC(4) << "MetaKey sub_key_ends: " << AsString(sub_key_ends_);
   }
 
   const size_t new_stack_size = sub_key_ends_.size();
@@ -850,6 +1247,7 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // SubDocKey.
   if (num_shared_components < overwrite_.size()) {
     overwrite_.erase(overwrite_.begin() + num_shared_components, overwrite_.end());
+    DVLOG_WITH_FUNC(4) << "Adjusted overwrite: " << AsString(overwrite_);
   }
   EncodedDocHybridTime encoded_doc_ht;
   RETURN_NOT_OK(DocHybridTime::EncodedFromEnd(key, &encoded_doc_ht));
@@ -906,12 +1304,13 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // overwritten.
   if (overwrite_.size() < new_stack_size - 1) {
     overwrite_.resize(new_stack_size - 1, {prev_overwrite_ht, LastExpiration()});
+    DVLOG_WITH_FUNC(4) << "Resize overwrite: " << AsString(overwrite_);
   }
 
   Expiration popped_exp = overwrite_.empty() ? Expiration() : overwrite_.back().expiration;
   // This will happen in case previous key has the same document key and subkeys as the current
   // key, and the only difference is in the hybrid_time. We want to replace the hybrid_time at the
-  // top of the overwrite_ht stack in this case.
+  // top of the overwrite_ht stack in this case. It's a common case for vector index mapping.
   if (overwrite_.size() == new_stack_size) {
     overwrite_.pop_back();
   }
@@ -919,6 +1318,8 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // Check whether current key is the same as the previous key, except for the timestamp.
   if (same_bytes != sub_key_ends_.back()) {
     within_merge_block_ = false;
+  } else {
+    VLOG_WITH_FUNC(4) << "Same key as previous except HT";
   }
 
   // See if we found a higher hybrid time not exceeding the history cutoff hybrid time at which the
@@ -931,20 +1332,21 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   EncodedDocHybridTime encoded_chosen_doc_ht =
       encoded_history_cutoff_information_.primary_cutoff_encoded;
   // For cotables on master, use the cotables_cutoff_ht.
-  if (key_contains_cotable_prefix &&
+  if (key_type == dockv::KeyEntryType::kTableId &&
       retention_directive_.history_cutoff.cotables_cutoff_ht) {
     encoded_chosen_doc_ht =
         encoded_history_cutoff_information_.cotables_cutoff_encoded;
     chosen_doc_ht =
         retention_directive_.history_cutoff.cotables_cutoff_ht;
   }
-  VLOG(4) << "Chosen hybrid time cutoff: " << encoded_chosen_doc_ht.ToString();
+  VLOG_WITH_FUNC(4) << "Chosen hybrid time cutoff: " << encoded_chosen_doc_ht.ToString();
+
   if (encoded_doc_ht > encoded_chosen_doc_ht) {
-    AssignPrevSubDocKey(key.cdata(), same_bytes);
+    AssignPrevKey(key.cdata(), same_bytes);
     overwrite_.push_back({prev_overwrite_ht, LastExpiration()});
     VLOG_WITH_FUNC(4)
         << "Feed to next because of history cutoff: " << encoded_doc_ht.ToString() << ", "
-        << encoded_chosen_doc_ht.ToString();
+        << encoded_chosen_doc_ht.ToString() << ", overwrite: " << AsString(overwrite_);
     auto value_slice = value;
     RETURN_NOT_OK(ValueControlFields::Decode(&value_slice));
     if (IsPackedRow(dockv::DecodeValueEntryType(value_slice))) {
@@ -958,6 +1360,40 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // This is used for xCluster DDL replication to handle upcoming colocated tables that have not yet
   // been created on the target side.
   if (packed_row_.active_coprefix_missing_schema()) {
+    VLOG_WITH_FUNC(3) << "Active coprefix missing schema: " << key.ToDebugHexString()
+                      << " => " << value.ToDebugHexString();
+    // During partial compaction, removing tombstones may expose older records from SST files not
+    // included in this compaction. This is relevant because cotable_id/colocation_id can be
+    // reused. For example: https://github.com/yugabyte/yugabyte-db/issues/28314.
+    auto value_slice = value;
+    RETURN_NOT_OK(ValueControlFields::Decode(&value_slice));
+    if (value_slice.starts_with(dockv::ValueEntryTypeAsChar::kTombstone) &&
+        CanHaveOtherDataBefore(encoded_doc_ht)) {
+      // If a table-level tombstone (empty DocKey) is present, it masks all row-level data,
+      // making individual row tombstones redundant. We detect table tombstones via
+      // sub_key_ends_.size() == 1: DecodeDocKeyAndSubKeyEnds skips the doc-key end for table
+      // tombstones, leaving only the coprefix end.
+      if (sub_key_ends_.size() == 1) {
+        packed_row_.set_active_coprefix_missing_schema_has_table_tombstone();
+        VLOG_WITH_FUNC(3) << "Active coprefix missing schema: keeping table-level tombstone";
+        return ForwardToNextFeed(internal_key, value);
+      }
+      if (!packed_row_.active_coprefix_missing_schema_has_table_tombstone()) {
+        // Having a row-level tombstone without a table-level tombstone for a missing-schema
+        // coprefix is not generally expected. However, let's be conservative here and keep
+        // the row-level tombstone. Maybe some info/warning would be useful here.
+        VLOG_WITH_FUNC(3) << "Active coprefix missing schema: keeping row-level tombstone";
+        return ForwardToNextFeed(internal_key, value);
+      }
+    }
+
+    return Status::OK();
+  }
+
+  // Filtering vector index reverse mapping records past history cutoff.
+  if (key_type == dockv::KeyEntryType::kVectorIndexMetadata &&
+      VERIFY_RESULT(vector_metadata_filter_->FilterRetained(key, value)) ==
+          rocksdb::FilterDecision::kDiscard) {
     return Status::OK();
   }
 
@@ -972,16 +1408,16 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   //
   // TODO: could there be a case when there is still a read request running that uses an old schema,
   //       and we end up removing some data that the client expects to see?
-  VLOG(4) << "Sub key ends: " << AsString(sub_key_ends_);
   if (sub_key_ends_.size() > 1) {
+    DCHECK(is_sub_doc_key);
     // 0 - end of cotable id section.
     // 1 - end of doc key section.
     // Column ID is the first subkey in every row.
     auto doc_key_size = sub_key_ends_[1];
-    auto key_type = dockv::DecodeKeyEntryType(key[doc_key_size]);
-    VLOG_WITH_FUNC(4) << "First subkey type: " << key_type;
-    if (key_type == dockv::KeyEntryType::kColumnId ||
-        key_type == dockv::KeyEntryType::kSystemColumnId) {
+    auto sub_key_type = dockv::DecodeKeyEntryType(key[doc_key_size]);
+    VLOG_WITH_FUNC(4) << "First subkey type: " << sub_key_type;
+    if (sub_key_type == dockv::KeyEntryType::kColumnId ||
+        sub_key_type == dockv::KeyEntryType::kSystemColumnId) {
       Slice column_id_slice = key.WithoutPrefix(doc_key_size + 1);
       auto column_id = VERIFY_RESULT(ColumnId::Decode(&column_id_slice));
 
@@ -999,29 +1435,38 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
           // Don't start packing if we already passed columns for this key.
           // Could happen because of history retention.
           doc_key_serial_ != last_passed_doc_key_serial_ &&
-          !CanHaveOtherDataBefore(encoded_doc_ht);
+          !CanHaveOtherDataBefore(encoded_doc_ht) &&
+          encoded_doc_ht < encoded_repack_max_ht_ &&
+          encoded_doc_ht > encoded_repack_min_ht_;
       VLOG_WITH_FUNC(4)
           << "Packed row active: " << packed_row_.active() << ", can start packing: "
           << packed_row_.can_start_packing() << ", doc_key_serial: " << doc_key_serial_
           << ", last_passed_doc_key_serial: " << last_passed_doc_key_serial_
           << ", can have other data before: " << CanHaveOtherDataBefore(encoded_doc_ht)
-          << ", start packing: " << start_packing;
+          << ", start packing: " << start_packing
+          << ", encoded_doc_ht: " << encoded_doc_ht.ToString()
+          << ", encoded_repack_max_ht_: " << encoded_repack_max_ht_.ToString()
+          << ", repack allowed: " << packed_row_.repack_allowed();
       if (start_packing) {
         RETURN_NOT_OK(packed_row_.StartPacking(
-            internal_key, doc_key_size, encoded_doc_ht, doc_key_serial_));
-        AssignPrevSubDocKey(key.cdata(), same_bytes);
+            internal_key, doc_key_size, encoded_doc_ht, doc_key_serial_, control_fields));
+        AssignPrevKey(key.cdata(), same_bytes);
       }
-      if (packed_row_.can_start_packing() && packed_row_.active()) {
-        if (key_type == dockv::KeyEntryType::kSystemColumnId &&
-            column_id == dockv::KeyEntryValue::kLivenessColumn.GetColumnId()) {
-          return Status::OK();
-        }
-        // Return if column was processed by packed row.
-        auto encoded_control_fields_size = value_slice.data() - value.data();
-        if (VERIFY_RESULT(packed_row_.ProcessColumn(
-                column_id, value, encoded_doc_ht, control_fields, intent_doc_ht,
-                encoded_control_fields_size, &lazy_ht))) {
-          return Status::OK();
+      if (packed_row_.can_start_packing() && packed_row_.repack_allowed()) {
+        // Like a column, a liveness entry at or above the repack window is kept: data outside this
+        // compaction may sit between it and the packed row, and its CDR stamp must stay above that.
+        if (encoded_doc_ht < encoded_repack_max_ht_) {
+          if (sub_key_type == dockv::KeyEntryType::kSystemColumnId &&
+              column_id == dockv::KeyEntryValue::kLivenessColumn.GetColumnId()) {
+            return packed_row_.ProcessLivenessColumn(encoded_doc_ht, control_fields);
+          }
+          // Return if column was processed by packed row.
+          auto encoded_control_fields_size = value_slice.data() - value.data();
+          if (VERIFY_RESULT(packed_row_.ProcessColumn(
+                  column_id, value, encoded_doc_ht, control_fields, intent_doc_ht,
+                  encoded_control_fields_size, &lazy_ht))) {
+            return Status::OK();
+          }
         }
       }
     }
@@ -1042,12 +1487,13 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   auto expiration = CalcExpiration(is_ttl_row, popped_exp, control_fields.ttl, &lazy_ht);
 
   overwrite_.push_back({overwrite_ht, expiration});
+  DVLOG_WITH_FUNC(4) << "Overwrite: " << AsString(overwrite_);
 
   if (overwrite_.size() != new_stack_size) {
     return STATUS_FORMAT(Corruption, "Overwrite size does not match new_stack_size: $0 vs $1",
                          overwrite_.size(), new_stack_size);
   }
-  AssignPrevSubDocKey(key.cdata(), same_bytes);
+  AssignPrevKey(key.cdata(), same_bytes);
 
   // If we are backfilling an index table, we want to preserve the delete markers in the table
   // until the backfill process is completed. For other normal use cases, delete markers/tombstones
@@ -1059,8 +1505,51 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   // compactions. However, we do need to update the overwrite hybrid time stack in this case (as we
   // just did), because this deletion (tombstone) entry might be the only reason for cleaning up
   // more entries appearing at earlier hybrid times.
+  // TODO(vector_index): optimization https://github.com/yugabyte/yugabyte-db/issues/28755.
+  //
+  // Exception: a column tombstone can shadow a value stored inside a packed row rather than a
+  // standalone entry. The overwrite logic above never rewrites the packed row itself, so removing
+  // such a tombstone is only safe when it was merged into the packed row (ProcessColumn consumed
+  // the entry above and we never get here) or when no live packed row for this doc key
+  // participates in the compaction (packed_row_ is not active). If the row is packed but the
+  // merge did not happen -- e.g. packing is disabled via gflags so can_start_packing() is false,
+  // or repack is not allowed for this row -- dropping the tombstone would resurrect the
+  // pre-delete column value. Keep it; a later compaction that performs the merge collects it.
+  bool keeping_unmerged_column_tombstone = false;
   if (value_type == dockv::ValueEntryType::kTombstone && !CanHaveOtherDataBefore(encoded_doc_ht)) {
-    return Status::OK();
+    if (!packed_row_.active()) {
+      DVLOG_WITH_FUNC(4) << "Skipping due to Tombstoned value and no data before";
+      return Status::OK();
+    }
+    if (!FLAGS_docdb_keep_unmerged_column_tombstones_over_packed_row) {
+      // Only a tombstone that genuinely shadows a carried packed row resurrects a value when
+      // dropped; the individual-columns exemption is the one the RSTATUS_DCHECK below spells out.
+      if (!packed_row_.packing_from_individual_columns() &&
+          encoded_doc_ht > packed_row_.packed_row_doc_ht()) {
+        IncrementCounter(metrics_.column_tombstones_dropped_unmerged);
+      }
+      DVLOG_WITH_FUNC(4) << "Skipping due to Tombstoned value and no data before";
+      return Status::OK();
+    }
+    // A tombstone shadows a carried packed row, never the other way around: the packed row put
+    // its own write time on the overwrite stack at the doc key level (see overwrite_ handling
+    // above), so a tombstone the packed row overwrites -- one written before it, e.g. before a
+    // row delete + re-insert -- was already dropped by the encoded_doc_ht < prev_overwrite_ht
+    // check. A row being built from individual columns by StartPacking is exempt: there the
+    // tombstone can legitimately be older (e.g. a YCQL upsert rewrote the liveness column after
+    // the column delete), and keeping it is still correct since a newer-or-equal entry wins on
+    // read.
+    RSTATUS_DCHECK(
+        packed_row_.packing_from_individual_columns() ||
+            encoded_doc_ht > packed_row_.packed_row_doc_ht(),
+        Corruption,
+        "Column tombstone older than the packed row it should shadow: $0 ($1) vs $2",
+        dockv::SubDocKey::DebugSliceToString(key), encoded_doc_ht.ToString(),
+        packed_row_.packed_row_doc_ht().ToString());
+    keeping_unmerged_column_tombstone = true;
+    VLOG_WITH_FUNC(3)
+        << "Keeping unmerged column tombstone over active packed row: "
+        << dockv::SubDocKey::DebugSliceToString(key);
   }
 
   // If the entry has the TTL flag, delete the entry.
@@ -1095,6 +1584,7 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
       expiration.ttl += overwrite_.back().expiration.write_ht.PhysicalDiff(
           VERIFY_RESULT(lazy_ht.Get()));
       overwrite_.back().expiration.ttl = expiration.ttl;
+      DVLOG_WITH_FUNC(4) << "Last component expiration: " << expiration.ToString();
     }
 
     control_fields.ttl = expiration.ttl;
@@ -1108,7 +1598,8 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
   } else if (IsPackedRow(value_type)) {
     return packed_row_.ProcessPackedRow(
         internal_key, sub_key_ends_.back(), value, value_slice.data() - value.data(),
-        encoded_doc_ht, doc_key_serial_);
+        control_fields, intent_doc_ht, encoded_doc_ht, doc_key_serial_,
+        RepackAllowed(encoded_doc_ht > encoded_repack_min_ht_));
   } else if (!intent_doc_ht.empty()) {
     // Cleanup intent doc hybrid time when we don't need it anymore.
     // See https://github.com/yugabyte/yugabyte-db/issues/4535 for details.
@@ -1120,28 +1611,36 @@ Status DocDBCompactionFeed::Feed(const Slice& internal_key, const Slice& value) 
     new_value = new_value_buffer_.AsSlice();
   }
 
+  // Counted here rather than at the decision above because the TTL-expiry branch drops the entry
+  // on the same !CanHaveOtherDataBefore condition that guards the tombstone block, so a tombstone
+  // can be kept and then dropped a few lines later. Only tombstones that reach the output count.
+  if (keeping_unmerged_column_tombstone) {
+    IncrementCounter(metrics_.column_tombstones_kept_unmerged);
+  }
+
   VLOG_WITH_FUNC(4) << "Feed next at the end";
   return ForwardToNextFeed(internal_key, new_value);
 }
 
-void DocDBCompactionFeed::AssignPrevSubDocKey(
-    const char* data, size_t same_bytes) {
+void DocDBCompactionFeed::AssignPrevKey(const char* data, size_t same_bytes) {
   size_t size = sub_key_ends_.back();
-  prev_subdoc_key_.resize(size);
-  memcpy(prev_subdoc_key_.data() + same_bytes, data + same_bytes, size - same_bytes);
+  prev_key_.resize(size);
+  memcpy(prev_key_.data() + same_bytes, data + same_bytes, size - same_bytes);
 }
 
 // DocDB compaction feed. A new instance of this class is created for every compaction.
 class DocDBCompactionContext : public rocksdb::CompactionContext {
  public:
   DocDBCompactionContext(
+      rocksdb::CompactionReason compaction_reason,
       rocksdb::CompactionFeed* next_feed,
       HistoryRetentionDirective retention,
-      HybridTime min_input_hybrid_time,
-      HybridTime min_other_data_ht,
+      const CompactionHybridTimeConstraints& hybrid_time_limits,
       rocksdb::BoundaryValuesExtractor* boundary_extractor,
       const KeyBounds* key_bounds,
-      SchemaPackingProvider* schema_packing_provider);
+      SchemaPackingProvider* schema_packing_provider,
+      DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider,
+      const CompactionMetrics& metrics);
 
   ~DocDBCompactionContext() = default;
 
@@ -1156,7 +1655,7 @@ class DocDBCompactionContext : public rocksdb::CompactionContext {
 
   // This is used to provide the history_cutoff timestamp to the compaction as a field in the
   // ConsensusFrontier, so that it can be persisted in RocksDB metadata and recovered on bootstrap.
-  rocksdb::UserFrontierPtr GetLargestUserFrontier() const override;
+  storage::UserFrontierPtr GetLargestUserFrontier() const override;
 
   // Returns an empty list when key_ranges_ is not set, denoting that the whole key range of the
   // tablet should be considered live.
@@ -1171,6 +1670,10 @@ class DocDBCompactionContext : public rocksdb::CompactionContext {
     return feed_->UpdateMeta(meta);
   }
 
+  void CompactionFinished() override {
+    feed_->CompactionFinished();
+  }
+
  private:
   HistoryCutoff history_cutoff_;
   const KeyBounds* key_bounds_;
@@ -1178,53 +1681,45 @@ class DocDBCompactionContext : public rocksdb::CompactionContext {
 };
 
 DocDBCompactionContext::DocDBCompactionContext(
+    rocksdb::CompactionReason compaction_reason,
     rocksdb::CompactionFeed* next_feed,
     HistoryRetentionDirective retention,
-    HybridTime min_input_hybrid_time,
-    HybridTime min_other_data_ht,
+    const CompactionHybridTimeConstraints& hybrid_time_limits,
     rocksdb::BoundaryValuesExtractor* boundary_extractor,
     const KeyBounds* key_bounds,
-    SchemaPackingProvider* schema_packing_provider)
+    SchemaPackingProvider* schema_packing_provider,
+    DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider,
+    const CompactionMetrics& metrics)
     : history_cutoff_(retention.history_cutoff),
       key_bounds_(key_bounds),
       feed_(std::make_unique<DocDBCompactionFeed>(
-          next_feed, std::move(retention), min_input_hybrid_time, min_other_data_ht,
-          boundary_extractor, key_bounds, schema_packing_provider)) {
+          compaction_reason, next_feed, std::move(retention), hybrid_time_limits,
+          boundary_extractor, key_bounds, schema_packing_provider,
+          vector_metadata_iterator_provider, metrics)) {
 }
 
-rocksdb::UserFrontierPtr DocDBCompactionContext::GetLargestUserFrontier() const {
+storage::UserFrontierPtr DocDBCompactionContext::GetLargestUserFrontier() const {
   auto* consensus_frontier = new ConsensusFrontier();
   consensus_frontier->set_history_cutoff_information(history_cutoff_);
-  return rocksdb::UserFrontierPtr(consensus_frontier);
+  return storage::UserFrontierPtr(consensus_frontier);
 }
 
 std::vector<std::pair<Slice, Slice>> DocDBCompactionContext::GetLiveRanges() const {
-  static constexpr char kApplyStateEndChar = dockv::KeyEntryTypeAsChar::kTransactionApplyState + 1;
+  static constexpr char kMetaRegionEnd = dockv::KeyEntryTypeAsChar::kTransactionApplyState + 1;
   if (!key_bounds_ || (key_bounds_->lower.empty() && key_bounds_->upper.empty())) {
     return {};
   }
-  auto end_apply_state_region = Slice(&kApplyStateEndChar, 1);
-  auto first_range = std::make_pair(Slice(), end_apply_state_region);
+
+  // TODO: consider concatenating into a single range if first_range.second == second_range.first.
+  // This could happen if lower < end_apply_state_region.
+  auto meta_region_end = Slice(&kMetaRegionEnd, 1);
+  auto first_range = std::make_pair(Slice(), meta_region_end);
   auto second_range = std::make_pair(
-    key_bounds_->lower.AsSlice().Less(end_apply_state_region)
-        ? end_apply_state_region
-        : key_bounds_->lower.AsSlice(),
+    key_bounds_->lower.AsSlice().Less(meta_region_end)
+        ? meta_region_end : key_bounds_->lower.AsSlice(),
     key_bounds_->upper.AsSlice());
 
   return {first_range, second_range};
-}
-
-HybridTime MinHybridTime(const std::vector<rocksdb::FileMetaData*>& inputs) {
-  auto result = HybridTime::kMax;
-  for (const auto& file : inputs) {
-    if (!file->smallest.user_frontier) {
-      continue;
-    }
-    auto smallest = down_cast<ConsensusFrontier&>(*file->smallest.user_frontier);
-    // Hybrid time is defined by Raft hybrid time and commit hybrid time of all records.
-    result = std::min(result, smallest.hybrid_time());
-  }
-  return result;
 }
 
 } // namespace
@@ -1278,24 +1773,44 @@ bool CompactionSchemaInfo::keep_write_time() const {
 
 // ------------------------------------------------------------------------------------------------
 
+CompactionMetrics CreateCompactionMetrics(const MetricEntityPtr& tablet_metric_entity) {
+  if (!tablet_metric_entity) {
+    return CompactionMetrics();
+  }
+  return CompactionMetrics {
+    .column_tombstones_kept_unmerged =
+        METRIC_docdb_column_tombstones_kept_unmerged.Instantiate(tablet_metric_entity),
+    .column_tombstones_dropped_unmerged =
+        METRIC_docdb_column_tombstones_dropped_unmerged.Instantiate(tablet_metric_entity),
+  };
+}
+
 std::shared_ptr<rocksdb::CompactionContextFactory> CreateCompactionContextFactory(
     std::shared_ptr<HistoryRetentionPolicy> retention_policy,
     const KeyBounds* key_bounds,
-    const DeleteMarkerRetentionTimeProvider& delete_marker_retention_provider,
-    SchemaPackingProvider* schema_packing_provider) {
+    const CompactionHybridTimeLimitsProvider& compaction_hybrid_time_limit_provider,
+    SchemaPackingProvider* schema_packing_provider,
+    DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider,
+    const CompactionMetrics& metrics) {
+  // Capturing the counters by value keeps them referenced for the life of the DB, so
+  // RetireOldMetrics cannot reap an untouched counter and the series reads 0 from tablet open
+  // rather than being absent. Alerting depends on that distinction.
   return std::make_shared<rocksdb::CompactionContextFactory>(
-      [retention_policy, key_bounds, delete_marker_retention_provider, schema_packing_provider](
-      rocksdb::CompactionFeed* next_feed, const rocksdb::CompactionContextOptions& options) {
-    return std::make_unique<DocDBCompactionContext>(
-        next_feed,
-        retention_policy->GetRetentionDirective(),
-        MinHybridTime(options.level0_inputs),
-        delete_marker_retention_provider
-            ? delete_marker_retention_provider(options.level0_inputs)
-            : HybridTime::kMax,
-        options.boundary_extractor,
-        key_bounds,
-        schema_packing_provider);
+      [retention_policy, key_bounds, compaction_hybrid_time_limit_provider,
+       schema_packing_provider, vector_metadata_iterator_provider, metrics](
+          rocksdb::CompactionFeed* next_feed, const rocksdb::CompactionContextOptions& options) {
+      return std::make_unique<DocDBCompactionContext>(
+          options.compaction_reason,
+          next_feed,
+          retention_policy->GetRetentionDirective(),
+          compaction_hybrid_time_limit_provider
+              ? compaction_hybrid_time_limit_provider(options.level0_inputs)
+              : CompactionHybridTimeConstraints{},
+          options.boundary_extractor,
+          key_bounds,
+          schema_packing_provider,
+          vector_metadata_iterator_provider,
+          metrics);
   });
 }
 
@@ -1351,6 +1866,53 @@ HybridTime GetHistoryCutoffForKey(Slice coprefix, HistoryCutoff cutoff_info) {
   }
   VLOG(4) << "Primary cutoff " << cutoff_info.primary_cutoff_ht;
   return cutoff_info.primary_cutoff_ht;
+}
+
+void CompactionHybridTimeConstraints::HandleOtherRange(HybridTime min, HybridTime max) {
+  VLOG_WITH_FUNC(4) << ToString() << ", min: " << min << ", max: " << max;
+  other_min = std::min(other_min, min);
+
+  // Adjust the repack interval so that it does not overlap with another range.
+  // We compute the intersection between the input range `()` and the other range `[]`,
+  // and shrink the input range accordingly.
+  //
+  // Possible overlap cases:
+  //
+  // 1) [(])  -- partial overlap on the right
+  //    The right part of the input range overlaps with the other range.
+  //    We keep only the non-overlapping right segment: `])`.
+  //
+  // 2) ([)]  -- partial overlap on the left
+  //    The left part of the input range overlaps with the other range.
+  //    We keep only the non-overlapping left segment: `([`.
+  //
+  // 3) [()]  -- input range fully inside the other range
+  //    The input range is completely covered by the other range.
+  //    Repacking is not possible.
+  //
+  // 4) ([])  -- other range fully inside the input range
+  //    This splits the input range into two valid non-overlapping subranges.
+  //    In theory, both could be used, but this case is rare.
+  //    For simplicity, we keep only one subrange (the right one): `])`.
+  //
+  // This approach avoids overlap while keeping the logic simple and efficient.
+  if (min <= input_min || max < input_max) {
+    repack_range_min = std::max(repack_range_min, max);
+  }
+  if (max >= input_max) {
+    repack_range_max = std::min(repack_range_max, min);
+  }
+}
+
+void CompactionHybridTimeConstraints::HandleOtherRange(
+    const storage::UserFrontier& smallest, const storage::UserFrontier& largest) {
+  HandleOtherRange(
+      down_cast<const docdb::ConsensusFrontier&>(smallest).hybrid_time(),
+      down_cast<const docdb::ConsensusFrontier&>(largest).hybrid_time());
+}
+
+std::string CompactionHybridTimeConstraints::ToString() const {
+  return YB_STRUCT_TO_STRING(input_min, input_max, other_min, repack_range_min, repack_range_max);
 }
 
 }  // namespace yb::docdb

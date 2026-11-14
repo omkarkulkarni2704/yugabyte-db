@@ -44,8 +44,10 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/date_time.h"
 #include "yb/util/env_util.h"
+#include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/path_util.h"
+#include "yb/util/status_format.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/tsan_util.h"
 
@@ -554,6 +556,31 @@ TEST_F(AdminCliTest, TestRestoreSnapshotInterval) {
   ASSERT_NOK(select2);
 }
 
+TEST_F(AdminCliTest, TestRestoreSnapshotFutureTimeFails) {
+  CreateTable(Transactional::kFalse);
+  const string& table_name = table_.name().table_name();
+  const string& keyspace = table_.name().namespace_name();
+
+  ASSERT_OK(WriteRow(CreateSession(), 1, 1));
+
+  ASSERT_OK(RunAdminToolCommand("create_snapshot", keyspace, table_name));
+  const auto snapshot_id = ASSERT_RESULT(GetCompletedSnapshot());
+  ASSERT_RESULT(WaitForAllSnapshots());
+
+  // Get a timestamp strictly after the snapshot's creation time.
+  std::this_thread::sleep_for(2s);
+  auto future_ht = cluster_->mini_tablet_server(0)->server()->Clock()->Now();
+
+  // Restoring to a time after the snapshot was created should fail with the new validation error.
+  std::string error_msg;
+  ASSERT_NOK(RunAdminToolCommandAndGetErrorOutput(
+      &error_msg, "restore_snapshot", snapshot_id,
+      std::to_string(future_ht.GetPhysicalValueMicros())));
+  ASSERT_STR_CONTAINS(
+      error_msg, Format("Snapshot $0 contains data only up to", snapshot_id));
+  ASSERT_STR_CONTAINS(error_msg, "cannot restore it to the later time");
+}
+
 void AdminCliTest::CheckImportedTableWithIndex(
     const string& keyspace, const string& table_name, const string& index_name, bool same_ids) {
   const YBTableName yb_table_name(YQL_DATABASE_CQL, keyspace, table_name);
@@ -762,7 +789,7 @@ TEST_F(AdminCliTest, TestSetPreferredZone) {
   const std::string json_end = "]}]";
 
   ASSERT_OK(RunAdminToolCommand(
-      "modify_placement_info", strings::Substitute("$0,$1,$2", c1z1, c1z2, c2z1), 5, ""));
+      "modify_placement_info", Format("$0,$1,$2", c1z1, c1z2, c2z1), 5, ""));
 
   ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", ""));
   auto output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
@@ -783,12 +810,12 @@ TEST_F(AdminCliTest, TestSetPreferredZone) {
           json_end),
       string::npos);
 
-  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:1", c1z1)));
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", Format("$0:1", c1z1)));
   output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
   ASSERT_EQ(output.find(affinitized_leaders_json_Start), string::npos);
   ASSERT_NE(output.find(multi_affinitized_leaders_json_start + c1z1_json + json_end), string::npos);
 
-  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:1", c1z1), c1z2));
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", Format("$0:1", c1z1), c1z2));
   output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
   ASSERT_EQ(output.find(affinitized_leaders_json_Start), string::npos);
   ASSERT_NE(
@@ -796,8 +823,8 @@ TEST_F(AdminCliTest, TestSetPreferredZone) {
       string::npos);
 
   ASSERT_OK(RunAdminToolCommand(
-      "set_preferred_zones", strings::Substitute("$0:1", c1z1), strings::Substitute("$0:2", c1z2),
-      strings::Substitute("$0:3", c2z1)));
+      "set_preferred_zones", Format("$0:1", c1z1), Format("$0:2", c1z2),
+      Format("$0:3", c2z1)));
   output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
   ASSERT_EQ(output.find(affinitized_leaders_json_Start), string::npos);
   ASSERT_NE(
@@ -807,8 +834,8 @@ TEST_F(AdminCliTest, TestSetPreferredZone) {
       string::npos);
 
   ASSERT_OK(RunAdminToolCommand(
-      "set_preferred_zones", strings::Substitute("$0:1", c1z1), strings::Substitute("$0:1", c1z2),
-      strings::Substitute("$0:2", c2z1)));
+      "set_preferred_zones", Format("$0:1", c1z1), Format("$0:1", c1z2),
+      Format("$0:2", c2z1)));
   output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
   ASSERT_EQ(output.find(affinitized_leaders_json_Start), string::npos);
   ASSERT_NE(
@@ -817,15 +844,62 @@ TEST_F(AdminCliTest, TestSetPreferredZone) {
           c2z1_json + json_end),
       string::npos);
 
-  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:", c1z1)));
-  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:0", c1z1)));
-  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:-13", c1z1)));
-  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", strings::Substitute("$0:2", c1z1)));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", Format("$0:", c1z1)));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", Format("$0:0", c1z1)));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", Format("$0:-13", c1z1)));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", Format("$0:2", c1z1)));
   ASSERT_NOK(RunAdminToolCommand(
-      "set_preferred_zones", strings::Substitute("$0:1", c1z1), strings::Substitute("$0:3", c1z2)));
+      "set_preferred_zones", Format("$0:1", c1z1), Format("$0:3", c1z2)));
   ASSERT_NOK(RunAdminToolCommand(
-      "set_preferred_zones", strings::Substitute("$0:2", c1z1), strings::Substitute("$0:2", c1z2),
-      strings::Substitute("$0:3", c2z1)));
+      "set_preferred_zones", Format("$0:2", c1z1), Format("$0:2", c1z2),
+      Format("$0:3", c2z1)));
+}
+
+TEST_F(AdminCliTest, TestSetPreferredZoneWithWildcardPlacement) {
+  const std::string multi_affinitized_leaders_json_start =
+      "\"multiAffinitizedLeaders\":[{\"zones\":[";
+  const std::string json_end = "]}]";
+
+  ASSERT_OK(RunAdminToolCommand("modify_placement_info", "c1.r1.*", 3, ""));
+
+  // Setting a specific preferred zone within the wildcard placement should succeed.
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", "c1.r1.z1"));
+  auto output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
+  const std::string z1_json =
+      "{\"placementCloud\":\"c1\",\"placementRegion\":\"r1\",\"placementZone\":\"z1\"}";
+  ASSERT_NE(
+      output.find(multi_affinitized_leaders_json_start + z1_json + json_end), string::npos);
+
+  // A zone in a different cloud/region should be rejected.
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", "c1.r2.z1"));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", "c2.r1.z1"));
+
+  // A wildcard preferred zone matching the placement should succeed.
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", "c1.r1.*"));
+
+  // Multiple specific zones within the wildcard placement should succeed.
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", "c1.r1.z1:1", "c1.r1.z2:2"));
+}
+
+TEST_F(AdminCliTest, TestSetWildcardPreferredZoneWithSpecificPlacement) {
+  const std::string multi_affinitized_leaders_json_start =
+      "\"multiAffinitizedLeaders\":[{\"zones\":[";
+  const std::string json_end = "]}]";
+  const std::string wildcard_zone_json =
+      "{\"placementCloud\":\"c1\",\"placementRegion\":\"r1\"}";
+
+  ASSERT_OK(RunAdminToolCommand("modify_placement_info", "c1.r1.z1,c1.r1.z2", 2, ""));
+
+  // A wildcard preferred zone should match specific placement blocks in the same region.
+  ASSERT_OK(RunAdminToolCommand("set_preferred_zones", "c1.r1.*"));
+  auto output = ASSERT_RESULT(RunAdminToolCommand("get_universe_config"));
+  ASSERT_NE(
+      output.find(multi_affinitized_leaders_json_start + wildcard_zone_json + json_end),
+      string::npos);
+
+  // Wildcard preferred zones outside the configured placement should be rejected.
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", "c1.r2.*"));
+  ASSERT_NOK(RunAdminToolCommand("set_preferred_zones", "c2.r1.*"));
 }
 
 class SnapshotAdminCliTest : public AdminCliTest {
@@ -857,9 +931,9 @@ class SnapshotAdminCliTest : public AdminCliTest {
 
 TEST_F_EX(AdminCliTest, TestListSnapshotWithNamespaceNameMigration, SnapshotAdminCliTest) {
   // Start with a table missing its namespace_name (as if created before 2.3).
-  FLAGS_TEST_create_table_with_empty_namespace_name = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_create_table_with_empty_namespace_name) = true;
   CreateTable(Transactional::kFalse);
-  FLAGS_TEST_create_table_with_empty_namespace_name = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_create_table_with_empty_namespace_name) = false;
   const string& table_name = table_.name().table_name();
   const string& keyspace = table_.name().namespace_name();
 
@@ -981,6 +1055,8 @@ TEST_F(YbAdminSnapshotTest, SnapshotHidesColocatedTables) {
   auto conn_demo = ASSERT_RESULT(PgConnect("demo"));
   // Create a table.
   ASSERT_OK(conn_demo.Execute("CREATE TABLE t1 (id INT PRIMARY KEY)"));
+  // Keeps the colocation tablet alive when t1 is dropped.
+  ASSERT_OK(conn_demo.Execute("CREATE TABLE keep_tablet (id INT PRIMARY KEY)"));
   // Create a snapshot.
   master::TableIdentifierPB ns_identifier;
   ns_identifier.mutable_namespace_()->set_database_type(YQL_DATABASE_PGSQL);
@@ -999,7 +1075,7 @@ TEST_F(YbAdminSnapshotTest, SnapshotHidesColocatedTables) {
   for (size_t i = 0; i < cluster_->num_tablet_servers(); i++) {
     auto tablets = ASSERT_RESULT(GetTabletsOnTserver(i, "demo", "colocation.parent"));
     ASSERT_EQ(tablets.size(), 1);
-    ASSERT_EQ(tablets[0].tablet_status().colocated_table_ids_size(), 2);
+    ASSERT_EQ(tablets[0].tablet_status().colocated_table_ids_size(), 3);
   }
   // Now delete the snapshot, the cleanup of this table should get triggered that should remove
   // it from the parent tablet.
@@ -1016,7 +1092,7 @@ TEST_F(YbAdminSnapshotTest, SnapshotHidesColocatedTables) {
     // Thus next compaction will clear out the data for this table.
     for (size_t i = 0; i < cluster_->num_tablet_servers(); i++) {
       auto tablets = VERIFY_RESULT(GetTabletsOnTserver(i, "demo", "colocation.parent"));
-      if (tablets.size() != 1 || tablets[0].tablet_status().colocated_table_ids_size() != 1) {
+      if (tablets.size() != 1 || tablets[0].tablet_status().colocated_table_ids_size() != 2) {
         return false;
       }
     }

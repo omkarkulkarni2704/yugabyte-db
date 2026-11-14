@@ -15,18 +15,36 @@ import (
 	"strings"
 )
 
-const (
-	SystemdUnitPath       = ".config/systemd/user"
-	ServerTemplateSubpath = "server/"
-)
-
-var SystemdUnits = []string{
+// EnabledSystemdUnits lists the systemd units to be enabled by default.
+var EnabledSystemdUnits = []string{
 	"yb-zip_purge_yb_logs.service",
 	"yb-clean_cores.service",
 	"yb-collect_metrics.service",
 	"yb-zip_purge_yb_logs.timer",
 	"yb-clean_cores.timer",
 	"yb-collect_metrics.timer",
+}
+
+// ScriptFilesToCopy lists the files to be copied for server configuration.
+var ScriptFilesToCopy = []struct {
+	Src  string
+	Dest string
+}{
+	{"yb-server-ctl.sh.j2", "bin/yb-server-ctl.sh"},
+	{"yb-server-exec.sh.j2", "bin/yb-server-exec.sh"},
+	{"clock-sync.sh.j2", "bin/clock-sync.sh"},
+	{"clean_cores.sh.j2", "bin/clean_cores.sh"},
+	{"zip_purge_yb_logs.sh.j2", "bin/zip_purge_yb_logs.sh"},
+	{"collect_metrics_wrapper.sh.j2", "bin/collect_metrics_wrapper.sh"},
+}
+
+// CgroupScriptFilesToCopy lists additional scripts installed only when configure_cgroup is enabled.
+var CgroupScriptFilesToCopy = []struct {
+	Src  string
+	Dest string
+}{
+	{"yb-tserver-cgroup-exec.sh.j2", "bin/yb-tserver-cgroup-exec.sh"},
+	{"check_cpu_cgroup.sh.j2", "bin/check_cpu_cgroup.sh"},
 }
 
 type ConfigureServerHandler struct {
@@ -91,19 +109,19 @@ func (h *ConfigureServerHandler) Handle(ctx context.Context) (*pb.DescribeTaskRe
 		util.FileLogger().Errorf(ctx, "Configure server failed in %v - %s", cmd, err.Error())
 		return nil, err
 	}
-	if cmdInfo.StdOut.String() != yb_metrics_dir {
+	if strings.TrimSpace(cmdInfo.StdOut.String()) != yb_metrics_dir {
 		yb_metrics_dir = filepath.Join(h.param.GetYbHomeDir(), "metrics")
 	}
 
 	// 3) Execute the shell commands.
-	err = h.execShellCommands(ctx, h.param.GetYbHomeDir())
+	err = h.execShellCommands(ctx)
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Configure server failed - %s", err.Error())
 		return nil, err
 	}
 
 	// 4) Setup the server scripts.
-	err = h.setupServerScript(ctx, h.param.GetYbHomeDir(), yb_metrics_dir)
+	err = h.setupServerScript(ctx, yb_metrics_dir)
 	if err != nil {
 		util.FileLogger().Errorf(ctx, "Configure server failed - %s", err.Error())
 		return nil, err
@@ -118,7 +136,7 @@ func (h *ConfigureServerHandler) Handle(ctx context.Context) (*pb.DescribeTaskRe
 
 	for _, process := range h.param.GetProcesses() {
 		// 6) Configure the individual specified process.
-		err = h.configureProcess(ctx, h.param.GetYbHomeDir(), process)
+		err = h.configureProcess(ctx, process)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Configure server failed - %s", err.Error())
 			return nil, err
@@ -128,11 +146,12 @@ func (h *ConfigureServerHandler) Handle(ctx context.Context) (*pb.DescribeTaskRe
 	return nil, nil
 }
 
-func (h *ConfigureServerHandler) configureProcess(ctx context.Context, home, process string) error {
+func (h *ConfigureServerHandler) configureProcess(ctx context.Context, process string) error {
 	mountPoints := h.param.GetMountPoints()
 	if len(mountPoints) == 0 {
 		return errors.New("mountPoints is required")
 	}
+	home := h.param.GetYbHomeDir()
 	mountPoint := mountPoints[0]
 	steps := []struct {
 		Desc string
@@ -164,7 +183,7 @@ func (h *ConfigureServerHandler) configureProcess(ctx context.Context, home, pro
 }
 
 func (h *ConfigureServerHandler) enableSystemdServices(ctx context.Context) error {
-	for _, unit := range SystemdUnits {
+	for _, unit := range EnabledSystemdUnits {
 		err := module.EnableSystemdService(ctx, h.username, unit, h.logOut)
 		if err != nil {
 			util.FileLogger().Errorf(ctx, "Configure server failed - %s", err.Error())
@@ -179,126 +198,120 @@ func (h *ConfigureServerHandler) enableSystemdServices(ctx context.Context) erro
 			}
 		}
 	}
-
-	info, err := helpers.GetOSInfo()
+	enabled, err := module.IsUserSystemdEnabled(ctx, h.username, h.logOut)
 	if err != nil {
-		util.FileLogger().Errorf(ctx, "Error retreiving OS information %s", err.Error())
+		util.FileLogger().Errorf(ctx, "Configure server failed - %s", err.Error())
 		return err
 	}
-
-	unitDir := "/lib/systemd/system"
-	if strings.Contains(info.ID, "suse") || strings.Contains(info.Family, "suse") {
-		unitDir = "/usr/lib/systemd/system"
+	if enabled {
+		info, err := helpers.GetOSInfo()
+		if err != nil {
+			util.FileLogger().Errorf(ctx, "Error retreiving OS information %s", err.Error())
+			return err
+		}
+		unitDir := "/lib/systemd/system"
+		if strings.Contains(info.ID, "suse") || strings.Contains(info.Family, "suse") {
+			unitDir = "/usr/lib/systemd/system"
+		}
+		// Link network-online.target if required
+		linkCmd := fmt.Sprintf("systemctl --user link %s/network-online.target", unitDir)
+		h.logOut.WriteLine("Running configure server phase: %s", linkCmd)
+		_, err = module.RunShellCmdWithRetry(
+			ctx,
+			module.SystemdBackOff,
+			h.username,
+			"LinkNetworkOnlineTarget",
+			linkCmd,
+			h.logOut,
+		)
+		if err != nil {
+			util.FileLogger().
+				Errorf(ctx, "Configure server failed in %v - %s", linkCmd, err.Error())
+			return err
+		}
 	}
 
-	// Link network-online.target if required
-	linkCmd := fmt.Sprintf("systemctl --user link %s/network-online.target", unitDir)
-	h.logOut.WriteLine("Running configure server phase: %s", linkCmd)
-	_, err = module.RunShellCmdWithRetry(
-		ctx,
-		module.SystemdBackOff,
-		h.username,
-		"LinkNetworkOnlineTarget",
-		linkCmd,
-		h.logOut,
-	)
-	if err != nil {
-		util.FileLogger().Errorf(ctx, "Configure server failed in %v - %s", linkCmd, err.Error())
-		return err
-	}
 	return nil
 }
 
 func (h *ConfigureServerHandler) setupServerScript(
-	ctx context.Context,
-	home, yb_metrics_dir string,
+	ctx context.Context, yb_metrics_dir string,
 ) error {
+	home := h.param.GetYbHomeDir()
+	mountPoints := h.param.GetMountPoints()
 	serverScriptContext := map[string]any{
-		"mount_paths":       strings.Join(h.param.GetMountPoints(), " "),
-		"user_name":         h.username,
-		"yb_cores_dir":      filepath.Join(home, "cores"),
-		"systemd_option":    true,
-		"yb_home_dir":       home,
-		"num_cores_to_keep": h.param.GetNumCoresToKeep(),
-		"yb_metrics_dir":    yb_metrics_dir,
+		"mount_paths":        strings.Join(mountPoints, " "),
+		"user_name":          h.username,
+		"yb_cores_dir":       filepath.Join(home, "cores"),
+		"systemd_option":     true,
+		"yb_home_dir":        home,
+		"num_cores_to_keep":  h.param.GetNumCoresToKeep(),
+		"yb_metrics_dir":     yb_metrics_dir,
+		"configure_cgroup":   h.param.GetConfigureCgroup(),
+		"check_data_volumes": h.param.GetCheckDataVolumes(),
+	}
+	if h.param.AcceptableClockSkewWaitEnabled != nil {
+		serverScriptContext["is_acceptable_clock_skew_wait_enabled"] =
+			h.param.GetAcceptableClockSkewWaitEnabled()
+	}
+	if h.param.AcceptableClockSkewSec != nil {
+		serverScriptContext["acceptable_clock_skew_sec"] = h.param.GetAcceptableClockSkewSec()
+	}
+	if h.param.AcceptableClockSkewMaxTries != nil {
+		serverScriptContext["acceptable_clock_skew_max_tries"] =
+			h.param.GetAcceptableClockSkewMaxTries()
 	}
 
-	// Copy yb-server-ctl.sh script.
-	err := module.CopyFile(
-		ctx,
-		serverScriptContext,
-		filepath.Join(ServerTemplateSubpath, "yb-server-ctl.sh.j2"),
-		filepath.Join(home, "bin", "yb-server-ctl.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	if err != nil {
-		return err
+	for _, fileInfo := range ScriptFilesToCopy {
+		_, err := module.CopyFile(
+			ctx,
+			serverScriptContext,
+			filepath.Join(module.ServerTemplateSubpath, fileInfo.Src),
+			filepath.Join(home, fileInfo.Dest),
+			fs.FileMode(0755),
+			h.username,
+		)
+		if err != nil {
+			return err
+		}
 	}
-
-	// Copy clock-sync.sh script.
-	err = module.CopyFile(
-		ctx,
-		serverScriptContext,
-		filepath.Join(ServerTemplateSubpath, "clock-sync.sh.j2"),
-		filepath.Join(home, "bin", "clock-sync.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	if err != nil {
-		return err
+	if h.param.GetConfigureCgroup() {
+		for _, fileInfo := range CgroupScriptFilesToCopy {
+			_, err := module.CopyFile(
+				ctx,
+				serverScriptContext,
+				filepath.Join(module.ServerTemplateSubpath, fileInfo.Src),
+				filepath.Join(home, fileInfo.Dest),
+				fs.FileMode(0755),
+				h.username,
+			)
+			if err != nil {
+				return err
+			}
+		}
 	}
-
-	// Copy clean_cores.sh script.
-	err = module.CopyFile(
-		ctx,
-		serverScriptContext,
-		filepath.Join(ServerTemplateSubpath, "clean_cores.sh.j2"),
-		filepath.Join(home, "bin", "clean_cores.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	if err != nil {
-		return err
+	for _, process := range h.param.GetProcesses() {
+		err := module.UpdateUserSystemdUnits(
+			ctx,
+			h.username,
+			process,
+			serverScriptContext,
+			h.logOut,
+		)
+		if err != nil {
+			return err
+		}
 	}
-
-	// Copy zip_purge_yb_logs.sh.sh script.
-	err = module.CopyFile(
-		ctx,
-		serverScriptContext,
-		filepath.Join(ServerTemplateSubpath, "zip_purge_yb_logs.sh.j2"),
-		filepath.Join(home, "bin", "zip_purge_yb_logs.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Copy collect_metrics_wrapper.sh script.
-	err = module.CopyFile(
-		ctx,
-		serverScriptContext,
-		filepath.Join(ServerTemplateSubpath, "collect_metrics_wrapper.sh.j2"),
-		filepath.Join(home, "bin", "collect_metrics_wrapper.sh"),
-		fs.FileMode(0755),
-		h.username,
-	)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
 func (h *ConfigureServerHandler) execShellCommands(
-	ctx context.Context,
-	home string,
-) error {
+	ctx context.Context) error {
 	mountPoints := h.param.GetMountPoints()
 	if len(mountPoints) == 0 {
 		return errors.New("mountPoints is required")
 	}
+	home := h.param.GetYbHomeDir()
 	mountPoint := mountPoints[0]
 	steps := []struct {
 		Desc string
@@ -315,6 +328,31 @@ func (h *ConfigureServerHandler) execShellCommands(
 				filepath.Join(home, "cores"),
 			),
 		},
+		// The health check writes its log here. Only logs/ goes to the data partition -
+		// metrics/ itself holds the node_exporter textfiles the collector rewrites each run,
+		// and they belong where node_exporter is configured to look.
+		{"make-metrics-logs-dir", fmt.Sprintf(
+			"mkdir -p %s && chmod 0755 %s",
+			filepath.Join(mountPoint, "metrics/logs"),
+			filepath.Join(mountPoint, "metrics/logs"),
+		)},
+		{"make-yb-metrics-dir", fmt.Sprintf("mkdir -p %s", filepath.Join(home, "metrics"))},
+		// Not a plain "rm -rf && ln -sf": a YBA upgrade puts the health check script on nodes
+		// before their next configure and it logs here from its first run, so a real directory
+		// found here holds logs someone reading a support bundle wants - move them across
+		// rather than delete them. ln -sfn, or a second run links inside the first link.
+		{"symlink-metrics-logs", fmt.Sprintf(
+			"if [ ! -L %s ] && [ -d %s ]; then "+
+				"cp -a %s/. %s/ 2>/dev/null || true; rm -rf %s; fi; "+
+				"ln -sfn %s %s",
+			filepath.Join(home, "metrics/logs"),
+			filepath.Join(home, "metrics/logs"),
+			filepath.Join(home, "metrics/logs"),
+			filepath.Join(mountPoint, "metrics/logs"),
+			filepath.Join(home, "metrics/logs"),
+			filepath.Join(mountPoint, "metrics/logs"),
+			filepath.Join(home, "metrics/logs"),
+		)},
 	}
 	if err := module.RunShellSteps(ctx, h.username, steps, h.logOut); err != nil {
 		return err

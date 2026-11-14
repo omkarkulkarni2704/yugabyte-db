@@ -7,25 +7,37 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
-import { ChangeEvent } from 'react';
-import { sortBy } from 'lodash';
-import { YBAutoComplete, YBLabel, YBSelectProps } from '@yugabyte-ui-library/core';
-import { Controller, FieldValues, Path, PathValue, useFormContext } from 'react-hook-form';
-import { api, QUERY_KEY } from '../../../../../features/universe/universe-form/utils/api';
+import { ChangeEvent, useMemo } from 'react';
 import { useQuery } from 'react-query';
-import { Box } from '@material-ui/core';
-import {
-  ProviderCode,
-  ProviderStatus
-} from '../../../../../../components/configRedesign/providerRedesign/constants';
-import { YBProvider } from '../../../../../../components/configRedesign/providerRedesign/types';
+import { useTranslation, Trans } from 'react-i18next';
+import { Controller, FieldValues, Path, PathValue, useFormContext } from 'react-hook-form';
+import { YBAutoComplete, YBLabel, YBSelectProps, YBTooltip, mui } from '@yugabyte-ui-library/core';
 import { CloudType } from '../../../../../features/universe/universe-form/utils/dto';
-interface ProviderConfigurationFieldProps<T extends FieldValues>
-  extends Omit<YBSelectProps, 'name' | 'control'> {
+import { CLOUD } from '../FieldNames';
+import {
+  CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+  fetchCreateUniverseProviders,
+  getReadyProviders,
+  toProviderFormValue
+} from '../../helpers/generalSettingsDefaults';
+import {
+  cloudCodes,
+  providersOrderedByClouds
+} from '../../helpers/providerConfigurations';
+import { ProviderType } from '../../steps/general-settings/dtos';
+
+//icons
+import InfoIcon from '../../../../../assets/approved/info-new.svg';
+
+interface ProviderConfigurationFieldProps<T extends FieldValues> extends Omit<
+  YBSelectProps,
+  'name' | 'control'
+> {
   name: Path<T>;
   label: string;
   placeholder?: string;
   filterByProvider?: string | null;
+  disabled?: boolean;
 }
 
 export interface Provider {
@@ -37,39 +49,69 @@ export interface Provider {
   details: Record<string, any>;
 }
 
+const { Box, Typography } = mui;
+
 export const ProviderConfigurationField = <T extends FieldValues>({
   name,
   label,
   placeholder,
   filterByProvider,
-  sx
+  sx,
+  disabled
 }: ProviderConfigurationFieldProps<T>) => {
-  const { control, setValue } = useFormContext<T>();
-  const { data, isLoading } = useQuery(QUERY_KEY.getProvidersList, api.getProvidersList, {
-    enabled: !!filterByProvider
-  });
+  const { control, setValue, getValues } = useFormContext<T>();
+  const { t } = useTranslation('translation', { keyPrefix: 'createUniverseV2.generalSettings' });
 
-  let providersList: Provider[] = [];
-  if (!isLoading && data) {
-    providersList = (data as YBProvider[]).filter(
-      (provider) =>
-        provider.usabilityState === ProviderStatus.READY &&
-        (!filterByProvider || provider.code === filterByProvider)
-    ) as Provider[];
-    providersList = sortBy(providersList, 'code', 'name'); //sort by provider code and name
-  }
+  const { data, isLoading } = useQuery(
+    CREATE_UNIVERSE_PROVIDERS_QUERY_KEY,
+    fetchCreateUniverseProviders
+  );
 
-  const handleChange = (e: ChangeEvent<{}>, option: any) => {
-    if (option) {
-      const isOnPremManuallyProvisioned =
-        option?.code === ProviderCode.ON_PREM && option?.details?.skipProvisioning;
-      // const { code, uuid } = option;
-      setValue(name, { ...option, isOnPremManuallyProvisioned } as PathValue<T, Path<T>>, {
-        shouldValidate: true
-      });
-    } else {
-      setValue(name, null as PathValue<T, Path<T>>, { shouldValidate: true });
+  const filteredProviders = useMemo(
+    () => getReadyProviders(data, filterByProvider),
+    [data, filterByProvider]
+  );
+
+  const handleChange = (_e: ChangeEvent<{}>, option: any) => {
+    const clouds = cloudCodes(getValues(CLOUD as Path<T>) as string | string[] | undefined);
+    const cloud = filterByProvider ?? clouds[0];
+    const current = (getValues(name) as ProviderType[] | undefined) ?? [];
+
+    if (!cloud) {
+      setValue(name, ([] as unknown) as PathValue<T, Path<T>>, { shouldValidate: true });
+      return;
     }
+
+    const byCode = new Map(current.filter((p) => p?.code).map((p) => [p.code, p]));
+    if (option) {
+      byCode.set(cloud, toProviderFormValue(option));
+    } else {
+      byCode.delete(cloud);
+    }
+    const orderedClouds = clouds.length ? clouds : [cloud];
+    setValue(
+      name,
+      providersOrderedByClouds(
+        orderedClouds,
+        orderedClouds.map((code) => byCode.get(code))
+      ) as PathValue<T, Path<T>>,
+      { shouldValidate: true }
+    );
+  };
+
+  const renderEmptyState = () => {
+    return (
+      <Box sx={{ display: 'flex', flexDirection: 'column', padding: '8px 0px' }}>
+        <Typography sx={{ color: '#4E5F6D' }} variant="subtitle1">
+          <Trans
+            t={t}
+            i18nKey={'providerEmptyState'}
+            components={{ a: <br />, b: <strong /> }}
+            values={{ providerCode: filterByProvider?.toUpperCase() }}
+          />
+        </Typography>
+      </Box>
+    );
   };
 
   return (
@@ -77,18 +119,32 @@ export const ProviderConfigurationField = <T extends FieldValues>({
       control={control}
       name={name}
       render={({ field, fieldState }) => {
-        const value = providersList.find((provider) => provider.uuid === field.value?.uuid) ?? null;
+        const list = Array.isArray(field.value) ? (field.value as ProviderType[]) : [];
+        const selected = filterByProvider
+          ? list.find((p) => p?.code === filterByProvider)
+          : list[0];
+        const value =
+          filteredProviders.find((provider) => provider.uuid === selected?.uuid) ?? null;
         return (
           <div>
-            <YBLabel error={!!fieldState.error}>{label}</YBLabel>
-            <Box flex={1}>
+            <YBLabel error={!!fieldState.error}>
+              {label}
+              <YBTooltip title={t('providerTooltip')} placement="top-start">
+                <span style={{ marginTop: '6px' }}>
+                  <InfoIcon />
+                </span>
+              </YBTooltip>
+            </YBLabel>
+            <Box sx={{ flex: 1 }}>
               <YBAutoComplete
                 loading={isLoading}
-                value={(value as unknown) as Record<string, string>}
-                options={(providersList as unknown) as Record<string, string>[]}
+                value={value as unknown as Record<string, string>}
+                options={filteredProviders as unknown as Record<string, string>[]}
                 getOptionLabel={(option: Record<string, string> | string) =>
                   typeof option === 'string' ? option : option.name
                 }
+                isOptionEqualToValue={(option, selectedValue) => option.uuid === selectedValue.uuid}
+                filterSelectedOptions={false}
                 onChange={handleChange}
                 ybInputProps={{
                   error: !!fieldState.error,
@@ -98,6 +154,11 @@ export const ProviderConfigurationField = <T extends FieldValues>({
                 }}
                 sx={sx}
                 dataTestId="ProvidersField-AutoComplete-container"
+                size="large"
+                disabled={disabled}
+                noOptionsText={
+                  !isLoading && filteredProviders.length === 0 ? renderEmptyState() : undefined
+                }
               />
             </Box>
           </div>

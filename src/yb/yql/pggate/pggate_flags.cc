@@ -25,15 +25,17 @@ using namespace yb::size_literals;
 
 DEPRECATE_FLAG(int32, pgsql_rpc_keepalive_time_ms, "02_2024");
 
-DEFINE_UNKNOWN_int32(pggate_rpc_timeout_secs, 60,
-             "Timeout for RPCs from pggate to YB cluster");
+DEPRECATE_FLAG(int32, pggate_rpc_timeout_secs, "11_2025");
 
-DEFINE_UNKNOWN_int32(pggate_ybclient_reactor_threads, 2,
+DEFINE_NON_RUNTIME_int32(pggate_ybclient_reactor_threads, 2,
              "The number of reactor threads to be used for processing ybclient "
              "requests originating in the PostgreSQL proxy server");
 
-DEFINE_UNKNOWN_string(pggate_master_addresses, "",
+DEFINE_NON_RUNTIME_string(pggate_master_addresses, "",
               "Addresses of the master servers to which the PostgreSQL proxy server connects.");
+
+DEFINE_NON_RUNTIME_string(pggate_cert_base_name, "",
+              "Certificate base name computed by pg_wrapper");
 
 DEFINE_NON_RUNTIME_string(pggate_tserver_shared_memory_uuid, "",
                           "UUID for shared memory allocator files. This is used by tserver when "
@@ -101,13 +103,18 @@ DEFINE_RUNTIME_string(ysql_sequence_cache_method, "connection",
     "Where sequence values are cached for both existing and new sequences. Valid values are "
     "\"connection\" and \"server\"");
 
-DEFINE_RUNTIME_string(ysql_conn_mgr_sequence_support_mode, "pooled_without_curval_lastval",
+DEFINE_NON_RUNTIME_string(ysql_conn_mgr_sequence_support_mode, "pooled_without_curval_lastval",
     "Sequence support mode when connection manager is enabled. When set to "
     "'pooled_without_curval_lastval', currval() and lastval() functions are not supported. "
     "When set to 'pooled_with_curval_lastval', currval() and lastval() functions are supported. "
     "In these both settings, the monotonic order of sequence is not guaranteed if the "
     "'ysql_sequence_cache_method' is set to 'connection'. To support monotonic order also set "
     "this flag to 'session'");
+// pooled_with_currval_lastval is accepted as a synonym of pooled_with_curval_lastval because
+// clusters may already be configured with it. YBCGetGFlags() maps it to the documented value.
+DEFINE_validator(ysql_conn_mgr_sequence_support_mode,
+    FLAG_IN_SET_VALIDATOR("session", "pooled_with_curval_lastval",
+                          "pooled_without_curval_lastval", "pooled_with_currval_lastval"));
 
 // Top-level flag to enable all YSQL beta features.
 DEFINE_UNKNOWN_bool(ysql_beta_features, false,
@@ -120,8 +127,8 @@ DEFINE_UNKNOWN_bool(ysql_beta_feature_tablegroup, false,
 
 TAG_FLAG(ysql_beta_feature_tablegroup, hidden);
 
-DEFINE_UNKNOWN_bool(
-    ysql_colocate_database_by_default, false, "Enable colocation by default on each database.");
+DEFINE_UNKNOWN_bool(ysql_colocate_database_by_default, false,
+    "Enable colocation by default on each database.");
 
 DEFINE_UNKNOWN_bool(ysql_beta_feature_tablespace_alteration, false,
             "Whether to enable the incomplete 'tablespace_alteration' beta feature");
@@ -151,18 +158,16 @@ DEPRECATE_FLAG(int32, ysql_max_write_restart_attempts, "12_2023");
 // left redundant, so D37419 removed it. See commit summary for details.
 DEPRECATE_FLAG(bool, ysql_disable_portal_run_context, "08_2024");
 
-DEFINE_NON_RUNTIME_uint32(
-    yb_max_recursion_depth, 2000,
+DEFINE_NON_RUNTIME_uint32(yb_max_recursion_depth, 2000,
     "Maximum recursion depth for YSQL functions. Currently, this affects only expression pushdown "
     "for regex functions. ");
 
 #ifdef NDEBUG
-constexpr bool kEnableReadCommitted = false;
-#else
 constexpr bool kEnableReadCommitted = true;
+#else
+constexpr bool kEnableReadCommitted = false;
 #endif
-DEFINE_NON_RUNTIME_bool(
-    yb_enable_read_committed_isolation, kEnableReadCommitted,
+DEFINE_NON_RUNTIME_bool(yb_enable_read_committed_isolation, kEnableReadCommitted,
     "Defines how READ COMMITTED (which is our default SQL-layer isolation) and READ UNCOMMITTED "
     "are mapped internally. If false (default), both map to the stricter REPEATABLE READ "
     "implementation. If true, both use the new READ COMMITTED implementation instead.");
@@ -187,5 +192,17 @@ DEFINE_NON_RUNTIME_bool(ysql_use_relcache_file, true, "Use relcache init file");
 DEFINE_NON_RUNTIME_bool(ysql_use_optimized_relcache_update, true,
     "Use optimized relcache update during connection startup and cache refresh.");
 
+DEFINE_NON_RUNTIME_bool(ysql_cdcsdk_enable_old_namespace_streams, true,
+    "When true, old-style namespace-level CDCSDK streams (without replication slots) "
+    "may exist, so a master RPC fallback is used when no publications are found during "
+    "skip-intents optimization checks. When false, only publication-based CDCSDK is "
+    "checked.");
+TAG_FLAG(ysql_cdcsdk_enable_old_namespace_streams, advanced);
+TAG_FLAG(ysql_cdcsdk_enable_old_namespace_streams, hidden);
+
 DEFINE_RUNTIME_double(max_buffer_size_to_rpc_limit_ratio, 0.9, "the max buffer size is set to "
                       "max_buffer_size_to_rpc_limit_ratio*FLAGS_rpc_max_message_size.");
+
+DEFINE_RUNTIME_bool(ysql_optimize_index_row_rewrites, true, "When enabled, operations that rewrite "
+    "index rows will be optimized to reduce the number of network round trips.");
+TAG_FLAG(ysql_optimize_index_row_rewrites, advanced);

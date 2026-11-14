@@ -194,9 +194,82 @@ func GetJavaPackagePath() string {
 	return GetFileMatchingGlobOrFatal(javaBinaryGlob)
 }
 
+// javaBinary resolves a JDK tool from the JRE this installer deploys. That JRE is the only
+// acceptable source: the platform is pinned to it by the systemd unit, and the BCFKS keystore has
+// to be built by the same JRE and BouncyCastle provider that later reads it. A keytool picked up
+// from PATH or JAVA_HOME is an unversioned binary the install never chose, so a missing bundled
+// JRE is an error rather than a reason to look elsewhere - setupJDK() extracts it before anything
+// here runs, so its absence means the install is broken.
+func javaBinary(name string) (string, error) {
+	bundled := filepath.Join(GetInstallerSoftwareDir(), "jdk*", "bin", name)
+	matches, err := filepath.Glob(bundled)
+	if err != nil {
+		return "", fmt.Errorf("looking for a bundled %s at %s: %w", name, bundled, err)
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("no bundled JRE provides %s: nothing matches %s", name, bundled)
+	}
+	return matches[0], nil
+}
+
+// bcFipsJarPath locates the bc-fips jar in the installed YBA release. keytool needs it on
+// -providerpath to know what BCFKS is.
+func bcFipsJarPath() (string, error) {
+	pattern := filepath.Join(GetSoftwareRoot(), "yb-platform", "yugaware", "lib", "*bc-fips-*.jar")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return "", fmt.Errorf("searching for bc-fips jar: %w", err)
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("no bc-fips jar found matching %s", pattern)
+	}
+	return matches[0], nil
+}
+
 // Returns YBDB package path.
 func GetYbdbPackagePath() string {
 	return GetFileMatchingGlobOrFatal(ybdbPackageGlob)
+}
+
+// bundlePACollectorPackagePath returns the PA collector tarball path relative
+// to the extracted yba_installer_full bundle. Intended for copyBits during the
+// initial install / upgrade, before the version-scoped stash exists.
+func bundlePACollectorPackagePath() string {
+	return GetFileMatchingGlobOrFatal(PACollectorPackageGlob)
+}
+
+// GetPACollectorPackagePath returns an absolute path to the PA collector
+// tarball. It prefers the copy stashed under GetInstallerSoftwareDir() (seeded
+// by copyBits during install / upgrade) so that `yba-ctl reconfigure` - which
+// can re-trigger PerfAdvisor.Install() when perfAdvisor.enabled flips from
+// false to true - works regardless of the invoking shell's cwd. Falls back to
+// the bundle glob during the very first install / upgrade, when the stash has
+// not been populated yet (copyBits runs before any service-level
+// Install/Upgrade and seeds the stash for all subsequent runs).
+func GetPACollectorPackagePath() string {
+	installedGlob := filepath.Join(GetInstallerSoftwareDir(), "perf_advisor-*.tar.gz")
+	if path, matches, err := GetFileMatchingGlob(installedGlob); err == nil && matches == 1 {
+		return path
+	}
+	return AbsoluteBundlePath(bundlePACollectorPackagePath())
+}
+
+// bundleYsqlDumpClientPath returns the ysql_dump client bundle path relative to
+// the extracted yba_installer_full bundle, for copyBits.
+func bundleYsqlDumpClientPath() string {
+	return GetFileMatchingGlobOrFatal(YsqlDumpClientBundleGlob)
+}
+
+// GetYsqlDumpClientBundlePath returns an absolute path to the ysql_dump client
+// bundle, preferring the copy stashed under GetInstallerSoftwareDir() the same
+// way GetPACollectorPackagePath does, so a later reconfigure works without the
+// extracted bundle still being present.
+func GetYsqlDumpClientBundlePath() string {
+	installedGlob := filepath.Join(GetInstallerSoftwareDir(), YsqlDumpClientBundleName)
+	if path, matches, err := GetFileMatchingGlob(installedGlob); err == nil && matches == 1 {
+		return path
+	}
+	return AbsoluteBundlePath(bundleYsqlDumpClientPath())
 }
 
 // Gets 0 or 1 matches of YBDB package path.
@@ -241,8 +314,28 @@ func GetSelfSignedCAKeyPath() string {
 func GetYBAInstallerDataDir() string {
 	return filepath.Join(GetDataRoot(), "yba-installer")
 }
+
 func GetSelfSignedCertsDir() string {
 	return filepath.Join(GetYBAInstallerDataDir(), "certs")
+}
+
+// GetPerfAdvisorDataDir returns the perf-advisor directory under baseInstall (config, certs, etc.).
+func GetPerfAdvisorDataDir() string {
+	return filepath.Join(GetDataRoot(), "perf-advisor")
+}
+
+// GetPerfAdvisorCertsDir returns the directory for Perf Advisor TLS certs (e.g. tls.p12).
+func GetPerfAdvisorCertsDir() string {
+	return filepath.Join(GetPerfAdvisorDataDir(), "certs")
+}
+
+// GetPlatformServerCertPaths returns the paths to the platform server cert and key (YBA TLS).
+// Uses viper server_cert_path/server_key_path when set, otherwise self-signed cert paths.
+func GetPlatformServerCertPaths() (certPath, keyPath string) {
+	if k := viper.GetString("server_key_path"); k != "" {
+		return viper.GetString("server_cert_path"), k
+	}
+	return GetSelfSignedServerCertPath(), GetSelfSignedServerKeyPath()
 }
 
 func GetReplicatedBaseDir() string {

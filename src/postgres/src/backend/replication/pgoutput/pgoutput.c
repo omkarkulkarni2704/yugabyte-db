@@ -588,9 +588,6 @@ pgoutput_send_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	bool		send_replication_origin = txn->origin_id != InvalidRepOriginId;
 	PGOutputTxnData *txndata = (PGOutputTxnData *) txn->output_plugin_private;
 
-	/* Skip sending replication origin as it is not applicable for YB. */
-	send_replication_origin = send_replication_origin && !IsYugaByteEnabled();
-
 	Assert(txndata);
 	Assert(!txndata->sent_begin_txn);
 
@@ -643,9 +640,6 @@ static void
 pgoutput_begin_prepare_txn(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 {
 	bool		send_replication_origin = txn->origin_id != InvalidRepOriginId;
-
-	/* Skip sending replication origin as it is not applicable for YB. */
-	send_replication_origin = send_replication_origin && !IsYugaByteEnabled();
 
 	OutputPluginPrepareWrite(ctx, !send_replication_origin);
 	logicalrep_write_begin_prepare(ctx->out, txn);
@@ -889,6 +883,14 @@ pgoutput_ensure_entry_cxt(PGOutputData *data, RelationSyncEntry *entry)
 
 	MemoryContextCopyAndSetIdentifier(entry->entry_cxt,
 									  RelationGetRelationName(relation));
+
+	/*
+	 * YB: Release the reference.  YB's transactional DDL decoding invalidates
+	 * the relcache in the middle of the decoding transaction, which requires
+	 * that no entry is still referenced.
+	 */
+	if (IsYugaByteEnabled())
+		RelationClose(relation);
 }
 
 /*
@@ -1873,9 +1875,6 @@ pgoutput_stream_start(struct LogicalDecodingContext *ctx,
 {
 	bool		send_replication_origin = txn->origin_id != InvalidRepOriginId;
 
-	/* Skip sending replication origin as it is not applicable for YB. */
-	send_replication_origin = send_replication_origin && !IsYugaByteEnabled();
-
 	/* we can't nest streaming of transactions */
 	Assert(!in_streaming);
 
@@ -2485,8 +2484,6 @@ send_repl_origin(LogicalDecodingContext *ctx, RepOriginId origin_id,
 	if (send_origin)
 	{
 		char	   *origin;
-
-		Assert(!IsYugaByteEnabled());
 
 		/*----------
 		 * XXX: which behaviour do we want here?

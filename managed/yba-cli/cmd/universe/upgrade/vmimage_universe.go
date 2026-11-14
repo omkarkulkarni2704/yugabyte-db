@@ -86,21 +86,14 @@ var upgradeVMImageCmd = &cobra.Command{
 			)
 		}
 
-		primaryCluster := universeutil.FindClusterByType(clusters, util.PrimaryClusterType)
-		if primaryCluster == (ybaclient.Cluster{}) {
-			err := fmt.Errorf(
-				"No primary cluster found in universe " + universeName + " (" + universeUUID + ")\n",
-			)
-			logrus.Fatal(formatter.Colorize(err.Error(), formatter.RedColor))
-		}
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universeUUID)
 
 		primaryUserIntent := primaryCluster.GetUserIntent()
 
 		provider, response, err := authAPI.GetProvider(primaryUserIntent.GetProvider()).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err,
-				"Universe", "Upgrade Linux Version - Get Provider")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Upgrade Linux Version - Get Provider")
 		}
 
 		var primaryResultImageBundle string
@@ -131,15 +124,9 @@ var upgradeVMImageCmd = &cobra.Command{
 			if err != nil {
 				logrus.Fatal(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
 			}
-			var rrCluster ybaclient.Cluster
-			for _, c := range clusters {
-				if strings.EqualFold(c.GetClusterType(), util.ReadReplicaClusterType) {
-					rrCluster = c
-					break
-				}
-			}
+			rrCluster, rrIndex := util.FindClusterByType(clusters, util.ReadReplicaClusterType)
 
-			if rrCluster == (ybaclient.Cluster{}) {
+			if rrIndex < 0 {
 				err := fmt.Errorf(
 					"No read replica cluster found in universe " + universeName + " (" + universeUUID + ")\n",
 				)
@@ -183,7 +170,7 @@ var upgradeVMImageCmd = &cobra.Command{
 		}
 
 		req := ybaclient.VMImageUpgradeParams{
-			ImageBundles:                   &imageBundleInfo,
+			ImageBundles:                   imageBundleInfo,
 			Clusters:                       clusters,
 			UpgradeOption:                  "Rolling",
 			SleepAfterTServerRestartMillis: tserverDelay,
@@ -193,9 +180,7 @@ var upgradeVMImageCmd = &cobra.Command{
 		rUpgrade, response, err := authAPI.UpgradeVMImage(universeUUID).
 			VmimageUpgradeParams(req).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err, "Universe",
-				"Upgrade Linux Version")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Upgrade Linux Version")
 		}
 
 		logrus.Info(

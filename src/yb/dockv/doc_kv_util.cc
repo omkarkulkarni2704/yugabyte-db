@@ -17,6 +17,7 @@
 #include "yb/dockv/value_type.h"
 
 #include "yb/util/bytes_formatter.h"
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
@@ -57,65 +58,10 @@ Result<size_t> CheckHybridTimeSizeAndValueType(const Slice& key) {
 
 namespace {
 
-// Finds a compile-time constant character in string.
-// Returns end if the character is not found.
-template<char kChar>
-const char* Find(const char* begin, const char* end) {
-  if (kChar == 0) {
-    return begin + strnlen(begin, end - begin);
-  }
-  auto result = static_cast<const char*>(memchr(begin, kChar, end - begin));
-  return result ? result : end;
-}
-
-template<char kChar, class Ch>
-void Xor(Ch* begin, Ch* end) {
-  if (kChar == 0) {
-    return;
-  }
-  for (; begin != end; ++begin) {
-    *begin ^= kChar;
-  }
-}
-
-template<char kChar, class Out>
-void Xor(Out* out, size_t old_size) {
-  Xor<kChar>(out->data() + old_size, out->data() + out->size());
-}
-
-template<char kChar>
-void Xor(ValueBuffer* out, size_t old_size) {
-  Xor<kChar>(out->mutable_data() + old_size, out->mutable_data() + out->size());
-}
-
-template <bool desc>
-void AppendEncodedStrToKey(const Slice& s, KeyBuffer *dest) {
-  const auto* p = s.cdata();
-  const auto* end = s.cend();
-  size_t old_size = dest->size();
-  for (;;) {
-    const auto* stop = Find<'\0'>(p, end);
-    if (stop == end) {
-      dest->append(p, end);
-      break;
-    }
-    dest->append(p, stop + 1);
-    dest->push_back(1);
-    p = stop + 1;
-  }
-  if (desc) {
-    Xor<'\xff'>(dest->mutable_data() + old_size, dest->mutable_data() + dest->size());
-  }
-}
-
-template <char A>
-inline void TerminateEncodedKeyStr(KeyBuffer *dest) {
-  char buf[2] = {A, A};
-  dest->append(buf, sizeof(buf));
-}
-
-template<char kEndOfString, class Out>
-Result<const char*> DecodeEncodedStr(const char* p, const char* end, Out* result) {
+template<char kEndOfString, bool kDescribeErrors, class Out>
+typename DecodePolicy<kDescribeErrors>::template ResultType<const char*> DecodeEncodedStr(
+    const char* p, const char* end, Out* result) {
+  using Policy = DecodePolicy<kDescribeErrors>;
   static_assert(kEndOfString == '\0' || kEndOfString == '\xff',
                 "Invalid kEndOfString character. Only 0x00 and 0xff accepted");
   constexpr char kEndOfStringEscape = kEndOfString ^ 1;
@@ -123,20 +69,24 @@ Result<const char*> DecodeEncodedStr(const char* p, const char* end, Out* result
 
   // Loop invariant: remaining bytes to be processed are [p, end)
   do {
-    auto stop = Find<kEndOfString>(p, end);
+    auto stop = internal::Find<kEndOfString>(p, end);
     if (PREDICT_FALSE(stop >= end - 1)) {
       if (stop == end) {
         if (p == end) {
-          return STATUS(Corruption, "Encoded string is empty");
+          return DOCKV_DECODE_ERROR("Encoded string is empty");
         }
-        return STATUS(
-            Corruption, StringPrintf(
-                            "Encoded string is not terminated with \\0x%02x\\0x%02x", kEndOfString,
-                            kEndOfString));
+        return Policy::Error([&]() -> Status {
+          return STATUS_FORMAT(
+              Corruption, "Encoded string is not terminated with \\0x$0\\0x$0",
+              HexString(static_cast<uint8_t>(kEndOfString), 2));
+        });
       }
       DCHECK_EQ(stop, end - 1);
-      return STATUS(
-          Corruption, StringPrintf("Encoded string ends with only one \\0x%02x ", kEndOfString));
+      return Policy::Error([&]() -> Status {
+        return STATUS_FORMAT(
+            Corruption, "Encoded string ends with only one \\0x$0 ",
+            HexString(static_cast<uint8_t>(kEndOfString), 2));
+      });
     }
     if (PREDICT_TRUE(stop[1] == kEndOfString)) {
       result->append(p, stop);
@@ -144,26 +94,30 @@ Result<const char*> DecodeEncodedStr(const char* p, const char* end, Out* result
       break;
     }
     if (PREDICT_FALSE(stop[1] != kEndOfStringEscape)) {
-      return STATUS(
-          Corruption,
-          StringPrintf(
-              "Invalid sequence in encoded string: "
-              R"#(\0x%02x\0x%02x (must be either \0x%02x\0x%02x or \0x%02x\0x%02x))#",
-              kEndOfString, stop[1], kEndOfString, kEndOfString, kEndOfString, kEndOfStringEscape));
+      return Policy::Error([&]() -> Status {
+        return STATUS_FORMAT(
+            Corruption,
+            "Invalid sequence in encoded string: "
+            R"#(\0x$0\0x$1 (must be either \0x$0\0x$0 or \0x$0\0x$2))#",
+            HexString(static_cast<uint8_t>(kEndOfString), 2),
+            HexString(static_cast<uint8_t>(stop[1]), 2),
+            HexString(static_cast<uint8_t>(kEndOfStringEscape), 2));
+      });
     }
     result->append(p, stop + 1);
     p = stop + 2;
   } while (p != end);
-  Xor<kEndOfString>(result, old_size);
+  internal::Xor<kEndOfString>(result, old_size);
   return p;
 }
 
-template<char kEndOfString, class Out>
-Status DecodeEncodedStr(Slice* slice, Out* result) {
-  const auto* begin = VERIFY_RESULT(DecodeEncodedStr<kEndOfString>(
+template<char kEndOfString, bool kDescribeErrors, class Out>
+typename DecodePolicy<kDescribeErrors>::StatusType DecodeEncodedStr(Slice* slice, Out* result) {
+  using Policy = DecodePolicy<kDescribeErrors>;
+  const auto* begin = DOCKV_DECODE_VERIFY_RESULT(DecodeEncodedStr<kEndOfString, kDescribeErrors>(
      slice->cdata(), slice->cend(), result));
   *slice = Slice(begin, slice->cend());
-  return Status::OK();
+  return Policy::Ok();
 }
 
 struct DevNull {
@@ -196,28 +150,21 @@ Result<std::string> FullyDecodeString(const Slice& encoded_str, const Decoder& d
 
 } // namespace
 
-void AppendZeroEncodedStrToKey(const Slice& s, KeyBuffer *dest) {
-  AppendEncodedStrToKey<false>(s, dest);
-}
-
-void AppendComplementZeroEncodedStrToKey(const Slice& s, KeyBuffer *dest) {
-  AppendEncodedStrToKey<true>(s, dest);
-}
-
-void TerminateZeroEncodedKeyStr(KeyBuffer *dest) {
-  TerminateEncodedKeyStr<'\0'>(dest);
-}
-
-void TerminateComplementZeroEncodedKeyStr(KeyBuffer *dest) {
-  TerminateEncodedKeyStr<'\xff'>(dest);
-}
-
-Status DecodeComplementZeroEncodedStr(Slice* slice, std::string* result) {
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType DecodeComplementZeroEncodedStr(
+    Slice* slice, std::string* result) {
   if (result == nullptr) {
     DevNull dev_null;
-    return DecodeEncodedStr<'\xff'>(slice, &dev_null);
+    return DecodeEncodedStr<'\xff', kDescribeErrors>(slice, &dev_null);
   }
-  return DecodeEncodedStr<'\xff'>(slice, result);
+  return DecodeEncodedStr<'\xff', kDescribeErrors>(slice, result);
+}
+
+template Status DecodeComplementZeroEncodedStr<true>(Slice* slice, std::string* result);
+template ProbeStatus DecodeComplementZeroEncodedStr<false>(Slice* slice, std::string* result);
+
+Status DecodeComplementZeroEncodedStr(Slice* slice, std::string* result) {
+  return DecodeComplementZeroEncodedStr<true>(slice, result);
 }
 
 Result<std::string> DecodeComplementZeroEncodedStr(const Slice& encoded_str) {
@@ -226,31 +173,40 @@ Result<std::string> DecodeComplementZeroEncodedStr(const Slice& encoded_str) {
   });
 }
 
-Status DecodeZeroEncodedStr(Slice* slice, std::string* result) {
+template <bool kDescribeErrors>
+typename DecodePolicy<kDescribeErrors>::StatusType DecodeZeroEncodedStr(
+    Slice* slice, std::string* result) {
   if (result == nullptr) {
     DevNull dev_null;
-    return DecodeEncodedStr<'\0'>(slice, &dev_null);
+    return DecodeEncodedStr<'\0', kDescribeErrors>(slice, &dev_null);
   }
-  return DecodeEncodedStr<'\0'>(slice, result);
+  return DecodeEncodedStr<'\0', kDescribeErrors>(slice, result);
+}
+
+template Status DecodeZeroEncodedStr<true>(Slice* slice, std::string* result);
+template ProbeStatus DecodeZeroEncodedStr<false>(Slice* slice, std::string* result);
+
+Status DecodeZeroEncodedStr(Slice* slice, std::string* result) {
+  return DecodeZeroEncodedStr<true>(slice, result);
 }
 
 Result<const char*> DecodeZeroEncodedStr(const char* begin, const char* end, ValueBuffer* out) {
-  return DecodeEncodedStr<'\0'>(begin, end, out);
+  return DecodeEncodedStr<'\0', true>(begin, end, out);
 }
 
 Result<const char*> SkipZeroEncodedStr(const char* begin, const char* end) {
   DevNull dev_null;
-  return DecodeEncodedStr<'\0'>(begin, end, &dev_null);
+  return DecodeEncodedStr<'\0', true>(begin, end, &dev_null);
 }
 
 Result<const char*> DecodeComplementZeroEncodedStr(
     const char* begin, const char* end, ValueBuffer* out) {
-  return DecodeEncodedStr<'\xff'>(begin, end, out);
+  return DecodeEncodedStr<'\xff', true>(begin, end, out);
 }
 
 Result<const char*> SkipComplementZeroEncodedStr(const char* begin, const char* end) {
   DevNull dev_null;
-  return DecodeEncodedStr<'\xff'>(begin, end, &dev_null);
+  return DecodeEncodedStr<'\xff', true>(begin, end, &dev_null);
 }
 
 Result<std::string> DecodeZeroEncodedStr(const Slice& encoded_str) {

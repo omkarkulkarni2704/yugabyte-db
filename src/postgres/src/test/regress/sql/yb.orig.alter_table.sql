@@ -63,7 +63,7 @@ DROP TABLE pk_tbl;
 
 -- Verify cache cleanup of table names when TABLE RENAME fails.
 CREATE TABLE rename_test (id int);
-SET yb_test_fail_next_ddl TO true;
+SET yb_test_fail_next_ddl TO 1;
 ALTER TABLE rename_test RENAME TO foobar;
 -- The table name must be unchanged.
 SELECT * FROM rename_test;
@@ -160,6 +160,15 @@ SELECT * FROM foo_part ORDER BY a, b;
 ALTER TABLE foo ADD COLUMN g int DEFAULT null NOT NULL;
 -- Test add column with volatile default value.
 ALTER TABLE foo ADD COLUMN f FLOAT DEFAULT random();
+-- Verify that DROP COLUMN renames the column and clears its missing value.
+CREATE TABLE foo_missing(a int);
+INSERT INTO foo_missing VALUES (1), (2);
+ALTER TABLE foo_missing ADD COLUMN b int DEFAULT 42;
+SELECT attname, attisdropped, atthasmissing, attmissingval FROM pg_attribute
+	WHERE attrelid='foo_missing'::regclass AND attnum=2;
+ALTER TABLE foo_missing DROP COLUMN b;
+SELECT attname, attisdropped, atthasmissing, attmissingval FROM pg_attribute
+	WHERE attrelid='foo_missing'::regclass AND attnum=2;
 
 --
 -- Tests for ALTER TABLE ... ADD COLUMN ... UNIQUE
@@ -232,3 +241,10 @@ ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES pk; -- should fail due to FK const
 BEGIN;
 SELECT * from pk;
 COMMIT;
+
+-- verify error message for alter primary key index change owner
+CREATE TABLE yb_foo(id INT, PRIMARY KEY(id));
+ALTER INDEX yb_foo_pkey OWNER TO postgres;
+-- for temp table we get same error as in PG
+CREATE TEMP TABLE pg_foo(id INT, PRIMARY KEY(id));
+ALTER INDEX pg_foo_pkey OWNER TO postgres;

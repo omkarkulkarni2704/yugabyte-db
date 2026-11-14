@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1330
+aliases:
+  - /stable/api/cassandra/dml_transaction
+  - /stable/api/ycql/dml_transaction
 type: docs
 ---
 
@@ -148,6 +151,6 @@ ycqlsh:example> SELECT account_name, account_type, balance, writetime(balance) F
 
 ## See also
 
-- [`INSERT`](../dml_insert)
-- [`UPDATE`](../dml_update/)
-- [`DELETE`](../dml_delete/)
+- [INSERT](../dml_insert)
+- [UPDATE](../dml_update/)
+- [DELETE](../dml_delete/)

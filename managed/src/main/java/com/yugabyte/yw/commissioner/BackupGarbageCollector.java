@@ -35,9 +35,10 @@ import com.yugabyte.yw.models.CustomerTask;
 import com.yugabyte.yw.models.Schedule;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.configs.CustomerConfig;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
 import com.yugabyte.yw.models.helpers.TaskType;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -84,13 +85,16 @@ public class BackupGarbageCollector {
   private static final String AZ = Util.AZ;
   private static final String GCS = Util.GCS;
   private static final String S3 = Util.S3;
+  private static final String OCI = Util.OCI;
   private static final String NFS = Util.NFS;
   private static final int BACKUP_DELETION_MAX_RETRIES_COUNT = 3;
 
   public static final Gauge DELETE_BACKUP_FAILURE =
-      Gauge.build("ybp_delete_backup_failure", "Count of failed delete backup attempt")
+      Gauge.builder()
+          .name("ybp_delete_backup_failure")
+          .help("Count of failed delete backup attempt")
           .labelNames(MetricLabelsBuilder.CUSTOMER_LABELS)
-          .register(CollectorRegistry.defaultRegistry);
+          .register(PrometheusRegistry.defaultRegistry);
 
   @Inject
   public BackupGarbageCollector(
@@ -191,8 +195,17 @@ public class BackupGarbageCollector {
                 "Error occurred while deleting backups associated with {} storage config",
                 config.getConfigName());
           } finally {
-            config.delete();
-            log.info("Customer Storage config {} is deleted", config.getConfigName());
+            // A backup whose delete failed and was queued again, or was not reached this run, still
+            // needs the config: deleting it now would leave the backup's files behind.
+            if (Backup.findIfBackupsDeletingWithCustomerConfig(
+                customer.getUuid(), config.getConfigUUID())) {
+              log.info(
+                  "Customer Storage config {} is kept until its backups are deleted",
+                  config.getConfigName());
+            } else {
+              config.delete();
+              log.info("Customer Storage config {} is deleted", config.getConfigName());
+            }
           }
         }
         // Delete remaining backups queued for deletion.
@@ -225,7 +238,7 @@ public class BackupGarbageCollector {
         MetricLabelsBuilder metricLabelsBuilder =
             MetricLabelsBuilder.create().fromCustomer(customer);
         DELETE_BACKUP_FAILURE
-            .labels(metricLabelsBuilder.getPrometheusValues())
+            .labelValues(metricLabelsBuilder.getPrometheusValues())
             .set(failedToDeleteBackupCount);
       }
       // Create task to delete expired backups.
@@ -377,24 +390,36 @@ public class BackupGarbageCollector {
       CustomerConfig customerConfig =
           customerConfigService.getOrBadRequest(backup.getCustomerUUID(), storageConfigUUID);
       BackupCategory category = backup.getCategory();
-      if (isCredentialUsable(customerConfig, backup.getUniverseUUID(), category)) {
+      CustomerConfigStorageData configData =
+          (CustomerConfigStorageData) customerConfig.getDataObject();
+      backupHelper.applyCrossCloudFederationFromBackup(configData, backup);
+      if (configData.immutableStorage) {
+        log.info(
+            "Skipping cloud backup deletion for backup {} as this is immutable storage, will only"
+                + " remove YBA metadata",
+            backupUUID);
+        backup.delete();
+        log.info("Deleted YBA metadata for backup {}", backupUUID);
+        deletedSuccessfully = true;
+      } else if (isCredentialUsable(customerConfig, backup.getUniverseUUID(), category)) {
         Map<String, List<String>> backupLocationsMap = null;
         log.info("Backup {} deletion started", backupUUID);
         backup.transitionState(BackupState.DeleteInProgress);
         switch (customerConfig.getName()) {
-            // for cases S3, AZ, GCS, we get Util from CloudUtil class
+            // for cases S3, AZ, GCS, OCI we get Util from CloudUtil class
           case S3:
           case GCS:
           case AZ:
+          case OCI:
             CloudUtil cloudUtil = storageUtilFactory.getCloudUtil(customerConfig.getName());
             backupLocationsMap = BackupUtil.getBackupLocations(backup);
             int numRetries = 0;
             long sleepTimeInMilliSeconds = 5000;
             while (numRetries < BACKUP_DELETION_MAX_RETRIES_COUNT && !deletedSuccessfully) {
               if (cloudUtil.deleteKeyIfExists(
-                      customerConfig.getDataObject(),
+                      configData,
                       backupLocationsMap.get(YbcBackupUtil.DEFAULT_REGION_STRING).get(0))
-                  && cloudUtil.deleteStorage(customerConfig.getDataObject(), backupLocationsMap)) {
+                  && cloudUtil.deleteStorage(configData, backupLocationsMap)) {
                 deletedSuccessfully = true;
               }
               if (!deletedSuccessfully) {
@@ -407,16 +432,7 @@ public class BackupGarbageCollector {
               backup.delete();
               log.info("Backup {} is successfully deleted", backupUUID);
             } else {
-              int retryCount = backup.getRetryCount();
-              if (retryCount < backupDeleteRetryCount) {
-                retryCount++;
-                backup.setRetryCount(retryCount);
-                backup.transitionState(Backup.BackupState.QueuedForDeletion);
-                log.info("Backup {} deletion failed on attempt {}", backupUUID, retryCount);
-              } else {
-                backup.transitionState(Backup.BackupState.FailedToDelete);
-                log.info("Backup {} deletion failed", backupUUID);
-              }
+              requeueOrFailDeletion(backup, backupDeleteRetryCount);
             }
             break;
           case NFS:
@@ -433,16 +449,7 @@ public class BackupGarbageCollector {
                 backup.delete();
                 log.info("Backup {} is successfully deleted", backupUUID);
               } else {
-                int retryCount = backup.getRetryCount();
-                if (retryCount < backupDeleteRetryCount) {
-                  retryCount++;
-                  backup.setRetryCount(retryCount);
-                  backup.transitionState(Backup.BackupState.QueuedForDeletion);
-                  log.info("Backup {} deletion failed on attempt {}", backupUUID, retryCount);
-                } else {
-                  backup.transitionState(Backup.BackupState.FailedToDelete);
-                  log.info("Backup {} deletion failed", backupUUID);
-                }
+                requeueOrFailDeletion(backup, backupDeleteRetryCount);
               }
             } else {
               deletedSuccessfully = true;
@@ -484,6 +491,26 @@ public class BackupGarbageCollector {
   private Boolean isUniversePresent(Backup backup) {
     Optional<Universe> universe = Universe.maybeGet(backup.getBackupInfo().getUniverseUUID());
     return universe.isPresent();
+  }
+
+  /**
+   * Queues a backup whose deletion failed for another attempt, or marks it FailedToDelete once its
+   * attempts are used up.
+   */
+  private void requeueOrFailDeletion(Backup backup, int backupDeleteRetryCount) {
+    UUID backupUUID = backup.getBackupUUID();
+    int retryCount = backup.getRetryCount();
+    if (retryCount < backupDeleteRetryCount) {
+      retryCount++;
+      backup.transitionState(Backup.BackupState.QueuedForDeletion);
+      // Set after the transition, which reloads the backup and would drop it.
+      backup.setRetryCount(retryCount);
+      backup.save();
+      log.info("Backup {} deletion failed on attempt {}", backupUUID, retryCount);
+    } else {
+      backup.transitionState(Backup.BackupState.FailedToDelete);
+      log.info("Backup {} deletion failed", backupUUID);
+    }
   }
 
   private boolean deleteScriptBackup(List<BackupTableParams> backupList) {

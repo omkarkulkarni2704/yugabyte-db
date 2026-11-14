@@ -8,35 +8,34 @@
  */
 
 import React, { FC, useMemo, useState } from 'react';
-import {
-  Col,
-  DropdownButton,
-  MenuItem,
-  OverlayTrigger,
-  Popover,
-  Row} from 'react-bootstrap';
+import { Col, DropdownButton, MenuItem, OverlayTrigger, Popover, Row } from 'react-bootstrap';
+import { useTranslation } from 'react-i18next';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from 'react-query';
 import { toast } from 'react-toastify';
 import cronstrue from 'cronstrue';
 import { useSelector } from 'react-redux';
 import { Link } from 'react-router';
 import { find, keyBy } from 'lodash';
+import { YBTooltip } from '@yugabyte-ui-library/core';
+import { DEFAULT_RUNTIME_GLOBAL_SCOPE } from '../../../actions/customers';
 import { Badge_Types, StatusBadge } from '../../common/badge/StatusBadge';
 import { YBButton, YBToggle } from '../../common/forms/fields';
 import { YBLoading } from '../../common/indicators';
 import { YBConfirmModal } from '../../modals';
 import { ScheduledBackupEmpty } from '../components/BackupEmpty';
 import { fetchTablesInUniverse } from '../../../actions/xClusterReplication';
+import { api, runtimeConfigQueryKey } from '../../../redesign/helpers/api';
+import {
+  isK8OperatorApiBlocked,
+  RuntimeConfigEntry
+} from '../../../redesign/helpers/k8OperatorResourceUtils';
 import { ybFormatDate } from '../../../redesign/helpers/DateUtils';
 import { ITable } from '../common/IBackup';
 import {
   RbacValidator,
   hasNecessaryPerm
 } from '../../../redesign/features/rbac/common/RbacApiPermValidator';
-import {
-  deleteBackupSchedule,
-  getScheduledBackupList
-} from '../common/BackupScheduleAPI';
+import { deleteBackupSchedule, getScheduledBackupList } from '../common/BackupScheduleAPI';
 import { toggleScheduledBackupPolicy } from '../../../redesign/features/backup/scheduled/api/api';
 import { AllowedTasks, TableType, TableTypeLabel } from '../../../redesign/helpers/dtos';
 import { convertScheduleToFormValues, convertMsecToTimeFrame } from './ScheduledBackupUtils';
@@ -109,6 +108,9 @@ export const ScheduledBackupList = ({
   const { data: tablesInUniverse, isLoading: isTableListLoading } = useQuery(
     [universeUUID, 'tables'],
     () => fetchTablesInUniverse(universeUUID!)
+  );
+  const runtimeConfigsQuery = useQuery(runtimeConfigQueryKey.globalScope(), () =>
+    api.fetchRuntimeConfigs(DEFAULT_RUNTIME_GLOBAL_SCOPE)
   );
 
   if (isLoading) {
@@ -201,6 +203,7 @@ export const ScheduledBackupList = ({
             storageConfig={storageConfigsMap[schedule.backupInfo.storageConfigUUID]}
             tablesInUniverse={tablesInUniverse?.data ?? []}
             universeUUID={universeUUID}
+            runtimeConfigEntries={runtimeConfigsQuery.data?.configEntries}
           />
         ))}
         {isFetchingNextPage && <YBLoading />}
@@ -229,6 +232,7 @@ interface ScheduledBackupCardProps {
   storageConfig: Record<string, string> | undefined;
   tablesInUniverse: ITable[];
   universeUUID: string;
+  runtimeConfigEntries?: RuntimeConfigEntry[] | null;
 }
 
 type toogleScheduleProps = Partial<IBackupSchedule> & Pick<IBackupSchedule, 'scheduleUUID'>;
@@ -238,20 +242,32 @@ const ScheduledBackupCard: FC<ScheduledBackupCardProps> = ({
   doEditPolicy,
   storageConfig,
   tablesInUniverse,
-  universeUUID
+  universeUUID,
+  runtimeConfigEntries
 }) => {
   const queryClient = useQueryClient();
   const [showDeleteModal, setShowDeleteModal] = useState('');
-
-  const toggleSchedule = useMutation((val: toogleScheduleProps) => toggleScheduledBackupPolicy(universeUUID, val), {
-    onSuccess: (_, params) => {
-      toast.success(`Schedule policy is now ${params.status}`);
-      queryClient.invalidateQueries('scheduled_backup_list');
-    },
-    onError: (resp: any) => {
-      toast.error(resp.response.data.error);
-    }
+  const { t } = useTranslation('translation', {
+    keyPrefix: 'backup.scheduled.list'
   });
+  const isPolicyLocked = isK8OperatorApiBlocked(
+    schedule.isKubernetesOperatorControlled,
+    runtimeConfigEntries
+  );
+  const operatorControlledPolicyMsg = isPolicyLocked ? t('operatorControlledPolicy') : '';
+
+  const toggleSchedule = useMutation(
+    (val: toogleScheduleProps) => toggleScheduledBackupPolicy(universeUUID, val),
+    {
+      onSuccess: (_, params) => {
+        toast.success(`Schedule policy is now ${params.status}`);
+        queryClient.invalidateQueries('scheduled_backup_list');
+      },
+      onError: (resp: any) => {
+        toast.error(resp.response.data.error);
+      }
+    }
+  );
 
   const deleteSchedule = useMutation(
     () => deleteBackupSchedule(schedule.scheduleUUID),
@@ -312,22 +328,32 @@ const ScheduledBackupCard: FC<ScheduledBackupCardProps> = ({
               pointerEvents: 'none'
             }}
           >
-            <YBToggle
-              name="Enabled"
-              input={{
-                value: schedule.status === IBackupScheduleStatus.ACTIVE,
-                onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
-                  toggleSchedule.mutateAsync({
-                    scheduleUUID: schedule.scheduleUUID,
-                    frequency: schedule.frequency,
-                    cronExpression: schedule.cronExpression,
-                    status: e.target.checked
-                      ? IBackupScheduleStatus.ACTIVE
-                      : IBackupScheduleStatus.STOPPED,
-                    frequencyTimeUnit: schedule.frequencyTimeUnit
-                  })
-              }}
-            />
+            <YBTooltip title={operatorControlledPolicyMsg}>
+              <span>
+                <YBToggle
+                  name="Enabled"
+                  isReadOnly={isPolicyLocked}
+                  disableOnChange={isPolicyLocked}
+                  input={{
+                    value: schedule.status === IBackupScheduleStatus.ACTIVE,
+                    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+                      if (isPolicyLocked) {
+                        return;
+                      }
+                      toggleSchedule.mutateAsync({
+                        scheduleUUID: schedule.scheduleUUID,
+                        frequency: schedule.frequency,
+                        cronExpression: schedule.cronExpression,
+                        status: e.target.checked
+                          ? IBackupScheduleStatus.ACTIVE
+                          : IBackupScheduleStatus.STOPPED,
+                        frequencyTimeUnit: schedule.frequencyTimeUnit
+                      });
+                    }
+                  }}
+                />
+              </span>
+            </YBTooltip>
           </RbacValidator>
           <span>{schedule.status === IBackupScheduleStatus.ACTIVE ? 'Enabled' : 'Disabled'}</span>
           {isTableMissingToDoBackup && (
@@ -365,13 +391,21 @@ const ScheduledBackupCard: FC<ScheduledBackupCardProps> = ({
                 display: 'unset'
               }}
             >
-              <MenuItem
-                onClick={() => {
-                  doEditPolicy(schedule);
-                }}
-              >
-                <i className="fa fa-pencil"></i> Edit Policy
-              </MenuItem>
+              <YBTooltip title={operatorControlledPolicyMsg}>
+                <span>
+                  <MenuItem
+                    disabled={isPolicyLocked}
+                    onClick={() => {
+                      if (isPolicyLocked) {
+                        return;
+                      }
+                      doEditPolicy(schedule);
+                    }}
+                  >
+                    <i className="fa fa-pencil"></i> Edit Policy
+                  </MenuItem>
+                </span>
+              </YBTooltip>
             </RbacValidator>
             <RbacValidator
               accessRequiredOn={ApiPermissionMap.DELETE_SCHEDULE}
@@ -380,14 +414,22 @@ const ScheduledBackupCard: FC<ScheduledBackupCardProps> = ({
                 display: 'unset'
               }}
             >
-              <MenuItem
-                onClick={() => {
-                  setShowDeleteModal(schedule.scheduleUUID);
-                }}
-                className="action-danger"
-              >
-                <i className="fa fa-trash"></i> Delete Policy
-              </MenuItem>
+              <YBTooltip title={operatorControlledPolicyMsg}>
+                <span>
+                  <MenuItem
+                    disabled={isPolicyLocked}
+                    onClick={() => {
+                      if (isPolicyLocked) {
+                        return;
+                      }
+                      setShowDeleteModal(schedule.scheduleUUID);
+                    }}
+                    className="action-danger"
+                  >
+                    <i className="fa fa-trash"></i> Delete Policy
+                  </MenuItem>
+                </span>
+              </YBTooltip>
             </RbacValidator>
           </DropdownButton>
         </Col>

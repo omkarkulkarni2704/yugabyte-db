@@ -15,9 +15,9 @@ exec 2> >(logger -t $(basename $0))
 readonly MOUNT_PATHS=({{ mount_paths }})
 readonly EXPECTED_USERNAME=({{ user_name }})
 readonly CORES_DIR=({{ yb_cores_dir }})
+readonly SYSTEMD_OPTION={{systemd_option}}
 {% raw %}
 readonly NUM_MOUNTS=${#MOUNT_PATHS[@]}
-readonly SYSTEMD_OPTION={{systemd_option}}
 {% endraw %}
 
 if ! [ -f /.dockerenv ] && [ "$(whoami)" != "$EXPECTED_USERNAME" ]; then
@@ -219,7 +219,7 @@ hard_kill_postgres() {
 }
 
 check_systemd_service_status() {
-  if [ "$SYSTEMD_OPTION" == "true" ]; then
+  if [ "$SYSTEMD_OPTION" == "True" ]; then
     return 1
   else
     return 0
@@ -329,8 +329,14 @@ case "$command" in
       "$clock_sync_script"
     fi
 
+    # yb-server-exec.sh execs the daemon, so $! below is still the daemon's PID.
+    launcher=""
+    if [[ "$daemon" == "master" || "$daemon" == "tserver" ]]; then
+      launcher="{{ yb_home_dir }}/bin/yb-server-exec.sh"
+    fi
+
     # We need all three file descriptors closed so SSH connections running this do not hang!
-    nohup ${daemon_binary} $create_option --flagfile ${daemon_conf} \
+    nohup $launcher ${daemon_binary} $create_option --flagfile ${daemon_conf} \
       >>"$daemon_home/${daemon}.out" 2>>"$daemon_home/${daemon}.err" </dev/null &
     # Save pid to file after waiting for log dir to show up.
     daemon_pid=$!

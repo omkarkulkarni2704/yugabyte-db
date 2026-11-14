@@ -14,15 +14,36 @@
 
 #include "yb/client/client-test-util.h"
 
+#include "yb/common/ddl_mode-test-util.h"
+#include "yb/common/ql_type.h"
+#include "yb/common/transaction.h"
+
+#include "yb/master/catalog_manager.h"
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/mini_master.h"
+#include "yb/master/sys_catalog_constants.h"
+#include "yb/tablet/tablet.h"
+#include "yb/tablet/tablet_peer.h"
 #include "yb/util/async_util.h"
+#include "yb/util/backoff_waiter.h"
+#include "yb/util/monotime.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/test_thread_holder.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 #include "yb/yql/pgwrapper/pg_mini_test_base.h"
 
-DECLARE_bool(TEST_ysql_yb_enable_ddl_savepoint_support);
-DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(yb_enable_read_committed_isolation);
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(report_ysql_ddl_txn_status_to_master);
+DECLARE_bool(ysql_ddl_transaction_wait_for_ddl_verification);
+DECLARE_bool(TEST_ysql_ddl_fail_transaction_status_poll);
+DECLARE_int32(TEST_ysql_ddl_atomicity_alter_table_request_delay_ms);
+DECLARE_double(TEST_ysql_ddl_verification_failure_probability);
+DECLARE_int32(master_ts_rpc_timeout_ms);
+DECLARE_int32(retrying_ts_rpc_max_delay_ms);
+DECLARE_int32(unresponsive_ts_rpc_retry_limit);
+DECLARE_int32(ysql_ddl_post_processing_failed_verification_retry_secs);
 
 namespace yb::pgwrapper {
 
@@ -30,34 +51,56 @@ const std::string kDatabase = "yugabyte";
 const auto kTableName = "test";
 const auto kTableName2 = "test2";
 
+YB_STRONGLY_TYPED_BOOL(MarkedForDeletion);
+YB_STRONGLY_TYPED_BOOL(TestCommit);
+
+enum class DdlOp : uint8_t {
+  kNone = 0,
+  kCreate = 1 << 0,
+  kAlter = 1 << 1,
+  kDrop = 1 << 2,
+};
+
+inline DdlOp operator|(DdlOp a, DdlOp b) {
+  return static_cast<DdlOp>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+inline DdlOp operator&(DdlOp a, DdlOp b) {
+  return static_cast<DdlOp>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+
+inline void VerifyDdlOps(const yb::master::YsqlDdlTxnVerifierStatePB& state, DdlOp expected_ops) {
+  if ((expected_ops & DdlOp::kCreate) == DdlOp::kCreate) {
+    ASSERT_TRUE(state.contains_create_table_op());
+  } else {
+    ASSERT_FALSE(state.contains_create_table_op());
+  }
+
+  if ((expected_ops & DdlOp::kAlter) == DdlOp::kAlter) {
+    ASSERT_TRUE(state.contains_alter_table_op());
+  } else {
+    ASSERT_FALSE(state.contains_alter_table_op());
+  }
+
+  if ((expected_ops & DdlOp::kDrop) == DdlOp::kDrop) {
+    ASSERT_TRUE(state.contains_drop_table_op());
+  } else {
+    ASSERT_FALSE(state.contains_drop_table_op());
+  }
+}
+
 class PgDdlTransactionTest : public LibPqTestBase {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* opts) override {
     LibPqTestBase::UpdateMiniClusterOptions(opts);
-    opts->extra_master_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=true");
+    ToggleDDLMode(opts->extra_master_flags, /* use_legacy = */ false);
     opts->extra_master_flags.push_back("--yb_enable_read_committed_isolation=true");
-    opts->extra_master_flags.push_back(
-        "--allowed_preview_flags_csv=ysql_yb_ddl_transaction_block_enabled");
     opts->extra_tserver_flags.push_back("--ysql_pg_conf_csv=log_statement=all");
-    opts->extra_tserver_flags.push_back("--ysql_yb_ddl_transaction_block_enabled=true");
+    ToggleDDLMode(opts->extra_tserver_flags, /* use_legacy = */ false);
     opts->extra_tserver_flags.push_back("--yb_enable_read_committed_isolation=true");
     opts->extra_tserver_flags.push_back(
-        "--allowed_preview_flags_csv=ysql_yb_ddl_transaction_block_enabled");
-  }
-
-  // ysql_yb_disable_ddl_transaction_block_for_read_committed is a non-runtime flag for now, so we
-  // need to restart the cluster.
-  void RestartClusterSetDisableTxnBlockForReadCommitted(bool value) {
-    LOG(INFO) << "Restart the cluster and turn " << (value ? "on" : "off")
-              << " --ysql_yb_disable_ddl_transaction_block_for_read_committed";
-    cluster_->Shutdown();
-    const std::string flag_value = Format(
-        "--ysql_yb_disable_ddl_transaction_block_for_read_committed=$0",
-        value ? "true" : "false");
-    for (size_t i = 0; i != cluster_->num_tablet_servers(); ++i) {
-      cluster_->tablet_server(i)->mutable_flags()->push_back(flag_value);
-    }
-    ASSERT_OK(cluster_->Restart());
+        Format("--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=$0",
+               (RandomUniformBool() ? "true" : "false")));
   }
 };
 
@@ -169,50 +212,407 @@ TEST_F(PgDdlTransactionTest, TestRewriteAndDropMaterializedViewInTxn) {
   ASSERT_EQ(row, expected_row);
 }
 
-TEST_F(PgDdlTransactionTest, TestReadCommittedTxnDdlDisabled) {
+class PgDdlTransactionMiniClusterTest : public PgMiniTestBase {
+ protected:
+  void SetUp() override {
+    ToggleDDLMode(/* use_legacy = */ false);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 5;
+    pgwrapper::PgMiniTestBase::SetUp();
+  }
+};
+
+TEST_F(PgDdlTransactionMiniClusterTest, TestWaitForSchemaVersionAfterRollback) {
   auto conn = ASSERT_RESULT(Connect());
   auto client = ASSERT_RESULT(cluster_->CreateClient());
 
-  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL READ COMMITTED"));
   ASSERT_OK(conn.Execute("CREATE TABLE foo (id SERIAL PRIMARY KEY)"));
+  auto foo_table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", "foo"));
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_ddl_atomicity_alter_table_request_delay_ms) = 5000;
+
+  // Required ordering of operations to get SCHEMA_VERSION_MISMATCH:
+  // 1. Background verification task (ysql_ddl_verification_task) should call
+  // YsqlDdlTxnCompleteCallback and process the ALTER by clearing the verification state on foo but
+  // not yet sent the ALTER TABLE request to the tablet servers to rollback the schema.
+  // 2. ReportYsqlDdlTxnStatus should be sent and it will observe the cleared verification state on
+  // foo, incorrectly (bug) assume that the table is no longer under verification and call
+  // RemoveDdlTransactionState.
+  // 3. ROLLBACK command returns to the client (bug).
+  //
+  // Now there is a race between the SELECT query and the ALTER request to the tablet servers.
+  // With the right timing, the SELECT query can first observe the schema version 1 for table 'foo'
+  // but later observe the schema version 2 when read is happening on DocDB if the schema bump
+  // happens in between.
+  // Note that this ordering cannot be reproduced by sync points because then the test will hang
+  // forever with the bug fix. This is because with the fix, the ROLLBACK will never return unless
+  // the schema version bump happens while we need the SELECT to start execution before the schema
+  // version bump. Hence, we inject a delay to hit the race condition.
+  SyncPoint::GetInstance()->LoadDependency({
+    {
+      "CatalogManager::YsqlDdlTxnAlterTableHelper:AfterClearYsqlDdlTxnState",
+      "PgClientSession::DdlAtomicityFinishTransaction:BeforeReportYsqlDdlTxnStatus"
+    },
+    {
+      "PgClientSession::DdlAtomicityFinishTransaction:BeforeReportYsqlDdlTxnStatus",
+      "CatalogManager::YsqlDdlTxnCompleteCallback:NoTxnIdOnTable"
+    },
+    {
+      "CatalogManager::YsqlDdlTxnCompleteCallback:NoTxnIdOnTable",
+      "CatalogManager::YsqlDdlTxnAlterTableHelper:SendAlterTableRequestInternal"
+    }
+  });
+  SyncPoint::GetInstance()->ClearTrace();
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.Execute("ALTER TABLE foo ADD COLUMN new_col INT"));
   ASSERT_OK(conn.Execute("ROLLBACK"));
-  auto res = GetTableIdByTableName(client.get(), "yugabyte", "foo");
-  ASSERT_NOK(res);
-  ASSERT_TRUE(res.status().IsNotFound());
 
-  // Disable transactional DDL for READ COMMITTED isolation level. This will make DDLs use
-  // autonomous transactions, which are not rolled back by the enclosing transaction block.
-  RestartClusterSetDisableTxnBlockForReadCommitted(true /* value */);
-  conn = ASSERT_RESULT(Connect());
-  client = ASSERT_RESULT(cluster_->CreateClient());
+  for (int i = 0; i < 1000; ++i) {
+    ASSERT_OK(conn.Fetch("SELECT * FROM foo"));
+  }
 
-  ASSERT_OK(conn.Execute("BEGIN ISOLATION LEVEL READ COMMITTED"));
-  ASSERT_OK(conn.Execute("CREATE TABLE foo (id SERIAL PRIMARY KEY)"));
-  ASSERT_OK(conn.Execute("ALTER TABLE foo ADD COLUMN new_col INT"));
-  ASSERT_OK(conn.Execute("ROLLBACK"));
-
-  // The table 'foo' should exist in DocDB after the transaction rollback, as the DDLs were executed
-  // in autonomous transactions.
-  // The column 'new_col' should also exist in the table 'foo'.
-  ASSERT_OK(GetTableIdByTableName(client.get(), "yugabyte", "foo"));
-  ASSERT_OK(conn.Execute("INSERT INTO foo (id, new_col) VALUES (1, 42)"));
+  SyncPoint::GetInstance()->DisableProcessing();
 }
 
-YB_STRONGLY_TYPED_BOOL(TestCommit);
+TEST_F(PgDdlTransactionMiniClusterTest, TestPostProcessingFailedPeriodicRetrigger) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = -1;
+  auto conn = ASSERT_RESULT(Connect());
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+
+  ASSERT_OK(conn.Execute("CREATE TABLE ddl_pp_failed_retrigger (id INT PRIMARY KEY)"));
+
+  // Fail verification task so that it ends up in kDdlPostProcessingFailed state.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_ddl_verification_failure_probability) = 1.0;
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE ddl_pp_failed_retrigger ADD COLUMN c INT"));
+
+  const auto table_id =
+      ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, "ddl_pp_failed_retrigger"));
+  auto table_info = catalog_manager.GetTableInfo(table_id);
+  ASSERT_NE(table_info, nullptr);
+  const auto txn_id_pb = table_info->LockForRead()->pb_transaction_id();
+  ASSERT_FALSE(txn_id_pb.empty());
+  const auto txn_id = ASSERT_RESULT(FullyDecodeTransactionId(txn_id_pb));
+
+  // Disable YSQL reporting the status to yb-master so that we fully rely on the background task
+  // and mimic the nemesis case when tserver - master communication breaks down.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  ASSERT_OK(WaitFor(
+      [&] {
+        const auto st = catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id);
+        return Result<bool>(
+            st.has_value() &&
+            *st == master::YsqlDdlVerificationState::kDdlPostProcessingFailed);
+      },
+      MonoDelta::FromSeconds(60),
+      "DDL verification should reach kDdlPostProcessingFailed"));
+
+  LOG(INFO) << "Done waiting for kDdlPostProcessingFailed state";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 1;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_ddl_verification_failure_probability) = 0.0;
+
+  ASSERT_OK(WaitFor(
+    [&] {
+      const auto st = catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id);
+      return Result<bool>(
+          !st.has_value() ||
+          *st != master::YsqlDdlVerificationState::kDdlPostProcessingFailed);
+    },
+    MonoDelta::FromSeconds(60),
+    "DDL verification task should have been re-triggered"));
+}
+
+TEST_F(PgDdlTransactionMiniClusterTest, TestPostProcessingFailedDueToFailedStatusPoll) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = -1;
+  auto conn = ASSERT_RESULT(Connect());
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+
+  ASSERT_OK(conn.Execute("CREATE TABLE ddl_pp_failed_retrigger_poll (id INT PRIMARY KEY)"));
+
+  // Fail status polling so that the DDL verifier fails and ends up in the kDdlPostProcessingFailed
+  // state.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_ddl_fail_transaction_status_poll) = true;
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("ALTER TABLE ddl_pp_failed_retrigger_poll ADD COLUMN c INT"));
+
+  const auto table_id =
+      ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, "ddl_pp_failed_retrigger_poll"));
+  auto table_info = catalog_manager.GetTableInfo(table_id);
+  ASSERT_NE(table_info, nullptr);
+  const auto txn_id_pb = table_info->LockForRead()->pb_transaction_id();
+  ASSERT_FALSE(txn_id_pb.empty());
+  const auto txn_id = ASSERT_RESULT(FullyDecodeTransactionId(txn_id_pb));
+
+  // Disable YSQL reporting the status to yb-master so that we fully rely on the background task
+  // and mimic the nemesis case when tserver - master communication breaks down.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_report_ysql_ddl_txn_status_to_master) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  ASSERT_OK(WaitFor(
+      [&] {
+        const auto st = catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id);
+        return Result<bool>(
+            st.has_value() &&
+            *st == master::YsqlDdlVerificationState::kDdlPostProcessingFailed);
+      },
+      MonoDelta::FromSeconds(60),
+      "DDL verification should reach kDdlPostProcessingFailed"));
+
+  LOG(INFO) << "Done waiting for kDdlPostProcessingFailed state (poll-path setup)";
+
+  // Allow status polling to succeed on retrigger.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_ddl_fail_transaction_status_poll) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 1;
+
+  ASSERT_OK(WaitFor(
+    [&] {
+      const auto st = catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id);
+      return Result<bool>(
+          !st.has_value() ||
+          *st != master::YsqlDdlVerificationState::kDdlPostProcessingFailed);
+    },
+    MonoDelta::FromSeconds(60),
+    "DDL verification task should have been re-triggered"));
+}
+
+// A rollback AlterSchema that runs out of retries after the abort has been reported must be sent
+// again. Before the fix the txn stayed in kDdlPostProcessing, which none of the re-trigger paths
+// act on, and in the table's ddl_txns_waiting_for_schema_version_, which is only drained by a
+// tablet reporting the new schema version (#34514).
+TEST_F(PgDdlTransactionMiniClusterTest, TestRollbackAlterResentAfterRetriesExhausted) {
+  // Keep the periodic re-trigger off until the rollback alter has given up, so the txn stays in
+  // kDdlPostProcessingFailed.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = -1;
+  auto conn = ASSERT_RESULT(Connect());
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto& catalog_manager = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager_impl();
+
+  const std::string kTable = "rollback_alter_gives_up";
+  ASSERT_OK(conn.ExecuteFormat(
+      "CREATE TABLE $0 (id INT PRIMARY KEY) SPLIT INTO 1 TABLETS", kTable));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), kDatabase, kTable));
+  auto table_info = catalog_manager.GetTableInfo(table_id);
+  ASSERT_NE(table_info, nullptr);
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN c INT", kTable));
+  const auto txn_id_pb = table_info->LockForRead()->pb_transaction_id();
+  ASSERT_FALSE(txn_id_pb.empty());
+  const auto txn_id = ASSERT_RESULT(FullyDecodeTransactionId(txn_id_pb));
+  ASSERT_OK(WaitFor(
+      [&] { return !table_info->HasTasks(server::MonitoredTaskType::kAlterTable); },
+      MonoDelta::FromSeconds(30), "Forward ADD COLUMN alter to finish"));
+
+  // A held write permit makes PauseWritePermits in the tserver's AlterSchema time out, so every
+  // rollback AlterSchema attempt fails. This is what the long-running backfill write did in the
+  // colocated DDL/backfill stall.
+  std::vector<ScopedRWOperation> write_permits;
+  for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_id)) {
+    auto tablet = peer->shared_tablet_maybe_null();
+    ASSERT_NE(tablet, nullptr);
+    auto permit = tablet->GetPermitToWrite(CoarseMonoClock::Now() + MonoDelta::FromSeconds(10));
+    ASSERT_TRUE(permit.ok());
+    write_permits.push_back(std::move(permit));
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_ts_rpc_timeout_ms) = 2000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_unresponsive_ts_rpc_retry_limit) = 2;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_retrying_ts_rpc_max_delay_ms) = 500;
+  // Verification can't finish while the permits are held. Don't wait for it in ROLLBACK; the
+  // master's object lock release still waits for it until the release RPC times out (~60s).
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_transaction_wait_for_ddl_verification) = false;
+  ASSERT_OK(conn.Execute("ROLLBACK"));
+
+  // Only HandleAlterTableTaskFailed moves the txn out of kDdlPostProcessing here, and only after
+  // a rollback AlterSchema has given up.
+  ASSERT_OK(WaitFor(
+      [&] {
+        return catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id) ==
+               master::YsqlDdlVerificationState::kDdlPostProcessingFailed;
+      },
+      MonoDelta::FromSeconds(60), "Rollback alter to give up"));
+  ASSERT_FALSE(table_info->GetDdlTxnsWaitingForSchemaVersion().empty());
+  LOG(INFO) << "Rollback alter gave up. Waiting for schema version: "
+            << AsString(table_info->GetDdlTxnsWaitingForSchemaVersion());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_ddl_post_processing_failed_verification_retry_secs) = 1;
+  write_permits.clear();
+
+  // Nothing blocks AlterSchema anymore, so the alter that the periodic re-trigger resends every
+  // second succeeds.
+  ASSERT_OK(WaitFor(
+      [&] { return !catalog_manager.TEST_GetYsqlDdlVerificationState(txn_id).has_value(); },
+      MonoDelta::FromSeconds(30),
+      "DDL verification to finish after the rollback alter is unblocked"));
+  ASSERT_TRUE(table_info->GetDdlTxnsWaitingForSchemaVersion().empty());
+
+  // Every replica, not just the leader that reported the version, has the rolled-back schema.
+  const auto table_schema_version = table_info->LockForRead()->pb.version();
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        for (const auto& peer : ListTableTabletPeers(cluster_.get(), table_id)) {
+          const auto& metadata = peer->tablet_metadata();
+          if (metadata->primary_table_schema_version() != table_schema_version ||
+              metadata->schema()->find_column("c") != Schema::kColumnNotFound) {
+            return false;
+          }
+        }
+        return true;
+      },
+      MonoDelta::FromSeconds(30), "Tablets to apply the rolled-back schema"));
+}
+
+TEST_F(PgDdlTransactionTest, TestRenameIndexAndTruncateInTxn) {
+  auto conn = ASSERT_RESULT(Connect());
+
+  const std::string kTable = "rename_truncate_tbl";
+  const std::string kIndex = "rename_truncate_idx";
+  const std::string kRenamedIndex = "rename_truncate_idx_new";
+
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0 CASCADE", kTable));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTable));
+  ASSERT_OK(conn.ExecuteFormat("CREATE INDEX $0 ON $1 (v)", kIndex, kTable));
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTable));
+
+  ASSERT_OK(cluster_->SetFlagOnTServers(
+    "report_ysql_ddl_txn_status_to_master", "false"));
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.ExecuteFormat("ALTER INDEX $0 RENAME TO $1", kIndex, kRenamedIndex));
+  ASSERT_OK(conn.ExecuteFormat("TRUNCATE TABLE $0", kTable));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  for (size_t i = 0; i != cluster_->num_masters(); ++i) {
+    ASSERT_TRUE(cluster_->master(i)->IsProcessAlive())
+        << "Master " << i << " fatally exited";
+  }
+}
+
+TEST_F(PgDdlTransactionTest, TestNoSkipIntentsWriteOnSavepoint) {
+  auto client = ASSERT_RESULT(cluster_->CreateClient());
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("SET yb_enable_new_relation_fastpath_write = true"));
+  ASSERT_OK(conn.Execute("SET yb_enable_new_relation_fastpath_write_in_txn_blocks = true"));
+
+  const int nrows = 100;
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("CREATE TABLE users (first_name TEXT, last_name TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE users2 (first_name TEXT, last_name TEXT)"));
+  ASSERT_OK(conn.Execute("CREATE TABLE users3 (first_name TEXT, last_name TEXT)"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO users SELECT md5(random()::text), md5(random()::text) FROM "
+      "(SELECT * FROM generate_series(1,$0) AS id) AS id", nrows));
+  ASSERT_OK(conn.Execute("SAVEPOINT sp1; -- currentSubTransactionId = 2"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO users2 SELECT md5(random()::text), md5(random()::text) FROM "
+      "(SELECT * FROM generate_series(1,$0) AS id) AS id", nrows));
+  ASSERT_OK(conn.Execute("SAVEPOINT sp2; -- currentSubTransactionId = 3"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO users3 SELECT md5(random()::text), md5(random()::text) FROM "
+      "(SELECT * FROM generate_series(1,$0) AS id) AS id", nrows));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp2; -- currentSubTransactionId = 2"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  auto count = ASSERT_RESULT(conn.FetchRow<PGUint64>(("SELECT COUNT(*) FROM users")));
+  ASSERT_EQ(count, nrows);
+  count = ASSERT_RESULT(conn.FetchRow<PGUint64>(("SELECT COUNT(*) FROM users2")));
+  ASSERT_EQ(count, nrows);
+  count = ASSERT_RESULT(conn.FetchRow<PGUint64>(("SELECT COUNT(*) FROM users3")));
+  ASSERT_EQ(count, 0);
+}
 
 class PgDdlSavepointMiniClusterTest : public PgMiniTestBase,
                                       public ::testing::WithParamInterface<TestCommit> {
  protected:
   void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support) = true;
+    ToggleDDLMode(/* use_legacy = */ false);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_ddl_savepoint_support) = true;
 
     // Disable READ_COMMITTED isolation because it creates additional savepoints (sub_transactions)
     // for a statement that requires special handling when asserting the size of
     // ysql_ddl_txn_verifier_state.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = false;
     pgwrapper::PgMiniTestBase::SetUp();
+  }
+
+  struct PersistedColumnInformation {
+    std::string name;
+    PersistentDataType persistent_data_type;
+    MarkedForDeletion marked_for_deletion;
+  };
+
+  void ValidateSchemaColumns(
+      const SchemaPB& schema,
+      const std::vector<PersistedColumnInformation>& expected_column_informations) {
+    std::unordered_map<std::string, const ColumnSchemaPB*> schema_columns;
+    for (const auto& column : schema.columns()) {
+      schema_columns[column.name()] = &column;
+    }
+
+    EXPECT_EQ(schema_columns.size(), expected_column_informations.size());
+    for (const auto& [column_name, expected_column_type, expected_marked_for_deletion] :
+         expected_column_informations) {
+      SCOPED_TRACE(Format("column_name: $0", column_name));
+      auto column_info = *ASSERT_NOTNULL(FindOrNull(schema_columns, column_name));
+      EXPECT_EQ(column_info->type().main(), expected_column_type);
+      EXPECT_EQ(
+          MarkedForDeletion(column_info->marked_for_deletion()), expected_marked_for_deletion);
+    }
+  }
+
+  struct ColumnInformation {
+    std::string name;
+    DataType data_type;
+  };
+
+  void ValidateTabletSchema(
+      const TableId table_id, const std::vector<ColumnInformation>& expected_column_informations) {
+    auto tablet_peers = ListTableTabletPeers(cluster_.get(), table_id, ListPeersFilter::kLeaders);
+
+    for (const auto& peer : tablet_peers) {
+      auto tablet = peer->shared_tablet_maybe_null();
+      if (!tablet) {
+        continue;
+      }
+
+      auto table_schema = ASSERT_RESULT(tablet->metadata()->GetTableInfo(table_id))->schema();
+      std::unordered_map<std::string, const ColumnSchema*> schema_columns;
+      for (const auto& column : table_schema.columns()) {
+        schema_columns[column.name()] = &column;
+      }
+
+      EXPECT_EQ(schema_columns.size(), expected_column_informations.size());
+      for (const auto& [column_name, expected_column_type] : expected_column_informations) {
+        SCOPED_TRACE(Format("column_name: $0", column_name));
+        auto column_info = *ASSERT_NOTNULL(FindOrNull(schema_columns, column_name));
+        EXPECT_EQ(column_info->type()->main(), expected_column_type);
+      }
+    }
+  }
+
+  Status WaitForTableDeletionToFinish(client::YBClient* client, const std::string& table_id) {
+    return LoggedWaitFor([&]() -> Result<bool> {
+      bool table_found = false;
+      const auto tables = VERIFY_RESULT(client->ListTables());
+      for (const auto& t : tables) {
+        if (t.namespace_name() == "yugabyte" && t.table_id() == table_id) {
+          table_found = true;
+          break;
+        }
+      }
+      return !table_found;
+    }, MonoDelta::FromSeconds(60), "Wait for Table deletion to finish for table " + table_id);
   }
 };
 
@@ -243,20 +643,30 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestTransactionStateMultipleSubTransaction
   auto new_table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", kTableName2));
   auto new_table_info = catalog_manager.GetTableInfo(new_table_id);
 
-  // 'table' must have 3 ddl verification states due to 2 savepoints
+  // 'table' must have 3 ddl verification states due to the 2 savepoints 'a' and 'b'. Savepoint 'c'
+  // is not relevant here since it is after the DROP TABLE. The CREATE TABLE post that creates a new
+  // DocDB table with a different table_id.
   auto table_verifier_states = table_info->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 3);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
-  ASSERT_TRUE(table_verifier_states[2].contains_drop_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
+  VerifyDdlOps(table_verifier_states[2], DdlOp::kDrop);
   ASSERT_TRUE(table_info->LockForRead()->is_being_created_by_ysql_ddl_txn());
   ASSERT_TRUE(table_info->LockForRead()->is_being_altered_by_ysql_ddl_txn());
   ASSERT_TRUE(table_info->LockForRead()->is_being_deleted_by_ysql_ddl_txn());
+  ValidateSchemaColumns(
+      table_verifier_states[1].previous_schema(),
+      {{.name = "k",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "v",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse}});
 
   // 'new_table' must have only 1 ddl verification state
   auto new_table_verifier_states = new_table_info->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(new_table_verifier_states.size(), 1);
-  ASSERT_TRUE(new_table_verifier_states[0].contains_create_table_op());
+  VerifyDdlOps(new_table_verifier_states[0], DdlOp::kCreate);
   ASSERT_TRUE(new_table_info->LockForRead()->is_being_created_by_ysql_ddl_txn());
   ASSERT_FALSE(new_table_info->LockForRead()->is_being_altered_by_ysql_ddl_txn());
   ASSERT_FALSE(new_table_info->LockForRead()->is_being_deleted_by_ysql_ddl_txn());
@@ -277,7 +687,7 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestTransactionStateRollForwards) {
   auto& catalog_mgr = ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->catalog_manager();
 
   ASSERT_OK(conn.ExecuteFormat(
-      "CREATE TABLE $0 (a int, b text, c text, d text, e text, f text)", kTableName));
+      "CREATE TABLE $0 (a int primary key, b text, c text, d text, e text, f text)", kTableName));
   ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (k INT PRIMARY KEY, v INT)", kTableName2));
   ASSERT_OK(conn.Execute("BEGIN"));
 
@@ -290,14 +700,56 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestTransactionStateRollForwards) {
   auto table = catalog_mgr.GetTableInfo(table_id);
   auto table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 2);
-  ASSERT_TRUE(table_verifier_states[0].contains_alter_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kAlter);
+  // All columns from 'a' to 'f' exist including 'b'.
+  ValidateSchemaColumns(
+      table_verifier_states[0].previous_schema(),
+      {{.name = "a",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "b",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "c",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "d",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "e",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "f",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse}});
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
+  // 'b' must be marked for deletion due to the DROP COLUMN operation.
+  ValidateSchemaColumns(
+      table_verifier_states[1].previous_schema(),
+      {{.name = "a",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "b",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kTrue},
+       {.name = "c",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "d",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "e",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "f",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse}});
 
   auto table_id_2 = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", kTableName2));
   auto table_2 = catalog_mgr.GetTableInfo(table_id_2);
   auto table_2_verifier_states = table_2->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_2_verifier_states.size(), 1);
-  ASSERT_TRUE(table_2_verifier_states[0].contains_drop_table_op());
+  VerifyDdlOps(table_2_verifier_states[0], DdlOp::kDrop);
 
   if (GetParam()) {
     ASSERT_OK(conn.Execute("COMMIT"));
@@ -317,7 +769,7 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepoints) {
 
   ASSERT_OK(conn.Execute("BEGIN"));
   ASSERT_OK(conn.ExecuteFormat(
-      "CREATE TABLE $0 (a int, b text, c text, d text, e text, f text)", kTableName));
+      "CREATE TABLE $0 (a int primary key, b text, c text, d text, e text, f text)", kTableName));
   ASSERT_OK(conn.Execute("SAVEPOINT a"));
   ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN g TEXT", kTableName));
   ASSERT_OK(conn.Execute("SAVEPOINT b"));
@@ -327,23 +779,94 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepoints) {
 
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT c"));
   auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", kTableName));
+  // Column 'b' won't exist as it has been dropped before the savepoint 'c'.
+  ValidateTabletSchema(
+      table_id, {{.name = "a", .data_type = DataType::INT32},
+                 {.name = "c", .data_type = DataType::STRING},
+                 {.name = "d", .data_type = DataType::STRING},
+                 {.name = "e", .data_type = DataType::STRING},
+                 {.name = "f", .data_type = DataType::STRING},
+                 {.name = "g", .data_type = DataType::STRING}});
+
   auto table = catalog_mgr.GetTableInfo(table_id);
   auto table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 3);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
-  ASSERT_TRUE(table_verifier_states[2].contains_alter_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
+  // Column 'g' won't exist in the previous_schema since it was created as part of savepoint 'b'.
+  ValidateSchemaColumns(
+      table_verifier_states[1].previous_schema(),
+      {{.name = "a",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "b",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "c",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "d",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "e",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "f",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse}});
+  VerifyDdlOps(table_verifier_states[2], DdlOp::kAlter);
+  // Column 'g' exists now in previous_schema.
+  ValidateSchemaColumns(
+      table_verifier_states[2].previous_schema(),
+      {{.name = "a",
+        .persistent_data_type = PersistentDataType::INT32,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "b",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "c",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "d",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "e",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "f",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse},
+       {.name = "g",
+        .persistent_data_type = PersistentDataType::STRING,
+        .marked_for_deletion = MarkedForDeletion::kFalse}});
 
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT b"));
+  // Drop of column 'b' must be rolled back now.
+  ValidateTabletSchema(
+      table_id, {{.name = "a", .data_type = DataType::INT32},
+                 {.name = "b", .data_type = DataType::STRING},
+                 {.name = "c", .data_type = DataType::STRING},
+                 {.name = "d", .data_type = DataType::STRING},
+                 {.name = "e", .data_type = DataType::STRING},
+                 {.name = "f", .data_type = DataType::STRING},
+                 {.name = "g", .data_type = DataType::STRING}});
   table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 2);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
 
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT a"));
+  // Column 'g' doesn't exist anymore.
+  ValidateTabletSchema(
+      table_id, {{.name = "a", .data_type = DataType::INT32},
+                 {.name = "b", .data_type = DataType::STRING},
+                 {.name = "c", .data_type = DataType::STRING},
+                 {.name = "d", .data_type = DataType::STRING},
+                 {.name = "e", .data_type = DataType::STRING},
+                 {.name = "f", .data_type = DataType::STRING}});
   table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 1);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
 
   if (GetParam()) {
     ASSERT_OK(conn.Execute("COMMIT"));
@@ -362,7 +885,7 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithDropCreateTable
   ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0", kTableName));
 
   ASSERT_OK(conn.ExecuteFormat(
-    "CREATE TABLE $0 (a int, b text, c text, d text, e text, f text)", kTableName));
+    "CREATE TABLE $0 (a int primary key, b text, c text, d text, e text, f text)", kTableName));
   auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", kTableName));
   auto table = catalog_mgr.GetTableInfo(table_id);
 
@@ -373,7 +896,7 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithDropCreateTable
 
   auto table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 1);
-  ASSERT_TRUE(table_verifier_states[0].contains_drop_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kDrop);
 
   // Get the id of the table created with the same name but after the drop statement.
   // The GetTableIdByTableName function cannot be used here because it returns the id of the first
@@ -392,11 +915,18 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithDropCreateTable
   ASSERT_FALSE(table_id_after_drop.empty());
   auto table_after_drop = catalog_mgr.GetTableInfo(table_id_after_drop);
   ASSERT_EQ(table_after_drop->LockForRead()->ysql_ddl_txn_verifier_state().size(), 1);
-  ASSERT_TRUE(
-      table_after_drop->LockForRead()->ysql_ddl_txn_verifier_state()[0].contains_create_table_op());
+  VerifyDdlOps(table_after_drop->LockForRead()->ysql_ddl_txn_verifier_state()[0], DdlOp::kCreate);
 
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT a"));
+  ValidateTabletSchema(
+      table_id, {{.name = "a", .data_type = DataType::INT32},
+                 {.name = "b", .data_type = DataType::STRING},
+                 {.name = "c", .data_type = DataType::STRING},
+                 {.name = "d", .data_type = DataType::STRING},
+                 {.name = "e", .data_type = DataType::STRING},
+                 {.name = "f", .data_type = DataType::STRING}});
   ASSERT_FALSE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
+  ASSERT_OK(WaitForTableDeletionToFinish(client.get(), table_id_after_drop));
   ASSERT_FALSE(table_after_drop->LockForRead()->has_ysql_ddl_txn_verifier_state());
 
   if (GetParam()) {
@@ -426,12 +956,14 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithNestedSavepoint
   // Rollback to savepoint a -> should remove column 'c', 'd', and bring back column 'b'.
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT a"));
   auto table_id = ASSERT_RESULT(GetTableIdByTableName(client.get(), "yugabyte", kTableName));
+  ValidateTabletSchema(
+      table_id, {{"ybrowid", DataType::BINARY},
+                 {"a", DataType::INT32},
+                 {"b", DataType::INT32}});
   auto table = catalog_mgr.GetTableInfo(table_id);
   auto table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 1);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_FALSE(table_verifier_states[0].contains_alter_table_op());
-  ASSERT_FALSE(table_verifier_states[0].contains_drop_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
   auto table_schema = ASSERT_RESULT(table->GetSchema());
   ASSERT_EQ(table_schema.num_columns(), 3); // Only column 'ybrowid', 'a' and 'b'.
   ASSERT_EQ(table_schema.columns()[0].name(), "ybrowid");
@@ -441,8 +973,8 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithNestedSavepoint
   ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN e TEXT", kTableName));
   table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 2);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
 
   if (GetParam()) {
     ASSERT_OK(conn.Execute("COMMIT"));
@@ -476,6 +1008,10 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithReleaseSavepoin
       }
     }
   }
+  ASSERT_FALSE(table_id_after_drop.empty());
+  // Hold the TableInfo now: once the rollback below deletes this table, the catalog manager's
+  // background cleanup erases it from its table map and GetTableInfo returns null.
+  auto table_after_drop = catalog_mgr.GetTableInfo(table_id_after_drop);
   ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 DROP COLUMN b", kTableName));
   ASSERT_OK(conn.Execute("RELEASE SAVEPOINT b"));
   ASSERT_OK(conn.Execute("SAVEPOINT c"));
@@ -483,27 +1019,28 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithReleaseSavepoin
 
   // Rollback to savepoint a -> should bring bring the earlier table with column 'a' and 'b'.
   ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT a"));
+  ValidateTabletSchema(
+      table_id, {{"ybrowid", DataType::BINARY},
+                 {"a", DataType::INT32},
+                 {"b", DataType::INT32}});
   auto table = catalog_mgr.GetTableInfo(table_id);
   auto table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 1);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_FALSE(table_verifier_states[0].contains_alter_table_op());
-  ASSERT_FALSE(table_verifier_states[0].contains_drop_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
   auto table_schema = ASSERT_RESULT(table->GetSchema());
   ASSERT_EQ(table_schema.num_columns(), 3); // Only column 'ybrowid', 'a' and 'b'.
   ASSERT_EQ(table_schema.columns()[0].name(), "ybrowid");
   ASSERT_EQ(table_schema.columns()[1].name(), "a");
   ASSERT_EQ(table_schema.columns()[2].name(), "b");
 
-  ASSERT_FALSE(table_id_after_drop.empty());
-  auto table_after_drop = catalog_mgr.GetTableInfo(table_id_after_drop);
+  ASSERT_OK(WaitForTableDeletionToFinish(client.get(), table_id_after_drop));
   ASSERT_FALSE(table_after_drop->LockForRead()->has_ysql_ddl_txn_verifier_state());
 
   ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN e TEXT", kTableName));
   table_verifier_states = table->LockForRead()->ysql_ddl_txn_verifier_state();
   ASSERT_EQ(table_verifier_states.size(), 2);
-  ASSERT_TRUE(table_verifier_states[0].contains_create_table_op());
-  ASSERT_TRUE(table_verifier_states[1].contains_alter_table_op());
+  VerifyDdlOps(table_verifier_states[0], DdlOp::kCreate);
+  VerifyDdlOps(table_verifier_states[1], DdlOp::kAlter);
 
   if (GetParam()) {
     ASSERT_OK(conn.Execute("COMMIT"));
@@ -511,6 +1048,235 @@ TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithReleaseSavepoin
     ASSERT_OK(conn.Execute("ROLLBACK"));
   }
   ASSERT_FALSE(table->LockForRead()->has_ysql_ddl_txn_verifier_state());
+}
+
+// Test case for https://github.com/yugabyte/yugabyte-db/issues/30721.
+TEST_P(PgDdlSavepointMiniClusterTest, TestRollbackToSavepointWithSlowIndexDeletion) {
+  if (GetParam()) {
+    return;
+  }
+
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute("DROP TABLE IF EXISTS existing_table"));
+  ASSERT_OK(conn.ExecuteFormat("DROP TABLE IF EXISTS $0", kTableName));
+  ASSERT_OK(conn.Execute("CREATE TABLE existing_table (k INT PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO existing_table VALUES (1)"));
+
+  // Ensure that the deletion of the base table is completed before we call
+  // IsTableDeletionDueToRollbackToSubTxn for the index table.
+  // With the fix to call IsTableDeletionDueToRollbackToSubTxn before initiating any tablet
+  // deletion, this ordering is a no-op but this leads to test failures in the old buggy code where
+  // we were calling it from within SendDeleteTabletRequest.
+  SyncPoint::GetInstance()->LoadDependency({
+      {
+          "CatalogManager::CheckTableDeleted:AfterRemoveDdlTransactionState",
+          "CatalogManager::SendDeleteTabletRequest:IndexTable",
+      },
+  });
+  SyncPoint::GetInstance()->ClearTrace();
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(conn.Execute("BEGIN"));
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0 (a INT PRIMARY KEY, b INT)", kTableName));
+  ASSERT_OK(conn.ExecuteFormat("CREATE INDEX idx_$0 ON $0 (b)", kTableName));
+  // The below insert is important to ensure that we have at least one operation on the index
+  // tablets from this transaction. Otherwise, we will not see the transaction abort while deletion
+  // of the tablet in the old buggy code.
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kTableName));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+  ASSERT_OK(conn.Execute("ALTER TABLE existing_table ADD COLUMN b INT"));
+  ASSERT_OK(conn.Execute("INSERT INTO existing_table VALUES (2, 2)"));
+  ASSERT_OK(conn.Execute("COMMIT"));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+
+  ASSERT_OK(conn.Execute("DROP TABLE existing_table"));
+}
+
+// Probe for #29139 / D51840: without the fix, when sys.catalog raft replication on yb-master is
+// delayed, the master's safe time lags current hybrid time and this can cause a read restart error
+// even without concurrent sessions. This can happen in a single connection in auto-commit mode
+// running sequential autonomous DDLs (i.e., the legacy DDL mode) that modify the PG catalog (say
+// stmt1 and stmt2), and stmt2 picks safe_time as its read time which can predate stmt1's catalog
+// write time -- causing a read restart error. Also, note that the read restart error is faced by
+// any rpc other than the 1st one in stmt2 because the error is retried internally on yb-master if
+// faced by the 1st rpc.
+//
+// Note that in the new mode (i.e., transactional DDL + object locking) this wouldn't happen because
+// catalog reads "clamp" the uncertainty window that causes read restart errors (see the reasoning
+// in PgTxnManager::ClampCatalogReadTime).
+class PgMasterDDLReadRestartProbeTest : public LibPqTestBase {
+ public:
+  int GetNumMasters() const override { return 3; }
+
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    LibPqTestBase::UpdateMiniClusterOptions(options);
+  }
+
+  Status RunRepro(bool expect_error);
+
+  void RestartClusterSetDDLMode(bool use_legacy) {
+    LOG(INFO) << "Restart the cluster in the " << (use_legacy ? "legacy" : "new") << " DDL mode";
+    cluster_->Shutdown();
+    for (const auto& daemon : cluster_->daemons()) {
+      ToggleDDLMode(*daemon->mutable_flags(), use_legacy);
+    }
+    ASSERT_OK(cluster_->Restart());
+  }
+};
+
+Status PgMasterDDLReadRestartProbeTest::RunRepro(bool expect_error) {
+  const auto iterations = 10;
+  auto setup_conn = VERIFY_RESULT(Connect());
+  RETURN_NOT_OK(setup_conn.Execute("DROP DATABASE IF EXISTS db_a"));
+  RETURN_NOT_OK(setup_conn.Execute("DROP DATABASE IF EXISTS db_b"));
+  RETURN_NOT_OK(setup_conn.Execute("CREATE DATABASE db_a"));
+  RETURN_NOT_OK(setup_conn.Execute("CREATE DATABASE db_b"));
+
+  // Lag master sys.catalog raft replication so safe_time trails current_ht. Targeted at
+  // the sys.catalog tablet only -- leader heartbeats and background master tasks stay
+  // fast, avoiding the cluster collapse seen with a global UpdateConsensus delay.
+  RETURN_NOT_OK(cluster_->SetFlagOnMasters(
+      "TEST_delay_update_consensus_before_mark_committed_tablet_id",
+      master::kSysCatalogTabletId));
+  RETURN_NOT_OK(cluster_->SetFlagOnMasters(
+      "TEST_delay_update_consensus_before_mark_committed_ms", "10"));
+
+  TestThreadHolder thread_holder;
+
+  // Background: continuous lightweight DDLs on db_b to keep ops in flight on master
+  // sys.catalog, holding majority_replicated (and hence safe_time) behind current_ht.
+  thread_holder.AddThreadFunctor(
+      [this, &stop = thread_holder.stop_flag()] {
+    auto conn = ASSERT_RESULT(ConnectToDB("db_b"));
+    int i = 0;
+    while (!stop.load(std::memory_order_acquire)) {
+      auto s = conn.ExecuteFormat("CREATE SCHEMA bg_r_$0", i);
+      if (!s.ok()) {
+        LOG(WARNING) << "bg CREATE SCHEMA iter=" << i << " failed: " << s;
+      }
+      s = conn.ExecuteFormat("DROP SCHEMA bg_r_$0", i);
+      if (!s.ok()) {
+        LOG(WARNING) << "bg DROP SCHEMA iter=" << i << " failed: " << s;
+      }
+      ++i;
+    }
+  });
+
+  auto conn = VERIFY_RESULT(ConnectToDB("db_a"));
+  RETURN_NOT_OK(conn.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed=true"));
+
+  auto is_read_restart = [](const Status& s) {
+    return !s.ok() &&
+        s.message().ToBuffer().find("Restart read required") != std::string::npos;
+  };
+
+  const char* const kStmts[] = {
+      "CREATE TABLE public.test(k int primary key, "
+      "\"........pg.dropped.62........\" integer)",
+      "UPDATE pg_catalog.pg_attribute SET attlen = -1, attalign = 'i', "
+      "attbyval = false WHERE attname = '........pg.dropped.62........' "
+      "AND attrelid = 'public.test'::pg_catalog.regclass",
+      "ALTER TABLE ONLY public.test DROP COLUMN \"........pg.dropped.62........\";",
+      "DROP TABLE public.test",
+  };
+
+  const auto deadline = MonoTime::Now() + MonoDelta::FromSeconds(60);
+  for (int i = 0; i < iterations || (expect_error && MonoTime::Now() < deadline); ++i) {
+    for (const auto* stmt : kStmts) {
+      auto s = conn.Execute(stmt);
+      if (is_read_restart(s)) {
+        LOG(INFO) << "Read restart observed at iter=" << i << ": " << s;
+        if (expect_error) {
+          return Status::OK();
+        }
+        return STATUS(IllegalState, "Faced a read restart error when none were expected");
+      } else if (!s.ok()) {
+        LOG(WARNING) << "Non-read-restart failure iter=" << i << ": " << s;
+      }
+    }
+  }
+
+  thread_holder.Stop();
+  if (expect_error) {
+    return STATUS(TimedOut, "Timed out waiting for the expected read restart error");
+  }
+  return Status::OK();
+}
+
+TEST_F(PgMasterDDLReadRestartProbeTest,
+       YB_DISABLE_TEST_IN_SANITIZERS(DDLStaleSafeTimeReadRestart)) {
+  ASSERT_OK(RunRepro(false /* expect_error */));
+
+  ASSERT_NO_FATALS(RestartClusterSetDDLMode(/* use_legacy = */ false));
+
+  ASSERT_OK(RunRepro(false /* expect_error */));
+}
+
+// TODO(#32073): Also run with transactional DDL, once a retried statement restores the user in
+// that mode.
+class PgLegacyDdlUserContextTest : public LibPqTestBase {
+ protected:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    LibPqTestBase::UpdateMiniClusterOptions(options);
+    for (auto* flags : {&options->extra_master_flags, &options->extra_tserver_flags}) {
+      ToggleDDLMode(*flags, /* use_legacy = */ true);
+      // Fail-on-Conflict, so that a conflicting write aborts the lower-priority transaction.
+      flags->push_back("--enable_wait_queues=false");
+    }
+  }
+
+  // The session is back to its own user and out of any security-restricted operation.
+  static void AssertSessionUserRestored(PGConn& conn) {
+    ASSERT_TRUE(ASSERT_RESULT(conn.FetchRow<bool>("SELECT current_user = session_user")));
+    ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT current_setting('role')")),
+              "none");
+    ASSERT_OK(conn.Execute("CREATE TEMP TABLE restored_check (a int)"));
+    ASSERT_OK(conn.Execute("DROP TABLE restored_check"));
+  }
+};
+
+// An ANALYZE run through SPI switches to the table owner under SECURITY_RESTRICTED_OPERATION.
+// When it fails and the query layer retries the enclosing SELECT, which does not abort the PG
+// transaction, the retry must run as the caller again.
+TEST_F(PgLegacyDdlUserContextTest, RetriedStatementRestoresAnalyzeUser) {
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("CREATE ROLE analyze_owner"));
+  ASSERT_OK(conn.Execute("CREATE TABLE t (k int PRIMARY KEY)"));
+  ASSERT_OK(conn.Execute("INSERT INTO t SELECT generate_series(1, 10)"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t OWNER TO analyze_owner"));
+  // The GUC survives the retry, so only the first attempt runs the ANALYZE, and it fails.
+  ASSERT_OK(conn.Execute(R"#(
+      CREATE FUNCTION analyze_once() RETURNS text LANGUAGE plpgsql AS $$
+      BEGIN
+        IF current_setting('test.analyzed', true) = 'true' THEN
+          RETURN current_user;
+        END IF;
+        PERFORM set_config('test.analyzed', 'true', false);
+        ANALYZE t;
+        RAISE EXCEPTION 'ANALYZE did not fail';
+      END $$
+  )#"));
+  const auto session_user = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT session_user::text"));
+
+  // Holds a write intent on the pg_class row of t, which ANALYZE updates while it runs as the
+  // table owner. The ANALYZE of an auto-ANALYZE connection has the lowest priority, so it is the
+  // one that fails.
+  auto blocker = ASSERT_RESULT(Connect());
+  ASSERT_OK(blocker.Execute("SET yb_non_ddl_txn_for_sys_tables_allowed = on"));
+  ASSERT_OK(blocker.Execute("BEGIN"));
+  ASSERT_OK(blocker.Execute(
+      "UPDATE pg_class SET reltuples = reltuples WHERE oid = 't'::regclass"));
+  ASSERT_OK(conn.Execute("SET yb_use_internal_auto_analyze_service_conn = on"));
+  ASSERT_EQ(ASSERT_RESULT(conn.FetchRow<std::string>("SELECT analyze_once()")), session_user);
+  ASSERT_OK(conn.Execute("RESET yb_use_internal_auto_analyze_service_conn"));
+  ASSERT_OK(blocker.Execute("ROLLBACK"));
+  ASSERT_NO_FATALS(AssertSessionUserRestored(conn));
 }
 
 } // namespace yb::pgwrapper

@@ -72,7 +72,9 @@ typedef enum InstrumentOption
 typedef struct YbPgRpcStats
 {
 	double		count;			/* # of RPCs */
+	double		ops_count;		/* # of operations */
 	double		rows_scanned;	/* # of rows scanned by RPCs */
+	double		rows_received;	/* # of rows received from RPCs */
 	double		wait_time;		/* RPC wait time (ns) */
 } YbPgRpcStats;
 
@@ -82,18 +84,17 @@ typedef struct YbInstrumentation
 	YbPgRpcStats index_reads;
 	YbPgRpcStats catalog_reads;
 	YbPgRpcStats write_flushes;
-	double		tbl_read_ops;
-	double		index_read_ops;
-	double		catalog_read_ops;
 	double		tbl_writes;
 	double		index_writes;
 	double		catalog_writes;
 
-	YbcPgExecStorageMetrics *read_metrics;
-	YbcPgExecStorageMetrics *write_metrics;
+	YbcPgExecStorageMetrics read_metrics;
+	YbcPgExecStorageMetrics write_metrics;
 
 	uint64_t	rows_removed_by_recheck;
 	uint64_t	commit_wait;
+
+	uint32_t max_read_ahead;
 } YbInstrumentation;
 
 typedef struct Instrumentation

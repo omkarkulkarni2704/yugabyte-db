@@ -13,23 +13,21 @@
 
 #pragma once
 
-#include "yb/util/status.h"
+#include "yb/util/status_fwd.h"
 
 #include "yb/common/common_fwd.h"
 #include "yb/common/pgsql_protocol.messages.h"
 #include "yb/common/read_hybrid_time.h"
 
-#include "yb/rpc/rpc_fwd.h"
-
 #include "yb/yql/pggate/pg_gate_fwd.h"
+#include "yb/yql/pggate/ybc_pg_typedefs.h"
 
-namespace yb {
-namespace pggate {
+namespace yb::pggate {
 
 class PgsqlOp {
  public:
-  PgsqlOp(ThreadSafeArena* arena, bool is_region_local)
-      : arena_(arena), is_region_local_(is_region_local) {}
+  PgsqlOp(ThreadSafeArena* arena, const YbcPgTableLocalityInfo& locality_info)
+      : arena_(arena), locality_info_(locality_info) {}
   virtual ~PgsqlOp() = default;
 
   PgsqlOp(const PgsqlOp&) = delete;
@@ -67,8 +65,8 @@ class PgsqlOp {
     active_ = value;
   }
 
-  bool is_region_local() const {
-    return is_region_local_;
+  const YbcPgTableLocalityInfo& locality_info() const {
+    return locality_info_;
   }
 
   void set_read_time(const ReadHybridTime& value) {
@@ -79,11 +77,20 @@ class PgsqlOp {
     return read_time_;
   }
 
+  // Merge streams produce ordered results whether tablet split took place or not.
+  // Therefore if the request paginates fetch routine can append the response pages
+  // to the same operation's stream.
+  void set_is_merge_stream(bool value) {
+    is_merge_stream_ = value;
+  }
+
+  bool is_merge_stream() const {
+    return is_merge_stream_;
+  }
+
   std::string ToString() const;
 
   virtual Status InitPartitionKey(const PgTableDesc& table) = 0;
-
-  virtual Status ConvertBoundsToHashCode() = 0;
 
  private:
   virtual std::string RequestToString() const = 0;
@@ -92,16 +99,18 @@ class PgsqlOp {
   // allowed.
   ThreadSafeArena* arena_;
   bool active_ = false;
-  const bool is_region_local_;
+  const YbcPgTableLocalityInfo locality_info_;
   LWPgsqlResponsePB* response_ = nullptr;
   ReadHybridTime read_time_;
+  bool is_merge_stream_ = false;
 };
 
 class PgsqlReadOp : public PgsqlOp {
  public:
-  PgsqlReadOp(ThreadSafeArena* arena, bool is_region_local);
-  PgsqlReadOp(ThreadSafeArena* arena, const PgTableDesc& desc, bool is_region_local,
-              PgsqlMetricsCaptureType metrics_capture);
+  PgsqlReadOp(ThreadSafeArena* arena, const YbcPgTableLocalityInfo& locality_info);
+  PgsqlReadOp(
+      ThreadSafeArena* arena, const PgTableDesc& desc, const YbcPgTableLocalityInfo& locality_info,
+      PgsqlMetricsCaptureType metrics_capture);
 
   LWPgsqlReadRequestPB& read_request() {
     return read_request_;
@@ -123,12 +132,14 @@ class PgsqlReadOp : public PgsqlOp {
 
   std::string RequestToString() const override;
 
+  // Prepare the "next page" request. Most importantly, copy paging info from the response.
+  // Optionally update the row limit. First page may use "plan limit", while subsequent pages
+  // should return to default.
+  // Returns false if there's no next page (response has no paging info).
+  bool PrepareNextRequest(std::optional<uint64_t> row_limit = std::nullopt);
+
  private:
   Status InitPartitionKey(const PgTableDesc& table) override;
-  Status ConvertBoundsToHashCode() override;
-  // Check if lower_bound/upper_bound are derived from hash code using HashCodeToDocKeyBound().
-  Result<bool> BoundsDerivedFromHashCode();
-  void OverrideBoundWithHashCode(uint16_t hash_code, bool is_lower);
 
   LWPgsqlReadRequestPB read_request_;
 };
@@ -138,7 +149,8 @@ std::shared_ptr<PgsqlReadRequestPB> InitSelect(
 
 class PgsqlWriteOp : public PgsqlOp {
  public:
-  PgsqlWriteOp(ThreadSafeArena* arena, bool need_transaction, bool is_region_local);
+  PgsqlWriteOp(
+      ThreadSafeArena* arena, bool need_transaction, const YbcPgTableLocalityInfo& locality_info);
 
   LWPgsqlWriteRequestPB& write_request() {
     return write_request_;
@@ -170,22 +182,14 @@ class PgsqlWriteOp : public PgsqlOp {
 
  private:
   Status InitPartitionKey(const PgTableDesc& table) override;
-  Status ConvertBoundsToHashCode() override {
-    LOG(DFATAL) << "Not applicable to write ops";
-    return Status::OK();
-  }
 
   LWPgsqlWriteRequestPB write_request_;
   bool need_transaction_;
   HybridTime write_time_;
 };
 
-
-Result<bool> PrepareNextRequest(const PgTableDesc& table, PgsqlReadOp* read_op);
-
 inline auto GetSharedArena(const PgsqlOpPtr& op) {
   return std::shared_ptr<ThreadSafeArena>(op, &op->arena());
 }
 
-}  // namespace pggate
-}  // namespace yb
+}  // namespace yb::pggate

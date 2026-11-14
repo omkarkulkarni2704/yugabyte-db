@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <optional>
 #include <queue>
 #include <unordered_set>
 
@@ -49,10 +50,12 @@ class CDCSDKVirtualWAL {
       {Status::Code::kIllegalState, "Tablet not running"},
       {Status::Code::kNotFound, "Not leader for"},
       {Status::Code::kLeaderNotReadyToServe, "Not ready to serve"},
-      {Status::Code::kNotFound, "Footer for segment"}};
+      {Status::Code::kNotFound, "Footer for segment"},
+      {Status::Code::kIllegalState, "LogReader is not initialized"}};
 
   Status InitVirtualWALInternal(
-      std::unordered_set<TableId> table_list, const HostPort hostport,
+      std::unordered_set<TableId> table_list,
+      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
       const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables);
 
@@ -66,19 +69,19 @@ class CDCSDKVirtualWAL {
       const bool use_vwal_safe_time = false);
 
   Status UpdatePublicationTableListInternal(
-      const std::unordered_set<TableId>& new_tables, const HostPort hostport,
+      const std::unordered_set<TableId>& new_tables,
+      const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
       const CoarseTimePoint deadline);
 
   xrepl::StreamId GetStreamId();
 
   std::vector<TabletId> GetTabletIdsFromVirtualWAL();
 
-  bool ShouldPopulateExplicitCheckpoint(const TabletId& tablet_id);
-
  private:
   struct GetChangesRequestInfo {
     uint64_t safe_hybrid_time;
     int32_t wal_segment_index;
+    int64_t max_index_in_sort_window;
 
     // The following fields will be used to populate from_cdc_sdk_checkpoint object of the next
     // GetChanges RPC call.
@@ -137,7 +140,9 @@ class CDCSDKVirtualWAL {
       const TabletId& parent_tablet_id = "");
 
   Status UpdateTabletMapsOnSplit(
-      const TabletId& parent_tablet_id, const std::vector<TabletId> children_tablets);
+      const TabletId& parent_tablet_id,
+      const std::vector<std::pair<TabletId, GetChangesRequestInfo>>
+          children_tablet_to_next_req_info);
 
   Status GetChangesInternal(
       const std::unordered_set<TabletId> tablet_to_poll_list, const HostPort hostport,
@@ -207,13 +212,61 @@ class CDCSDKVirtualWAL {
 
   Status CheckHashRangeConstraints(const CDCStateTableEntry& slot_entry);
 
+  // Validates that the tablets in the response jointly cover every partition key the slot is
+  // responsible for (either the whole key space or slot_hash_range_).
+  Status ValidateTabletListCoverage(
+      const TableId& table_id, const GetTabletListToPollForCDCResponsePB& resp) const;
+
   Status ValidateAndUpdateVWALSafeTime(const CDCSDKUniqueRecordID& popped_record);
 
   Status UpdateRestartTimeIfRequired();
 
-  bool DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
+  // The catalog change behind a publication refresh, as detected from a sys catalog record.
+  enum class PubRefreshTrigger {
+    kNone,
+    // A pg_publication_rel row added or removed: ALTER PUBLICATION ADD / DROP / SET TABLE, or a
+    // member table dropped.
+    kPublicationTableChanged,
+    // A pg_publication row updated: ALTER PUBLICATION SET (...), RENAME, OWNER.
+    kPublicationUpdated,
+    // A relation created under a FOR ALL TABLES publication.
+    kTableCreated,
+    kTableRewritten,
+    kTableDropped,
+    kReplicationOriginChanged,
+  };
+
+  PubRefreshTrigger DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info);
+
+  bool IsCatalogTableEligibleForCDC(const TableId& table_id) const;
+
+  bool IsDmlOnPgCatalogTableForDetectingDDL(
+      const std::shared_ptr<CDCSDKProtoRecordPB>& record) const;
+
+  std::optional<TableId> GetPublishedTableIdForOid(uint32_t oid) const;
+
+  Result<std::optional<TableId>> GetPublishedTableIdFromPgCatalogRecord(
+      const std::shared_ptr<CDCSDKProtoRecordPB>& record) const;
+
+  Status AddSyntheticDDLRecordFromCatalogDML(
+      const std::shared_ptr<CDCSDKProtoRecordPB>& record, GetConsistentChangesResponsePB* resp,
+      GetConsistentChangesRespMetadata* metadata, uint64_t* resp_records_size);
+
+  bool ShouldPopulateExplicitCheckpoint();
+
+  bool CheckForTableRewriteOrDrop(std::shared_ptr<CDCSDKProtoRecordPB> record);
+
+  void UpdateOidToRelfilenodeMap(
+      const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode);
+
+  std::shared_ptr<CDCServiceProxy> GetCDCServiceProxy(HostPort hostport);
 
   CDCServiceImpl* cdc_service_;
+
+  // The proxy to the CDC service. This is used to call GetChanges locally.
+  // Only applicable when cdc_enable_local_get_changes is enabled.
+  // This is initialized when the first call to GetCDCServiceProxy is made.
+  std::shared_ptr<CDCServiceProxy> local_cdc_service_proxy_{nullptr};
 
   xrepl::StreamId stream_id_;
 
@@ -340,9 +393,26 @@ class CDCSDKVirtualWAL {
   // The table ID of pg_class catalog table for the database on which virtual WAL is polling.
   TableId pg_class_table_id_;
 
+  // The table ID of pg_attribute catalog table for the database on which virtual WAL is polling.
+  // Only populated when TEST_ysql_yb_enable_replication_slot_transactional_ddl is enabled.
+  TableId pg_attribute_table_id_;
+
   // The table ID of pg_publication_rel catalog table for the database on which virtual WAL is
   // polling.
   TableId pg_publication_rel_table_id_;
+
+  // The table ID of pg_publication_rel_prpubid_index. Only populated when transactional DDL is
+  // enabled.
+  TableId pg_publication_rel_prpubid_index_table_id_;
+
+  // The table ID of pg_replication_origin catalog.
+  TableId pg_replication_origin_table_id_;
+
+  // The table ID of pg_publication catalog table for the database on which virtual WAL is polling.
+  TableId pg_publication_table_id_;
+
+  // The PG database OID for the namespace on which this virtual WAL is polling.
+  uint32_t pg_database_oid_ = 0;
 
   // The list of publication OIDs that are being polled by the virtual WAL.
   std::unordered_set<uint32_t> publications_list_;
@@ -350,8 +420,19 @@ class CDCSDKVirtualWAL {
   // Indicates whether any of the publications being polled is an "ALL TABLES" publication.
   bool pub_all_tables_ = false;
 
+  // The commit time of the last (latest) DDL record encountered by the virtual WAL.
+  HybridTime last_seen_ddl_commit_time_ = HybridTime::kInvalid;
+
   // The last slot restart time which was updated in the cdc_state table.
-  uint64_t last_persisted_record_id_commit_time_;
+  HybridTime last_persisted_record_id_commit_time_;
+
+  // Maintains the mapping between table's PG OID and relfilenode. This is used in detecting DDLs
+  // that cause table rewrites.
+  std::unordered_map<uint32_t, uint32_t> oid_to_relfilenode_;
+
+  // This decides whether to use pub refresh mechanism or to the mechanism to poll the sys catalog
+  // tablet for determining changes to the publication.
+  bool detect_publication_changes_implicitly_ = false;
 };
 
 }  // namespace cdc

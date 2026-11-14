@@ -10,10 +10,15 @@
 
 package com.yugabyte.yw.cloud;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.common.utils.Pair;
+import java.io.IOException;
 import java.util.EnumSet;
 import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
 
 public class PublicCloudConstants {
 
@@ -28,16 +33,27 @@ public class PublicCloudConstants {
   public static final String VOLUME_API_NAME_GP2 = "gp2";
   public static final String VOLUME_API_NAME_GP3 = "gp3";
   public static final String VOLUME_API_NAME_IO1 = "io1";
+  public static final String VOLUME_API_NAME_IO2 = "io2";
 
   public static final String GROUP_EBS_IOPS = "EBS IOPS";
   public static final String GROUP_EBS_THROUGHPUT = "EBS Throughput";
 
   public static final String IO1_SIZE = "io1.size";
   public static final String IO1_PIOPS = "io1.piops";
+  public static final String IO2_SIZE = "io2.size";
+  public static final String IO2_PIOPS = "io2.piops";
   public static final String GP2_SIZE = "gp2.size";
   public static final String GP3_SIZE = "gp3.size";
   public static final String GP3_PIOPS = "gp3.piops";
   public static final String GP3_THROUGHPUT = "gp3.throughput";
+
+  /** OCI meter PriceComponent codes (rates, not per-shape SKUs). */
+  public static final String OCI_COMPUTE_OCPU_FORMAT = "oci.compute.%s.ocpu";
+
+  public static final String OCI_COMPUTE_MEMORY_FORMAT = "oci.compute.%s.memory";
+  public static final String OCI_COMPUTE_NVME_FORMAT = "oci.compute.%s.nvme";
+  public static final String OCI_BLOCK_STORAGE = "oci.block.storage";
+  public static final String OCI_BLOCK_VPU = "oci.block.vpu";
 
   public enum Tenancy {
     Shared,
@@ -85,6 +101,20 @@ public class PublicCloudConstants {
       }
       throw new IllegalArgumentException("Unknown architecture: " + strType);
     }
+
+    @Slf4j
+    public static class JSONDeserializer extends JsonDeserializer<Architecture> {
+      @Override
+      public Architecture deserialize(JsonParser p, DeserializationContext ctxt)
+          throws IOException {
+        String text = p.getText();
+        log.trace("Deserializing architecture: {}", text);
+        if (text == null || text.isEmpty()) {
+          return null;
+        }
+        return parse(text);
+      }
+    }
   }
 
   /**
@@ -93,8 +123,9 @@ public class PublicCloudConstants {
    */
   public enum StorageType {
     IO1(Common.CloudType.aws, new Pair<>(100, 64000)),
+    IO2(Common.CloudType.aws, new Pair<>(100, 256000)),
     GP2(Common.CloudType.aws),
-    GP3(Common.CloudType.aws, new Pair<>(3000, 16000), new Pair<>(125, 1000)),
+    GP3(Common.CloudType.aws, new Pair<>(3000, 80000), new Pair<>(125, 2000)),
     Scratch(Common.CloudType.gcp),
     Persistent(Common.CloudType.gcp),
     Hyperdisk_Balanced(Common.CloudType.gcp, new Pair<>(3000, 160000), new Pair<>(250, 2400)),
@@ -103,6 +134,10 @@ public class PublicCloudConstants {
     Premium_LRS(Common.CloudType.azu),
     PremiumV2_LRS(Common.CloudType.azu, new Pair<>(3000, 80_000), new Pair<>(1, 1200)),
     UltraSSD_LRS(Common.CloudType.azu, new Pair<>(100, 160_000), new Pair<>(1, 3814)),
+    // OCI Block Volume storage types
+    OCI_Balanced(Common.CloudType.oci),
+    OCI_HigherPerformance(Common.CloudType.oci),
+    OCI_LowerCost(Common.CloudType.oci),
     Local(Common.CloudType.local);
 
     @Getter private final Common.CloudType cloudType;

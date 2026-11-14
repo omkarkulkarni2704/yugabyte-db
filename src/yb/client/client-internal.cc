@@ -35,8 +35,6 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
-#include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -53,18 +51,15 @@
 #include "yb/client/meta_cache.h"
 #include "yb/client/table_info.h"
 
-#include "yb/qlexpr/index.h"
 #include "yb/common/common_util.h"
 #include "yb/common/redis_constants_common.h"
-#include "yb/common/tablespace_parser.h"
 #include "yb/common/schema.h"
 #include "yb/common/schema_pbutil.h"
+#include "yb/common/tablespace_parser.h"
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/strings/join.h"
-#include "yb/gutil/strings/substitute.h"
-#include "yb/gutil/sysinfo.h"
 
 #include "yb/master/master_admin.proxy.h"
 #include "yb/master/master_backup.proxy.h"
@@ -72,25 +67,24 @@
 #include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_dcl.proxy.h"
 #include "yb/master/master_ddl.proxy.h"
-#include "yb/master/master_replication.proxy.h"
-#include "yb/master/master_encryption.proxy.h"
-#include "yb/master/master_test.proxy.h"
 #include "yb/master/master_defaults.h"
-#include "yb/master/master_error.h"
+#include "yb/master/master_encryption.proxy.h"
+#include "yb/master/master_replication.proxy.h"
 #include "yb/master/master_rpc.h"
+#include "yb/master/master_test.proxy.h"
 #include "yb/master/master_util.h"
 
+#include "yb/qlexpr/index.h"
+
 #include "yb/rpc/messenger.h"
-#include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_controller.h"
 
-#include "yb/tools/yb-admin_util.h"
+#include "yb/server/clock.h"
+
 #include "yb/util/atomic.h"
-#include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
-#include "yb/util/metric_entity.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/result.h"
@@ -120,7 +114,7 @@ DECLARE_int64(reset_master_leader_timeout_ms);
 
 DECLARE_string(flagfile);
 
-DECLARE_bool(TEST_ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
 
 namespace yb {
 
@@ -266,6 +260,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE(ListNamespaces);
 YB_CLIENT_SPECIALIZE_SIMPLE(ListTablegroups);
 YB_CLIENT_SPECIALIZE_SIMPLE(ListTables);
 YB_CLIENT_SPECIALIZE_SIMPLE(ListUDTypes);
+YB_CLIENT_SPECIALIZE_SIMPLE(StartTableBackfill);
 YB_CLIENT_SPECIALIZE_SIMPLE(TruncateTable);
 YB_CLIENT_SPECIALIZE_SIMPLE(ValidateReplicationInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE(GetObjectLockStatus);
@@ -286,6 +281,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, GetYsqlCatalogConfig);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, RedisConfigGet);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, RedisConfigSet);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, ReservePgsqlOids);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, GetYsqlYbSystemTableInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, GetStatefulServiceLocation);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Client, GetTabletsMetadata);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Cluster, GetAutoFlagsConfig);
@@ -311,6 +307,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, ListCDCStreams);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, UpdateCDCStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RemoveTablesFromCDCSDKStream);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsObjectPartOfXRepl);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsNamespacePartOfCDCSDK);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsBootstrapRequired);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetUDTypeMetadata);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetTableSchemaFromSysCatalog);
@@ -318,6 +315,7 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, UpdateConsumerOnProducerSplit);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, UpdateConsumerOnProducerMetadata);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, InsertHistoricalColocatedSchemaPacking);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, InsertPackedSchemaForXClusterTarget);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, HandleNewSchemaForAutomaticXClusterTarget);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetXClusterSafeTime);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, BootstrapProducer);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, XClusterReportNewAutoFlagConfigVersion);
@@ -334,12 +332,17 @@ YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, IsAlterXClusterReplicationDone);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, DeleteUniverseReplication);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RepairOutboundXClusterReplicationGroupAddTable);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RepairOutboundXClusterReplicationGroupRemoveTable);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, DeleteXClusterWalAnchorStreams);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, RecordXClusterStreamBootstrapInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetXClusterOutboundReplicationGroups);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetXClusterOutboundReplicationGroupInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetUniverseReplications);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, GetUniverseReplicationInfo);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, WaitForReplicationDrain);
 YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, XClusterEnsureSequenceUpdatesAreInWal);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, XClusterStopPersisting);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, XClusterStartPersisting);
+YB_CLIENT_SPECIALIZE_SIMPLE_EX(Replication, XClusterGetPersistenceBlockMap);
 
 #define YB_CLIENT_SPECIALIZE_SIMPLE_EX_EACH(i, data, set) YB_CLIENT_SPECIALIZE_SIMPLE_EX set
 
@@ -389,8 +392,8 @@ Status CheckTabletLocations(
 YBClient::Data::Data()
     : leader_master_rpc_(rpcs_.InvalidHandle()),
       latest_observed_hybrid_time_(YBClient::kNoHybridTime),
-      id_(ClientId::GenerateRandom()),
-      log_prefix_(Format("Client $0: ", id_)) {
+      request_id_allocator_(internal::CreateRequestIdAllocator()),
+      log_prefix_(Format("Client $0: ", request_id_allocator_->client_id())) {
   for(auto& cache : tserver_count_cached_) {
     cache.store(0, std::memory_order_relaxed);
   }
@@ -632,8 +635,12 @@ Status YBClient::Data::IsCreateTableInProgress(
     return STATUS(InternalError, "Cannot query IsCreateTableInProgress without table info");
   }
 
+  // This check is fast, so use the default RPC timeout.  The deadline is for the whole create,
+  // which can be long (e.g., xcluster_automatic_target_create_table_ddl_rpc_timeout_sec).
+  const auto rpc_deadline = std::min(deadline, CoarseMonoClock::Now() + default_rpc_timeout_);
   auto status = SyncLeaderMasterRpc(
-      deadline, req, &resp, "IsCreateTableDone", &master::MasterDdlProxy::IsCreateTableDoneAsync);
+      rpc_deadline, req, &resp, "IsCreateTableDone",
+      &master::MasterDdlProxy::IsCreateTableDoneAsync);
 
   *create_in_progress = !resp.done();
   return status;
@@ -681,7 +688,7 @@ Status YBClient::Data::DeleteTable(
     DCHECK(!wait);
     txn->ToPB(req.mutable_transaction());
     req.set_ysql_yb_ddl_rollback_enabled(true);
-    if (FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support) {
+    if (YsqlDdlSavepointEnabled()) {
       req.set_sub_transaction_id(sub_transaction_id);
     }
   }
@@ -803,6 +810,8 @@ Status YBClient::Data::TruncateTables(
   // Spin until the table is fully truncated, if requested.
   if (wait) {
     for (const auto& table_id : table_ids) {
+      // For YCQL tables this call also must wait for the related indexes.
+      // See CatalogManager::IsTruncateTableDone for details.
       RETURN_NOT_OK(WaitForTruncateTableToFinish(client, table_id, deadline));
     }
   }
@@ -868,7 +877,10 @@ Status YBClient::Data::CreateTablegroup(
   if (txn) {
     txn->ToPB(req.mutable_transaction());
     req.set_ysql_yb_ddl_rollback_enabled(YsqlDdlRollbackEnabled());
-    if (FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support) {
+    // sub_transaction_id can be 0 when the CREATE INDEX statement is executed in separate DDL
+    // transactions even when transactional DDL is enabled. For separate DDL transactions, we do not
+    // support savepoints, so don't forward an invalid value of sub_transaction_id to yb-master.
+    if (YsqlDdlSavepointEnabled() && sub_transaction_id >= kMinSubTransactionId) {
       req.set_sub_transaction_id(sub_transaction_id);
     }
   }
@@ -954,7 +966,7 @@ Status YBClient::Data::DeleteTablegroup(
     txn->ToPB(req.mutable_transaction());
     req.set_ysql_yb_ddl_rollback_enabled(true);
     wait = false;
-    if (FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support) {
+    if (YsqlDdlSavepointEnabled()) {
       req.set_sub_transaction_id(sub_transaction_id);
     }
   }
@@ -994,6 +1006,7 @@ Status YBClient::Data::BackfillIndex(YBClient* client,
                                      const YBTableName& index_name,
                                      const TableId& index_id,
                                      CoarseTimePoint deadline,
+                                     std::optional<TransactionMetadata> requester_transaction,
                                      bool wait) {
   BackfillIndexRequestPB req;
   BackfillIndexResponsePB resp;
@@ -1003,6 +1016,9 @@ Status YBClient::Data::BackfillIndex(YBClient* client,
   }
   if (!index_id.empty()) {
     req.mutable_index_identifier()->set_table_id(index_id);
+  }
+  if (requester_transaction.has_value()) {
+    requester_transaction->ToPB(req.mutable_requester_transaction());
   }
 
   RETURN_NOT_OK((SyncLeaderMasterRpc(
@@ -1037,7 +1053,11 @@ Status YBClient::Data::IsBackfillIndexInProgress(YBClient* client,
   *backfill_in_progress = true;
   if (!index_info->backfill_error_message().empty()) {
     *backfill_in_progress = false;
-    return STATUS(Aborted, index_info->backfill_error_message());
+    // backfill_status preserves the error codes (such as the PostgreSQL error code) but may be
+    // stale after a rollback: an old master clears only backfill_error_message on success.
+    return index_info->backfill_status().ok()
+        ? STATUS(Aborted, index_info->backfill_error_message())
+        : index_info->backfill_status().CloneAndReplaceCode(Status::kAborted);
   } else if (index_info->index_permissions() > IndexPermissions::INDEX_PERM_DO_BACKFILL) {
     *backfill_in_progress = false;
   }
@@ -1416,13 +1436,17 @@ Result<TableCompactionStatus> YBClient::Data::GetCompactionStatus(
     }
 
     replica_statuses.push_back(TabletReplicaFullCompactionStatus{
-        replica_status.ts_id(), replica_status.tablet_id(), replica_status.full_compaction_state(),
-        HybridTime(replica_status.last_full_compaction_time())});
+        .ts_id = replica_status.ts_id(),
+        .tablet_id = replica_status.tablet_id(),
+        .full_compaction_state = replica_status.full_compaction_state(),
+        .last_full_compaction_time = HybridTime(replica_status.last_full_compaction_time())});
   }
 
   return TableCompactionStatus{
-      resp.full_compaction_state(), HybridTime(resp.last_full_compaction_time()),
-      HybridTime(resp.last_request_time()), std::move(replica_statuses)};
+      .full_compaction_state = resp.full_compaction_state(),
+      .last_full_compaction_time = HybridTime(resp.last_full_compaction_time()),
+      .last_request_time = HybridTime(resp.last_request_time()),
+      .replica_statuses = std::move(replica_statuses)};
 }
 
 bool YBClient::Data::IsTabletServerLocal(const RemoteTabletServer& rts) const {
@@ -1452,7 +1476,7 @@ class GetTableSchemaRpc
                     master::IncludeHidden include_hidden = master::IncludeHidden::kFalse);
   GetTableSchemaRpc(YBClient* client,
                     StatusCallback user_cb,
-                    const TableId& table_id,
+                    TableIdView table_id,
                     YBTableInfo* info,
                     CoarseTimePoint deadline,
                     master::IncludeHidden include_hidden,
@@ -1460,7 +1484,7 @@ class GetTableSchemaRpc
 
   std::string ToString() const override;
 
-  virtual ~GetTableSchemaRpc();
+  ~GetTableSchemaRpc() override;
 
  private:
   GetTableSchemaRpc(YBClient* client,
@@ -1480,6 +1504,52 @@ class GetTableSchemaRpc
   master::GetTableSchemaResponsePB* resp_copy_;
 };
 
+// Gets a namespace's info from the leader master. See ClientMasterRpc.
+class GetNamespaceInfoRpc
+    : public ClientMasterRpc<master::GetNamespaceInfoRequestPB,
+                             master::GetNamespaceInfoResponsePB> {
+ public:
+  GetNamespaceInfoRpc(YBClient* client,
+                      const NamespaceId& namespace_id,
+                      std::shared_ptr<master::GetNamespaceInfoResponsePB> resp,
+                      StdStatusCallback user_cb,
+                      CoarseTimePoint deadline)
+      : ClientMasterRpc(client, deadline),
+        resp_copy_(std::move(resp)),
+        user_cb_(std::move(user_cb)) {
+    req_.mutable_namespace_()->set_id(namespace_id);
+  }
+
+  std::string ToString() const override {
+    return Format(
+        "GetNamespaceInfoRpc(namespace_id: $0, num_attempts: $1)",
+        req_.namespace_().id(), num_attempts());
+  }
+
+  ~GetNamespaceInfoRpc() override = default;
+
+ private:
+  void CallRemoteMethod() override {
+    master_ddl_proxy()->GetNamespaceInfoAsync(
+        req_, &resp_, mutable_retrier()->mutable_controller(),
+        std::bind(&GetNamespaceInfoRpc::Finished, this, Status::OK()));
+  }
+
+  void ProcessResponse(const Status& status) override {
+    if (status.ok()) {
+      resp_copy_->Swap(&resp_);
+    } else {
+      LOG(WARNING) << ToString() << " failed: " << status.ToString();
+    }
+    user_cb_(status);
+  }
+
+  // Held rather than borrowed so that the response outlives the RPC regardless of what the
+  // caller does after starting it.
+  std::shared_ptr<master::GetNamespaceInfoResponsePB> resp_copy_;
+  StdStatusCallback user_cb_;
+};
+
 // Gets all table schemas for a tablegroup from the leader master. See ClientMasterRpc.
 class GetTablegroupSchemaRpc
     : public ClientMasterRpc<GetTablegroupSchemaRequestPB, GetTablegroupSchemaResponsePB> {
@@ -1492,7 +1562,7 @@ class GetTablegroupSchemaRpc
 
   std::string ToString() const override;
 
-  virtual ~GetTablegroupSchemaRpc();
+  ~GetTablegroupSchemaRpc() override;
 
  private:
   GetTablegroupSchemaRpc(YBClient* client,
@@ -1517,9 +1587,9 @@ master::TableIdentifierPB ToTableIdentifierPB(const YBTableName& table_name) {
   return id;
 }
 
-master::TableIdentifierPB ToTableIdentifierPB(const TableId& table_id) {
+master::TableIdentifierPB ToTableIdentifierPB(TableIdView table_id) {
   master::TableIdentifierPB id;
-  id.set_table_id(table_id);
+  id.set_table_id(table_id.data(), table_id.size());
   return id;
 }
 
@@ -1585,7 +1655,7 @@ GetTableSchemaRpc::GetTableSchemaRpc(YBClient* client,
 
 GetTableSchemaRpc::GetTableSchemaRpc(YBClient* client,
                                      StatusCallback user_cb,
-                                     const TableId& table_id,
+                                     TableIdView table_id,
                                      YBTableInfo* info,
                                      CoarseTimePoint deadline,
                                      master::IncludeHidden include_hidden,
@@ -1709,7 +1779,7 @@ class CreateXClusterStreamRpc
 
   string ToString() const override;
 
-  virtual ~CreateXClusterStreamRpc();
+  ~CreateXClusterStreamRpc() override;
 
  private:
   void CallRemoteMethod() override;
@@ -1764,7 +1834,7 @@ class DeleteCDCStreamRpc
 
   string ToString() const override;
 
-  virtual ~DeleteCDCStreamRpc();
+  ~DeleteCDCStreamRpc() override;
 
  private:
   void CallRemoteMethod() override;
@@ -1824,7 +1894,7 @@ class CreateSnapshotRpc
     return Format("CreateSnapshotRpc(num_attempts: $0)", num_attempts());
   }
 
-  virtual ~CreateSnapshotRpc() {}
+  ~CreateSnapshotRpc() override {}
 
  private:
   void CallRemoteMethod() override {
@@ -1864,7 +1934,8 @@ class CreateSnapshotRpc
 };
 
 class BootstrapProducerRpc
-    : public ClientMasterRpc<BootstrapProducerRequestPB, BootstrapProducerResponsePB> {
+    : public ClientMasterRpc<
+          master::BootstrapProducerRequestPB, master::BootstrapProducerResponsePB> {
  public:
   BootstrapProducerRpc(
       YBClient* client, BootstrapProducerCallback user_cb, CoarseTimePoint deadline)
@@ -1910,7 +1981,7 @@ class BootstrapProducerRpc
         num_attempts());
   }
 
-  virtual ~BootstrapProducerRpc() {}
+  ~BootstrapProducerRpc() override {}
 
  private:
   void CallRemoteMethod() override {
@@ -1976,7 +2047,7 @@ class GetCDCDBStreamInfoRpc : public ClientMasterRpc<GetCDCDBStreamInfoRequestPB
 
   std::string ToString() const override;
 
-  virtual ~GetCDCDBStreamInfoRpc() = default;
+  ~GetCDCDBStreamInfoRpc() override = default;
 
  private:
   void CallRemoteMethod() override;
@@ -2031,11 +2102,13 @@ class GetCDCStreamRpc : public ClientMasterRpc<GetCDCStreamRequestPB, GetCDCStre
       const xrepl::StreamId& stream_id,
       ObjectId* object_id,
       std::unordered_map<std::string, std::string>* options,
-      CoarseTimePoint deadline);
+      CoarseTimePoint deadline,
+      bool* xcluster_use_target_applied_filter,
+      std::vector<TabletId>* xcluster_bootstrap_tablet_ids);
 
   std::string ToString() const override;
 
-  virtual ~GetCDCStreamRpc();
+  ~GetCDCStreamRpc() override;
 
  private:
   void CallRemoteMethod() override;
@@ -2045,6 +2118,8 @@ class GetCDCStreamRpc : public ClientMasterRpc<GetCDCStreamRequestPB, GetCDCStre
   xrepl::StreamId stream_id_;
   ObjectId* object_id_;
   std::unordered_map<std::string, std::string>* options_;
+  bool* xcluster_use_target_applied_filter_;
+  std::vector<TabletId>* xcluster_bootstrap_tablet_ids_;
 };
 
 GetCDCStreamRpc::GetCDCStreamRpc(
@@ -2053,12 +2128,16 @@ GetCDCStreamRpc::GetCDCStreamRpc(
     const xrepl::StreamId& stream_id,
     TableId* object_id,
     std::unordered_map<std::string, std::string>* options,
-    CoarseTimePoint deadline)
+    CoarseTimePoint deadline,
+    bool* xcluster_use_target_applied_filter,
+    std::vector<TabletId>* xcluster_bootstrap_tablet_ids)
     : ClientMasterRpc(client, deadline),
       user_cb_(std::move(user_cb)),
       stream_id_(stream_id),
       object_id_(DCHECK_NOTNULL(object_id)),
-      options_(DCHECK_NOTNULL(options)) {
+      options_(DCHECK_NOTNULL(options)),
+      xcluster_use_target_applied_filter_(xcluster_use_target_applied_filter),
+      xcluster_bootstrap_tablet_ids_(xcluster_bootstrap_tablet_ids) {
   req_.set_stream_id(stream_id_.ToString());
 }
 
@@ -2090,6 +2169,15 @@ void GetCDCStreamRpc::ProcessResponse(const Status& status) {
     for (const auto& option : resp_.stream().options()) {
       options_->emplace(option.key(), option.value());
     }
+
+    if (xcluster_use_target_applied_filter_) {
+      *xcluster_use_target_applied_filter_ = resp_.stream().xcluster_use_target_applied_filter();
+    }
+
+    if (xcluster_bootstrap_tablet_ids_) {
+      const auto& tablet_ids = resp_.stream().xcluster_bootstrap_info().checkpointed_tablet_ids();
+      xcluster_bootstrap_tablet_ids_->assign(tablet_ids.begin(), tablet_ids.end());
+    }
   }
   user_cb_(status);
 }
@@ -2114,7 +2202,7 @@ class DeleteNotServingTabletRpc
         num_attempts());
   }
 
-  virtual ~DeleteNotServingTabletRpc() = default;
+  ~DeleteNotServingTabletRpc() override = default;
 
  private:
   void CallRemoteMethod() override {
@@ -2155,7 +2243,7 @@ class GetTableLocationsRpc
         req_.require_tablets_running(), num_attempts());
   }
 
-  virtual ~GetTableLocationsRpc() = default;
+  ~GetTableLocationsRpc() override = default;
 
  private:
   void CallRemoteMethod() override {
@@ -2198,6 +2286,71 @@ class GetTableLocationsRpc
   GetTableLocationsCallback user_cb_;
 };
 
+class GetTabletLocationsRpc
+    : public ClientMasterRpc<
+          master::GetTabletLocationsRequestPB, master::GetTabletLocationsResponsePB> {
+ public:
+  GetTabletLocationsRpc(
+      YBClient* client, const std::vector<TabletId>& tablet_ids,
+      master::IncludeHidden include_hidden, GetTabletLocationsCallback user_cb,
+      CoarseTimePoint deadline)
+      : ClientMasterRpc(client, deadline), user_cb_(std::move(user_cb)) {
+    req_.mutable_tablet_ids()->Reserve(narrow_cast<int>(tablet_ids.size()));
+    for (const auto& tablet_id : tablet_ids) {
+      req_.add_tablet_ids(tablet_id);
+    }
+    req_.set_include_hidden(include_hidden);
+  }
+
+  std::string ToString() const override {
+    return Format(
+        "GetTabletLocationsRpc(tablet_ids: $0, include_hidden: $1, num_attempts: $2)",
+        AsString(req_.tablet_ids()), req_.include_hidden(), num_attempts());
+  }
+
+  ~GetTabletLocationsRpc() override = default;
+
+ private:
+  void CallRemoteMethod() override {
+    master_client_proxy()->GetTabletLocationsAsync(
+        req_, &resp_, mutable_retrier()->mutable_controller(),
+        std::bind(&GetTabletLocationsRpc::Finished, this, Status::OK()));
+  }
+
+  bool ShouldRetry(const Status& status) override {
+    if (status.IsShutdownInProgress() || status.IsAborted() || status.IsNotFound() ||
+        status.IsInvalidArgument()) {
+      // Permanent errors.
+      LOG(WARNING) << ToString() << " failed: " << status;
+      return false;
+    }
+    if (!status.ok()) {
+      YB_LOG_EVERY_N_SECS(WARNING, 10)
+          << ToString() << ": error getting tablet locations: " << status << ", retrying.";
+      return true;
+    }
+    for (const auto& error : resp_.errors()) {
+      if (StatusFromPB(error.status()).IsServiceUnavailable()) {
+        YB_LOG_EVERY_N_SECS(WARNING, 10)
+            << ToString() << ": tablet " << error.tablet_id() << " is not running, retrying.";
+        resp_.Clear();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ProcessResponse(const Status& status) override {
+    if (status.ok()) {
+      user_cb_(&resp_);
+    } else {
+      user_cb_(status);
+    }
+  }
+
+  GetTabletLocationsCallback user_cb_;
+};
+
 // A simple RPC that keeps retrying if resp has not_ready set.
 class GetXClusterStreamsRpc
     : public ClientMasterRpc<
@@ -2229,12 +2382,13 @@ class GetXClusterStreamsRpc
 
   Status Init(
       const xcluster::ReplicationGroupId& replication_group_id, const NamespaceId& namespace_id,
-      const std::vector<TableId>& source_table_ids) {
+      const std::vector<TableId>& source_table_ids, bool create_stream_if_missing) {
     req_.set_replication_group_id(replication_group_id.ToString());
     req_.set_namespace_id(namespace_id);
     for (const auto& table_id : source_table_ids) {
       req_.add_source_table_ids(table_id);
     }
+    req_.set_create_stream_if_missing(create_stream_if_missing);
     return Status::OK();
   }
 
@@ -2244,7 +2398,7 @@ class GetXClusterStreamsRpc
         req_.replication_group_id(), num_attempts());
   }
 
-  virtual ~GetXClusterStreamsRpc() {}
+  ~GetXClusterStreamsRpc() override {}
 
  private:
   void CallRemoteMethod() override {
@@ -2299,7 +2453,7 @@ class IsXClusterBootstrapRequiredRpc : public ClientMasterRpc<
         req_.replication_group_id(), num_attempts());
   }
 
-  virtual ~IsXClusterBootstrapRequiredRpc() {}
+  ~IsXClusterBootstrapRequiredRpc() override {}
 
  private:
   void CallRemoteMethod() override {
@@ -2350,7 +2504,7 @@ class AcquireObjectLocksGlobalRpc
         num_attempts());
   }
 
-  virtual ~AcquireObjectLocksGlobalRpc() {}
+  ~AcquireObjectLocksGlobalRpc() override {}
 
  private:
   Status ResponseStatus() override {
@@ -2404,7 +2558,7 @@ class ReleaseObjectLocksGlobalRpc
         num_attempts());
   }
 
-  virtual ~ReleaseObjectLocksGlobalRpc() {}
+  ~ReleaseObjectLocksGlobalRpc() override {}
 
  private:
   Status ResponseStatus() override {
@@ -2420,6 +2574,48 @@ class ReleaseObjectLocksGlobalRpc
     master_ddl_proxy()->ReleaseObjectLocksGlobalAsync(
         req_, &resp_, mutable_retrier()->mutable_controller(),
         std::bind(&ReleaseObjectLocksGlobalRpc::Finished, this, Status::OK()));
+  }
+
+  void ProcessResponse(const Status& status) override {
+    if (!status.ok()) {
+      LOG(WARNING) << ToString() << " failed: " << status.ToString();
+    }
+    user_cb_(status);
+  }
+
+  StdStatusCallback user_cb_;
+};
+
+class WaitForLockersMultipleGlobalRpc
+    : public ClientMasterRpc<
+          master::WaitForLockersMultipleGlobalRequestPB,
+          master::WaitForLockersMultipleGlobalResponsePB> {
+ public:
+  WaitForLockersMultipleGlobalRpc(
+      YBClient* client, master::WaitForLockersMultipleGlobalRequestPB request,
+      StdStatusCallback user_cb, CoarseTimePoint deadline)
+      : ClientMasterRpc(client, deadline), user_cb_(std::move(user_cb)) {
+    req_.CopyFrom(request);
+  }
+
+  string ToString() const override {
+    return Format(
+        "WaitForLockersMultipleGlobal (request: $0, num_attempts: $1)", req_.DebugString(),
+        num_attempts());
+  }
+
+  ~WaitForLockersMultipleGlobalRpc() override {}
+
+ private:
+  Status ResponseStatus() override {
+    return StatusFromResp(resp_);
+  }
+
+  void CallRemoteMethod() override {
+    VLOG(2) << "Calling WaitForLockersMultipleGlobal with request: " << req_.DebugString();
+    master_ddl_proxy()->WaitForLockersMultipleGlobalAsync(
+        req_, &resp_, mutable_retrier()->mutable_controller(),
+        std::bind(&WaitForLockersMultipleGlobalRpc::Finished, this, Status::OK()));
   }
 
   void ProcessResponse(const Status& status) override {
@@ -2449,7 +2645,7 @@ Status YBClient::Data::GetTableSchema(YBClient* client,
 }
 
 Status YBClient::Data::GetTableSchema(YBClient* client,
-                                      const TableId& table_id,
+                                      TableIdView table_id,
                                       CoarseTimePoint deadline,
                                       YBTableInfo* info,
                                       master::IncludeHidden include_hidden,
@@ -2484,7 +2680,7 @@ Status YBClient::Data::GetTableSchema(YBClient* client,
 }
 
 Status YBClient::Data::GetTableSchema(YBClient* client,
-                                      const TableId& table_id,
+                                      TableIdView table_id,
                                       CoarseTimePoint deadline,
                                       std::shared_ptr<YBTableInfo> info,
                                       StatusCallback callback,
@@ -2514,6 +2710,22 @@ Status YBClient::Data::GetTablegroupSchemaById(
       info.get(),
       deadline);
   return Status::OK();
+}
+
+void YBClient::Data::GetNamespaceInfo(
+    YBClient* client,
+    const NamespaceId& namespace_id,
+    CoarseTimePoint deadline,
+    std::shared_ptr<master::GetNamespaceInfoResponsePB> resp,
+    StdStatusCallback callback) {
+  auto rpc = std::make_shared<internal::GetNamespaceInfoRpc>(
+      client, namespace_id, std::move(resp), callback, deadline);
+  // Registration fails once rpcs_ is shutting down, and an rpc rejected there is aborted before
+  // it is sent, so its own callback never runs. Report that to the caller here.
+  auto status = rpcs_.RegisterAndStartStatus(rpc, rpc->RpcHandle());
+  if (!status.ok()) {
+    callback(status);
+  }
 }
 
 Result<IndexPermissions> YBClient::Data::GetIndexPermissions(
@@ -2675,14 +2887,18 @@ void YBClient::Data::GetCDCStream(
     std::shared_ptr<ObjectId> object_id,
     std::shared_ptr<std::unordered_map<std::string, std::string>> options,
     CoarseTimePoint deadline,
-    StdStatusCallback callback) {
+    StdStatusCallback callback,
+    std::shared_ptr<bool> xcluster_use_target_applied_filter,
+    std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids) {
   auto rpc = StartRpc<internal::GetCDCStreamRpc>(
       client,
       callback,
       stream_id,
       object_id.get(),
       options.get(),
-      deadline);
+      deadline,
+      xcluster_use_target_applied_filter.get(),
+      xcluster_bootstrap_tablet_ids.get());
 }
 
 void YBClient::Data::DeleteNotServingTablet(
@@ -2705,6 +2921,13 @@ void YBClient::Data::ReleaseObjectLocksGlobalAsync(
   auto rpc = StartRpc<internal::ReleaseObjectLocksGlobalRpc>(client, request, callback, deadline);
 }
 
+void YBClient::Data::WaitForLockersMultipleGlobalAsync(
+    YBClient* client, master::WaitForLockersMultipleGlobalRequestPB request,
+    CoarseTimePoint deadline, StdStatusCallback callback) {
+  auto rpc = StartRpc<internal::WaitForLockersMultipleGlobalRpc>(
+      client, request, callback, deadline);
+}
+
 void YBClient::Data::GetTableLocations(
     YBClient* client, const TableId& table_id, const int32_t max_tablets,
     const RequireTabletsRunning require_tablets_running, const PartitionsOnly partitions_only,
@@ -2712,6 +2935,14 @@ void YBClient::Data::GetTableLocations(
   auto rpc = StartRpc<internal::GetTableLocationsRpc>(
       client, table_id, max_tablets, require_tablets_running, partitions_only,
       callback, deadline);
+}
+
+void YBClient::Data::GetTabletLocations(
+    YBClient* client, const std::vector<TabletId>& tablet_ids,
+    master::IncludeHidden include_hidden, CoarseTimePoint deadline,
+    GetTabletLocationsCallback callback) {
+  auto rpc = StartRpc<internal::GetTabletLocationsRpc>(
+      client, tablet_ids, include_hidden, std::move(callback), deadline);
 }
 
 void YBClient::Data::LeaderMasterDetermined(const Status& status,
@@ -2965,7 +3196,7 @@ Status YBClient::Data::RemoveMasterAddress(const HostPort& addr) {
   {
     auto str = addr.ToString();
     std::lock_guard l(master_server_addrs_lock_);
-    auto it = std::find(master_server_addrs_.begin(), master_server_addrs_.end(), str);
+    auto it = std::ranges::find(master_server_addrs_, str);
     if (it != master_server_addrs_.end()) {
       master_server_addrs_.erase(it, it + str.size());
     }
@@ -3043,7 +3274,8 @@ Result<TableSizeInfo> YBClient::Data::GetTableDiskSize(
     return StatusFromPB(resp.error().status());
   }
 
-  return TableSizeInfo{resp.size(), resp.num_missing_tablets()};
+  return TableSizeInfo{
+      .table_size = resp.size(), .num_missing_tablets = resp.num_missing_tablets()};
 }
 
 Status YBClient::Data::ReportYsqlDdlTxnStatus(
@@ -3179,11 +3411,12 @@ Status YBClient::Data::GetXClusterStreams(
 Status YBClient::Data::GetXClusterStreams(
     YBClient* client, CoarseTimePoint deadline,
     const xcluster::ReplicationGroupId& replication_group_id, const NamespaceId& namespace_id,
-    const std::vector<TableId>& source_table_ids,
+    const std::vector<TableId>& source_table_ids, bool create_stream_if_missing,
     std::function<void(Result<master::GetXClusterStreamsResponsePB>)> user_cb) {
   auto rpc =
       std::make_shared<internal::GetXClusterStreamsRpc>(client, std::move(user_cb), deadline);
-  RETURN_NOT_OK(rpc->Init(replication_group_id, namespace_id, source_table_ids));
+  RETURN_NOT_OK(
+      rpc->Init(replication_group_id, namespace_id, source_table_ids, create_stream_if_missing));
   rpcs_.RegisterAndStart(rpc, rpc->RpcHandle());
 
   return Status::OK();
@@ -3267,6 +3500,10 @@ void YBClient::Data::Shutdown() {
     messenger_holder_->Shutdown();
   }
   if (threadpool_) {
+    {
+      std::lock_guard lock(per_tag_tokens_mutex_);
+      per_tag_tokens_.clear();
+    }
     threadpool_->Shutdown();
     // Abort all in-progress rpcs using handle leader_master_rpc_.
     rpc::RpcCommandPtr rpc_to_abort = nullptr;

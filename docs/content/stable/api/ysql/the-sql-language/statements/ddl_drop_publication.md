@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_publication
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_publication/
 type: docs
 ---
 
@@ -42,5 +44,5 @@ yugabyte=# DROP PUBLICATION mypublication;
 
 ## See also
 
-- [`CREATE PUBLICATION`](../ddl_create_publication)
-- [`ALTER PUBLICATION`](../ddl_alter_publication)
+- [CREATE PUBLICATION](../ddl_create_publication)
+- [ALTER PUBLICATION](../ddl_alter_publication)

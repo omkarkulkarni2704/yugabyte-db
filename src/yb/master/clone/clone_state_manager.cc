@@ -18,31 +18,43 @@
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_flags.h"
 #include "yb/common/common_types.pb.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/snapshot.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/docdb/doc_rowwise_iterator.h"
+
+#include "yb/dockv/reader_projection.h"
+
 #include "yb/gutil/macros.h"
-#include "yb/gutil/map-util.h"
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/master/catalog_entity_info.pb.h"
 #include "yb/master/catalog_manager_util.h"
+#include "yb/master/master_defaults.h"
 #include "yb/master/clone/clone_state_entity.h"
 #include "yb/master/clone/external_functions.h"
 #include "yb/master/master.h"
 #include "yb/master/master_backup.pb.h"
-#include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_snapshot_coordinator.h"
 #include "yb/master/master_types.pb.h"
 #include "yb/master/sys_catalog.h"
+#include "yb/master/sys_catalog_writer.h"
+#include "yb/master/tablet_creation_limits.h"
 #include "yb/master/ts_manager.h"
+#include "yb/master/ysql/ysql_catalog_config.h"
+#include "yb/master/ysql/ysql_manager_if.h"
 
 #include "yb/rpc/rpc_context.h"
-#include "yb/rpc/rpc_controller.h"
 
+#include "yb/tablet/tablet.h"
+
+#include "yb/util/atomic.h"
+#include "yb/util/debug-util.h"
+#include "yb/util/flags/auto_flags.h"
 #include "yb/util/flags/flag_tags.h"
 #include "yb/util/monotime.h"
 #include "yb/util/oid_generator.h"
@@ -50,12 +62,20 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 
-DEFINE_RUNTIME_bool(enable_db_clone, false, "Enable DB cloning.");
+DEFINE_RUNTIME_AUTO_bool(enable_db_clone, kLocalPersisted, false, true, "Enable DB cloning.");
 TAG_FLAG(enable_db_clone, advanced);
 
 DECLARE_int32(ysql_clone_pg_schema_rpc_timeout_ms);
 DEFINE_test_flag(bool, fail_clone_pg_schema, false, "Fail clone pg schema operation for testing");
-DEFINE_test_flag(bool, fail_clone_tablets, false, "Fail StartTabletsCloning for testing");
+DEFINE_test_flag(bool, fail_clone_tablets, false, "Fail ImportSnapshotAndStartTabletsCloning for "
+    "testing");
+DEFINE_test_flag(bool, pause_before_enabling_db_connections, false,
+    "If set, pause the clone workflow right before re-enabling connections to the target "
+    "database (i.e. while the target's pg_database.datallowconn is still false).");
+DEFINE_test_flag(uint32, delay_after_clearing_tserver_metacache_ms, 0,
+    "Sleep this long in the ClearMetaCache callback between recording that a tserver responded "
+    "and acting on it. Lines the per-tserver callbacks up so that any non-atomic 'am I the last "
+    "one' check schedules EnableDbConnections more than once.");
 
 namespace yb {
 namespace master {
@@ -95,6 +115,11 @@ class CloneStateManagerExternalFunctions : public CloneStateManagerExternalFunct
         restoration_id, TxnSnapshotId::Nil(), resp);
   }
 
+  Status CheckForwardRestoreDisallowed(
+      const SnapshotScheduleId& schedule_id, HybridTime restore_at) override {
+    return master_->snapshot_coordinator().CheckForwardRestoreDisallowed(schedule_id, restore_at);
+  }
+
   // Catalog manager.
   Result<TabletInfoPtr> GetTabletInfo(const TabletId& tablet_id) override {
     return catalog_manager_->GetTabletInfo(tablet_id);
@@ -114,12 +139,12 @@ class CloneStateManagerExternalFunctions : public CloneStateManagerExternalFunct
 
   Status ScheduleClonePgSchemaTask(
       const TabletServerId& ts_uuid, const std::string& source_db_name,
-      const std::string& target_db_name, const std::string& pg_source_owner,
-      const std::string& pg_target_owner, HybridTime restore_ht,
-      AsyncClonePgSchema::ClonePgSchemaCallbackType callback, MonoTime deadline) override {
+      const std::string& target_db_name, const std::string& pg_target_owner,
+      HybridTime restore_ht, AsyncClonePgSchema::ClonePgSchemaCallbackType callback,
+      MonoTime deadline) override {
     auto task = std::make_shared<AsyncClonePgSchema>(
         master_, catalog_manager_->AsyncTaskPool(), ts_uuid, source_db_name,
-        target_db_name, restore_ht, pg_source_owner, pg_target_owner, callback, deadline);
+        target_db_name, restore_ht, pg_target_owner, std::move(callback), deadline);
     return catalog_manager_->ScheduleTask(task);
   }
 
@@ -151,7 +176,7 @@ class CloneStateManagerExternalFunctions : public CloneStateManagerExternalFunct
     return catalog_manager_->DoCreateSnapshot(req, resp, deadline, epoch);
   }
 
-  Result<std::pair<SnapshotInfoPB, std::unordered_set<TabletId>>>
+  Result<CatalogManagerIf::CloneSnapshotInfo>
   GenerateSnapshotInfoFromScheduleForClone(
       const SnapshotScheduleId& snapshot_schedule_id, HybridTime export_time,
       CoarseTimePoint deadline) override {
@@ -178,6 +203,59 @@ class CloneStateManagerExternalFunctions : public CloneStateManagerExternalFunct
     return catalog_manager_->GetAllLiveNotBlacklistedTServers();
   }
 
+  Result<BlacklistSet> GetBlacklist() override {
+    return catalog_manager_->BlacklistSetFromPB();
+  }
+
+  Result<int64_t> CountPgYbMigrationRows(
+      uint32_t database_oid, const ReadHybridTime& read_time) override {
+    return sys_catalog_->CountPgYbMigrationRows(database_oid, read_time);
+  }
+
+  Result<std::optional<YsqlMajorCatalogUpgradeInfoPB>> GetYsqlMajorCatalogUpgradeInfoAt(
+      std::optional<std::reference_wrapper<const ReadHybridTime>> read_time) override {
+    if (!read_time) {
+      return master_->ysql_manager().GetYsqlCatalogConfig().GetMajorCatalogUpgradePB();
+    }
+    auto tablet = VERIFY_RESULT(sys_catalog_->Tablet());
+    auto doc_read_context = tablet->GetDocReadContext();
+    const auto& schema = doc_read_context->schema();
+    dockv::ReaderProjection projection(schema);
+    auto doc_iter = VERIFY_RESULT(tablet->NewUninitializedDocRowIterator(
+        projection, read_time.value(), /* table_id */ "", /* deadline */ CoarseTimePoint::max(),
+        tablet::AllowBootstrappingState::kTrue));
+    auto request_scope = VERIFY_RESULT(tablet->CreateRequestScope());
+
+    std::optional<YsqlMajorCatalogUpgradeInfoPB> result;
+    // SYS_CONFIG is the type used for catalog entities that store cluster wide metadata. The
+    // corresponding proto message schema is SysConfigEntryPB. The proto schema uses oneof to define
+    // different types of config information. Here we want the SysYSQLCatalogConfigEntryPB proto,
+    // which stores the status of any YSQL major upgrade in progress.
+    RETURN_NOT_OK(EnumerateSysCatalog(
+        doc_iter.get(), schema, SysRowEntryType::SYS_CONFIG,
+        [&](const Slice& id, const Slice& data) -> Status {
+          if (id.ToBuffer() != kYsqlCatalogConfigType) {
+            return Status::OK();
+          }
+          auto config =
+              VERIFY_RESULT(pb_util::ParseFromSlice<SysConfigEntryPB>(data));
+          if (config.has_ysql_catalog_config() &&
+              config.ysql_catalog_config().has_ysql_major_catalog_upgrade_info()) {
+            result = config.ysql_catalog_config()
+              .ysql_major_catalog_upgrade_info();
+          }
+          return Status::OK();
+        }));
+
+    // If the config entry doesn't exist at this read time (e.g. predates its creation), treat
+    // it as DONE, consistent with YsqlCatalogConfig::GetMajorCatalogUpgradeState().
+    return result;
+  }
+
+  bool IsMajorYsqlUpgradeInProgress() override {
+    return master_->ysql_manager().IsMajorUpgradeInProgress();
+  }
+
   // Sys catalog.
   Status Upsert(int64_t leader_term, const CloneStateInfoPtr& clone_state) override {
     return sys_catalog_->Upsert(leader_term, clone_state);
@@ -187,6 +265,10 @@ class CloneStateManagerExternalFunctions : public CloneStateManagerExternalFunct
       int64_t leader_term, const CloneStateInfoPtr& clone_state,
       const NamespaceInfoPtr& source_namespace) override {
     return sys_catalog_->Upsert(leader_term, clone_state, source_namespace);
+  }
+
+  Status UpsertTabletInfo(const LeaderEpoch& epoch, const TabletInfoPtr& tablet) override {
+    return sys_catalog_->Upsert(epoch, tablet);
   }
 
   Status Load(
@@ -256,7 +338,6 @@ Status CloneStateManager::CloneNamespace(
       req->source_namespace(),
       restore_time,
       req->target_namespace_name(),
-      req->pg_source_owner(),
       req->pg_target_owner(),
       rpc->GetClientDeadline(),
       epoch));
@@ -268,9 +349,8 @@ Status CloneStateManager::CloneNamespace(
 
 Result<std::pair<NamespaceId, uint32_t>> CloneStateManager::CloneNamespace(
     const NamespaceIdentifierPB& source_namespace_identifier,
-    const HybridTime& restore_time,
+    HybridTime restore_time,
     const std::string& target_namespace_name,
-    const std::string& pg_source_owner,
     const std::string& pg_target_owner,
     CoarseTimePoint deadline,
     const LeaderEpoch& epoch) {
@@ -302,56 +382,118 @@ Result<std::pair<NamespaceId, uint32_t>> CloneStateManager::CloneNamespace(
         source_namespace_identifier.name());
   }
 
+  RETURN_NOT_OK(external_funcs_->CheckForwardRestoreDisallowed(
+      snapshot_schedule_id, restore_time));
+
   // Set up clone state.
   // Past this point, we should abort the clone state if we get a non-OK status from any step.
   auto clone_state = VERIFY_RESULT(CreateCloneState(
       epoch, source_namespace, source_namespace_identifier.database_type(),
       target_namespace_name, restore_time));
 
-  // Clone PG Schema objects first in case of PGSQL databases. Tablets cloning is initiated in the
-  // callback of ClonePgSchemaObjects async task.
-  Status status;
-  if (source_namespace->database_type() == YQL_DATABASE_PGSQL) {
-    status = ClonePgSchemaObjects(
-        clone_state, source_namespace->name(), target_namespace_name, pg_source_owner,
-        pg_target_owner, snapshot_schedule_id);
-  } else {
-    // For YCQL, start tablets cloning directly.
-    status = StartTabletsCloning(
-        clone_state, snapshot_schedule_id, target_namespace_name, deadline);
-  }
-
+  auto status = TryCloneNamespace(clone_state, snapshot_schedule_id, deadline, source_namespace,
+      target_namespace_name, pg_target_owner);
   if (!status.ok()) {
-    RETURN_NOT_OK(MarkCloneAborted(clone_state, status.ToString()));
+    WARN_NOT_OK(MarkCloneAborted(clone_state, status.ToString()), "Failed to mark clone aborted");
   }
   return make_pair(source_namespace->id(), clone_state->LockForRead()->pb.clone_request_seq_no());
 }
 
-Status CloneStateManager::StartTabletsCloning(
+Status CloneStateManager::TryCloneNamespace(
+    CloneStateInfoPtr clone_state,
+    const SnapshotScheduleId& snapshot_schedule_id,
+    CoarseTimePoint deadline,
+    const NamespaceInfoPtr& source_namespace,
+    const std::string& target_namespace_name,
+    const std::string& pg_target_owner) {
+  // Export snapshot info.
+  HybridTime restore_ht(clone_state->LockForRead()->pb.restore_time());
+  auto clone_snapshot_info = VERIFY_RESULT(
+      external_funcs_->GenerateSnapshotInfoFromScheduleForClone(
+          snapshot_schedule_id, restore_ht, deadline));
+  VLOG(2) << Format(
+      "The generated SnapshotInfoPB as of time: $0, snapshot_info: $1 ",
+      HybridTime(clone_state->LockForRead()->pb.restore_time()), clone_snapshot_info.snapshot_info);
+
+  RETURN_NOT_OK(CheckTabletLimits(clone_snapshot_info.replication_info_and_num_tablets));
+
+  // Clone PG Schema objects first in case of PGSQL databases. Tablets cloning is initiated in the
+  // callback of ClonePgSchemaObjects async task.
+  Status status;
+  if (source_namespace->database_type() == YQL_DATABASE_PGSQL) {
+    RETURN_NOT_OK(ValidateYSQLUpgradeStates(source_namespace->id(), restore_ht));
+    status = ClonePgSchemaObjects(
+        clone_state, source_namespace->name(), target_namespace_name,
+        pg_target_owner, snapshot_schedule_id, std::move(clone_snapshot_info));
+  } else {
+    // For YCQL, start tablets cloning directly.
+    status = ImportSnapshotAndStartTabletsCloning(
+        clone_state, snapshot_schedule_id, target_namespace_name, std::move(clone_snapshot_info),
+        deadline);
+  }
+  return status;
+}
+
+Status CloneStateManager::ValidateYSQLUpgradeStates(
+    NamespaceIdView source_namespace_id, HybridTime restore_ht) {
+  // Check that we are not doing a major YSQL upgrade right now.
+  if (external_funcs_->IsMajorYsqlUpgradeInProgress()) {
+    return STATUS(NotSupported, "Cannot clone database: YSQL major catalog upgrade is in progress");
+  }
+  auto upgrade_state =
+      VERIFY_RESULT(external_funcs_->GetYsqlMajorCatalogUpgradeInfoAt(std::nullopt));
+  // Check that we weren't in the middle of a major YSQL upgrade at restore_ht.
+  auto restore_read_hybrid_time = ReadHybridTime::SingleTime(restore_ht);
+  auto upgrade_state_at_restore = VERIFY_RESULT(
+      external_funcs_->GetYsqlMajorCatalogUpgradeInfoAt(std::cref(restore_read_hybrid_time)));
+  if (upgrade_state_at_restore &&
+      upgrade_state_at_restore->state() != YsqlMajorCatalogUpgradeInfoPB::DONE) {
+    return STATUS_FORMAT(
+        NotSupported,
+        "Cannot clone database: YSQL major catalog upgrade was in state $0 at the restore time",
+        YsqlMajorCatalogUpgradeInfoPB::State_Name(upgrade_state_at_restore->state()));
+  }
+
+  // Ensure we didn't do a YSQL major upgrade between restore_ht and now.
+  if (upgrade_state_at_restore.has_value() != upgrade_state.has_value() ||
+      (upgrade_state &&
+       upgrade_state->catalog_version() != upgrade_state_at_restore->catalog_version())) {
+    return STATUS_FORMAT(
+        NotSupported,
+        "Cannot clone database: YSQL major catalog upgrade occurred between the restore time and "
+        "now");
+  }
+
+  // Ensure we didn't do a YSQL non-major upgrade between restore_ht and now.
+  auto db_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(source_namespace_id));
+  auto current_migration_rows =
+      VERIFY_RESULT(external_funcs_->CountPgYbMigrationRows(db_oid, ReadHybridTime()));
+  auto restore_migration_rows =
+      VERIFY_RESULT(external_funcs_->CountPgYbMigrationRows(db_oid, restore_read_hybrid_time));
+  if (current_migration_rows != restore_migration_rows) {
+    return STATUS(
+        NotSupported, "Cannot clone database: YSQL upgrade was performed since the restore time");
+  }
+  return Status::OK();
+}
+
+Status CloneStateManager::ImportSnapshotAndStartTabletsCloning(
     CloneStateInfoPtr clone_state,
     const SnapshotScheduleId& snapshot_schedule_id,
     const std::string& target_namespace_name,
+    CatalogManagerIf::CloneSnapshotInfo clone_snapshot_info,
     CoarseTimePoint deadline) {
   if (FLAGS_TEST_fail_clone_tablets) {
     return STATUS_FORMAT(RuntimeError, "Failing clone due to test flag fail_clone_tablets");
   }
 
-  // Export snapshot info.
-  HybridTime restore_ht(clone_state->LockForRead()->pb.restore_time());
-  auto [snapshot_info, not_snapshotted_tablets] = VERIFY_RESULT(
-      external_funcs_->GenerateSnapshotInfoFromScheduleForClone(
-          snapshot_schedule_id, restore_ht, deadline));
-  auto source_snapshot_id = VERIFY_RESULT(FullyDecodeTxnSnapshotId(snapshot_info.id()));
-  VLOG(2) << Format(
-      "The generated SnapshotInfoPB as of time: $0, snapshot_info: $1 ",
-      HybridTime(clone_state->LockForRead()->pb.restore_time()), snapshot_info);
   // Import snapshot info.
   NamespaceMap namespace_map;
   UDTypeMap type_map;
   ExternalTableSnapshotDataMap tables_data;
   RETURN_NOT_OK(external_funcs_->DoImportSnapshotMeta(
-      snapshot_info, clone_state->Epoch(), target_namespace_name, &namespace_map, &type_map,
-      &tables_data, deadline));
+      clone_snapshot_info.snapshot_info, clone_state->Epoch(), target_namespace_name,
+      &namespace_map, &type_map, &tables_data, deadline));
   if (namespace_map.size() != 1) {
     return STATUS_FORMAT(IllegalState, "Expected 1 namespace, got $0", namespace_map.size());
   }
@@ -388,10 +530,20 @@ Status CloneStateManager::StartTabletsCloning(
       VERIFY_RESULT(FullyDecodeTxnSnapshotId(create_snapshot_resp.snapshot_id()));
 
   // Set up the rest of the clone state fields.
+  auto source_snapshot_id = VERIFY_RESULT(
+      FullyDecodeTxnSnapshotId(clone_snapshot_info.snapshot_info.id()));
   RETURN_NOT_OK(UpdateCloneStateWithSnapshotInfo(
       clone_state, source_snapshot_id, target_snapshot_id, tables_data));
 
-  RETURN_NOT_OK(ScheduleCloneOps(clone_state, not_snapshotted_tablets));
+  RETURN_NOT_OK(ScheduleCloneOps(clone_state, clone_snapshot_info.not_snapshotted_tablets));
+  return Status::OK();
+}
+
+Status CloneStateManager::CheckTabletLimits(
+    const std::vector<std::pair<ReplicationInfoPB, int>>& replication_info_and_num_tablets) {
+  RETURN_NOT_OK(CanCreateTabletReplicas(
+      replication_info_and_num_tablets, external_funcs_->GetTservers(),
+      VERIFY_RESULT(external_funcs_->GetBlacklist())));
   return Status::OK();
 }
 
@@ -399,9 +551,9 @@ Status CloneStateManager::ClonePgSchemaObjects(
     CloneStateInfoPtr clone_state,
     const std::string& source_db_name,
     const std::string& target_db_name,
-    const std::string& pg_source_owner,
     const std::string& pg_target_owner,
-    const SnapshotScheduleId& snapshot_schedule_id) {
+    const SnapshotScheduleId& snapshot_schedule_id,
+    CatalogManagerIf::CloneSnapshotInfo clone_snapshot_info) {
   if (FLAGS_TEST_fail_clone_pg_schema) {
     return STATUS_FORMAT(RuntimeError, "Failing clone due to test flag fail_clone_pg_schema");
   }
@@ -411,10 +563,11 @@ Status CloneStateManager::ClonePgSchemaObjects(
   // Deadline passed to the ClonePgSchemaTask (including rpc time and callback execution deadline)
   auto deadline = MonoTime::Now() + FLAGS_ysql_clone_pg_schema_rpc_timeout_ms * 1ms;
   RETURN_NOT_OK(external_funcs_->ScheduleClonePgSchemaTask(
-      ts->permanent_uuid(), source_db_name, target_db_name, pg_source_owner, pg_target_owner,
+      ts->permanent_uuid(), source_db_name, target_db_name, pg_target_owner,
       HybridTime(clone_state->LockForRead()->pb.restore_time()),
       MakeDoneClonePgSchemaCallback(
-          clone_state, snapshot_schedule_id, target_db_name, ToCoarse(deadline)),
+          clone_state, snapshot_schedule_id, target_db_name, std::move(clone_snapshot_info),
+          ToCoarse(deadline)),
       deadline));
   return Status::OK();
 }
@@ -459,7 +612,7 @@ Result<CloneStateInfoPtr> CloneStateManager::CreateCloneState(
     const NamespaceInfoPtr& source_namespace,
     YQLDatabase database_type,
     const std::string& target_namespace_name,
-    const HybridTime& restore_time) {
+    HybridTime restore_time) {
   // Check if there is an ongoing clone for the source namespace.
   std::lock_guard lock(mutex_);
   auto it = source_clone_state_map_.find(source_namespace->id());
@@ -477,32 +630,25 @@ Result<CloneStateInfoPtr> CloneStateManager::CreateCloneState(
   }
 
   auto clone_state = std::make_shared<CloneStateInfo>(GenerateObjectId());
+  auto clone_state_lock = clone_state->LockForWrite();
   clone_state->SetEpoch(epoch);
-
-  if (clone_state->id() < source_namespace->id()) {
-    clone_state->mutable_metadata()->StartMutation();
-  }
 
   auto namespace_lock = source_namespace->LockForWrite();
   auto seq_no = namespace_lock->pb.clone_request_seq_no() + 1;
   namespace_lock.mutable_data()->pb.set_clone_request_seq_no(seq_no);
 
-  if (!clone_state->mutable_metadata()->HasWriteLock()) {
-    clone_state->mutable_metadata()->StartMutation();
-  }
-
-  auto* pb = &clone_state->mutable_metadata()->mutable_dirty()->pb;
-  pb->set_aggregate_state(SysCloneStatePB::CLONE_SCHEMA_STARTED);
-  pb->set_clone_request_seq_no(seq_no);
-  pb->set_source_namespace_id(source_namespace->id());
-  pb->set_source_namespace_name(source_namespace->name());
-  pb->set_restore_time(restore_time.ToUint64());
-  pb->set_target_namespace_name(target_namespace_name);
-  pb->set_database_type(database_type);
+  auto& pb = clone_state_lock.mutable_data()->pb;
+  pb.set_aggregate_state(SysCloneStatePB::CLONE_SCHEMA_STARTED);
+  pb.set_clone_request_seq_no(seq_no);
+  pb.set_source_namespace_id(source_namespace->id());
+  pb.set_source_namespace_name(source_namespace->name());
+  pb.set_restore_time(restore_time.ToUint64());
+  pb.set_target_namespace_name(target_namespace_name);
+  pb.set_database_type(database_type);
   RETURN_NOT_OK(external_funcs_->Upsert(
       clone_state->Epoch().leader_term, clone_state, source_namespace));
   namespace_lock.Commit();
-  clone_state->mutable_metadata()->CommitMutation();
+  clone_state_lock.Commit();
 
   // Add to the in-memory map.
   source_clone_state_map_[source_namespace->id()].insert(clone_state);
@@ -550,6 +696,21 @@ Status CloneStateManager::UpdateCloneStateWithSnapshotInfo(
       }
       index_info.set_indexed_table_id(it->second.new_table_id);
     }
+    // Snapshot indexes still name source tables. Remap so the cloned tablet does not inherit
+    // those IDs.
+    for (auto& index : *added_table.table_entry_pb.mutable_indexes()) {
+      auto index_it = table_snapshot_data.find(index.table_id());
+      if (index_it == table_snapshot_data.end()) {
+        return STATUS_FORMAT(NotFound, "Did not find index table $0", index.table_id());
+      }
+      index.set_table_id(index_it->second.new_table_id);
+      auto indexed_it = table_snapshot_data.find(index.indexed_table_id());
+      if (indexed_it == table_snapshot_data.end()) {
+        return STATUS_FORMAT(
+            NotFound, "Did not find indexed table $0", index.indexed_table_id());
+      }
+      index.set_indexed_table_id(indexed_it->second.new_table_id);
+    }
   }
 
   for (const auto& [_, table_data] : table_snapshot_data) {
@@ -581,6 +742,50 @@ Status CloneStateManager::ScheduleCloneOps(
     auto source_table = source_tablet->table();
     auto target_table = target_tablet->table();
 
+    // Seed the target tablet's committed_consensus_state peers on the master from the source
+    // tablet's config so that when the cloned replicas heartbeat back, ProcessTabletReportBatch
+    // sees them as part of the expected Raft config and does not tombstone them. The source
+    // tablet's peers are exactly the tservers that will materialize the clone target (see
+    // DoApplyCloneTablet in src/yb/tserver/ts_tablet_manager.cc).
+    //
+    // Only the peers list is copied. current_term and leader_uuid are left at the values
+    // SetupTabletInfo set (kMinimumTerm, empty) so that the cloned replicas' first heartbeat is
+    // not classified as stale by ProcessCommittedConsensusState's term comparison, and the
+    // normal post-clone reconciliation runs: the master hints an election, the tablet
+    // transitions to RUNNING, and the load balancer fills in any replicas missing from the
+    // target's placement policy.
+    {
+      auto source_tablet_lock = source_tablet->LockForRead();
+      auto target_tablet_lock = target_tablet->LockForWrite();
+      if (target_tablet_lock->pb.committed_consensus_state().config().peers_size() == 0) {
+        const auto& source_peers =
+            source_tablet_lock->pb.committed_consensus_state().config().peers();
+        // Source tablets reaching ScheduleCloneOps are expected to already have peers in
+        // committed_consensus_state - they're running tablets that have been heartbeating to this
+        // master, and ProcessCommittedConsensusState populates this on every heartbeat. An empty
+        // peers list here means either (a) the source tablet has never reported back to this master
+        // (e.g. extremely fresh leader after failover and we raced the first heartbeat), or (b) we
+        // have a real bug in the heartbeat -> catalog plumbing. Falling through without seeding
+        // lets the clone proceed and lets master-side reconciliation try to recover.
+        if (PREDICT_FALSE(source_peers.empty())) {
+          LOG(DFATAL) << "Source tablet " << tablet_data.source_tablet_id
+                      << " has empty peers in committed_consensus_state at clone scheduling time"
+                      << " (target=" << tablet_data.target_tablet_id << "). Expected:"
+                      << " ProcessCommittedConsensusState should have populated peers"
+                      << " from a prior heartbeat. Cloned target will not be seeded;"
+                      << " ProcessTabletReportBatch may tombstone the cloned replicas.";
+        } else {
+          auto* target_config =
+              target_tablet_lock.mutable_data()->pb.mutable_committed_consensus_state()
+                  ->mutable_config();
+          target_config->mutable_peers()->CopyFrom(source_peers);
+          RETURN_NOT_OK(external_funcs_->UpsertTabletInfo(
+              clone_state->Epoch(), target_tablet));
+          target_tablet_lock.Commit();
+        }
+      }
+    }
+
     // Don't need to worry about ordering here because these are both read locks.
     auto source_table_lock = source_table->LockForRead();
     auto target_table_lock = target_table->LockForRead();
@@ -605,6 +810,7 @@ Status CloneStateManager::ScheduleCloneOps(
         clone_state->TargetSnapshotId().data(), clone_state->TargetSnapshotId().size());
     req.set_target_table_id(target_table->id());
     req.set_target_namespace_name(target_table_lock->namespace_name());
+    req.set_target_namespace_id(target_table_lock->namespace_id());
     req.set_clone_request_seq_no(clone_pb_lock->pb.clone_request_seq_no());
     req.set_target_pg_table_id(target_table_lock->pb.pg_table_id());
     if (target_table_lock->pb.has_index_info()) {
@@ -612,6 +818,7 @@ Status CloneStateManager::ScheduleCloneOps(
     }
     *req.mutable_target_schema() = target_table_lock->pb.schema();
     *req.mutable_target_partition_schema() = target_table_lock->pb.partition_schema();
+    *req.mutable_target_indexes() = target_table_lock->pb.indexes();
     for (const auto& colocated_table_data : tablet_data.colocated_tables_data) {
       const auto& source_pb = colocated_table_data.table_entry_pb;
       auto& pb = *req.add_colocated_tables();
@@ -623,6 +830,7 @@ Status CloneStateManager::ScheduleCloneOps(
       if (source_pb.has_index_info()) {
         *pb.mutable_index_info() = source_pb.index_info();
       }
+      *pb.mutable_indexes() = source_pb.indexes();
     }
     RETURN_NOT_OK(external_funcs_->ScheduleCloneTabletCall(
         source_tablet, clone_state->Epoch(), std::move(req)));
@@ -640,14 +848,17 @@ Status CloneStateManager::ScheduleCloneOps(
 AsyncClonePgSchema::ClonePgSchemaCallbackType CloneStateManager::MakeDoneClonePgSchemaCallback(
     CloneStateInfoPtr clone_state, const SnapshotScheduleId& snapshot_schedule_id,
     const std::string& target_namespace_name,
+    CatalogManagerIf::CloneSnapshotInfo clone_snapshot_info,
     CoarseTimePoint deadline) {
-  return [this, clone_state, snapshot_schedule_id, target_namespace_name, deadline]
-      (const Status& pg_schema_cloning_status) -> Status {
+  return [this, clone_state, snapshot_schedule_id, target_namespace_name, deadline,
+          clone_snapshot_info = std::move(clone_snapshot_info)]
+      (const Status& pg_schema_cloning_status) mutable -> Status {
     auto status = pg_schema_cloning_status;
     LOG(INFO) << "Done ClonePgSchema: " << status;
     if (status.ok()) {
-      status = StartTabletsCloning(
-          clone_state, snapshot_schedule_id, target_namespace_name, deadline);
+      status = ImportSnapshotAndStartTabletsCloning(
+          clone_state, snapshot_schedule_id, target_namespace_name, std::move(clone_snapshot_info),
+          deadline);
     }
     if (!status.ok()) {
       RETURN_NOT_OK(MarkCloneAborted(clone_state, status.ToString()));
@@ -689,11 +900,25 @@ Status CloneStateManager::HandleCreatingState(const CloneStateInfoPtr& clone_sta
 }
 
 Status CloneStateManager::ClearMetaCaches(const CloneStateInfoPtr& clone_state) {
-  auto callback = [this, clone_state]() -> Status {
-    auto num_tservers_with_stale_metacache = clone_state->NumTserversWithStaleMetacache();
-    num_tservers_with_stale_metacache->CountDown();
-    if (num_tservers_with_stale_metacache->count() == 0) {
-      RETURN_NOT_OK(EnableDbConnections(clone_state));
+  auto callback = [this, clone_state](const Status& clear_metacache_status) -> Status {
+    // A tserver that never cleared its metacache may still route to the source namespace's
+    // tablets, so enabling connections would expose the clone through a stale cache. Abort
+    // instead.
+    auto status = clear_metacache_status;
+    if (status.ok()) {
+      // CountDown reports whether this callback is the one that accounted for the last tserver,
+      // so exactly one of the concurrent callbacks enables connections. Two EnableDbConnections
+      // tasks run ALTER DATABASE concurrently, and those conflict at kHighestPriority, which
+      // aborts the clone instead of retrying.
+      const bool all_tservers_cleared = clone_state->NumTserversWithStaleMetacache()->CountDown();
+      AtomicFlagSleepMs(&FLAGS_TEST_delay_after_clearing_tserver_metacache_ms);
+      if (all_tservers_cleared) {
+        // The caller only logs a returned error, which would leave the clone in RESTORED.
+        status = EnableDbConnections(clone_state);
+      }
+    }
+    if (!status.ok()) {
+      RETURN_NOT_OK(MarkCloneAborted(clone_state, status.ToString()));
     }
     return Status::OK();
   };
@@ -711,6 +936,7 @@ Status CloneStateManager::ClearMetaCaches(const CloneStateInfoPtr& clone_state) 
 }
 
 Status CloneStateManager::EnableDbConnections(const CloneStateInfoPtr& clone_state) {
+  TEST_PAUSE_IF_FLAG(TEST_pause_before_enabling_db_connections);
   auto callback = [this, clone_state](const Status& enable_db_conns_status) -> Status {
 
     auto status = enable_db_conns_status;
@@ -721,7 +947,9 @@ Status CloneStateManager::EnableDbConnections(const CloneStateInfoPtr& clone_sta
       LOG(INFO) << Format("Marking clone as complete for source namespace $0 with seq_no $1",
                           lock->pb.source_namespace_id(), lock->pb.clone_request_seq_no());
       lock.mutable_data()->pb.set_aggregate_state(SysCloneStatePB::COMPLETE);
-      auto status = external_funcs_->Upsert(clone_state->Epoch().leader_term, clone_state);
+      // Assigns the outer status: a failed Upsert must reach the abort below, otherwise the
+      // uncommitted lock leaves the clone in RESTORED with nothing left to advance it.
+      status = external_funcs_->Upsert(clone_state->Epoch().leader_term, clone_state);
       if (status.ok()) {
         lock.Commit();
       }

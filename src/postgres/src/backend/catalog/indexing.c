@@ -25,7 +25,7 @@
 #include "utils/rel.h"
 
 /* YB includes */
-#include "access/yb_scan.h"
+#include "access/yb_special_scans.h"
 #include "executor/ybModifyTable.h"
 #include "miscadmin.h"
 #include "pg_yb_utils.h"
@@ -271,7 +271,8 @@ CatalogIndexDelete(CatalogIndexState indstate, HeapTuple heapTuple)
 						isnull, /* is-null flags */
 						HEAPTUPLE_YBCTID(heapTuple),	/* heap tuple */
 						heapRelation,
-						indexInfo);
+						indexInfo,
+						false /* persist_missing_row */ );
 	}
 
 	ExecDropSingleTupleTableSlot(slot);
@@ -533,6 +534,11 @@ YBCatalogTupleUpdate(Relation heapRel, HeapTuple tup,
 	if (has_indices)
 	{
 		YbFetchHeapTuple(heapRel, HEAPTUPLE_YBCTID(tup), &oldtup);
+		if (!HeapTupleIsValid(oldtup))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("catalog tuple with YBCTID %s does not exist",
+							YBDatumToString(HEAPTUPLE_YBCTID(tup), BYTEAOID))));
 		CatalogIndexDelete(indstate, oldtup);
 	}
 
@@ -622,19 +628,19 @@ CatalogTupleUpdateWithInfo(Relation heapRel, ItemPointer otid, HeapTuple tup,
  * it might be better to do something about caching CatalogIndexState.
  */
 void
-CatalogTupleDelete(Relation heapRel, HeapTuple tup)
+CatalogTupleDelete(Relation heapRel, HeapTuple yb_tup)
 {
 	if (IsYugaByteEnabled())
 	{
-		YBCDeleteSysCatalogTuple(heapRel, tup);
+		YBCDeleteSysCatalogTuple(heapRel, yb_tup);
 
 		CatalogIndexState indstate = CatalogOpenIndexes(heapRel);
 
-		CatalogIndexDelete(indstate, tup);
+		CatalogIndexDelete(indstate, yb_tup);
 		CatalogCloseIndexes(indstate);
 	}
 	else
 	{
-		simple_heap_delete(heapRel, &tup->t_self);
+		simple_heap_delete(heapRel, &yb_tup->t_self);
 	}
 }

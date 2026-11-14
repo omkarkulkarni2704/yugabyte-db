@@ -16,12 +16,24 @@
 #include <boost/intrusive/list.hpp>
 
 #include "yb/hnsw/block_writer.h"
+#include "yb/rocksdb/cache.h"
 
 #include "yb/util/crc.h"
+#include "yb/util/flags.h"
 #include "yb/util/metrics.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
+#include "yb/util/unique_lock.h"
 
 using namespace yb::size_literals;
+
+DEFINE_RUNTIME_AUTO_bool(yb_hnsw_write_block_checksums, kLocalPersisted, false, true,
+    "End every block of new YbHnsw vector index chunks with a checksum, footer flag 0x02. Older "
+    "releases ignore the checksums.");
+
+DEFINE_test_flag(bool, yb_hnsw_ignore_block_trailers, false,
+    "Read YbHnsw files like older releases, which ignore block trailers.");
 
 METRIC_DEFINE_counter(server, vector_index_cache_hit, "Vector index block cache hits",
                       yb::MetricUnit::kCacheHits,
@@ -49,6 +61,14 @@ METRIC_DEFINE_counter(server, vector_index_cache_remove,
                       yb::MetricUnit::kBytes,
                       "Number of bytes removed from vector index block cache");
 
+METRIC_DEFINE_event_stats(server, vector_index_cache_read_us,
+                          "Time to read vector index chunk", yb::MetricUnit::kMicroseconds,
+                          "Time (microseconds) that was spent reading index chunk.");
+
+METRIC_DEFINE_event_stats(server, vector_index_cache_take_wait_us,
+                          "Time to take wait vector index chunk", yb::MetricUnit::kMicroseconds,
+                          "Time (microseconds) that was spent waiting while taking index chunk.");
+
 namespace yb::hnsw {
 
 namespace {
@@ -72,8 +92,21 @@ void ConvertField(const Value& value, Writer& writer) {
 template <class Converter, class Type>
 using RefForConverter = std::conditional_t<HasRead<uint64_t, Converter>, Type, const Type>&;
 
+template <class Writer>
+requires(HasAppend<uint64_t, uint64_t, Writer>)
+void Convert(size_t flags, const std::string& value, Writer& writer) {
+  writer.template Append<uint64_t>(value.size());
+  writer.AppendBytes(value);
+}
+
+template <class Reader>
+requires(HasRead<uint64_t, Reader>)
+void Convert(size_t flags, std::string& value, Reader& reader) {
+  value = reader.ReadBytes(reader.template Read<uint64_t>()).ToBuffer();
+}
+
 template <class Converter>
-void Convert(size_t version, RefForConverter<Converter, LayerInfo> entry, Converter& serializer) {
+void Convert(size_t flags, RefForConverter<Converter, LayerInfo> entry, Converter& serializer) {
   ConvertField<uint64_t>(entry.size, serializer);
   ConvertField<uint64_t>(entry.block, serializer);
   ConvertField<uint64_t>(entry.last_block_index, serializer);
@@ -82,10 +115,10 @@ void Convert(size_t version, RefForConverter<Converter, LayerInfo> entry, Conver
 
 template <class Vector, class Writer>
 requires(HasAppend<uint64_t, uint64_t, Writer>)
-void ConvertVector(size_t version, const Vector& vector, Writer& writer) {
+void ConvertVector(size_t flags, const Vector& vector, Writer& writer) {
   writer.template Append<uint64_t>(vector.size());
   for (const auto& entry : vector) {
-    Convert(version, entry, writer);
+    Convert(flags, entry, writer);
   }
 }
 
@@ -97,32 +130,54 @@ void ConvertField(Value& value, Reader& reader) {
 
 template <class Vector, class Reader>
 requires(HasRead<uint64_t, Reader>)
-void ConvertVector(size_t version, Vector& vector, Reader& reader) {
+void ConvertVector(size_t flags, Vector& vector, Reader& reader) {
   auto size = reader.template Read<uint64_t>();
   vector.resize(size);
   for (size_t i = 0; i < size; ++i) {
-    Convert(version, vector[i], reader);
+    Convert(flags, vector[i], reader);
   }
 }
 
 template <class Converter>
-void Convert(size_t version, RefForConverter<Converter, Config> config, Converter& serializer) {
+void Convert(size_t flags, RefForConverter<Converter, Config> config, Converter& serializer) {
   ConvertField<uint64_t>(config.connectivity, serializer);
   ConvertField<uint64_t>(config.connectivity_base, serializer);
 }
 
+// The first byte of the footer is a set of flags for the fields it holds:
+//   0x01, always set: the fields of every release.
+//   0x02: every block ends with a CRC32C trailer, see kBlockTrailerSize.
+//   0x04: the tenant directory, see Header::tenant_directory_block.
+// A chunk without trailers and tenants holds 0x01 alone, which older releases read as their
+// version 1. They also read 0x03 like version 1: they find data inside a block by offsets from
+// other blocks and never read past them, so they ignore the trailers, keeping rollback possible.
+constexpr uint8_t kFooterBase = 0x01;
+constexpr uint8_t kFooterBlockTrailers = 0x02;
+constexpr uint8_t kFooterTenantDirectory = 0x04;
+constexpr uint8_t kFooterKnownFlags = kFooterBase | kFooterBlockTrailers | kFooterTenantDirectory;
+
+uint8_t FooterFlags(const Header& header, HasBlockTrailers has_block_trailers) {
+  return kFooterBase | (has_block_trailers ? kFooterBlockTrailers : 0) |
+         (header.num_tenant_directory_blocks ? kFooterTenantDirectory : 0);
+}
+
 template <class Converter>
-void Convert(size_t version, RefForConverter<Converter, Header> header, Converter& serializer) {
+void Convert(size_t flags, RefForConverter<Converter, Header> header, Converter& serializer) {
   ConvertField<uint64_t>(header.dimensions, serializer);
   ConvertField<uint64_t>(header.vector_data_size, serializer);
   ConvertField<VectorNo>(header.entry, serializer);
   ConvertField<uint64_t>(header.max_level, serializer);
-  Convert(version, header.config, serializer);
+  Convert(flags, header.config, serializer);
   ConvertField<uint64_t>(header.max_block_size, serializer);
   ConvertField<uint64_t>(header.max_vectors_per_non_base_block, serializer);
   ConvertField<uint64_t>(header.vector_data_block, serializer);
   ConvertField<uint64_t>(header.vector_data_amount_per_block, serializer);
-  ConvertVector(version, header.layers, serializer);
+  ConvertVector(flags, header.layers, serializer);
+  if (flags & kFooterTenantDirectory) {
+    ConvertField<uint64_t>(header.tenant_directory_block, serializer);
+    ConvertField<uint64_t>(header.num_tenant_directory_blocks, serializer);
+    ConvertVector(flags, header.tenant_directory_boundaries, serializer);
+  }
 }
 
 class WriteCounter {
@@ -136,20 +191,17 @@ class WriteCounter {
     value_ += sizeof(Value);
   }
 
+  void AppendBytes(const std::string& value) {
+    value_ += value.size();
+  }
+
  private:
   size_t value_ = 0;
 };
 
-constexpr size_t kSerializationVersion = 1;
-
-template <class Out, class... Args>
-void Serialize(const Out& out, Args&&... args) {
-  Convert(kSerializationVersion, out, std::forward<Args&&>(args)...);
-}
-
-size_t SerializedSize(const Header& header) {
+size_t SerializedSize(const Header& header, size_t flags) {
   WriteCounter counter;
-  Convert(kSerializationVersion, header, counter);
+  Convert(flags, header, counter);
   return counter.value();
 }
 
@@ -168,16 +220,44 @@ class SliceReader {
     input_.RemovePrefix(sizeof(Value));
     return result;
   }
+
+  Slice ReadBytes(size_t size) {
+    auto result = input_.Prefix(size);
+    input_.RemovePrefix(size);
+    return result;
+  }
  private:
   Slice input_;
 };
 
 template <class Out, class... Args>
-void Deserialize(size_t version, Out& out, Args&&... args) {
-  Convert(version, out, std::forward<Args&&>(args)...);
+void Deserialize(size_t flags, Out& out, Args&&... args) {
+  Convert(flags, out, std::forward<Args&&>(args)...);
+}
+
+Status VerifyBlockTrailer(const RandomAccessFile& file, size_t offset, Slice block) {
+  SCHECK_GE(
+      block.size(), kBlockTrailerSize, Corruption,
+      Format("Block at $0 in $1 is too small: $2", offset, file.filename(), block.size()));
+  auto contents_size = block.size() - kBlockTrailerSize;
+  auto expected = Load<uint32_t, HnswEndian>(block.data() + contents_size);
+  auto actual = crc::Crc32c(block.data(), contents_size);
+  if (actual != expected) {
+    return STATUS_FORMAT(
+        Corruption, "Block checksum mismatch at $0 in $1, size: $2, expected: $3, actual: $4",
+        offset, file.filename(), block.size(), expected, actual);
+  }
+  return Status::OK();
 }
 
 } // namespace
+
+void WriteBlockTrailer(DataBlock& block) {
+  DCHECK_GE(block.size, kBlockTrailerSize);
+  auto contents_size = block.size - kBlockTrailerSize;
+  Store<uint32_t, HnswEndian>(
+      block.data.get() + contents_size, crc::Crc32c(block.data.get(), contents_size));
+}
 
 BlockCacheMetrics::BlockCacheMetrics(const MetricEntityPtr& entity)
     : hit(METRIC_vector_index_cache_hit.Instantiate(entity)),
@@ -185,180 +265,189 @@ BlockCacheMetrics::BlockCacheMetrics(const MetricEntityPtr& entity)
       read(METRIC_vector_index_read.Instantiate(entity)),
       add(METRIC_vector_index_cache_add.Instantiate(entity)),
       evict(METRIC_vector_index_cache_evict.Instantiate(entity)),
-      remove(METRIC_vector_index_cache_remove.Instantiate(entity)) {
+      remove(METRIC_vector_index_cache_remove.Instantiate(entity)),
+      read_us(METRIC_vector_index_cache_read_us.Instantiate(entity)),
+      take_wait_us(METRIC_vector_index_cache_read_us.Instantiate(entity)) {
 }
 
-struct CachedBlock : boost::intrusive::list_base_hook<> {
-  BlockCacheShard* shard;
-  size_t end;
-  size_t size;
-  // Guarded by BlockCacheShard mutex.
-  int64_t use_count;
-  std::atomic<const std::byte*> data{nullptr};
-  std::mutex load_mutex;
-  DataBlock content GUARDED_BY(load_mutex);
+YB_STRONGLY_TYPED_BOOL(FailedTake);
 
-  Result<const std::byte*> Load(
-      RandomAccessFile& file, MemTracker& mem_tracker, BlockCacheMetrics& metrics) {
-    std::lock_guard lock(load_mutex);
-    auto result = data.load(std::memory_order_acquire);
-    if (result) {
+struct CachedBlock {
+  BlockCache* cache = nullptr;
+  Uuid block_id;
+  size_t size;
+  size_t end;
+  ScopedTrackedConsumption scoped_consumption;
+
+  std::mutex mutex;
+  size_t use_count GUARDED_BY(mutex) = 0;
+  BlockCacheHandle handle GUARDED_BY(mutex);
+  DataBlock content GUARDED_BY(mutex);
+  std::shared_future<Result<const std::byte*>> load_future GUARDED_BY(mutex);
+
+  void Init(BlockCache& cache_, size_t block_size, size_t block_end) {
+    cache = &cache_;
+    block_id = Uuid::Generate();
+    size = block_size;
+    end = block_end;
+    scoped_consumption = ScopedTrackedConsumption(cache->mem_tracker(), sizeof(*this));
+  }
+
+  void Init(BlockCache& cache_, DataBlock&& context_data, size_t block_end) {
+    Init(cache_, context_data.size, block_end);
+
+    DCHECK_GT(context_data.size, 0);
+    bool has_data;
+    {
+      std::lock_guard lock(mutex);
+      content = std::move(context_data);
+      has_data = content.data != nullptr;
+    }
+    if (has_data) {
+      cache->Insert(*this, false);
+    }
+  }
+
+  // The caller should call Release only if this succeeds.
+  Result<const std::byte*> Take(RandomAccessFile& file, HasBlockTrailers has_trailer) {
+    cache->metrics().query->Increment();
+
+    UniqueLock lock(mutex);
+    ++use_count;
+    if (content.data) {
+      cache->metrics().hit->Increment();
+      auto result = content.data.get();
+      auto need_handle = !handle && use_count == 1;
+      lock.unlock();
+      if (need_handle) {
+        auto new_handle = cache->Lookup(*this);
+        if (new_handle) {
+          lock.lock();
+          DCHECK(!handle);
+          handle = new_handle;
+        }
+      }
       return result;
     }
-    if (!content.empty()) {
-      // It could happen that block is in the process of eviction, in this case we could just
-      // restore data pointing to content instead of reloading it
-      data.store(result = content.data(), std::memory_order_release);
+    if (!load_future.valid()) {
+      std::promise<Result<const std::byte*>> promise;
+      load_future = promise.get_future();
+      lock.unlock();
+      auto result = Load(file, has_trailer);
+      if (!result.ok()) {
+        // Before the error is published, so a Take that starts after it reads the block again
+        // instead of returning this error. Waiters hold their own copy of the future.
+        lock.lock();
+        load_future = {};
+        --use_count;
+        lock.unlock();
+      }
+      promise.set_value(result);
       return result;
     }
-    mem_tracker.Consume(size);
-    content.resize(size);
-    Slice read_result;
-    RETURN_NOT_OK(file.Read(end - size, size, &read_result, content.data()));
-    RSTATUS_DCHECK_EQ(
-        read_result.size(), content.size(), Corruption,
-        Format("Wrong number of read bytes in block $0 - $1", end - size, size));
-    metrics.read->IncrementBy(read_result.size());
-    data.store(result = content.data(), std::memory_order_release);
+
+    auto future = load_future;
+    lock.unlock();
+
+    TEST_SYNC_POINT("CachedBlock::Take:WaitForLoad");
+    auto start = MonoTime::Now();
+    auto result = future.get();
+    cache->metrics().take_wait_us->Increment((MonoTime::Now() - start).ToMicroseconds());
+    if (!result.ok()) {
+      // Another Take could have loaded the block since, so the handle could be ours to release.
+      DoRelease(FailedTake::kTrue);
+    }
     return result;
   }
 
-  void Unload(MemTracker& mem_tracker) {
-    std::lock_guard lock(load_mutex);
-    if (data.load(std::memory_order_acquire)) {
-      // The Load was called during eviction, no need to unload data.
-      return;
-    }
-    content = {};
-    mem_tracker.Release(size);
-  }
-};
-
-class alignas(CACHELINE_SIZE) BlockCacheShard {
- public:
-  void Init(size_t capacity, BlockCache& block_cache) {
-    capacity_ = capacity;
-    block_cache_ = &block_cache;
+  void Release() {
+    DoRelease(FailedTake::kFalse);
   }
 
-  Result<const std::byte*> Take(CachedBlock& block, RandomAccessFile& file) {
-    block_cache_->metrics().query->Increment();
+  void Unload() {
     {
-      std::lock_guard lock(mutex_);
-      ++block.use_count;
-      // Remove block from LRU while it is used.
-      if (block.is_linked()) {
-        DCHECK_EQ(block.use_count, 1);
-        RemoveBlockFromLRU(block);
-      }
-
-      auto data = block.data.load(std::memory_order_acquire);
-      if (data) {
-        block_cache_->metrics().hit->Increment();
-        return data;
-      }
-    }
-    return VERIFY_RESULT(
-        block.Load(file, *block_cache_->mem_tracker(), block_cache_->metrics()));
-  }
-
-  void Release(CachedBlock& block) {
-    boost::container::small_vector<CachedBlock*, 10> evicted_blocks;
-    {
-      std::lock_guard lock(mutex_);
-      DCHECK(!block.is_linked());
-      if (--block.use_count != 0) {
+      std::lock_guard lock(mutex);
+      handle = {};
+      if (use_count != 0) {
         return;
       }
-      Evict(block.size, evicted_blocks);
-      block_cache_->metrics().add->IncrementBy(block.size);
-      consumption_ += block.size;
-      lru_.push_back(block);
+      content.data.reset();
+      load_future = {};
     }
-    size_t evicted_bytes = 0;
-    for (auto* evicted_block : evicted_blocks) {
-      evicted_block->Unload(*block_cache_->mem_tracker());
-      evicted_bytes += evicted_block->size;
-    }
-    if (evicted_bytes) {
-      block_cache_->metrics().evict->IncrementBy(evicted_bytes);
-    }
+    cache->metrics().evict->IncrementBy(size);
   }
 
-  void Remove(CachedBlock& block) {
-    std::lock_guard lock(mutex_);
-    DCHECK_EQ(block.use_count, 0);
-    if (block.is_linked()) {
-      RemoveBlockFromLRU(block);
-    }
+  static void Delete(const Slice& key, void* value) {
+    static_cast<CachedBlock*>(value)->Unload();
   }
 
  private:
-  using Blocks = boost::intrusive::list<CachedBlock>;
-
-  void RemoveBlockFromLRU(CachedBlock& block) REQUIRES(mutex_) {
-    block_cache_->metrics().remove->IncrementBy(block.size);
-    lru_.erase(lru_.iterator_to(block));
-    consumption_ -= block.size;
-  }
-
-  void Evict(
-      size_t space_required,
-      boost::container::small_vector_base<CachedBlock*>& evicted_blocks) REQUIRES(mutex_) {
-    space_required = std::min(space_required, capacity_);
-    auto it = lru_.begin();
-    while (consumption_ + space_required > capacity_ && it != lru_.end()) {
-      auto& block = *it;
-      ++it;
-      block.data.store(nullptr, std::memory_order_release);
-      lru_.erase(lru_.iterator_to(block));
-      consumption_ -= block.size;
-      evicted_blocks.push_back(&block);
+  // A failed Take did not hold the block, so it does not count an eviction.
+  void DoRelease(FailedTake failed_take) {
+    BlockCacheHandle release_handle;
+    {
+      std::lock_guard lock(mutex);
+      if (--use_count != 0) {
+        return;
+      }
+      release_handle = std::exchange(handle, {});
+    }
+    if (release_handle) {
+      cache->metrics().add->IncrementBy(size);
+      cache->Release(release_handle);
+    } else if (!failed_take) {
+      cache->metrics().evict->IncrementBy(size);
     }
   }
 
-  size_t capacity_ = 0;
-  BlockCache* block_cache_ = nullptr;
-  std::mutex mutex_;
-  Blocks lru_ GUARDED_BY(mutex_);
-  size_t consumption_ GUARDED_BY(mutex_) = 0;
+  Result<const std::byte*> Load(RandomAccessFile& file, HasBlockTrailers has_trailer) {
+    TEST_SYNC_POINT("CachedBlock::Load");
+    auto start = MonoTime::Now();
+    std::unique_ptr<std::byte[]> new_content(new std::byte[size]);
+    Slice read_result;
+    RETURN_NOT_OK(file.Read(end - size, size, &read_result, new_content.get()));
+    RSTATUS_DCHECK_EQ(
+        read_result.size(), size, Corruption,
+        Format("Wrong number of read bytes in block $0 - $1", end - size, size));
+    if (has_trailer) {
+      RETURN_NOT_OK(VerifyBlockTrailer(file, end - size, read_result));
+    }
+
+    cache->metrics().read_us->Increment((MonoTime::Now() - start).ToMicroseconds());
+    cache->metrics().read->IncrementBy(size);
+    auto new_handle = cache->Insert(*this, true);
+    cache->metrics().remove->IncrementBy(size);
+
+    std::lock_guard lock(mutex);
+    DCHECK_GT(use_count, 0);
+    handle = new_handle;
+    content.size = size;
+    content.data = std::move(new_content);
+    return content.data.get();
+  }
 };
 
-BlockCache::BlockCache(
-    Env& env, const MemTrackerPtr& mem_tracker, const MetricEntityPtr& metric_entity,
-    size_t capacity, size_t num_shard_bits)
-    : env_(env),
-      mem_tracker_(mem_tracker),
-      metrics_(std::make_unique<BlockCacheMetrics>(metric_entity)),
-      shards_mask_((1ULL << num_shard_bits) - 1),
-      shards_(std::make_unique<BlockCacheShard[]>(shards_mask_ + 1)) {
-  for (size_t i = 0; i <= shards_mask_; ++i) {
-    shards_[i].Init(capacity >> num_shard_bits, *this);
-  }
-}
-
-BlockCache::~BlockCache() = default;
-
-BlockCacheShard& BlockCache::NextShard() {
-  return shards_[(next_shard_++) & shards_mask_];
+FileBlockCacheBuilder::FileBlockCacheBuilder()
+    : has_block_trailers_(FLAGS_yb_hnsw_write_block_checksums) {
 }
 
 DataBlock FileBlockCacheBuilder::MakeFooter(const Header& header) const {
+  const auto flags = FooterFlags(header, has_block_trailers_);
   DataBlock buffer(
     sizeof(uint8_t) +
-    SerializedSize(header) + sizeof(uint64_t) * blocks_.size() +
+    SerializedSize(header, flags) + sizeof(uint64_t) * blocks_.size() +
     sizeof(uint32_t) + // CRC32
     sizeof(uint64_t)); // Size
   BlockWriter writer(buffer);
-  writer.Append<uint8_t>(kSerializationVersion);
-  Serialize(header, writer);
+  writer.Append<uint8_t>(flags);
+  Convert(flags, header, writer);
   uint64_t sum = 0;
   for (const auto& block : blocks_) {
-    sum += block.size();
+    sum += block.size;
     writer.Append(sum);
   }
-  writer.Append(crc::Crc32c(buffer.data(), buffer.size() - writer.SpaceLeft()));
-  writer.Append<uint64_t>(buffer.size());
+  writer.Append(crc::Crc32c(buffer.data.get(), buffer.size - writer.SpaceLeft()));
+  writer.Append<uint64_t>(buffer.size);
   DCHECK_EQ(writer.SpaceLeft(), 0);
   return buffer;
 }
@@ -370,20 +459,15 @@ FileBlockCache::FileBlockCache(
   if (!builder) {
     return;
   }
+  has_block_trailers_ = HasBlockTrailers(
+      builder->has_block_trailers() && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
   auto& blocks = builder->blocks();
   size_t total_size = 0;
   size_t index = 0;
   AllocateBlocks(blocks.size());
   for (auto& data : blocks) {
-    total_size += data.size();
-    auto& block = blocks_[index];
-    block.shard = &block_cache_.NextShard();
-    block.end = total_size;
-    block.size = data.size();
-    block.content = std::move(data);
-    block_cache.mem_tracker()->Consume(block.size);
-    block.use_count = 1;
-    block.shard->Release(block);
+    total_size += data.size;
+    blocks_[index].Init(block_cache_, std::move(data), total_size);
     ++index;
   }
   blocks.clear();
@@ -391,7 +475,7 @@ FileBlockCache::FileBlockCache(
 
 FileBlockCache::~FileBlockCache() {
   for (size_t i = 0; i != size_; ++i) {
-    blocks_[i].shard->Remove(blocks_[i]);
+    block_cache_.Erase(blocks_[i]);
   }
 }
 
@@ -405,50 +489,98 @@ Result<Header> FileBlockCache::Load() {
 
   using FooterSizeType = uint64_t;
   auto file_size = VERIFY_RESULT(file_->Size());
-  RSTATUS_DCHECK_GE(file_size, sizeof(FooterSizeType), Corruption, "Wrong file size");
+  SCHECK_GE(file_size, sizeof(FooterSizeType), Corruption, "Wrong file size");
   std::vector<std::byte> buffer(std::min<size_t>(1_KB, file_size));
   Slice footer_data;
   RETURN_NOT_OK(file_->Read(file_size - buffer.size(), buffer.size(), &footer_data, buffer.data()));
-  RSTATUS_DCHECK_GE(
-      footer_data.size(), sizeof(FooterSizeType), Corruption, "Wrong number of read bytes");
+  SCHECK_GE(footer_data.size(), sizeof(FooterSizeType), Corruption, "Wrong number of read bytes");
   auto footer_size = LittleEndian::Load64(footer_data.end() - sizeof(FooterSizeType));
-  RSTATUS_DCHECK_GE(file_size, footer_size, Corruption, "Footer size greater than file size");
+  SCHECK_GE(file_size, footer_size, Corruption, "Footer size greater than file size");
+  // SliceReader does not check bounds, so require the flags and the header without layers.
+  SCHECK_GE(
+      footer_size,
+      sizeof(uint8_t) + SerializedSize(Header(), kFooterBase) + sizeof(uint32_t) +
+          sizeof(FooterSizeType),
+      Corruption, "Footer size too small");
   if (footer_size > buffer.size()) {
     buffer.resize(footer_size);
     RETURN_NOT_OK(file_->Read(
         file_size - buffer.size(), buffer.size(), &footer_data, buffer.data()));
-    RSTATUS_DCHECK_EQ(
-        footer_data.size(), footer_size, Corruption, "Wrong number of read footer bytes");
+    SCHECK_EQ(footer_data.size(), footer_size, Corruption, "Wrong number of read footer bytes");
   }
   footer_data = footer_data.Suffix(footer_size)
                            .WithoutSuffix(sizeof(FooterSizeType) + sizeof(uint32_t));
   auto expected_crc = crc::Crc32c(footer_data.data(), footer_data.size());
   auto found_crc = LittleEndian::Load32(footer_data.end());
-  RSTATUS_DCHECK_EQ(expected_crc, found_crc, Corruption, "Wrong footer CRC");
+  SCHECK_EQ(expected_crc, found_crc, Corruption, "Wrong footer CRC");
   Header header;
   SliceReader reader(footer_data);
-  size_t version = reader.Read<uint8_t>();
-  Deserialize(version, header, reader);
+  size_t flags = reader.Read<uint8_t>();
+  SCHECK(
+      (flags & kFooterBase) && !(flags & ~kFooterKnownFlags), Corruption,
+      Format("Unsupported vector index file flags: $0", flags));
+  // The size check above covers only the fields of every release.
+  SCHECK_GE(
+      reader.Left(), SerializedSize(Header(), flags), Corruption, "Footer size too small");
+  has_block_trailers_ = HasBlockTrailers(
+      (flags & kFooterBlockTrailers) && !FLAGS_TEST_yb_hnsw_ignore_block_trailers);
+  Deserialize(flags, header, reader);
   AllocateBlocks(reader.Left() / sizeof(uint64_t));
   size_t prev_end = 0;
   for (size_t i = 0; i < size_; i++) {
-    blocks_[i].shard = &block_cache_.NextShard();
-    blocks_[i].end = reader.Read<uint64_t>();
-    blocks_[i].size = blocks_[i].end - prev_end;
-    blocks_[i].use_count = 0;
-    prev_end = blocks_[i].end;
+    auto new_end = reader.Read<uint64_t>();
+    blocks_[i].Init(block_cache_, new_end - prev_end, new_end);
+    prev_end = new_end;
   }
   return header;
 }
 
 Result<const std::byte*> FileBlockCache::Take(size_t index) {
-  auto& block = blocks_[index];
-  return block.shard->Take(block, *file_);
+  return blocks_[index].Take(*file_, has_block_trailers_);
 }
 
 void FileBlockCache::Release(size_t index) {
-  auto& block = blocks_[index];
-  block.shard->Release(block);
+  blocks_[index].Release();
+}
+
+BlockCache::BlockCache(
+    Env& env, const MemTrackerPtr& mem_tracker, const MetricEntityPtr& metric_entity,
+    rocksdb::Cache& block_cache)
+    : env_(env),
+      mem_tracker_(MemTracker::FindOrCreateTracker("vector_index_block_cache", mem_tracker)),
+      metadata_mem_tracker_(MemTracker::FindOrCreateTracker("metadata", mem_tracker_)),
+      metrics_(std::make_unique<BlockCacheMetrics>(metric_entity)),
+      block_cache_(block_cache) {
+}
+
+BlockCache::~BlockCache() = default;
+
+size_t BlockCache::capacity() const {
+  return block_cache_.GetCapacity();
+}
+
+BlockCacheHandle BlockCache::Insert(CachedBlock& block, bool retain) {
+  rocksdb::Cache::Handle* result;
+  auto status = block_cache_.Insert(
+      block.block_id.AsSlice(), rocksdb::kInMultiTouchId, &block, block.size, &CachedBlock::Delete,
+      retain ? &result : nullptr);
+  if (!status.ok()) {
+    LOG_WITH_FUNC(WARNING) << "Failure: " << status;
+    return BlockCacheHandle{};
+  }
+  return BlockCacheHandle(result);
+}
+
+void BlockCache::Release(BlockCacheHandle handle) {
+  block_cache_.Release(static_cast<rocksdb::Cache::Handle*>(handle.handle_));
+}
+
+BlockCacheHandle BlockCache::Lookup(CachedBlock& block) {
+  return BlockCacheHandle(block_cache_.Lookup(block.block_id.AsSlice(), rocksdb::kInMultiTouchId));
+}
+
+void BlockCache::Erase(CachedBlock& block) {
+  block_cache_.Erase(block.block_id.AsSlice());
 }
 
 } // namespace yb::hnsw

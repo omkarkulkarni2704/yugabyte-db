@@ -13,6 +13,10 @@
 
 #pragma once
 
+#include <vector>
+
+#include <boost/dynamic_bitset/dynamic_bitset.hpp>
+
 #include "yb/util/flags.h"
 
 #include "yb/client/client_fwd.h"
@@ -27,6 +31,8 @@
 
 #include "yb/util/enums.h"
 #include "yb/util/locks.h"
+#include "yb/util/memory/arena_fwd.h"
+#include "yb/util/slice.h"
 #include "yb/util/status_callback.h"
 #include "yb/util/status_fwd.h"
 
@@ -118,13 +124,15 @@ class YBTable : public std::enable_shared_from_this<YBTable> {
   //------------------------------------------------------------------------------------------------
   // CQL support
   // Create a new QL operation for this table.
-  std::unique_ptr<YBqlWriteOp> NewQLWrite();
-  std::unique_ptr<YBqlWriteOp> NewQLInsert();
-  std::unique_ptr<YBqlWriteOp> NewQLUpdate();
-  std::unique_ptr<YBqlWriteOp> NewQLDelete();
+  std::unique_ptr<YBqlWriteOp> NewQLWrite(
+      ThreadSafeArenaPtr arena, LWQLWriteRequestPB* request = nullptr);
+  std::unique_ptr<YBqlWriteOp> NewQLInsert(ThreadSafeArenaPtr arena);
+  std::unique_ptr<YBqlWriteOp> NewQLUpdate(ThreadSafeArenaPtr arena);
+  std::unique_ptr<YBqlWriteOp> NewQLDelete(ThreadSafeArenaPtr arena);
 
-  std::unique_ptr<YBqlReadOp> NewQLRead();
-  std::unique_ptr<YBqlReadOp> NewQLSelect();
+  std::unique_ptr<YBqlReadOp> NewQLRead(
+      ThreadSafeArenaPtr arena, LWQLReadRequestPB* request = nullptr);
+  std::unique_ptr<YBqlReadOp> NewQLSelect(ThreadSafeArenaPtr arena);
 
   // Finds partition start for specified partition_key.
   // Partitions could be grouped by group_by bunches, in this case start of such bunch is returned.
@@ -169,6 +177,14 @@ size_t FindPartitionStartIndex(
 PartitionKeyPtr FindPartitionStart(
     const VersionedTablePartitionListPtr& versioned_partitions, const PartitionKey& partition_key,
     size_t group_by = 1);
+
+// A partition key prefix is the leading bytes shared by the partition keys of a set of rows: for a
+// hash partitioned table, the partition key itself (the encoded hash code); for a range
+// partitioned table, the encoded values of one or more leading range key columns.
+// Sets the bits of selected (one per partition) for the partitions that can hold rows whose
+// partition keys start with prefix.
+Status SelectPartitionsForPartitionKeyPrefix(
+    const TablePartitionList& partitions, Slice prefix, boost::dynamic_bitset<>& selected);
 
 } // namespace client
 } // namespace yb

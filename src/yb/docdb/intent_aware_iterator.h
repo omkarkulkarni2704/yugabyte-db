@@ -17,6 +17,8 @@
 #include "yb/common/read_hybrid_time.h"
 
 #include "yb/docdb/bounded_rocksdb_iterator.h"
+#include "yb/docdb/docdb_fwd.h"
+#include "yb/docdb/iter_util.h"
 #include "yb/docdb/transaction_status_cache.h"
 
 #include "yb/dockv/key_bytes.h"
@@ -63,7 +65,8 @@ struct EncodedReadHybridTime {
   EncodedDocHybridTime in_txn_limit;
   bool local_limit_gt_read;
 
-  explicit EncodedReadHybridTime(const ReadHybridTime& read_time);
+  explicit EncodedReadHybridTime(
+      const ReadHybridTime& read_time, IntraTxnWriteId write_id = kMaxWriteId);
 
   // The encoded hybrid time to use to filter records in regular RocksDB. This is the maximum of
   // read_time and local_limit (in terms of hybrid time comparison), and this slice points to
@@ -92,14 +95,15 @@ struct EncodedReadHybridTime {
 class IntentAwareIterator final {
  public:
   IntentAwareIterator(
-      const DocDB& doc_db,
-      const rocksdb::ReadOptions& read_opts,
+      const DocDB& doc_db, const rocksdb::ReadOptions& read_opts,
       const ReadOperationData& read_operation_data,
       const TransactionOperationContext& txn_op_context,
-      FastBackwardScan use_fast_backward_scan = FastBackwardScan::kFalse);
+      IntentAwareIteratorFlags flags = {});
 
   IntentAwareIterator(const IntentAwareIterator& other) = delete;
   void operator=(const IntentAwareIterator& other) = delete;
+
+  ~IntentAwareIterator();
 
   void Revalidate(SeekFilter seek_filter);
 
@@ -151,14 +155,30 @@ class IntentAwareIterator final {
   // Utility function to execute Next and retrieve result via Fetch in one call.
   Result<const FetchedEntry&> FetchNext();
 
+  // Directly fetches the value from the underlying iterator for the specified key. Returns an
+  // empty slice when the entry is not found. If `update_filter_key` is true, the key must remain
+  // alive until the next filter-key update is performed. The latter only makes sense if the
+  // iterator was created with a variable bloom filter.
+  Result<Slice> FetchValue(Slice key, UpdateFilterKey update_filter_key = UpdateFilterKey::kFalse);
+
   const ReadHybridTime& read_time() const {
     return read_time_;
   }
 
   Result<ReadRestartData> GetReadRestartData() const;
 
-  MaxSeenHtData ObtainMaxSeenHtCheckpoint();
-  void RollbackMaxSeenHt(MaxSeenHtData checkpoint);
+  // Checkpoint stores only the HT; the offending key need not be snapshotted.
+  // We don't promise a specific key on read restart; any observation that causes
+  // read restart is good enough. UpdateMaxSeenHt records the first such key and
+  // the empty-guard freezes it.
+  //   - checkpoint HT > read_time: a key was already frozen before the
+  //     snapshot, so the iterator's current key equals the snapshot-time key;
+  //     nothing to restore.
+  //   - checkpoint HT <= read_time: no key existed at snapshot time, so any
+  //     key recorded since is for an observation we're undoing.
+  //     RollbackMaxSeenHt clears it.
+  EncodedDocHybridTime ObtainMaxSeenHtCheckpoint();
+  void RollbackMaxSeenHt(const EncodedDocHybridTime& checkpoint);
 
   HybridTime TEST_MaxSeenHt() const;
 
@@ -181,13 +201,14 @@ class IntentAwareIterator final {
       Slice* result_value = nullptr);
 
   // Finds the oldest record for a particular key that is larger than the
-  // specified min_hybrid_time, returns the overwrite time.
+  // specified min_hybrid_time, returns the overwrite time as a DocHybridTime
+  // (including write_id).
   // This record may not be a full record, but instead a merge record (e.g. a
   // TTL row).
-  // Returns HybridTime::kInvalid if no such record was found.
-  Result<HybridTime> FindOldestRecord(Slice key_without_ht, HybridTime min_hybrid_time);
+  // Returns DocHybridTime::kInvalid if no such record was found.
+  Result<DocHybridTime> FindOldestRecord(Slice key_without_ht, HybridTime min_hybrid_time);
 
-  void UpdateFilterKey(Slice user_key_for_filter);
+  void UpdateFilterKey(Slice user_key_for_filter, Slice seek_key = Slice());
 
   void DebugDump();
 
@@ -305,6 +326,11 @@ class IntentAwareIterator final {
   // Returns true if prepare succeed.
   bool PreparePrev(Slice key);
 
+  // Positions the intent iterator on the latest suitable intent before the given key with a real
+  // seek, whatever its current position. Returns false on error. The intent iterator must be
+  // initialized.
+  bool IntentSeekBeforeKey(Slice key);
+
   bool SatisfyBounds(Slice slice);
 
   const EncodedDocHybridTime& GetIntentDocHybridTime(bool* same_transaction = nullptr) const;
@@ -357,14 +383,14 @@ class IntentAwareIterator final {
 #endif
   }
 
-  void UpdateMaxSeenHt(EncodedDocHybridTime seen_ht, Slice key);
+  void UpdateMaxSeenHt(const EncodedDocHybridTime& seen_ht, Slice key);
 
   const ReadHybridTime read_time_;
   const EncodedReadHybridTime encoded_read_time_;
 
   const TransactionOperationContext txn_op_context_;
-  BoundedRocksDbIterator intent_iter_;
-  BoundedRocksDbIterator iter_;
+  OptimizedRocksDbIterator<BoundedRocksDbIterator> intent_iter_;
+  OptimizedRocksDbIterator<BoundedRocksDbIterator> iter_;
 
   // regular_value_ contains value for the current entry from regular db.
   // Empty if there is no current value in regular db.
@@ -400,7 +426,7 @@ class IntentAwareIterator final {
   // Reusable buffer to prepare seek key to avoid reallocating temporary buffers in critical paths.
   KeyBuffer seek_buffer_;
   FetchedEntry entry_;
-  BoundedRocksDbIterator* entry_source_ = nullptr;
+  OptimizedRocksDbIterator<BoundedRocksDbIterator>* entry_source_ = nullptr;
 
 #ifndef NDEBUG
   void DebugSeekTriggered();
@@ -417,11 +443,23 @@ template <bool kLowerBound>
 class NODISCARD_CLASS IntentAwareIteratorBoundScope {
  public:
   IntentAwareIteratorBoundScope(Slice bound, IntentAwareIterator* iterator)
-      : iterator_(DCHECK_NOTNULL(iterator)), prev_bound_(SetBound(bound)) {
+      : iterator_(DCHECK_NOTNULL(iterator)), prev_bound_(Update(bound)) {
   }
 
   ~IntentAwareIteratorBoundScope() {
-    SetBound(prev_bound_);
+    Update(prev_bound_);
+  }
+
+  Slice Update(Slice bound) {
+    if constexpr (kLowerBound) {
+      return iterator_->SetLowerbound(bound);
+    } else {
+      return iterator_->SetUpperbound(bound);
+    }
+  }
+
+  IntentAwareIterator& iterator() const {
+    return *iterator_;
   }
 
   IntentAwareIteratorBoundScope(const IntentAwareIteratorBoundScope&) = delete;
@@ -430,14 +468,6 @@ class NODISCARD_CLASS IntentAwareIteratorBoundScope {
   IntentAwareIteratorBoundScope& operator=(IntentAwareIteratorBoundScope&&) = delete;
 
  private:
-  inline Slice SetBound(Slice bound) {
-    if constexpr (kLowerBound) {
-      return iterator_->SetLowerbound(bound);
-    } else {
-      return iterator_->SetUpperbound(bound);
-    }
-  }
-
   IntentAwareIterator* iterator_;
   Slice prev_bound_;
 };
@@ -445,9 +475,26 @@ class NODISCARD_CLASS IntentAwareIteratorBoundScope {
 using IntentAwareIteratorLowerboundScope = IntentAwareIteratorBoundScope<true>;
 using IntentAwareIteratorUpperboundScope = IntentAwareIteratorBoundScope<false>;
 
-std::string DebugDumpKeyToStr(Slice key);
+class NODISCARD_CLASS IntentAwareIteratorBoundsScope {
+ public:
+  IntentAwareIteratorBoundsScope(
+      Slice lower_bound, Slice upper_bound, IntentAwareIterator* iterator)
+      : lower_bound_scope_(lower_bound, iterator),
+        upper_bound_scope_(upper_bound, iterator) {
+  }
 
-// Used for IntentIterator only.
-void AppendStrongWrite(dockv::KeyBytes* out);
+  ~IntentAwareIteratorBoundsScope() = default;
+
+  IntentAwareIteratorBoundsScope(const IntentAwareIteratorBoundsScope&) = delete;
+  IntentAwareIteratorBoundsScope(IntentAwareIteratorBoundsScope&&) = delete;
+  IntentAwareIteratorBoundsScope& operator=(const IntentAwareIteratorBoundsScope&) = delete;
+  IntentAwareIteratorBoundsScope& operator=(IntentAwareIteratorBoundsScope&&) = delete;
+
+ private:
+  IntentAwareIteratorLowerboundScope lower_bound_scope_;
+  IntentAwareIteratorUpperboundScope upper_bound_scope_;
+};
+
+std::string DebugDumpKeyToStr(Slice key);
 
 } // namespace yb::docdb

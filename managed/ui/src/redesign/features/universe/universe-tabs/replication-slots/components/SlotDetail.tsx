@@ -12,6 +12,7 @@ import { Box, Typography, Grid } from '@material-ui/core';
 import { YBTooltip } from '../../../../../components';
 import { YBWidget } from '../../../../../../components/panels';
 import { YBLoading } from '../../../../../../components/common/indicators';
+import { getPrimaryCluster } from '../../../../../../utils/UniverseUtils';
 import { MetricsPanelOverview } from '../../../../../../components/metrics';
 import { YBButtonLink } from '../../../../../../components/common/forms/fields';
 import { CustomDatePicker } from '../../../../../../components/metrics/CustomDatePicker/CustomDatePicker';
@@ -33,7 +34,7 @@ import { METRIC_COLORS } from '../../../../../../components/metrics/MetricsConfi
 import { DurationUnit } from '../../../../../../components/xcluster/disasterRecovery/constants';
 import { replicationSlotStyles } from '../utils/ReplicationSlotStyles';
 //icons
-import { ReactComponent as PrometheusIcon } from '../../../../../assets/prometheus-icon.svg';
+import PrometheusIcon from '../../../../../assets/prometheus-icon.svg';
 
 interface SlotDetailProps {
   uuid: string;
@@ -159,7 +160,7 @@ export const SlotDetail: FC<RouteComponentProps<{}, SlotDetailProps>> = ({ locat
     return (
       <Box className={classes.slotDetailHeader}>
         <Typography className={classes.slotUniverseTitle}>
-          {universeData?.universeDetails?.clusters[0]?.userIntent?.universeName}
+          {getPrimaryCluster(universeData?.universeDetails?.clusters)?.userIntent?.universeName}
         </Typography>
         <Typography className={classes.slotReplicationTitle}>
           <i className="fa fa-chevron-right"></i>
@@ -207,7 +208,7 @@ export const SlotDetail: FC<RouteComponentProps<{}, SlotDetailProps>> = ({ locat
   };
 
   const renderHighlights = () => {
-    const currentLag = Number(_.last(metricsData?.[CDC_LAG_KEY]?.data[0]?.y));
+    const currentLag = Number(_.last(metricsData?.[CDC_LAG_KEY]?.data[0]?.y))*1000;
     const expiryTime = Number(_.last(metricsData?.[CDC_EXPIRY_TIME_KEY]?.data[0]?.y)) * 60 * 1000;
     return (
       <>

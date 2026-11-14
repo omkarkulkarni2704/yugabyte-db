@@ -7,11 +7,13 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -21,12 +23,17 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static play.inject.Bindings.bind;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableSortedSet;
+import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.typesafe.config.Config;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
@@ -34,14 +41,13 @@ import com.yugabyte.yw.commissioner.TaskExecutor.RunnableTask;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskCache;
 import com.yugabyte.yw.commissioner.TaskExecutor.TaskExecutionListener;
-import com.yugabyte.yw.commissioner.TaskExecutorTest.AbortableTask;
-import com.yugabyte.yw.commissioner.TaskExecutorTest.NonAbortableTask;
 import com.yugabyte.yw.common.CustomWsClientFactory;
 import com.yugabyte.yw.common.CustomWsClientFactoryProvider;
 import com.yugabyte.yw.common.PlatformGuiceApplicationBaseTest;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
+import com.yugabyte.yw.common.ShutdownHookHandler;
 import com.yugabyte.yw.common.TaskExecutionException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.DummyRuntimeConfigFactoryImpl;
@@ -52,6 +58,7 @@ import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.models.helpers.YBAError.Code;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +81,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
+import org.slf4j.LoggerFactory;
 import play.Application;
 import play.inject.guice.GuiceApplicationBuilder;
 import play.libs.Json;
@@ -97,11 +105,14 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.UpdateKubernetesDiskSize,
           TaskType.CreateUniverse,
           TaskType.EditUniverse,
+          TaskType.RollbackEditUniverse,
           TaskType.ReplaceNodeInUniverse,
           TaskType.EditKubernetesUniverse,
+          TaskType.RollbackEditKubernetesUniverse,
           TaskType.ReadOnlyClusterCreate,
           TaskType.ReadOnlyClusterDelete,
           TaskType.AddNodeToUniverse,
+          TaskType.RollbackAddNodeToUniverse,
           TaskType.RemoveNodeFromUniverse,
           TaskType.DeleteNodeFromUniverse,
           TaskType.ReleaseInstanceFromUniverse,
@@ -109,6 +120,7 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.MultiTableBackup,
           TaskType.BackupUniverse,
           TaskType.ResizeNode,
+          TaskType.RollbackResizeNode,
           TaskType.StartNodeInUniverse,
           TaskType.StopNodeInUniverse,
           TaskType.CloudProviderDelete,
@@ -137,6 +149,8 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.ModifyAuditLoggingConfig,
           TaskType.ModifyQueryLoggingConfig,
           TaskType.ModifyMetricsExportConfig,
+          TaskType.ConfigureExportTelemetryConfig,
+          TaskType.KubernetesConfigureExportTelemetryConfig,
           TaskType.StartMasterOnNode,
           TaskType.MasterFailover,
           TaskType.SyncMasterAddresses,
@@ -167,7 +181,16 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
           TaskType.UpdateYbcThrottleFlags,
           TaskType.UpdateK8sYbcThrottleFlags,
           TaskType.KubernetesToggleImmutableYbc,
-          TaskType.OperatorImportUniverse);
+          TaskType.OperatorImportUniverse,
+          TaskType.CreatePitrConfig,
+          TaskType.UpdatePitrConfig,
+          TaskType.DeletePitrConfig,
+          TaskType.RestoreSnapshotSchedule,
+          TaskType.CreateKMSConfig,
+          TaskType.EditKMSConfig,
+          TaskType.DeleteKMSConfig,
+          TaskType.ProvisionUniverseNodes,
+          TaskType.RollbackEditKubernetesUniverse);
 
   @Override
   protected Application provideApplication() {
@@ -267,6 +290,46 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     List<TaskInfo> subTaskInfos = taskInfo.getSubTasks();
     assertEquals(0, subTaskInfos.size());
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
+  }
+
+  @Test
+  public void testParamsValidationFailureLogsNoSecrets() {
+    ITask task = mockTaskCommon(false);
+    ObjectNode params = Json.newObject();
+    params.put("ysqlPassword", "dummy-ysql-secret");
+    params
+        .putObject("tserverGFlags")
+        .put("ycql_ldap_bind_passwd", "dummy-ycql-secret")
+        .put("ysql_hba_conf_csv", "host all all 0.0.0.0/0 ldap ldapbindpasswd=dummy-hba-secret");
+    doReturn(params).when(task).getTaskParams();
+    doThrow(new PlatformServiceException(BAD_REQUEST, "Invalid params"))
+        .when(task)
+        .validateParams(anyBoolean());
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+
+    Logger executorLogger = (Logger) LoggerFactory.getLogger(TaskExecutor.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    executorLogger.addAppender(appender);
+    try {
+      assertThrows(
+          PlatformServiceException.class,
+          () -> taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1)));
+    } finally {
+      executorLogger.detachAppender(appender);
+    }
+
+    List<String> failureLogs =
+        appender.list.stream()
+            .map(ILoggingEvent::getFormattedMessage)
+            .filter(m -> m.contains("Params validation failed"))
+            .collect(Collectors.toList());
+    assertEquals(1, failureLogs.size());
+    String logged = failureLogs.get(0);
+    assertFalse(logged, logged.contains("dummy-ysql-secret"));
+    assertFalse(logged, logged.contains("dummy-ycql-secret"));
+    assertFalse(logged, logged.contains("dummy-hba-secret"));
+    assertTrue(logged, logged.contains("ldapbindpasswd=" + RedactingService.SECRET_REPLACEMENT));
   }
 
   @Test
@@ -374,6 +437,18 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
       latch.countDown();
     }
     waitForTask(taskUUID);
+  }
+
+  @Test
+  public void testRollbackTasksAreAbortable() {
+    // Rolling back an in-flight task starts with aborting it, so a rollback task must be abortable.
+    List<TaskType> notAbortable =
+        Arrays.stream(TaskType.values())
+            .filter(t -> t.getTaskClass() != null)
+            .filter(t -> TaskExecutor.canTaskRollback(t.getTaskClass()))
+            .filter(t -> !TaskExecutor.isTaskAbortable(t.getTaskClass()))
+            .collect(Collectors.toList());
+    assertTrue("Rollback tasks missing @Abortable: " + notAbortable, notAbortable.isEmpty());
   }
 
   @Test
@@ -559,7 +634,6 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
         .when(task)
         .run();
 
-    // CompletableFuture.supplyAsync(() -> TaskExecutor.this.shutdown(Duration.ofMinutes(5))));
     RunnableTask taskRunner1 = taskExecutor.createRunnableTask(task, null);
     UUID taskUUID = taskExecutor.submit(taskRunner1, executor);
     // Wait for the task to be running.
@@ -567,31 +641,51 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     // Submit executor service shutdown to mimic shutdown hook.
     CompletableFuture.supplyAsync(
         () -> MoreExecutors.shutdownAndAwaitTermination(executor, 2, TimeUnit.SECONDS));
-    // Submit task executor shutdown to mimic shutdown hook.
-    CompletableFuture.supplyAsync(() -> taskExecutor.shutdown(Duration.ofSeconds(2)));
-    // Wait for the task to be cancelled.
-    waitForTask(taskUUID);
-    TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
-    // Aborted due to shutdown.
-    assertEquals(TaskInfo.State.Aborted, taskInfo.getTaskState());
-    RunnableTask taskRunner2 = taskExecutor.createRunnableTask(task, null);
-    // This should get rejected as the executor is already shutdown.
-    assertThrows(
-        PlatformServiceException.class,
-        () -> taskExecutor.submit(taskRunner2, Executors.newFixedThreadPool(1)));
-    taskInfo = TaskInfo.getOrBadRequest(taskRunner2.getTaskUUID());
-    assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    // Submit task executor shutdown via the registered shutdown hook.
+    ShutdownHookHandler shutdownHookHandler = app.injector().instanceOf(ShutdownHookHandler.class);
+    try {
+      // Trigger the shutdown hook.
+      CompletableFuture.runAsync(
+          () ->
+              shutdownHookHandler.shutdownHooks(
+                  ShutdownHookHandler.ShutdownPhase.BEFORE_SERVICE_UNBIND));
+      // Wait for the task to be cancelled.
+      waitForTask(taskUUID);
+      TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
+      // Aborted due to shutdown.
+      assertEquals(TaskInfo.State.Aborted, taskInfo.getTaskState());
+      RunnableTask taskRunner2 = taskExecutor.createRunnableTask(task, null);
+      // This should get rejected as the executor is already shutdown.
+      assertThrows(
+          PlatformServiceException.class,
+          () -> taskExecutor.submit(taskRunner2, Executors.newFixedThreadPool(1)));
+      taskInfo = TaskInfo.getOrBadRequest(taskRunner2.getTaskUUID());
+      assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
+    } finally {
+      Util.resetYbaShutdownStarted();
+    }
   }
 
   @Test
   public void testRunnableTaskCallstack() {
-    ITask task = mockTaskCommon(false);
-    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
-    String[] callstack = taskRunner.getCreatorCallstack();
-    assertThat(
-        callstack[0],
-        containsString("com.yugabyte.yw.commissioner.TaskExecutor.createRunnableTask"));
-    assertThat(callstack.length, lessThanOrEqualTo(16));
+    // The creator callstack is only captured when DEBUG is enabled for the TaskExecutor logger
+    // (see TaskExecutor.RunnableTask); logback-test.xml pins that logger to WARN to cut noise, so
+    // enable DEBUG just for this test and restore it afterwards.
+    ch.qos.logback.classic.Logger taskExecutorLogger =
+        (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(TaskExecutor.class);
+    ch.qos.logback.classic.Level previousLevel = taskExecutorLogger.getLevel();
+    taskExecutorLogger.setLevel(ch.qos.logback.classic.Level.DEBUG);
+    try {
+      ITask task = mockTaskCommon(false);
+      RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+      String[] callstack = taskRunner.getCreatorCallstack();
+      assertThat(
+          callstack[0],
+          containsString("com.yugabyte.yw.commissioner.TaskExecutor.createRunnableTask"));
+      assertThat(callstack.length, lessThanOrEqualTo(16));
+    } finally {
+      taskExecutorLogger.setLevel(previousLevel);
+    }
   }
 
   @Test
@@ -643,7 +737,12 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
         TaskType.filteredValues().stream()
             .filter(taskType -> TaskExecutor.isTaskRetryable(taskType.getTaskClass()))
             .collect(Collectors.toCollection(TreeSet::new));
-    assertEquals(RETRYABLE_TASKS, retryableTaskTypes);
+    Set<TaskType> missingInExpected = Sets.difference(retryableTaskTypes, RETRYABLE_TASKS);
+    Set<TaskType> missingInActual = Sets.difference(RETRYABLE_TASKS, retryableTaskTypes);
+    String msg =
+        String.format(
+            "Missing in expected: %s, missing in actual: %s", missingInExpected, missingInActual);
+    assertEquals(msg, RETRYABLE_TASKS, retryableTaskTypes);
   }
 
   @Test
@@ -935,7 +1034,6 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
     TaskInfo taskInfo = waitForTask(taskUUID);
     assertEquals(TaskInfo.State.Success, taskInfo.getTaskState());
-    List<TaskInfo> subTaskInfos = taskInfo.getSubTasks();
     verify(subTask1, times(1)).run();
     verify(subTask2, times(1)).run();
     // 1 parent and 2 subtasks.
@@ -982,10 +1080,71 @@ public class TaskExecutorTest extends PlatformGuiceApplicationBaseTest {
     UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
     TaskInfo taskInfo = waitForTask(taskUUID);
     assertEquals(TaskInfo.State.Failure, taskInfo.getTaskState());
-    List<TaskInfo> subTaskInfos = taskInfo.getSubTasks();
     verify(subTask1, times(1)).run();
     verify(subTask2, times(1)).run();
     assertEquals(1, listenerCounter1.get());
     assertEquals(0, listenerCounter2.get());
+  }
+
+  @Test
+  public void testSubTaskPause() throws InterruptedException {
+    ITask task = mockTaskCommon(true);
+    ITask subTask1 = mockTaskCommon(true);
+    ITask subTask2 = mockTaskCommon(true);
+    AtomicReference<UUID> taskUUIDRef = new AtomicReference<>();
+
+    doAnswer(
+            inv -> {
+              RunnableTask runnable = taskExecutor.getRunnableTask(taskUUIDRef.get());
+              // Invoke subTask from the parent task.
+              SubTaskGroup subTasksGroup1 = taskExecutor.createSubTaskGroup("test1");
+              subTasksGroup1.setPausedAfter(true);
+              subTasksGroup1.addSubTask(subTask1);
+              runnable.addSubTaskGroup(subTasksGroup1);
+              SubTaskGroup subTasksGroup2 = taskExecutor.createSubTaskGroup("test2");
+              subTasksGroup2.addSubTask(subTask2);
+              runnable.addSubTaskGroup(subTasksGroup2);
+              runnable.runSubTasks();
+              return null;
+            })
+        .when(task)
+        .run();
+
+    CountDownLatch latch1 = new CountDownLatch(1);
+    CountDownLatch latch2 = new CountDownLatch(1);
+    doAnswer(
+            inv -> {
+              latch1.countDown();
+              latch2.await();
+              return null;
+            })
+        .when(subTask1)
+        .run();
+
+    RunnableTask taskRunner = taskExecutor.createRunnableTask(task, null);
+    taskUUIDRef.set(taskRunner.getTaskUUID());
+    UUID taskUUID = taskExecutor.submit(taskRunner, Executors.newFixedThreadPool(1));
+    if (!latch1.await(200, TimeUnit.SECONDS)) {
+      fail();
+    }
+    TaskInfo taskInfo = TaskInfo.getOrBadRequest(taskUUID);
+    assertEquals(TaskInfo.State.Running, taskInfo.getTaskState());
+    latch2.countDown();
+
+    taskInfo = waitForTask(taskUUID);
+
+    verify(subTask1, times(1)).run();
+    verify(subTask2, times(0)).run();
+
+    List<TaskInfo> subTaskInfos = taskInfo.getSubTasks();
+    Map<Integer, List<TaskInfo>> subTasksByPosition =
+        subTaskInfos.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
+
+    assertEquals(2, subTasksByPosition.size());
+    assertEquals(TaskInfo.State.Paused, taskInfo.getTaskState());
+    assertEquals(TaskInfo.State.Success, subTaskInfos.get(0).getTaskState());
+    assertEquals(TaskInfo.State.Created, subTaskInfos.get(1).getTaskState());
+    assertNotNull(taskInfo.getYbaVersion());
+    assertEquals(Util.getYbaVersion(), taskInfo.getYbaVersion());
   }
 }

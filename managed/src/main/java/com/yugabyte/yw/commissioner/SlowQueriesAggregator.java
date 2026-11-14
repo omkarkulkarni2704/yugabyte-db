@@ -49,6 +49,7 @@ public class SlowQueriesAggregator {
       "DELETE FROM %s WHERE timestamp < now() - interval '%d days';";
   private final String INSERT_DATA_QUERY =
       "INSERT INTO %s VALUES ('%s', %s, %s, %s, $$%s$$, '%s', %s, %s, %s, %s);";
+  private final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   @Inject
   SlowQueriesAggregator(
@@ -87,6 +88,8 @@ public class SlowQueriesAggregator {
       }
       try {
         var node = CommonUtils.getServerToRunYsqlQuery(universe);
+        boolean slowQueryDisableCommandLogging =
+            confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryDisableCommandLogging);
         log.info("Saving slow queries data for universe {}", universe.getName());
         RunQueryFormData runQueryFormData = new RunQueryFormData();
         runQueryFormData.setDbName(Util.SYSTEM_PLATFORM_DB);
@@ -94,7 +97,8 @@ public class SlowQueriesAggregator {
             String.format(CREATE_TABLE_QUERY, Util.SLOW_QUERIES_AGGREGATATION_TABLE));
 
         // Run idempotent create table query.
-        queryExecutor.executeQueryInNodeShell(universe, runQueryFormData, node);
+        queryExecutor.executeQueryInNodeShell(
+            universe, runQueryFormData, node, !slowQueryDisableCommandLogging);
 
         // Delete old data.
         runQueryFormData.setQuery(
@@ -102,14 +106,14 @@ public class SlowQueriesAggregator {
                 DELETE_DATA_QUERY,
                 Util.SLOW_QUERIES_AGGREGATATION_TABLE,
                 confGetter.getConfForScope(universe, UniverseConfKeys.slowQueryRetentionDays)));
-        queryExecutor.executeQueryInNodeShell(universe, runQueryFormData, node);
+        queryExecutor.executeQueryInNodeShell(
+            universe, runQueryFormData, node, !slowQueryDisableCommandLogging);
 
         // Fetch slow queries and insert in the table.
         JsonNode newData = queryHelper.slowQueries(universe);
         if (newData.has("ysql") && newData.get("ysql").has("queries")) {
           var queriesData = newData.get("ysql").get("queries");
-          var insertQueries = new ArrayList<String>();
-          var formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+          var insertQueries = new ArrayList<String>(queriesData.size());
           var timestamp = LocalDateTime.now().format(formatter);
           for (var data : queriesData) {
             insertQueries.add(
@@ -128,7 +132,11 @@ public class SlowQueriesAggregator {
                     data.get("mean_time").asText()));
           }
           queryExecutor.executeQueryBatchInNodeShell(
-              universe, Util.SYSTEM_PLATFORM_DB, insertQueries, node);
+              universe,
+              Util.SYSTEM_PLATFORM_DB,
+              insertQueries,
+              node,
+              !slowQueryDisableCommandLogging);
         }
       } catch (Exception e) {
         log.error(

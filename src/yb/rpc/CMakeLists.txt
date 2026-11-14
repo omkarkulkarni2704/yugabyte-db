@@ -78,7 +78,6 @@ set(YRPC_SRCS
     inbound_call.cc
     io_thread_pool.cc
     messenger.cc
-    network_error.cc
     outbound_call.cc
     local_call.cc
     rpc_call.cc
@@ -177,8 +176,10 @@ ADD_YB_TEST(growable_buffer-test)
 ADD_YB_TEST(lwproto-test)
 ADD_YB_TEST(mt-rpc-test RUN_SERIAL true)
 ADD_YB_TEST(periodic-test)
+ADD_YB_TEST(poller-test)
 ADD_YB_TEST(reactor-test)
 ADD_YB_TEST(rpc-bench RUN_SERIAL true)
 ADD_YB_TEST(rpc-test)
+ADD_YB_TEST(rpc_retrier-test)
 ADD_YB_TEST(rpc_stub-test RUN_SERIAL true)
 ADD_YB_TEST(scheduler-test)

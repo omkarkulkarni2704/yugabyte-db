@@ -77,6 +77,14 @@ static void build_child_join_reltarget(PlannerInfo *root,
 									   int nappinfos,
 									   AppendRelInfo **appinfos);
 
+/* YB declarations */
+static List *yb_add_batched_groups(List *groups, List *more,
+								   Relids batchedrelids);
+static List *yb_groups_within(List *groups, Relids relids);
+static ParamPathInfo *yb_ppi_add_batched_groups(ParamPathInfo *ppi,
+											   List *groups,
+											   Relids batchedrelids);
+
 
 /*
  * setup_simple_rel_arrays
@@ -195,6 +203,20 @@ expand_planner_arrays(PlannerInfo *root, int add_size)
 			palloc0(sizeof(AppendRelInfo *) * new_size);
 	}
 
+	/*
+	 * YB: The yb_tserver_uuids array is lazily allocated by
+	 * YbAddFederatedPartitionTserverUuid(); only grow it if it already exists,
+	 * so non-federated queries pay nothing for it.
+	 */
+	if (root->yb_tserver_uuids)
+	{
+		root->yb_tserver_uuids = (const char **)
+			repalloc(root->yb_tserver_uuids,
+					 sizeof(const char *) * new_size);
+		MemSet(root->yb_tserver_uuids + root->simple_rel_array_size,
+			   0, sizeof(const char *) * add_size);
+	}
+
 	root->simple_rel_array_size = new_size;
 }
 
@@ -256,6 +278,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 	rel->cheapest_total_path = NULL;
 	rel->cheapest_unique_path = NULL;
 	rel->cheapest_parameterized_paths = NIL;
+	rel->yb_forced_gather_path = NULL;
 	rel->relid = relid;
 	rel->rtekind = rte->rtekind;
 	/* min_attr, max_attr, attr_needed, attr_widths are set below */
@@ -298,6 +321,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 	rel->ybHintAlias = NULL;
 	rel->ybBlockId = 0;
 	rel->ybRoot = root;
+	rel->ybRelationName = NULL;
 
 	/*
 	 * Pass assorted information down the inheritance hierarchy.
@@ -405,12 +429,19 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 
 	if (IsYugaByteEnabled())
 	{
-		if (rte->ybHintAlias != NULL)
+		rte->ybScannedObjectName = rel->ybRelationName;
+		if (rte->ybHintAlias != NULL && rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
 		{
 			/*
 			 * This code path is taken when we have an INSERT, UPDATE, DELETE, or MERGE statement
 			 * and have already processed the target RTE (when PlannerGlobal instance was allocated
 			 * standard_planner()). Just place the information on 'rel'.
+			 *
+			 * However, for rels the are of kind RELOPT_OTHER_MEMBER_REL, e.g. children in an inheritance
+			 * hierarchy, or an individual partition of a partitioned table, we do not want to take
+			 * this path and use the hint alias but rather generate a unique one. For these cases,
+			 * PG assigns the same alias to the children as the one used for the parent, which makes
+			 * hint generation incorrect and makes hinting individual partitions/children impossible.
 			 */
 			rel->ybHintAlias = rte->ybHintAlias;
 			rel->ybBlockId = root->ybBlockId;
@@ -431,6 +462,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 			 * Assign a unique id to the rel.
 			 */
 			rel->ybUniqueBaseId = ++(glob->ybBaseRelCnt);
+			rte->ybUniqueBaseId = rel->ybUniqueBaseId;
 
 			/*
 			 * Start with the existing rel alias.
@@ -814,6 +846,7 @@ build_join_rel(PlannerInfo *root,
 	joinrel->ybHintAlias = NULL;
 	joinrel->ybBlockId = 0;
 	joinrel->ybRoot = root;
+	joinrel->ybRelationName = NULL;
 
 	/* Compute information relevant to the foreign relations. */
 	set_foreign_rel_properties(joinrel, outer_rel, inner_rel);
@@ -1387,6 +1420,7 @@ fetch_upper_rel(PlannerInfo *root, UpperRelationKind kind, Relids relids)
 	upperrel->ybHintAlias = NULL;
 	upperrel->ybBlockId = 0;
 	upperrel->ybRoot = root;
+	upperrel->ybRelationName = NULL;
 
 	root->upper_rels[kind] = lappend(root->upper_rels[kind], upperrel);
 
@@ -1449,6 +1483,7 @@ get_baserel_parampathinfo(PlannerInfo *root, RelOptInfo *baserel,
 	double		rows;
 	ListCell   *lc;
 	Relids		batchedrelids = root->yb_cur_batched_relids;
+	List	   *yb_relegated_clauses = NIL;
 
 	/* If rel has LATERAL refs, every path for it should account for them */
 	Assert(bms_is_subset(baserel->lateral_relids, required_outer));
@@ -1465,7 +1500,12 @@ get_baserel_parampathinfo(PlannerInfo *root, RelOptInfo *baserel,
 			 yb_find_batched_param_path_info(baserel,
 											 required_outer,
 											 batchedrelids)))
-			return ppi;
+		{
+			List	   *groups = yb_groups_within(root->yb_cur_batched_groups,
+											  required_outer);
+
+			return yb_ppi_add_batched_groups(ppi, groups, batchedrelids);
+		}
 	}
 	else
 	{
@@ -1512,6 +1552,38 @@ get_baserel_parampathinfo(PlannerInfo *root, RelOptInfo *baserel,
 			pclauses = lappend(pclauses, rinfo);
 	}
 
+	/*
+	 * YB: When this parameterized path batches one or more outer relations,
+	 * withhold any movable clause that references a batched relation but cannot
+	 * be batched.  Pushing it into this scan would reference the batched
+	 * relation with a scalar parameter while the same relation is referenced
+	 * with a batched array elsewhere in the scan.  The withheld clauses are
+	 * recorded in the ParamPathInfo so that the join directly above re-applies
+	 * them as a join filter (get_joinrel_parampathinfo); a clause that the
+	 * stock movability rules consider enforced here would otherwise be
+	 * enforced nowhere.
+	 */
+	if (yb_enable_base_scans_cost_model && !bms_is_empty(batchedrelids))
+	{
+		List	   *kept_clauses = NIL;
+
+		foreach(lc, pclauses)
+		{
+			RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+			if (bms_overlap(rinfo->clause_relids, batchedrelids) &&
+				!yb_get_batched_restrictinfo(rinfo, batchedrelids,
+											 baserel->relids))
+			{
+				yb_relegated_clauses = lappend(yb_relegated_clauses, rinfo);
+				continue;
+			}
+
+			kept_clauses = lappend(kept_clauses, rinfo);
+		}
+		pclauses = kept_clauses;
+	}
+
 	List	   *sel_clauses = pclauses;
 
 	if (!bms_is_empty(batchedrelids) && yb_enable_base_scans_cost_model)
@@ -1541,6 +1613,29 @@ get_baserel_parampathinfo(PlannerInfo *root, RelOptInfo *baserel,
 	ppi->ppi_rows = rows;
 	ppi->ppi_clauses = pclauses;
 	ppi->yb_ppi_req_outer_batched = batchedrelids;
+	ppi->yb_ppi_relegated_clauses = yb_relegated_clauses;
+
+	/*
+	 * Two sources, because neither sees every batched clause.  pclauses covers
+	 * clauses that never become an index condition, but it can miss one that
+	 * does: generate_join_implied_equalities emits one clause per equivalence
+	 * class and scores a plain Var above an expression, while the index path
+	 * may batch on the expression.  yb_cur_batched_groups carries what the path
+	 * being built does batch: the index clauses indxpath.c batched, or the
+	 * children's groups when create_append_path builds a partitioned rel's
+	 * Append.  Those can span more than this parameterization, so keep only the
+	 * ones it supplies.
+	 * What remains over-approximates in the same direction as the ppi_clauses
+	 * rule in yb_has_non_evaluable_bnl_clauses: a path may carry a group it
+	 * does not need, which costs that join order its batching, never
+	 * correctness.
+	 */
+	ppi->yb_ppi_batched_groups =
+		yb_add_batched_groups(yb_clause_batched_groups(pclauses, batchedrelids,
+													   baserel->relids),
+							  yb_groups_within(root->yb_cur_batched_groups,
+											   required_outer),
+							  batchedrelids);
 
 	baserel->ppilist = lappend(baserel->ppilist, ppi);
 
@@ -1592,6 +1687,8 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	List	   *dropped_ecs;
 	double		rows;
 	ListCell   *lc;
+
+	List	   *yb_groups = NIL;
 
 	/* If rel has LATERAL refs, every path for it should account for them */
 	Assert(bms_is_subset(joinrel->lateral_relids, required_outer));
@@ -1649,6 +1746,30 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 										 inner_path->parent->relids,
 										 inner_and_req))
 			pclauses = lappend(pclauses, rinfo);
+	}
+
+	/*
+	 * YB: The inner path may have withheld clauses that are movable into it
+	 * but reference a batched outer relation without a batched form
+	 * (get_baserel_parampathinfo).  The stock rule above treats any clause
+	 * movable into the inner path as enforced there, so it would skip them
+	 * here as well and they would be enforced nowhere.  Re-add them so this
+	 * join applies them: it is the nearest join at which the batched relation's
+	 * values are available per tuple.  A withheld clause whose relids lie
+	 * within this join already arrives through restrict_clauses.
+	 */
+	if (IsYugaByteEnabled() && inner_path->param_info)
+	{
+		foreach(lc, inner_path->param_info->yb_ppi_relegated_clauses)
+		{
+			RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+			if (list_member_ptr(pclauses, rinfo) ||
+				list_member_ptr(*restrict_clauses, rinfo))
+				continue;
+
+			pclauses = lappend(pclauses, rinfo);
+		}
 	}
 
 	/* Consider joinclauses generated by EquivalenceClasses, too */
@@ -1749,41 +1870,100 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 		}
 	}
 
+	List	   *yb_relegated = NIL;
+
 	if (IsYugaByteEnabled() && !bms_is_empty(req_batchedids))
 	{
 		/*
-		 * YB: TODO: This can be omitted if we allow join filters to be batched
-		 * IN clauses. Consider a join for (X (Y Z)) with a filter Fxy between
-		 * X and Y. If this filter is applied at the lower join then batching
-		 * X becomes impossible if Fxy is not converted into an IN clause.
-		 * This same logic can be applied to any mergejoinable qpqual within
-		 * a batched join context.
+		 * YB: A moved-down clause that references a batched outer relation
+		 * outside this join cannot be enforced here while that relation stays
+		 * batched: the batched value is not available until the batched nested
+		 * loop join above un-batches it.  Consider a join (X (Y Z)) with a
+		 * filter between X and Y where X is batched.
+		 *
+		 * - When CBO is enabled, relegate it to that batched nested loop join:
+		 *   drop it here so it is applied above, provided every relation it
+		 *   references is in this join or a batched outer relation so the join
+		 *   can evaluate it.  Such a clause spans both join inputs (otherwise it
+		 *   would have been pushed into one of them), so its batched form, if
+		 *   any, could not be enforced as a single-relation index condition
+		 *   here anyway.
+		 * - Otherwise the external relations it touches must be unbatched (a
+		 *   batchable join filter would have to become an IN clause, which is
+		 *   not supported).
+		 *
+		 * Relegating or unbatching one clause can change another's
+		 * eligibility, so resolve to a fixed point.
 		 */
+		List	   *candidates = NIL;
+
 		foreach(lc, pclauses)
 		{
 			RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
 
-			/*
-			 * YB: If outer/inner path has a relevant pclause that requires
-			 * external relids that are not in
-			 * outer/inner_batchedrelids
-			 * then those external relids need to be unbatched.
-			 */
 			if (bms_is_subset(rinfo->clause_relids, joinrel->relids))
 				continue;
 
-			if (bms_overlap(rinfo->clause_relids, req_batchedids))
-			{
-				Relids		unbatched_ext_rels = bms_difference(rinfo->clause_relids,
-																joinrel->relids);
+			if (!bms_overlap(rinfo->clause_relids, req_batchedids))
+				continue;
 
+			if (yb_enable_base_scans_cost_model)
+				candidates = lappend(candidates, rinfo);
+			else
 				req_unbatchedids =
-					bms_union(req_unbatchedids, unbatched_ext_rels);
+					bms_union(req_unbatchedids,
+							  bms_difference(rinfo->clause_relids,
+											 joinrel->relids));
+		}
+
+		if (candidates != NIL)
+		{
+			bool		changed;
+
+			do
+			{
+				Relids		relegatable_rels =
+					bms_union(joinrel->relids,
+							  bms_difference(req_batchedids, req_unbatchedids));
+
+				changed = false;
+				foreach(lc, candidates)
+				{
+					RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+					if (rinfo == NULL)
+						continue;
+
+					if (bms_is_subset(rinfo->clause_relids, relegatable_rels))
+						continue;
+
+					/* Not relegatable: unbatch the external rels it touches. */
+					req_unbatchedids =
+						bms_union(req_unbatchedids,
+								  bms_difference(rinfo->clause_relids,
+												 joinrel->relids));
+					lfirst(lc) = NULL;
+					changed = true;
+				}
+				bms_free(relegatable_rels);
+			} while (changed);
+
+			foreach(lc, candidates)
+			{
+				if (lfirst(lc) != NULL)
+					yb_relegated = lappend(yb_relegated, lfirst(lc));
 			}
 		}
 	}
 
 	req_batchedids = bms_difference(req_batchedids, req_unbatchedids);
+
+	/*
+	 * YB: Drop relegated clauses from this join; the batched nested loop join
+	 * above is responsible for evaluating them.
+	 */
+	foreach(lc, yb_relegated)
+		pclauses = list_delete_ptr(pclauses, lfirst(lc));
 
 	/*
 	 * Now, attach the identified moved-down clauses to the caller's
@@ -1792,11 +1972,31 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	 */
 	*restrict_clauses = list_concat(pclauses, *restrict_clauses);
 
+	/*
+	 * YB: Carry the batched groups of both inputs, trimmed to the relations
+	 * this join still needs batched.  The outer input matters as much as the
+	 * inner one: the scan carrying such a group can sit on either side of an
+	 * intervening join, and on the outer side nothing else records it.  A
+	 * group that loses a member here is satisfied -- either the member is
+	 * supplied by this join, which had to supply the whole group to pass
+	 * yb_batched_clause_final_check, or it became unbatched and now
+	 * contributes a scalar parameter.
+	 */
+	if (IsYugaByteEnabled() && !bms_is_empty(req_batchedids))
+	{
+		yb_groups = yb_add_batched_groups(yb_groups,
+										  YB_PATH_BATCHED_GROUPS(outer_path),
+										  req_batchedids);
+		yb_groups = yb_add_batched_groups(yb_groups,
+										  YB_PATH_BATCHED_GROUPS(inner_path),
+										  req_batchedids);
+	}
+
 	/* If we already have a PPI for this parameterization, just return it */
 	if ((ppi = yb_find_batched_param_path_info(joinrel,
 											   required_outer,
 											   req_batchedids)))
-		return ppi;
+		return yb_ppi_add_batched_groups(ppi, yb_groups, req_batchedids);
 
 	/* Estimate the number of rows returned by the parameterized join */
 	rows = get_parameterized_joinrel_size(root, joinrel,
@@ -1818,6 +2018,7 @@ get_joinrel_parampathinfo(PlannerInfo *root, RelOptInfo *joinrel,
 	ppi->ppi_clauses = NIL;
 
 	ppi->yb_ppi_req_outer_batched = req_batchedids;
+	ppi->yb_ppi_batched_groups = yb_groups;
 
 	joinrel->ppilist = lappend(joinrel->ppilist, ppi);
 
@@ -1871,7 +2072,15 @@ get_appendrel_parampathinfo(RelOptInfo *appendrel, Relids required_outer)
 	Assert(!bms_overlap(appendrel->relids, required_outer));
 
 	/* If we already have a PPI for this parameterization, just return it */
-	if ((ppi = find_param_path_info(appendrel, required_outer)))
+	/*
+	 * YB: Under the cost-based optimizer, only an unbatched one, as built
+	 * below.  get_baserel_parampathinfo and get_joinrel_parampathinfo can
+	 * add batched ones to appendrel->ppilist.
+	 */
+	if ((ppi = (yb_enable_base_scans_cost_model ?
+				yb_find_batched_param_path_info(appendrel, required_outer,
+												NULL) :
+				find_param_path_info(appendrel, required_outer))))
 		return ppi;
 
 	/* Else build the ParamPathInfo */
@@ -2333,4 +2542,126 @@ build_child_join_reltarget(PlannerInfo *root,
 	childrel->reltarget->cost.startup = parentrel->reltarget->cost.startup;
 	childrel->reltarget->cost.per_tuple = parentrel->reltarget->cost.per_tuple;
 	childrel->reltarget->width = parentrel->reltarget->width;
+}
+
+/*
+ * yb_clause_batched_groups
+ *	  Sets of batched outer relations that a single batched clause of a base
+ *	  relation scan references together.
+ *
+ * Only relations that are batched here take part.  An unbatched relation in
+ * the same expression supplies a scalar nestloop param that stays fixed for a
+ * whole rescan of this scan, and the array is rebuilt on each rescan, so its
+ * owner may sit at any level without breaking the cross product.  Two batched
+ * relations cannot: each advances on its own batch loop.
+ */
+List *
+yb_clause_batched_groups(List *pclauses, Relids batchedrelids,
+						 Relids inner_relids)
+{
+	List	   *candidates = NIL;
+	ListCell   *lc;
+
+	if (bms_is_empty(batchedrelids))
+		return NIL;
+
+	foreach(lc, pclauses)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		RestrictInfo *batched = yb_get_batched_restrictinfo(rinfo,
+														   batchedrelids,
+														   inner_relids);
+
+		if (batched != NULL)
+			candidates = lappend(candidates, batched->right_relids);
+	}
+
+	return yb_add_batched_groups(NIL, candidates, batchedrelids);
+}
+
+/*
+ * yb_ppi_add_batched_groups
+ *	  Add groups to a cached ParamPathInfo and return it.
+ *
+ * The groups depend on which input paths a path is built from, while the
+ * ParamPathInfo is shared by every path of its parameterization, so they are
+ * accumulated rather than left to whichever path came first.  That is the safe
+ * direction -- a path carrying a group it does not need only loses batching, a
+ * missing one loses rows -- and it keeps the groups out of the cache identity,
+ * where a second ParamPathInfo per parameterization would break the shared
+ * ppi_rows the cache exists for.
+ */
+static ParamPathInfo *
+yb_ppi_add_batched_groups(ParamPathInfo *ppi, List *groups,
+						  Relids batchedrelids)
+{
+	ppi->yb_ppi_batched_groups =
+		yb_add_batched_groups(ppi->yb_ppi_batched_groups, groups,
+							  batchedrelids);
+	return ppi;
+}
+
+/*
+ * yb_groups_within
+ *	  The groups in groups whose relations all lie in relids.
+ *
+ * A group names every batched relation one batched expression reads, so a
+ * path that is not parameterized by all of them cannot be evaluating that
+ * expression, and the group does not constrain it.
+ */
+static List *
+yb_groups_within(List *groups, Relids relids)
+{
+	List	   *result = NIL;
+	ListCell   *lc;
+
+	foreach(lc, groups)
+	{
+		if (bms_is_subset((Relids) lfirst(lc), relids))
+			result = lappend(result, lfirst(lc));
+	}
+
+	return result;
+}
+
+/*
+ * yb_add_batched_groups
+ *	  Append each group in more to groups, trimmed to batchedrelids, skipping
+ *	  the ones that no longer constrain anything or are already listed.
+ *
+ * De-duplicating keeps the list from growing once per join level per input.
+ */
+static List *
+yb_add_batched_groups(List *groups, List *more, Relids batchedrelids)
+{
+	ListCell   *lc;
+
+	foreach(lc, more)
+	{
+		Relids		group = bms_intersect((Relids) lfirst(lc), batchedrelids);
+		ListCell   *lc2;
+		bool		found = false;
+
+		if (bms_membership(group) != BMS_MULTIPLE)
+		{
+			bms_free(group);
+			continue;
+		}
+
+		foreach(lc2, groups)
+		{
+			if (bms_equal((Relids) lfirst(lc2), group))
+			{
+				found = true;
+				break;
+			}
+		}
+
+		if (found)
+			bms_free(group);
+		else
+			groups = lappend(groups, group);
+	}
+
+	return groups;
 }

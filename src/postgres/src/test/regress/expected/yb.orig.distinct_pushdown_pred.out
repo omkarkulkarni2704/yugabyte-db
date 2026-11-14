@@ -1,3 +1,11 @@
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)'
 -- Split at 1, ... to ensure that the value r1 = 1 is present in more than one tablet.
 -- See #18101.
 CREATE TABLE t(r1 INT, r2 INT, r3 INT, r4 INT, v INT, PRIMARY KEY(r1 ASC, r2 ASC, r3 ASC, r4 ASC)) SPLIT AT VALUES ((1, 1, 1, 500));
@@ -49,6 +57,10 @@ INSERT INTO t (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i);
 --    DISTINCT r2.
 -- Do not eliminate r2, see comment (2) above.
 -- However, since r1 is equivalent to r2, the query still requests a distinct prefix regardless, see comment (7).
+\set query ':P SELECT DISTINCT r2 FROM t WHERE r1 = r2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2 FROM t WHERE r1 = r2;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -65,6 +77,10 @@ SELECT DISTINCT r2 FROM t WHERE r1 = r2;
   2
 (2 rows)
 
+\set query ':P SELECT DISTINCT r1, r2 FROM t WHERE r1 = r2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t WHERE r1 = r2;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -82,6 +98,10 @@ SELECT DISTINCT r1, r2 FROM t WHERE r1 = r2;
 (2 rows)
 
 -- Eliminate r3 when equal to a constant, see comment (3) above.
+\set query ':P SELECT DISTINCT r3 FROM t WHERE r3 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r3 FROM t WHERE r3 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -98,6 +118,10 @@ SELECT DISTINCT r3 FROM t WHERE r3 = 1;
 (1 row)
 
 -- Out-of-range predicate.
+\set query ':P SELECT DISTINCT r3 FROM t WHERE r3 = 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r3 FROM t WHERE r3 = 5;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -113,6 +137,10 @@ SELECT DISTINCT r3 FROM t WHERE r3 = 5;
 (0 rows)
 
 -- Other targets.
+\set query ':P SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -129,6 +157,10 @@ SELECT DISTINCT r2, r3 FROM t WHERE r3 = 1;
   1 |  1
 (1 row)
 
+\set query ':P SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -146,6 +178,10 @@ SELECT DISTINCT r2, r3 FROM t WHERE r3 = 5;
 
 -- Can infer that r2 = r3, r3 = 1 <=> r2 = 1, r3 = 1.
 -- Thus eliminating both r2 and r3.
+\set query ':P SELECT DISTINCT r2, r3 FROM t WHERE r2 = r3 AND r3 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2, r3 FROM t WHERE r2 = r3 AND r3 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -162,6 +198,10 @@ SELECT DISTINCT r2, r3 FROM t WHERE r2 = r3 AND r3 = 1;
 (1 row)
 
 -- Cannot eliminate a non-index key that is equal to a constant, see comment (5) above.
+\set query ':P SELECT DISTINCT v FROM t WHERE v = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT v FROM t WHERE v = 1;
                  QUERY PLAN                  
 ---------------------------------------------
@@ -176,6 +216,10 @@ SELECT DISTINCT v FROM t WHERE v = 1;
  1
 (1 row)
 
+\set query ':P SELECT DISTINCT r1, v FROM t WHERE v = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, v FROM t WHERE v = 1;
                  QUERY PLAN                  
 ---------------------------------------------
@@ -196,6 +240,10 @@ SELECT DISTINCT r1, v FROM t WHERE v = 1;
 -- r1 = r2 tested above is a non-index predicate as well.
 -- Here are some more tests to include more expressions.
 -- Support product expressions.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r1 * r1 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r1 * r1 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -211,6 +259,10 @@ SELECT DISTINCT r1 FROM t WHERE r1 * r1 = 1;
   1
 (1 row)
 
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r2 * r2 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r2 * r2 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -228,6 +280,10 @@ SELECT DISTINCT r1 FROM t WHERE r2 * r2 = 1;
 (2 rows)
 
 -- Support expressions in targets.
+\set query ':P SELECT DISTINCT r1 * r2 AS r FROM t;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 * r2 AS r FROM t;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -247,6 +303,10 @@ SELECT DISTINCT r1 * r2 AS r FROM t;
 (4 rows)
 
 -- Support expressions that can have duplicate values even when the arguments are DISTINCT.
+\set query ':P SELECT DISTINCT 0 * r1 AS r FROM t;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT 0 * r1 AS r FROM t;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -283,6 +343,10 @@ EXPLAIN (COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 * RANDOM() AS r 
 (3 rows)
 
 -- Test range clauses as well while here.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r1 > 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r1 > 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -300,6 +364,10 @@ SELECT DISTINCT r1 FROM t WHERE r1 > 1;
 
 -- r2 need not be part of the distinct prefix since the only clause is an index clause
 -- and index clauses currently execute before DISTINCT.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r2 > 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r2 > 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -318,6 +386,10 @@ SELECT DISTINCT r1 FROM t WHERE r2 > 1;
 
 -- Cannot eliminate r2 here since the query requires all distinct values of r2 and there isn't
 -- one distinct value of r2 unlike constants.
+\set query ':P SELECT DISTINCT r2 FROM t WHERE r2 < 5;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r2 FROM t WHERE r2 < 5;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -337,6 +409,10 @@ SELECT DISTINCT r2 FROM t WHERE r2 < 5;
 (3 rows)
 
 -- Now, execute some scalar array operations.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r1 IN (1, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r1 IN (1, 2);
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -369,6 +445,10 @@ SELECT DISTINCT r1 FROM t WHERE r1 IN (3, 5);
 (0 rows)
 
 -- Do not include index clause references in the prefix.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r2 IN (1, 2);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r2 IN (1, 2);
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -386,6 +466,10 @@ SELECT DISTINCT r1 FROM t WHERE r2 IN (1, 2);
 (2 rows)
 
 -- Eliminate r2 from the prefix since it is a constant.
+\set query ':P SELECT DISTINCT r1, r2 FROM t WHERE r1 IN (1, 2) AND r2 = 2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t WHERE r1 IN (1, 2) AND r2 = 2;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -404,6 +488,10 @@ SELECT DISTINCT r1, r2 FROM t WHERE r1 IN (1, 2) AND r2 = 2;
 
 -- LSM indexes support IN index clauses on lower key columns and still support
 -- sorting.
+\set query ':P SELECT DISTINCT r1, r2 FROM t WHERE r2 IN (1, 2) ORDER BY r1, r2;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1, r2 FROM t WHERE r2 IN (1, 2) ORDER BY r1, r2;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -423,6 +511,10 @@ SELECT DISTINCT r1, r2 FROM t WHERE r2 IN (1, 2) ORDER BY r1, r2;
 (4 rows)
 
 -- Unique node still necessary for range columns equal to constant.
+\set query ':P SELECT DISTINCT r1 FROM t WHERE r1 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM t WHERE r1 = 1;
                              QUERY PLAN                              
 ---------------------------------------------------------------------
@@ -467,6 +559,10 @@ INSERT INTO th (SELECT 2, i%3, 2-i%3, i, i/3 FROM GENERATE_SERIES(1, 1000) AS i)
 -- All hash columns.
 -- Isn't necessary to stick a unique node on top since hash columns
 -- separate cleanly across tables.
+\set query ':P SELECT DISTINCT h1, h2 FROM th;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1, h2 FROM th;
                            QUERY PLAN                            
 -----------------------------------------------------------------
@@ -486,6 +582,10 @@ SELECT DISTINCT h1, h2 FROM th;
 (6 rows)
 
 -- Strict prefix of hash columns.
+\set query ':P SELECT DISTINCT h1 FROM th;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1 FROM th;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -503,6 +603,10 @@ SELECT DISTINCT h1 FROM th;
 (2 rows)
 
 -- Subset of the prefix of all hash columns.
+\set query ':P SELECT DISTINCT h2 FROM th;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h2 FROM th;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -522,6 +626,10 @@ SELECT DISTINCT h2 FROM th;
 
 -- Both hash and range columns.
 -- Prefix is still not sorted just because a range column is selected.
+\set query ':P SELECT DISTINCT h1, h2, r1 FROM th;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1, h2, r1 FROM th;
                            QUERY PLAN                            
 -----------------------------------------------------------------
@@ -542,6 +650,10 @@ SELECT DISTINCT h1, h2, r1 FROM th;
 
 -- Range columns only.
 -- Includes hash columns since they come first.
+\set query ':P SELECT DISTINCT r1 FROM th;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM th;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -562,6 +674,10 @@ SELECT DISTINCT r1 FROM th;
 -- Avoid classifying hash columns as sortable.
 -- Guard rails meant to prevent DISTINCT logic from
 -- marking hash columns as sortable.
+\set query ':P SELECT DISTINCT h1 FROM th ORDER BY h1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1 FROM th ORDER BY h1;
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
@@ -581,6 +697,10 @@ SELECT DISTINCT h1 FROM th ORDER BY h1;
 (2 rows)
 
 -- Once all the hash columns are set, range columns are returned in sorted order as usual.
+\set query ':P SELECT DISTINCT r1 FROM th WHERE h1 = 1 AND h2 = 1 ORDER BY r1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM th WHERE h1 = 1 AND h2 = 1 ORDER BY r1;
                            QUERY PLAN                            
 -----------------------------------------------------------------
@@ -596,6 +716,10 @@ SELECT DISTINCT r1 FROM th WHERE h1 = 1 AND h2 = 1 ORDER BY r1;
 (1 row)
 
 -- Not the case if any of the hash columns are not set.
+\set query ':P SELECT DISTINCT r1 FROM th WHERE h1 = 1 ORDER BY r1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM th WHERE h1 = 1 ORDER BY r1;
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
@@ -617,6 +741,10 @@ SELECT DISTINCT r1 FROM th WHERE h1 = 1 ORDER BY r1;
 (3 rows)
 
 -- Hash columns constant.
+\set query ':P SELECT DISTINCT h1, h2 FROM th WHERE h1 = 1 AND h2 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1, h2 FROM th WHERE h1 = 1 AND h2 = 1;
                            QUERY PLAN                            
 -----------------------------------------------------------------
@@ -632,6 +760,10 @@ SELECT DISTINCT h1, h2 FROM th WHERE h1 = 1 AND h2 = 1;
 (1 row)
 
 -- Range column constant
+\set query ':P SELECT DISTINCT h1, h2 FROM th WHERE r1 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT h1, h2 FROM th WHERE r1 = 1;
                            QUERY PLAN                            
 -----------------------------------------------------------------
@@ -647,6 +779,10 @@ SELECT DISTINCT h1, h2 FROM th WHERE r1 = 1;
   2 |  1
 (2 rows)
 
+\set query ':P SELECT DISTINCT r1 FROM th WHERE r1 = 1;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT r1 FROM th WHERE r1 = 1;
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -877,6 +1013,10 @@ DROP TABLE t;
 CREATE TABLE sample(a int, b int, primary key(a asc, b asc));
 INSERT INTO sample VALUES (1,1), (1,2);
 DELETE FROM sample where b = 1;
+\set query ':P SELECT DISTINCT a FROM sample WHERE a > 0;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE a > 0;
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
@@ -891,6 +1031,93 @@ SELECT DISTINCT a FROM sample WHERE a > 0;
 ---
  1
 (1 row)
+
+-- See issue #37536: same as above, but with a filter on the last key column.
+\set query ':P SELECT DISTINCT a FROM sample WHERE b > 0;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE b > 0;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Unique (actual rows=1 loops=1)
+   ->  Distinct Index Scan using sample_pkey on sample (actual rows=1 loops=1)
+         Index Cond: (b > 0)
+         Distinct Keys: a
+(4 rows)
+
+SELECT DISTINCT a FROM sample WHERE b > 0;
+ a 
+---
+ 1
+(1 row)
+
+-- Deleted rows: before the live row for a = 1 and 2, after it for a = 3, all rows for a = 4.
+-- Live rows: (1,3), (2,2), (3,5).
+INSERT INTO sample VALUES (1,1), (1,3), (2,1), (2,2), (3,5), (3,6), (4,1);
+DELETE FROM sample WHERE (a, b) IN ((1,1), (1,2), (2,1), (3,6), (4,1));
+\set query ':P SELECT DISTINCT a FROM sample WHERE b > 0;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE b > 0;
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Unique (actual rows=3 loops=1)
+   ->  Distinct Index Scan using sample_pkey on sample (actual rows=3 loops=1)
+         Index Cond: (b > 0)
+         Distinct Keys: a
+(4 rows)
+
+SELECT DISTINCT a FROM sample WHERE b > 0;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+\set query ':P SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Unique (actual rows=3 loops=1)
+   ->  Distinct Index Scan Backward using sample_pkey on sample (actual rows=3 loops=1)
+         Index Cond: (b > 0)
+         Distinct Keys: a
+(4 rows)
+
+SELECT DISTINCT a FROM sample WHERE b > 0 ORDER BY a DESC;
+ a 
+---
+ 3
+ 2
+ 1
+(3 rows)
+
+\set query ':P SELECT DISTINCT a FROM sample WHERE b IN (1, 2, 3, 5);'
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT DISTINCT a FROM sample WHERE b IN (1, 2, 3, 5);
+                                  QUERY PLAN                                   
+-------------------------------------------------------------------------------
+ Unique (actual rows=3 loops=1)
+   ->  Distinct Index Scan using sample_pkey on sample (actual rows=3 loops=1)
+         Index Cond: (b = ANY ('{1,2,3,5}'::integer[]))
+         Distinct Keys: a
+(4 rows)
+
+SELECT DISTINCT a FROM sample WHERE b IN (1, 2, 3, 5);
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
 
 DROP TABLE sample;
 -- See issue #22615

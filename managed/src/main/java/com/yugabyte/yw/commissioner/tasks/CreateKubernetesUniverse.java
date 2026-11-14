@@ -24,12 +24,16 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater.UniverseState;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
+import com.yugabyte.yw.common.pa.PerfAdvisorService;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
+import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
@@ -41,6 +45,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -61,13 +66,16 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
   }
 
   private final OperatorStatusUpdater kubernetesStatus;
+  private final PerfAdvisorService perfAdvisorService;
 
   @Inject
   protected CreateKubernetesUniverse(
       BaseTaskDependencies baseTaskDependencies,
-      OperatorStatusUpdaterFactory operatorStatusUpdaterFactory) {
+      OperatorStatusUpdaterFactory operatorStatusUpdaterFactory,
+      PerfAdvisorService perfAdvisorService) {
     super(baseTaskDependencies);
     this.kubernetesStatus = operatorStatusUpdaterFactory.create();
+    this.perfAdvisorService = perfAdvisorService;
   }
 
   @Override
@@ -101,6 +109,8 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
                         "Error while checking preview flags on cluster: " + cluster.uuid);
                   }
                 });
+        // Fail before any pods are created rather than leave the universe up but unregistered.
+        perfAdvisorService.validateAutoRegistrationMemory(universe);
       }
       Cluster primaryCluster = taskParams().getPrimaryCluster();
       boolean cacheYCQLAuthPass =
@@ -149,16 +159,14 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
       // Set all the in-memory node names first.
       setNodeNames(universe);
 
-      PlacementInfo pi = primaryCluster.placementInfo;
+      PlacementInfo pi = primaryCluster.getOverallPlacement();
 
       selectNumMastersAZ(pi);
 
       // Update the user intent.
       writeUserIntentToUniverse();
 
-      Provider provider =
-          Provider.getOrBadRequest(
-              UUID.fromString(taskParams().getPrimaryCluster().userIntent.provider));
+      Provider provider = Util.getSingleProvider(taskParams().getPrimaryCluster());
 
       KubernetesPlacement placement = new KubernetesPlacement(pi, /*isReadOnlyCluster*/ false);
 
@@ -192,7 +200,9 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
       installThirdPartyPackagesTaskK8s(
           universe, InstallThirdPartySoftwareK8s.SoftwareUpgradeType.JWT_JWKS);
       Set<NodeDetails> tserversAdded =
-          getPodsToAdd(placement.tservers, null, ServerType.TSERVER, isMultiAz, false);
+          getPodsToAdd(placement, null, ServerType.TSERVER, isMultiAz, false).values().stream()
+              .flatMap(nDSet -> nDSet.stream())
+              .collect(Collectors.toSet());
 
       // Check if we need to create read cluster pods also.
       List<Cluster> readClusters = taskParams().getReadOnlyClusters();
@@ -203,10 +213,9 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
         throw new RuntimeException(msg);
       } else if (readClusters.size() == 1) {
         Cluster readCluster = readClusters.get(0);
-        PlacementInfo readClusterPI = readCluster.placementInfo;
-        Provider readClusterProvider =
-            Provider.getOrBadRequest(UUID.fromString(readCluster.userIntent.provider));
-        CloudType readClusterProviderType = readCluster.userIntent.providerType;
+        PlacementInfo readClusterPI = readCluster.getOverallPlacement();
+        Provider readClusterProvider = Util.getSingleProvider(readCluster);
+        CloudType readClusterProviderType = readClusterProvider.getCloudCode();
         if (readClusterProviderType != CloudType.kubernetes) {
           String msg =
               String.format(
@@ -232,13 +241,15 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
             readClusterPI,
             true);
         readOnlyTserversAdded =
-            getPodsToAdd(
-                readClusterPlacement.tservers,
-                null,
-                ServerType.TSERVER,
-                isReadClusterMultiAz,
-                true);
+            getPodsToAdd(readClusterPlacement, null, ServerType.TSERVER, isReadClusterMultiAz, true)
+                .values()
+                .stream()
+                .flatMap(nDSet -> nDSet.stream())
+                .collect(Collectors.toSet());
       }
+
+      // WaitForServer builds its client once, so the cert must exist before it starts.
+      createWaitForRpcClientCertTask(getUniverse());
 
       // Wait for new tablet servers to be responsive.
       Set<NodeDetails> allTserversAdded = new HashSet<>();
@@ -302,8 +313,21 @@ public class CreateKubernetesUniverse extends KubernetesTaskBase {
           null /* masterNodes */,
           allTserversAdded /* newTservers */,
           nonRestartMasterGflagUpgrade);
+
+      if (confGetter.getConfForScope(
+          Customer.get(universe.getCustomerId()), CustomerConfKeys.paAutoRegistrationEnabled)) {
+        createRegisterUniverseWithPaCollectorTask(universe.getUniverseUUID())
+            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      }
+
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
+      // This also flips universeDetails.creationSucceeded to true (see UniverseUpdateSucceeded)
+      // which is what gates health checks and alert definition creation for this universe.
       createMarkUniverseUpdateSuccessTasks()
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+      // Alert definitions are created only after the universe is fully up and marked as
+      // successfully created. See the equivalent block in CreateUniverse for the rationale.
+      createUnivCreateAlertDefinitionsTask()
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
       // Run all the tasks.
       getRunnableTask().runSubTasks();

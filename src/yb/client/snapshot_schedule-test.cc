@@ -14,6 +14,7 @@
 #include "yb/client/snapshot_schedule-test.h"
 
 #include "yb/client/client-test-util.h"
+#include "yb/client/namespace_info.h"
 #include "yb/client/ql-dml-test-base.h"
 #include "yb/client/schema.h"
 #include "yb/client/session.h"
@@ -246,7 +247,7 @@ TEST_F(SnapshotScheduleTest, Index) {
 
   auto session = CreateSession();
   for (size_t r = 0; r != kNumRows; ++r) {
-    const auto op = index_.NewInsertOp();
+    const auto op = index_.NewInsertOp(session->arena());
     auto* const req = op->mutable_request();
     QLAddInt32HashValue(req, KeyForTransactionAndIndex(kTransaction, r));
     QLAddInt32RangeValue(req, ValueForTransactionAndIndex(kTransaction, r, op_type));
@@ -439,7 +440,7 @@ TEST_F(SnapshotScheduleTest, MasterHistoryRetentionNoSchedule) {
   // history retention should be t-240 where t is the current time obtained by
   // GetRetentionDirective() call.
   directive = tablet->RetentionPolicy()->GetRetentionDirective().history_cutoff;
-  // current_time-120 should be >= t-120 since current_time >= t.
+  // current_time-240 should be >= t-240 since current_time >= t.
   // We bound this error by 1s * kTimeMultiplier.
   expect = cluster_->mini_master(0)->Now().AddSeconds(
       -FLAGS_timestamp_history_retention_interval_sec);

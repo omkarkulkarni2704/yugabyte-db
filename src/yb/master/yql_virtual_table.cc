@@ -13,13 +13,13 @@
 
 #include "yb/master/yql_virtual_table.h"
 
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/schema.h"
 
 #include "yb/docdb/doc_ql_scanspec.h"
 #include "yb/dockv/key_entry_value.h"
 
 #include "yb/master/master.h"
-#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/ts_manager.h"
 #include "yb/master/yql_vtable_iterator.h"
 
@@ -55,7 +55,7 @@ YQLVirtualTable::YQLVirtualTable(const TableName& table_name,
 YQLVirtualTable::~YQLVirtualTable() = default;
 
 Status YQLVirtualTable::GetIterator(
-    const QLReadRequestPB& request,
+    const QLReadRequestMsg& request,
     const dockv::ReaderProjection& projection,
       std::reference_wrapper<const docdb::DocReadContext> doc_read_context,
     const TransactionOperationContext& txn_op_context,
@@ -63,11 +63,6 @@ Status YQLVirtualTable::GetIterator(
     const qlexpr::QLScanSpec& spec,
     std::reference_wrapper<const ScopedRWOperation> pending_op,
     std::unique_ptr<docdb::YQLRowwiseIteratorIf>* iter) const {
-  // Acquire shared lock on catalog manager to verify it is still the leader and metadata will
-  // not change.
-  SCOPED_LEADER_SHARED_LOCK(l, master_->catalog_manager_impl());
-  RETURN_NOT_OK(l.first_failed_status());
-
   MonoTime start_time = MonoTime::Now();
   iter->reset(new YQLVTableIterator(
       VERIFY_RESULT(RetrieveData(request)), request.hashed_column_values()));
@@ -76,7 +71,7 @@ Status YQLVirtualTable::GetIterator(
 }
 
 Status YQLVirtualTable::BuildYQLScanSpec(
-    const QLReadRequestPB& request,
+    const QLReadRequestMsg& request,
     const ReadHybridTime& read_time,
     const Schema& schema,
     const bool include_static_columns,
@@ -86,11 +81,12 @@ Status YQLVirtualTable::BuildYQLScanSpec(
   if (include_static_columns) {
     return STATUS(IllegalState, "system table contains no static columns");
   }
-  const dockv::KeyEntryValues empty_vec;
   spec->reset(new docdb::DocQLScanSpec(
-      schema, /* hash_code = */ std::nullopt, /* max_hash_code = */ std::nullopt, empty_vec,
-      request.has_where_expr() ? &request.where_expr().condition() : nullptr,
-      request.has_if_expr() ? &request.if_expr().condition() : nullptr, rocksdb::kDefaultQueryId,
+      schema, /* hash_code = */ std::nullopt, /* max_hash_code = */ std::nullopt, nullptr, {},
+      qlexpr::QLConditionPBPtr(
+          request.has_where_expr() ? &request.where_expr().condition() : nullptr),
+      qlexpr::QLConditionPBPtr(request.has_if_expr() ? &request.if_expr().condition() : nullptr),
+      rocksdb::kDefaultQueryId,
       request.is_forward_scan()));
   return Status::OK();
 }
@@ -113,7 +109,7 @@ Result<std::pair<int, DataType>> YQLVirtualTable::ColumnIndexAndType(
     const std::string& col_name) const {
   auto column_index = schema_->find_column(col_name);
   if (column_index == Schema::kColumnNotFound) {
-    return STATUS_SUBSTITUTE(NotFound, "Couldn't find column $0 in schema", col_name);
+    return STATUS_FORMAT(NotFound, "Couldn't find column $0 in schema", col_name);
   }
   const DataType data_type = schema_->column(column_index).type_info()->type;
   return std::make_pair(column_index, data_type);

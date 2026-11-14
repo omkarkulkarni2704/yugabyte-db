@@ -18,6 +18,7 @@
 #include "yb/client/table_info.h"
 
 #include "yb/common/common_util.h"
+#include "yb/common/hybrid_time.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/schema.h"
 #include "yb/common/transaction.h"
@@ -26,6 +27,7 @@
 
 #include "yb/master/master_ddl.pb.h"
 
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 
@@ -34,7 +36,6 @@
 using std::string;
 
 DECLARE_bool(client_suppress_created_logs);
-DECLARE_bool(TEST_ysql_yb_enable_ddl_savepoint_support);
 DECLARE_uint32(change_metadata_backoff_max_jitter_ms);
 DECLARE_uint32(change_metadata_backoff_init_exponent);
 
@@ -229,6 +230,11 @@ YBTableCreator& YBTableCreator::is_unique_index(bool is_unique_index) {
   return *this;
 }
 
+YBTableCreator& YBTableCreator::backfill_origination_ht(HybridTime origination_ht) {
+  index_info_->set_backfill_origination_ht(origination_ht.ToPB());
+  return *this;
+}
+
 YBTableCreator& YBTableCreator::add_vector_options(
     const PgVectorIdxOptionsPB& vec_options) {
   *index_info_->mutable_vector_idx_options() = vec_options;
@@ -268,7 +274,7 @@ YBTableCreator& YBTableCreator::TEST_use_old_style_create_request() {
 Status YBTableCreator::Create() {
   const char *object_type = index_info_->has_indexed_table_id() ? "index" : "table";
   if (table_name_.table_name().empty()) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "Missing $0 name", object_type);
+    return STATUS_FORMAT(InvalidArgument, "Missing $0 name", object_type);
   }
   // For a redis table, no external schema is passed to TableCreator, we make a unique schema
   // and manage its memory withing here.
@@ -360,7 +366,7 @@ Status YBTableCreator::Create() {
     txn_->ToPB(req.mutable_transaction());
     req.set_ysql_yb_ddl_rollback_enabled(YsqlDdlRollbackEnabled());
 
-    if (FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support) {
+    if (YsqlDdlSavepointEnabled()) {
       req.set_sub_transaction_id(sub_txn_id_);
     }
   }
@@ -424,8 +430,8 @@ Status YBTableCreator::Create() {
       client_, req, *schema_, deadline, &table_id_);
 
   if (!s.ok() && !s.IsAlreadyPresent()) {
-      RETURN_NOT_OK_PREPEND(s, strings::Substitute("Error creating $0 $1 on the master",
-                                                   object_type, table_name_.ToString()));
+      RETURN_NOT_OK_PREPEND(s, Format("Error creating $0 $1 on the master",
+                                      object_type, table_name_.ToString()));
   }
 
   // A client is possible to send out duplicate CREATE TABLE requests to master due to network
@@ -435,8 +441,8 @@ Status YBTableCreator::Create() {
         client_, req, *schema_, deadline, &table_id_);
 
     if (!s.ok() && !s.IsAlreadyPresent()) {
-        RETURN_NOT_OK_PREPEND(s, strings::Substitute("Error creating $0 $1 on the master",
-                                                      object_type, table_name_.ToString()));
+        RETURN_NOT_OK_PREPEND(s, Format("Error creating $0 $1 on the master",
+                                         object_type, table_name_.ToString()));
     }
   }
 

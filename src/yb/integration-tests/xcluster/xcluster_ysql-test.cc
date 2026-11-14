@@ -23,10 +23,9 @@
 #include <gtest/gtest.h>
 
 #include "yb/client/yb_table_name.h"
-#include "yb/integration-tests/xcluster/xcluster_test_utils.h"
-#include "yb/integration-tests/xcluster/xcluster_ysql_test_base.h"
 
 #include "yb/common/common.pb.h"
+#include "yb/common/entity_ids.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/log.h"
@@ -43,16 +42,17 @@
 #include "yb/client/table_handle.h"
 #include "yb/client/yb_op.h"
 
-#include "yb/gutil/strings/substitute.h"
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/xcluster/xcluster_test_base.h"
+#include "yb/integration-tests/xcluster/xcluster_test_utils.h"
+#include "yb/integration-tests/xcluster/xcluster_ysql_test_base.h"
 
 #include "yb/master/catalog_manager_if.h"
+#include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_defaults.h"
-#include "yb/master/mini_master.h"
-#include "yb/master/master_client.pb.h"
 #include "yb/master/master_replication.proxy.h"
+#include "yb/master/mini_master.h"
 
 #include "yb/rpc/rpc_controller.h"
 #include "yb/tablet/tablet.h"
@@ -66,6 +66,7 @@
 #include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/result.h"
+#include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
@@ -75,7 +76,6 @@ using std::string;
 
 DECLARE_bool(TEST_cdc_skip_replication_poll);
 DECLARE_bool(TEST_create_table_with_empty_pgschema_name);
-DECLARE_bool(TEST_dcheck_for_missing_schema_packing);
 DECLARE_bool(TEST_enable_sync_points);
 DECLARE_bool(TEST_force_get_checkpoint_from_cdc_state);
 DECLARE_int32(TEST_xcluster_simulated_lag_ms);
@@ -112,9 +112,11 @@ DECLARE_int64(tablet_split_low_phase_size_threshold_bytes);
 DECLARE_int32(tserver_heartbeat_metrics_interval_ms);
 DECLARE_int32(update_min_cdc_indices_interval_secs);
 DECLARE_uint32(xcluster_max_old_schema_versions);
+DECLARE_bool(xcluster_skip_index_column_name_check_on_setup);
 DECLARE_bool(ysql_disable_index_backfill);
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_uint64(ysql_packed_row_size_limit);
+DECLARE_bool(TEST_vector_index_exact);
 
 namespace yb {
 
@@ -151,23 +153,21 @@ class XClusterYsqlTest : public XClusterYsqlTestBase {
     return Status::OK();
   }
 
-  Result<YBTableName> CreateMaterializedView(Cluster* cluster, const YBTableName& table) {
-    auto conn = EXPECT_RESULT(cluster->ConnectToDB(table.namespace_name()));
-    RETURN_NOT_OK(conn.ExecuteFormat(
-        "CREATE MATERIALIZED VIEW $0_mv AS SELECT COUNT(*) FROM $0", table.table_name()));
-    return GetYsqlTable(
-        cluster, table.namespace_name(), table.pgschema_name(), table.table_name() + "_mv");
-  }
-
   void TestDropTableOnConsumerThenProducer(bool restart_master);
   void TestDropTableOnProducerThenConsumer(bool restart_master);
 
   MonoDelta MaxAsyncTaskWaitDuration() {
     return 3s * FLAGS_cdc_parent_tablet_deletion_task_retry_secs * kTimeMultiplier;
   }
-
- private:
 };
+
+TEST_F(XClusterYsqlTest, RejectSequencesDataTableInManualSetup) {
+  ASSERT_OK(SetUpWithParams({1}, {1}, 1, 1));
+
+  auto setup_status = SetupUniverseReplication({kPgSequencesDataTableId});
+  ASSERT_NOK(setup_status);
+  ASSERT_STR_CONTAINS(setup_status.ToString(), "sequences_data");
+}
 
 TEST_F(XClusterYsqlTest, GenerateSeries) {
   ASSERT_OK(SetUpWithParams({4}, {4}, 3, 1));
@@ -344,7 +344,8 @@ class XClusterYSqlTestConsistentTransactionsTest : public XClusterYsqlTest {
     auto catalog_manager =
         &CHECK_NOTNULL(VERIFY_RESULT(cluster->GetLeaderMiniMaster()))->catalog_manager();
     return catalog_manager->SplitTablet(
-        tablet_id, master::ManualSplit::kTrue, catalog_manager->GetLeaderEpochInternal());
+        tablet_id, master::ManualSplit::kTrue, cluster->GetSplitFactor(),
+        catalog_manager->GetLeaderEpochInternal());
   }
 
   Status SetupReplicationAndWaitForValidSafeTime() {
@@ -478,7 +479,7 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, TransactionWithSavepointsOpt)
 
   // Attempt to get all of the changes from the transaction in a single CDC replication batch so the
   // optimization will kick in:
-  SetAtomicFlag(-1, &FLAGS_TEST_xcluster_simulated_lag_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = -1;
 
   // Create two SAVEPOINTs but abort only one of them; all the writes except the aborted one should
   // be replicated and visible on the consumer side.
@@ -494,7 +495,7 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, TransactionWithSavepointsOpt)
   // No wait here; see next test for why this matters.
   ASSERT_OK(conn.Execute("COMMIT"));
 
-  SetAtomicFlag(0, &FLAGS_TEST_xcluster_simulated_lag_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulated_lag_ms) = 0;
 
   ASSERT_OK(VerifyWrittenRecords());
   ASSERT_OK(DeleteUniverseReplication());
@@ -979,6 +980,10 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, GarbageCollectExpiredTransact
   // Trigger a compaction and ensure that the transaction has been cleaned up on the participant.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_aborted_intent_cleanup_ms) = 0;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_external_intent_cleanup_secs) = 0;
+  // Followers may still be applying replicated intents; they must reach the flushed SST files,
+  // since compaction does not clean up memtable contents.
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+      consumer_cluster(), 30s * kTimeMultiplier, RequireLeaderIsReady::kFalse));
   ASSERT_OK(consumer_cluster()->FlushTablets());
   ASSERT_OK(consumer_cluster()->CompactTablets());
   ASSERT_OK(WaitForIntentsCleanedUpOnConsumer());
@@ -996,7 +1001,7 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, UnevenTxnStatusTablets) {
                                      .GetLoadedStatusTabletsVersion();
           return current_version == version;
         },
-        30s, strings::Substitute(error, version)));
+        30s, Format(error, version)));
   };
   const auto run_write_verify_delete_test = [&]() {
     const auto duration = MonoDelta::FromSeconds(kTransactionalConsistencyTestDurationSecs);
@@ -1008,7 +1013,9 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, UnevenTxnStatusTablets) {
     ASSERT_OK(DeleteUniverseReplication());
   };
 
-  int producer_version = 1, consumer_version = 1;
+  // 1 for system.transaction, plus 1 for each of its tablets (1 per tserver).
+  uint64_t producer_version = 1 + 3;
+  uint64_t consumer_version = 1 + 3;
 
   // Keep same tablet count for normal tablets.
   ASSERT_OK(CreateClusterAndTable());
@@ -1017,7 +1024,7 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, UnevenTxnStatusTablets) {
   auto global_txn_table_id =
       ASSERT_RESULT(client::GetTableId(producer_client(), producer_transaction_table_name));
   ASSERT_OK(producer_client()->AddTransactionStatusTablet(global_txn_table_id));
-  wait_for_txn_status_version(producer_cluster(), ++producer_version);
+  ASSERT_NO_FATALS(wait_for_txn_status_version(producer_cluster(), ++producer_version));
 
   LOG(INFO) << "First run, more txn tablets on producer.";
   ASSERT_OK(SetupReplicationAndWaitForValidSafeTime());
@@ -1034,9 +1041,9 @@ TEST_F(XClusterYSqlTestConsistentTransactionsTest, UnevenTxnStatusTablets) {
   global_txn_table_id =
       ASSERT_RESULT(client::GetTableId(consumer_client(), producer_transaction_table_name));
   ASSERT_OK(consumer_client()->AddTransactionStatusTablet(global_txn_table_id));
-  wait_for_txn_status_version(consumer_cluster(), ++consumer_version);
+  ASSERT_NO_FATALS(wait_for_txn_status_version(consumer_cluster(), ++consumer_version));
   ASSERT_OK(consumer_client()->AddTransactionStatusTablet(global_txn_table_id));
-  wait_for_txn_status_version(consumer_cluster(), ++consumer_version);
+  ASSERT_NO_FATALS(wait_for_txn_status_version(consumer_cluster(), ++consumer_version));
 
   ASSERT_OK(WaitForReadOnlyModeOnAllTServers(
       consumer_table_->name().namespace_id(), /*is_read_only=*/false));
@@ -1782,7 +1789,7 @@ TEST_F(XClusterYsqlTest, IsBootstrapRequiredNotFlushed) {
   std::vector<TabletId> tablet_ids;
   if (producer_tables_[0]) {
     ASSERT_OK(producer_cluster_.client_->GetTablets(
-        producer_tables_[0]->name(), (int32_t)3, &tablet_ids, NULL));
+        producer_tables_[0]->name(), (int32_t)3, &tablet_ids, nullptr));
     ASSERT_GT(tablet_ids.size(), 0);
   }
 
@@ -1867,9 +1874,9 @@ TEST_F(XClusterYsqlTest, IsBootstrapRequiredFlushed) {
         // Check that first log was garbage collected, so remote bootstrap will be required.
         consensus::ReplicateMsgs replicates;
         int64_t starting_op;
-        return !tablet_peer->log()
-                    ->GetLogReader()
-                    ->ReadReplicatesInRange(1, 2, 0, &replicates, &starting_op)
+        return !VERIFY_RESULT(tablet_peer->log()->GetLogReader())
+                    ->ReadReplicatesInRange(
+                        1, 2, 0, log::ObeyMemoryLimit::kFalse, &replicates, &starting_op)
                     .ok();
       },
       MonoDelta::FromSeconds(30), "Logs cleaned"));
@@ -2031,13 +2038,15 @@ TEST_F(XClusterYsqlTest, SetupReplicationWithMaterializedViews) {
   std::shared_ptr<client::YBTable> producer_mv;
   std::shared_ptr<client::YBTable> consumer_mv;
   ASSERT_OK(InsertRowsInProducer(0, 5));
-  ASSERT_OK(producer_client()->OpenTable(
-      ASSERT_RESULT(CreateMaterializedView(&producer_cluster_, producer_table_->name())),
-      &producer_mv));
+  ASSERT_OK(
+      producer_client()->OpenTable(
+          ASSERT_RESULT(CreateMaterializedView(producer_cluster_, producer_table_->name())),
+          &producer_mv));
   producer_tables.push_back(producer_mv);
-  ASSERT_OK(consumer_client()->OpenTable(
-      ASSERT_RESULT(CreateMaterializedView(&consumer_cluster_, consumer_table_->name())),
-      &consumer_mv));
+  ASSERT_OK(
+      consumer_client()->OpenTable(
+          ASSERT_RESULT(CreateMaterializedView(consumer_cluster_, consumer_table_->name())),
+          &consumer_mv));
 
   auto s = SetupUniverseReplication(producer_tables);
 
@@ -2052,7 +2061,7 @@ TEST_F(XClusterYsqlTest, ReplicationWithPackedColumnsAndSchemaVersionMismatch) {
   std::vector<uint32_t> tables_vector = {kNTabletsPerTable, kNTabletsPerTable};
   ASSERT_OK(SetUpWithParams(tables_vector, tables_vector, 1, 1));
 
-  TestReplicationWithSchemaChanges(producer_table_->id(), false /* boostrap */);
+  TestReplicationWithSchemaChanges(producer_table_->id(), /*bootstrap=*/false);
 }
 
 TEST_F(XClusterYsqlTest, ReplicationWithPackedColumnsAndBootstrap) {
@@ -2061,7 +2070,7 @@ TEST_F(XClusterYsqlTest, ReplicationWithPackedColumnsAndBootstrap) {
   std::vector<uint32_t> tables_vector = {kNTabletsPerTable, kNTabletsPerTable};
   ASSERT_OK(SetUpWithParams(tables_vector, tables_vector, 1, 1));
 
-  TestReplicationWithSchemaChanges(producer_table_->id(), true /* boostrap */);
+  TestReplicationWithSchemaChanges(producer_table_->id(), /*bootstrap=*/true);
 }
 
 TEST_F(XClusterYsqlTest, ReplicationWithDefaultProducerSchemaVersion) {
@@ -2311,7 +2320,6 @@ void XClusterYsqlTest::ValidateRecordsXClusterWithCDCSDK(
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_update_min_cdc_indices_interval_secs) = 1;
   }
   std::vector<uint32_t> tables_vector = {kNTabletsPerTable, kNTabletsPerTable};
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_dcheck_for_missing_schema_packing) = false;
   ASSERT_OK(SetUpWithParams(tables_vector, tables_vector, 1));
 
   // 2. Setup replication.
@@ -2437,28 +2445,38 @@ void XClusterYsqlTest::ValidateRecordsXClusterWithCDCSDK(
 
 TEST_F(XClusterYsqlTest, XClusterWithCDCSDKEnabled) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = false;
-  ValidateRecordsXClusterWithCDCSDK(false, false, false);
+  ValidateRecordsXClusterWithCDCSDK(/*update_min_cdc_indices_interval=*/false,
+                                    /*enable_cdc_sdk_in_producer=*/false,
+                                    /*do_explict_transaction=*/false);
 }
 
 TEST_F(XClusterYsqlTest, XClusterWithCDCSDKPackedRowsEnabled) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_packed_row_size_limit) = 1_KB;
-  ValidateRecordsXClusterWithCDCSDK(false, false, false);
+  ValidateRecordsXClusterWithCDCSDK(/*update_min_cdc_indices_interval=*/false,
+                                    /*enable_cdc_sdk_in_producer=*/false,
+                                    /*do_explict_transaction=*/false);
 }
 
 TEST_F(XClusterYsqlTest, XClusterWithCDCSDKExplictTransaction) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = false;
-  ValidateRecordsXClusterWithCDCSDK(false, true, true);
+  ValidateRecordsXClusterWithCDCSDK(/*update_min_cdc_indices_interval=*/false,
+                                    /*enable_cdc_sdk_in_producer=*/true,
+                                    /*do_explict_transaction=*/true);
 }
 
 TEST_F(XClusterYsqlTest, XClusterWithCDCSDKExplictTranPackedRows) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_packed_row_size_limit) = 1_KB;
-  ValidateRecordsXClusterWithCDCSDK(false, true, true);
+  ValidateRecordsXClusterWithCDCSDK(/*update_min_cdc_indices_interval=*/false,
+                                    /*enable_cdc_sdk_in_producer=*/true,
+                                    /*do_explict_transaction=*/true);
 }
 
 TEST_F(XClusterYsqlTest, XClusterWithCDCSDKUpdateCDCInterval) {
-  ValidateRecordsXClusterWithCDCSDK(true, true, false);
+  ValidateRecordsXClusterWithCDCSDK(/*update_min_cdc_indices_interval=*/true,
+                                    /*enable_cdc_sdk_in_producer=*/true,
+                                    /*do_explict_transaction=*/false);
 }
 
 TEST_F(XClusterYsqlTest, DeletingDatabaseContainingReplicatedTable) {
@@ -2467,9 +2485,9 @@ TEST_F(XClusterYsqlTest, DeletingDatabaseContainingReplicatedTable) {
   namespace_name = "test_namespace";
 
   SetupParams params{
-      .num_consumer_tablets = {1, 1},
-      .num_producer_tablets = {1, 1},
-      .replication_factor = 1,
+    .num_consumer_tablets = {1, 1},
+    .num_producer_tablets = {1, 1},
+    .replication_factor = 1,
   };
   ASSERT_OK(SetUpClusters(params));
 
@@ -2477,8 +2495,8 @@ TEST_F(XClusterYsqlTest, DeletingDatabaseContainingReplicatedTable) {
   const string kNamespaceName2 = "test_namespace2";
 
   // Create the additional databases.
-  auto producer_db_2 = CreateDatabase(&producer_cluster_, kNamespaceName2, false);
-  auto consumer_db_2 = CreateDatabase(&consumer_cluster_, kNamespaceName2, false);
+  auto producer_db_2 = CreateDatabase(&producer_cluster_, kNamespaceName2, /*colocated=*/false);
+  auto consumer_db_2 = CreateDatabase(&consumer_cluster_, kNamespaceName2, /*colocated=*/false);
 
   std::vector<std::shared_ptr<client::YBTable>> producer_tables;
   std::vector<YBTableName> producer_table_names;
@@ -2546,11 +2564,9 @@ TEST_F(XClusterYsqlTest, DeletingDatabaseContainingReplicatedTable) {
 
   ASSERT_OK(DropDatabase(producer_cluster_, namespace_name));
   master::GetNamespaceInfoResponsePB ret;
-  ASSERT_NOK(producer_client()->GetNamespaceInfo(
-      /*namespace_id=*/"", namespace_name, YQL_DATABASE_PGSQL, &ret));
+  ASSERT_NOK(producer_client()->GetNamespaceInfo(namespace_name, YQL_DATABASE_PGSQL, &ret));
   ASSERT_OK(DropDatabase(consumer_cluster_, namespace_name));
-  ASSERT_NOK(consumer_client()->GetNamespaceInfo(
-      /*namespace_id=*/"", namespace_name, YQL_DATABASE_PGSQL, &ret));
+  ASSERT_NOK(consumer_client()->GetNamespaceInfo(namespace_name, YQL_DATABASE_PGSQL, &ret));
 }
 
 struct XClusterPgSchemaNameParams {
@@ -2826,6 +2842,76 @@ TEST_F(XClusterYsqlTest, TestTableRewriteOperations) {
   }
 }
 
+// Test that an ALTER COLUMN TYPE that recreate index is blocked, even when the main
+// table itself is not rewritten.
+TEST_F(XClusterYsqlTest, TestAlterColumnTypeIndexRewrite) {
+  ASSERT_OK(SetUpWithParams({1}, {1}, 3, 1));
+  const auto table_name = producer_table_->name().table_name();
+
+  // Create the indexes on both universes before setting up replication
+  for (auto* cluster : {&producer_cluster_, &consumer_cluster_}) {
+    auto conn = ASSERT_RESULT(cluster->ConnectToDB(namespace_name));
+    ASSERT_OK(conn.ExecuteFormat(
+        "ALTER TABLE $0 ADD COLUMN c1 varchar(50), ADD COLUMN c2 varchar(50)", table_name));
+    ASSERT_OK(conn.ExecuteFormat("CREATE INDEX expr_idx ON $0 ((lower(c1)))", table_name));
+    ASSERT_OK(conn.ExecuteFormat("CREATE INDEX plain_idx ON $0 (c2)", table_name));
+  }
+
+  // Replicate the table along with its indexes.
+  auto tables = producer_tables_;
+  for (const auto& index_name : {"expr_idx", "plain_idx"}) {
+    const auto index_table_name =
+        ASSERT_RESULT(GetYsqlTable(&producer_cluster_, namespace_name, "public", index_name));
+    ASSERT_OK(producer_client()->OpenTable(index_table_name, &tables.emplace_back()));
+  }
+  ASSERT_OK(SetupUniverseReplication(tables));
+
+  auto conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+  // The type change rewrites the index (but not the main table), so it must be
+  // blocked.
+  ASSERT_NOK_STR_CONTAINS(
+      conn.ExecuteFormat("ALTER TABLE $0 ALTER COLUMN c1 TYPE text", table_name),
+      "Cannot rewrite a table that is a part of non-automatic mode XCluster replication.");
+  // The plain index is reused in place without a rewrite, so this should succeed.
+  ASSERT_OK(conn.ExecuteFormat("ALTER TABLE $0 ALTER COLUMN c2 TYPE varchar(255)", table_name));
+}
+
+// Manual-mode setup of an index whose column was renamed on the source before setup, so its
+// column name differs from the target's.  Setup fails until
+// xcluster_skip_index_column_name_check_on_setup is set, then rows replicate through the index.
+TEST_F(XClusterYsqlTest, RenameIndexedColumnBeforeSetup) {
+  ASSERT_OK(SetUpWithParams({1}, {1}, 1));
+  const auto table_name = producer_table_->name().table_name();
+
+  auto producer_conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(namespace_name));
+  ASSERT_OK(producer_conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN a int", table_name));
+  ASSERT_OK(producer_conn.ExecuteFormat("CREATE INDEX a_idx ON $0 (a)", table_name));
+  ASSERT_OK(producer_conn.ExecuteFormat("ALTER TABLE $0 RENAME COLUMN a TO a2", table_name));
+  auto consumer_conn = ASSERT_RESULT(consumer_cluster_.ConnectToDB(namespace_name));
+  ASSERT_OK(consumer_conn.ExecuteFormat("ALTER TABLE $0 ADD COLUMN a2 int", table_name));
+  ASSERT_OK(consumer_conn.ExecuteFormat("CREATE INDEX a_idx ON $0 (a2)", table_name));
+
+  auto tables = producer_tables_;
+  const auto index_table_name =
+      ASSERT_RESULT(GetYsqlTable(&producer_cluster_, namespace_name, "public", "a_idx"));
+  ASSERT_OK(producer_client()->OpenTable(index_table_name, &tables.emplace_back()));
+  auto s = SetupUniverseReplication(tables);
+  ASSERT_NOK(s);
+  ASSERT_STR_CONTAINS(s.ToString(), "Source and target schemas don't match");
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_xcluster_skip_index_column_name_check_on_setup) = true;
+  ASSERT_OK(SetupUniverseReplication(tables));
+
+  ASSERT_OK(producer_conn.ExecuteFormat(
+      "INSERT INTO $0 SELECT i, i FROM generate_series(1, 50) AS i", table_name));
+  const auto query = Format(
+      "/*+ IndexOnlyScan($0 a_idx) */ SELECT count(*) FROM $0 WHERE a2 >= 0", table_name);
+  ASSERT_STR_CONTAINS(ASSERT_RESULT(consumer_conn.FetchAllAsString("EXPLAIN " + query)), "a_idx");
+  ASSERT_OK(LoggedWaitFor(
+      [&]() -> Result<bool> { return VERIFY_RESULT(consumer_conn.FetchRow<int64_t>(query)) == 50; },
+      MonoDelta::FromSeconds(30 * kTimeMultiplier), "Wait for rows to replicate through a_idx"));
+}
+
 TEST_F(XClusterYsqlTest, RandomFailuresAfterApply) {
   // Fail one third of the Applies.
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_xcluster_simulate_random_failure_after_apply) = 0.3;
@@ -2935,7 +3021,7 @@ Status XClusterYSqlTestConsistentTransactionsTest::RunInsertUpdateDeleteTransact
       [&]() -> Result<bool> {
         std::vector<TabletId> tablet_ids;
         RETURN_NOT_OK(producer_cluster_.client_->GetTablets(
-            producer_table_->name(), 0 /* max_tablets */, &tablet_ids, NULL));
+            producer_table_->name(), /*max_tablets=*/0, &tablet_ids, /*ranges=*/nullptr));
         return tablet_ids.size() == 2;
       },
       MonoDelta::FromSeconds(kRpcTimeout), "Wait for tablet to be split."));
@@ -3212,8 +3298,8 @@ TEST_F(XClusterYsqlTest, DropTableOnProducerOnly) {
   auto stream_id = ASSERT_RESULT(GetCDCStreamID(producer_table_->id()));
   std::vector<TabletId> tablet_ids;
   if (producer_tables_[0]) {
-    ASSERT_OK(
-        producer_client()->GetTablets(producer_tables_[0]->name(), (int32_t)1, &tablet_ids, NULL));
+    ASSERT_OK(producer_client()->GetTablets(
+        producer_tables_[0]->name(), /*max_tablets=*/(int32_t)1, &tablet_ids, /*ranges=*/nullptr));
     ASSERT_GT(tablet_ids.size(), 0);
   }
   auto& tablet_id = tablet_ids.front();
@@ -3471,6 +3557,78 @@ TEST_F(XClusterYsqlTest, NonconcurrentBackfills) {
           "CREATE UNIQUE INDEX ON $0($1, $2);", kPartitionedTableName, kKeyColumnName,
           kColumn2Name),
       expected_error);
+}
+
+TEST_F(XClusterYsqlTest, ValidatePartitionType) {
+  const auto kNumTablets = 1;
+  ASSERT_OK(SetUpWithParams({kNumTablets}, {kNumTablets}, /*replication_factor=*/1));
+  ASSERT_OK(SetupUniverseReplication({producer_table_}));
+
+  auto producer_conn =
+      EXPECT_RESULT(producer_cluster_.ConnectToDB(producer_table_->name().namespace_name()));
+  auto consumer_conn =
+      EXPECT_RESULT(consumer_cluster_.ConnectToDB(consumer_table_->name().namespace_name()));
+
+  auto producer_table_name = ASSERT_RESULT(CreateYsqlTable(
+      /*idx=*/1, /*num_tablets=*/1, &producer_cluster_, /*tablegroup_name=*/{}, /*colocated=*/false,
+      /*ranged_partitioned=*/true));
+  std::shared_ptr<client::YBTable> new_producer_table;
+  ASSERT_OK(producer_client()->OpenTable(producer_table_name, &new_producer_table));
+
+  ASSERT_OK(CreateYsqlTable(
+      /*idx=*/1, /*num_tablets=*/1, &consumer_cluster_, /*tablegroup_name=*/{}, /*colocated=*/false,
+      /*ranged_partitioned=*/false));
+
+  // We should not replicate from a range-partitioned table to a hash-partitioned table.
+  ASSERT_NOK_STR_CONTAINS(
+      AlterUniverseReplication(kReplicationGroupId, {new_producer_table}, /*add_tables=*/true),
+      "Source and target schemas don\\'t match");
+}
+
+TEST_F(XClusterYsqlTest, VectorIndex) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_vector_index_exact) = true;
+
+  SetupParams params{
+    .extra_columns = "embedding vector(3)",
+    .create_vector_extension = true,
+  };
+  ASSERT_OK(SetUpClusters(params));
+  ASSERT_OK(SetupUniverseReplication({producer_table_}));
+
+  auto table_name = producer_table_->name();
+  auto p_conn = ASSERT_RESULT(producer_cluster_.ConnectToDB(table_name.namespace_name()));
+
+  ASSERT_OK(p_conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  for (int i = 0; i != 10; ++i) {
+    ASSERT_OK(p_conn.ExecuteFormat(
+        "INSERT INTO $0 VALUES ($1, '[$1, $2, $3]')", table_name.table_name(), i, i * 2, i * 3));
+  }
+  ASSERT_OK(p_conn.CommitTransaction());
+  ASSERT_OK(VerifyWrittenRecords());
+
+  ASSERT_OK(p_conn.ExecuteFormat(
+      "CREATE INDEX CONCURRENTLY vec_idx ON $0 USING ybhnsw (embedding vector_l2_ops)",
+      table_name.table_name()));
+  auto c_conn = ASSERT_RESULT(consumer_cluster_.ConnectToDB(table_name.namespace_name()));
+  ASSERT_OK(c_conn.ExecuteFormat(
+      "CREATE INDEX CONCURRENTLY vec_idx ON $0 USING ybhnsw (embedding vector_l2_ops)",
+      table_name.table_name()));
+
+  // Verify consumer uses the vector index.
+  auto c_explain = ASSERT_RESULT(c_conn.FetchAllAsString(Format(
+      "EXPLAIN (COSTS OFF) SELECT key FROM $0 "
+      "ORDER BY embedding <-> '[0, 0, 0]' LIMIT 5", table_name.table_name())));
+  ASSERT_STR_CONTAINS(c_explain, "vec_idx");
+
+  // Verify search results match.
+  auto p_search = ASSERT_RESULT(p_conn.FetchAllAsString(Format(
+      "SELECT key FROM $0 ORDER BY embedding <-> '[0, 0, 0]' LIMIT 5",
+      table_name.table_name())));
+  auto c_search = ASSERT_RESULT(c_conn.FetchAllAsString(Format(
+      "SELECT key FROM $0 ORDER BY embedding <-> '[0, 0, 0]' LIMIT 5",
+      table_name.table_name())));
+  ASSERT_EQ(p_search, c_search);
+  ASSERT_EQ(p_search, "0; 1; 2; 3; 4");
 }
 
 }  // namespace yb

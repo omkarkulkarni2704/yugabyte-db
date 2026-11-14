@@ -1,11 +1,27 @@
 is_cloud={{ is_cloud | default(false) }}
 is_yb_prebuilt_image={{ is_yb_prebuilt_image | default(false) }}
 bin_path="/usr/local/bin"
+# Hosts with umask 0027 create root-owned files as 640; yugabyte (and user
+# systemd) must be able to read /etc/systemd/{system,user}.conf and similar.
+umask 022
+
+{% if os_distribution == "ubuntu" %}
+# Ubuntu's apport service rewrites kernel.core_pattern when it starts, clobbering
+# the value sysctl loads from /etc/sysctl.conf and breaking YB core dump capture.
+if systemctl is-enabled apport.service >/dev/null 2>&1; then
+  echo "Disabling Apport service..."
+  systemctl disable --now apport.service || true
+  if [[ -f /etc/default/apport ]]; then
+    sed -i 's/^enabled=.*/enabled=0/' /etc/default/apport
+  fi
+fi
+{% endif %}
 
 # Set system limits
 # Append limits to /etc/security/limits.conf if they don't already exist
 #
-{% for key, value in limits.items() %}
+{% for key in limits %}
+{% set value = limits[key] %}
 if ! grep -qP "^\*\s+-\s+{{ key }}\s+{{ value }}$" /etc/security/limits.conf; then
   echo "*                -       {{ key }}            {{ value }}" | \
   tee -a /etc/security/limits.conf
@@ -18,14 +34,17 @@ if test ! -f /etc/security/limits.d/20-nproc.conf; then
 else
   echo "File /etc/security/limits.d/20-nproc.conf already exists."
 fi
+chmod 644 /etc/security/limits.d/20-nproc.conf
 # Replace with the desired nproc limit regardless of the current value.
 sed -i 's/\(*[[:space:]]*soft[[:space:]]*nproc[[:space:]]*\)[0-9]\+/\1{{ nproc_limit }}/' /etc/security/limits.d/20-nproc.conf
 
 
-# Determine the PLATFORM_ID
+# Determine the PLATFORM_ID e.g platform:el8
 platform_id=$(grep -oP '(?<=^PLATFORM_ID=).+' /etc/os-release | tr -d '"' || echo "unknown")
+# Extract the EL version from the platform_id e.g 8
+platform_el_version=$(echo "$platform_id" | grep -oP '(?<=platform:el)\d+(?=\D|$)' || echo "0")
 
-if [[ "$platform_id" == "platform:el8" ]] || [[ "$platform_id" == "platform:el9" ]]; then
+if [[ "$platform_el_version" -ge 8 ]]; then
   # Check and set DefaultLimitNOFILE in /etc/systemd/system.conf
   if ! grep -q "^DefaultLimitNOFILE={{ fd_limit }}" /etc/systemd/system.conf; then
     echo 'DefaultLimitNOFILE={{ fd_limit }}' | tee -a /etc/systemd/system.conf
@@ -35,6 +54,8 @@ if [[ "$platform_id" == "platform:el8" ]] || [[ "$platform_id" == "platform:el9"
   if ! grep -q "^DefaultLimitNOFILE={{ fd_limit }}" /etc/systemd/user.conf; then
     echo 'DefaultLimitNOFILE={{ fd_limit }}' | tee -a /etc/systemd/user.conf
   fi
+  # chmod even when settings already exist (AMI may ship these as 640).
+  chmod 644 /etc/systemd/system.conf /etc/systemd/user.conf
 else
   echo "el8/9 not detected, not updating file limits"
 fi
@@ -77,7 +98,7 @@ if [[ "$is_cloud" == "True" ]]; then
   DUMP_DIR="{{ yb_home_dir }}/cores"
 
   # Ensure the cores directory exists with proper permissions
-  if [[ "$is_yb_prebuilt_image" == "True" ]] && [[ -L "$DUMP_DIR" ]]; then
+  if [[ -L "$DUMP_DIR" ]]; then
     echo "YB Prebuilt AMI detected, skipping creation of cores directory"
   else
     mkdir -p "$DUMP_DIR"
@@ -95,7 +116,7 @@ if [[ -z "$GZIP_PATH" ]]; then
   echo "gzip not found, aborting." >> "$DUMP_DIR/custom_core_dump.log"
   exit 1
 fi
-/usr/bin/gzip >> "$CORE_FILE"
+"$GZIP_PATH" -c >> "$CORE_FILE"
 chmod 644 "$CORE_FILE"
 EOF
 
@@ -120,18 +141,13 @@ EOF
     ! grep -q "^vm.max_map_count=" "/etc/sysctl.d/99-vm-max-map-count.conf" 2>/dev/null; then
     echo "vm.max_map_count={{ vm_max_map_count }}" | \
       sudo tee -a /etc/sysctl.d/99-vm-max-map-count.conf > /dev/null
+    chmod 644 /etc/sysctl.d/99-vm-max-map-count.conf
   fi
   # Set max map count
   sysctl -w vm.max_map_count="{{ vm_max_map_count }}"
 
   # Apply the changes system-wide
   sysctl --system
-
-  # Ensure metrics directory exists
-  yb_metrics_dir="{{ yb_home_dir }}/metrics"
-  mkdir -p "$yb_metrics_dir"
-  chown -R "{{ yb_user }}:{{ yb_user }}" "$yb_metrics_dir"
-  chmod -R 755 "$yb_metrics_dir"
 
   if [[ "{{ os_family }}" == "RedHat" ]]; then
     # Check if tuned is installed
@@ -150,7 +166,7 @@ EOF
   fi
 
   # Check if the distribution is Ubuntu
-  if [[ "{{ os_distribution }}" == "Ubuntu" ]]; then
+  if [[ "{{ os_distribution }}" == "ubuntu" ]]; then
     # Check if /etc/apt/apt.conf.d/20auto-upgrades exists
     if [[ -f /etc/apt/apt.conf.d/20auto-upgrades ]]; then
       echo "Reenabling unattended upgrades in /etc/apt/apt.conf.d/20auto-upgrades..."
@@ -189,6 +205,76 @@ fi
 
 systemctl restart systemd-journald
 echo "systemd-journald restarted successfully."
+
+# For earlyoom MEMLOCK requirement
+if ! grep -q "^DefaultLimitMEMLOCK=" /etc/systemd/system.conf; then
+    echo 'DefaultLimitMEMLOCK=50M' | tee -a /etc/systemd/system.conf
+fi
+if ! grep -q "^DefaultLimitMEMLOCK=" /etc/systemd/user.conf; then
+    echo 'DefaultLimitMEMLOCK=50M' | tee -a /etc/systemd/user.conf
+fi
+chmod 644 /etc/systemd/system.conf /etc/systemd/user.conf
+
+# Enable linger for user-level systemd services
+{% if use_system_level_systemd == 'False' %}
+yb_user_id=$(id -u {{ yb_user }})
+runtime_dir="/run/user/${yb_user_id}"
+xdg_runtime_env="export XDG_RUNTIME_DIR=$runtime_dir"
+
+# Add XDG_RUNTIME_DIR to .bashrc if not present
+if ! grep -qxF "${xdg_runtime_env}" {{ yb_user_home }}/.bashrc >/dev/null 2>&1; then
+    su - {{ yb_user }} -c "echo '${xdg_runtime_env}' >> {{ yb_user_home }}/.bashrc"
+fi
+
+if [[ "$platform_el_version" -ge 8 ]]; then
+    # Stop user systemd service
+    su - {{ yb_user }} -c "XDG_RUNTIME_DIR=$runtime_dir systemctl --user exit >/dev/null 2>&1" || true
+    
+    status_cmd="XDG_RUNTIME_DIR=$runtime_dir systemctl --user status --no-pager >/dev/null 2>&1"
+    count=0
+    
+    # Wait for user systemd to stop
+    while su - {{ yb_user }} -c "$status_cmd"; do
+        count=$((count + 1))
+        if [ $count -gt 10 ]; then
+            echo "User systemd service failed to stop after $count attempts."
+            exit 1
+        fi
+        echo "Waiting for user systemd service to stop..."
+        sleep 2
+    done
+    # Enable linger unconditionally. An active user manager does not imply linger, as any open
+    # session of the user also starts it, so the loop below may never run its body.
+    if ! loginctl enable-linger {{ yb_user }}; then
+        echo "Failed to enable linger for user {{ yb_user }}"
+        exit 1
+    fi
+    count=0
+    # Start user systemd with retries
+    until su - {{ yb_user }} -c "$status_cmd"; do
+        systemctl start user@${yb_user_id}.service
+        count=$((count + 1))
+        if [ $count -gt 10 ]; then
+            echo "User systemd service failed to start after $count attempts."
+            exit 1
+        fi
+        echo "Waiting for user systemd service to become active..."
+        sleep 2
+    done
+else
+    # Non el8/el9 - just enable linger
+    if ! loginctl enable-linger {{ yb_user }}; then
+        echo "Failed to enable linger for user {{ yb_user }}"
+        exit 1
+    fi
+fi
+
+if [ ! -f "/var/lib/systemd/linger/{{ yb_user }}" ]; then
+    echo "Linger is not enabled for user {{ yb_user }} after setup"
+    exit 1
+fi
+
+{% endif %}
 
 echo "Kernel settings configured."
 echo "OS Configuration applied successfully."

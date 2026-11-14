@@ -32,6 +32,7 @@
 #pragma once
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,12 +41,15 @@
 
 #include "yb/common/common_fwd.h"
 #include "yb/common/column_id.h"
+#include "yb/dockv/dockv_fwd.h"
 #include "yb/dockv/partial_row.h"
 
 #include "yb/util/enums.h"
-#include "yb/util/status_fwd.h"
+#include "yb/util/result.h"
+#include "yb/util/slice.h"
 #include "yb/util/memory/arena_fwd.h"
 #include "yb/util/memory/arena_list.h"
+#include "yb/util/status_format.h"
 #include "yb/util/yb_partition.h"
 
 namespace yb::dockv {
@@ -67,7 +71,6 @@ YB_DEFINE_ENUM(YBHashSchema,
 // start and end primary keys, and predicates.
 class Partition {
  public:
-
   const std::vector<int32_t>& hash_buckets() const {
     return hash_buckets_;
   }
@@ -127,6 +130,14 @@ class Partition {
   bool ContainsPartitionStrict(const T& other) const {
     return ContainsPartition(other) && !BoundsEqualToPartition(other);
   }
+
+  // Returns partition key start decoded as hash left bound.
+  // It is the caller's responsibility to make sure the partition is a hash partition.
+  uint16_t GetKeyStartAsHashCode() const;
+
+  // Returns partition keys decoded as inclusive min and max hash code for the partition.
+  // It is the caller's responsibility to make sure the partition is a hash partition.
+  Result<std::pair<uint16_t, uint16_t>> GetKeysAsHashBoundsInclusive() const;
 
   std::string ToString() const;
 
@@ -224,6 +235,9 @@ class PartitionSchema {
   Status EncodeKey(const google::protobuf::RepeatedPtrField<QLExpressionPB>& hash_values,
                    std::string* buf) const;
 
+  Status EncodeKey(const ArenaList<LWQLExpressionPB>& hash_values,
+                   std::string* buf) const;
+
   template <class Collection>
   Result<uint16_t> PgsqlHashColumnCompoundValue(const Collection& hash_values) const {
     SCHECK(hash_schema_ && *hash_schema_ == YBHashSchema::kPgsqlHash,
@@ -263,6 +277,9 @@ class PartitionSchema {
     return range_schema_.column_ids.size() > 0;
   }
 
+  // Checks if [partition_key_start, partition_key_end) form a valid range.
+  Status CheckPartitionBounds(Slice partition_key_start, Slice partition_key_end) const;
+
   // Encodes the given uint16 value into a 2 byte string.
   static std::string EncodeMultiColumnHashValue(uint16_t hash_value);
 
@@ -270,16 +287,51 @@ class PartitionSchema {
   static uint16_t DecodeMultiColumnHashValue(Slice partition_key);
 
   // Decode the given partition inclusive left bound to a 2-byte inclusive left bound integer.
-  static uint16_t DecodeMultiColumnHashLeftBound(Slice partition_key);
+  static uint16_t DecodePartitionKeyStartAsHashLeftBoundInclusive(Slice partition_key);
 
   // Decode the given partition exclusive right bound to a 2-byte inclusive right bound integer.
-  static uint16_t DecodeMultiColumnHashRightBound(Slice partition_key);
+  static Result<uint16_t> DecodePartitionKeyEndAsHashRightBoundInclusive(Slice partition_key);
 
-  // Does [partition_key_start, partition_key_end] form a valid range.
-  static Status IsValidHashPartitionRange(const Slice partition_key_start,
-                                          const Slice partition_key_end);
+  // Returns partition keys as inclusive min and max hash code for the partition.
+  static Result<std::pair<uint16_t, uint16_t>> DecodePartitionKeysAsHashBoundsInclusive(
+      Slice partition_key_start, Slice partition_key_end);
 
-  static bool IsValidHashPartitionKeyBound(const Slice partition_key);
+  // Returns partition's keys as inclusive min and max hash code for the partition.
+  static Result<std::pair<uint16_t, uint16_t>> DecodePartitionAsHashBoundsInclusive(
+      const Partition& partition);
+
+  // This function makes sure that the different representations of a hash partition key are
+  // treated as the same thing. The base representation of a partition key with hash code h is a
+  // three bytes sequence [kUInt16Hash, h], where kUInt16Hash is as defined in value_type.h and h
+  // is a 16-bit unsigned integer. Other representations are [kUInt16Hash, h, kLowest], also
+  // referenced as h+0 is used to represent the lower bound of the partition, and
+  // [kUInt16Hash, h-1, kHighest], also referenced as h-0 is used to represent the upper bound of
+  // the previous partition.
+  // All representations are binary comparable to each other and to the DocKeys. The
+  // representations are not valid DocKeys, and no valid DocKey can be between h-0 and h and h+0.
+  // The h-0 and h+0 can be parsed as special DocKeys.
+  // The function returns the value of h if the bound is h-0 or h or h+0, nullopt otherwise.
+  // The function is important for parallel query where the hash partition keys are used as
+  // parallel range bounds. The value is stored and handled as the base representation, but when it
+  // is sent down to DocDB, it has to be converted to either h-0 or h+0 as DocDB parses the bounds.
+  // While this function makes some functionally equivalent bounds equal, it does not make all
+  // functionally equivalent bounds equal. For example, partition key of the first partition is
+  // empty. Empty key is functionally equivalent to the [kUInt16Hash, 0] key, but they are not
+  // equal, moreover, empty key is not recognized as an encoded hash partition key by this function.
+  static std::optional<uint16_t> DecodeEncodedHashPartitionKeyBound(Slice bound);
+
+  // Returns h+0 if is_lower is true, h+1-0 otherwise, see DecodeEncodedHashPartitionKeyBound. So
+  // the lower bound is below all keys with hash code h, and the upper bound is above them.
+  static KeyBytes HashCodeToDocKeyBound(const Schema& schema, uint16_t hash_code, bool is_lower);
+
+  // Returns true if partition_key is a valid hash partition.
+  static bool IsValidHashPartitionKeyBound(Slice partition_key);
+
+  // Checks if partition_key is a valid hash partition.
+  static Status CheckHashPartitionKeyBound(Slice partition_key);
+
+  // Checks if [partition_key_start, partition_key_end) form a valid range.
+  static Status CheckHashPartitionBounds(Slice partition_key_start, Slice partition_key_end);
 
   // Returns the lexicographically ordered middle key between two key bounds.
   static Result<std::string> GetLexicographicMiddleKey(
@@ -288,10 +340,7 @@ class PartitionSchema {
   // Get if there is overlap between two key ranges. This can be done without decoding, by just
   // performing string comparisons on keys.
   static bool HasOverlap(
-      const std::string& key_start,
-      const std::string& key_end,
-      const std::string& other_key_start,
-      const std::string& other_key_end);
+      Slice key_start, Slice key_end, Slice other_key_start, Slice other_key_end);
 
   template <class T>
   static void ProcessHashKeyEntry(const T* value_pb, std::string* out) {
@@ -316,9 +365,6 @@ class PartitionSchema {
   Result<std::string> GetEncodedPartitionKey(const std::string& partition_key) const;
   static Result<std::string> GetEncodedPartitionKey(
     const std::string& partition_key, const PartitionSchemaPB& partition_schema);
-
-  // Returns inclusive min and max hash code for the partition.
-  static std::pair<uint16_t, uint16_t> GetHashPartitionBounds(const Partition& partition);
 
   // YugaByte partition creation
   // Creates the set of table partitions using multi column hash schema. In this schema, we divide
@@ -384,7 +430,7 @@ class PartitionSchema {
   // with no bucketing components, etc.
   bool IsSimplePKRangePartitioning(const Schema& schema) const;
 
-  // Returns two hash-partitions covering the range of the passed in hash-partiion, or
+  // Returns two hash-partitions covering the range of the passed in hash-partition, or
   // std::nullopt if the passed in partition covers only one value.
   // This does not attempt to split partition evenly based on tablet data, and is only suitable
   // for tablets of the transaction status table, which have no data.
@@ -402,8 +448,13 @@ class PartitionSchema {
     return size;
   }
 
- private:
+  // Creates the set of partition split keys using multi column hash schema. In this schema, we
+  // divide the [ hash(min_partition_key), hash(max_partition_key) ] range equally into the
+  // requested number of intervals.
+  static Result<std::vector<std::string>> CreateHashSplitKeys(
+      int32_t num_tablets, uint16_t min_partition_key, uint16_t max_partition_key);
 
+ private:
   struct HashBucketSchema {
     std::vector<ColumnId> column_ids;
     int32_t num_buckets;
@@ -416,7 +467,7 @@ class PartitionSchema {
     }
   };
 
-  // Convertion between PB and partition schema.
+  // Conversion between PB and partition schema.
   static Status KuduFromPB(const PartitionSchemaPB& pb,
                            const Schema& schema,
                            PartitionSchema* partition_schema);
@@ -501,9 +552,35 @@ class PartitionSchema {
   // appropriate error code for an invalid partition schema.
   Status Validate(const Schema& schema) const;
 
+  template <class Col>
+  Status DoEncodeKey(const Col& hash_values, std::string* buf) const;
+
   std::vector<HashBucketSchema> hash_bucket_schemas_;
   RangeSchema range_schema_;
   std::optional<YBHashSchema> hash_schema_;  // Defined only for table that is hash-partitioned.
 };
+
+// DocKey range components for a possibly PARTIAL list of range column values; columns that were
+// not supplied become -Inf (`lower_bound`) or +Inf, so a leading prefix addresses its whole range.
+template <class Col>
+Result<KeyEntryValues> GetRangeComponents(
+    const Schema& schema, const Col& range_cols, bool lower_bound);
+
+// Partition key of the row (or range prefix) named by `range_cols`; the range-sharded counterpart
+// of PartitionSchema::EncodePgsqlHash. Fails for a hash-sharded table.
+template <class Col>
+Result<std::string> GetRangePartitionKey(const Schema& schema, const Col& range_cols);
+
+// Sets request->partition_key (plus hash code bounds when hash-sharded) so the op can be routed,
+// resuming on the tablet the paging state names. Callers must do this themselves: the tserver only
+// reads the field back, and an unset key routes to the first tablet.
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, PgsqlReadRequestPB* request);
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, PgsqlWriteRequestPB* request);
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, LWPgsqlReadRequestPB* request);
+Status InitPartitionKey(
+    const Schema& schema, const PartitionSchema& partition_schema, LWPgsqlWriteRequestPB* request);
 
 }  // namespace yb::dockv

@@ -15,8 +15,13 @@ package org.yb.ysqlconnmgr;
 
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.assertFalse;
+import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.fail;
+import static org.yb.AssertionWrappers.assertThrows;
 
+import java.io.File;
+import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -24,15 +29,26 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.Arrays;
-
+import java.util.Collections;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.yb.YBTestRunner;
+import org.yb.util.Pair;
+import org.yb.util.RequiresLinux;
+import org.yb.client.TestUtils;
+import org.yb.util.ProcessUtil;
 import org.yb.minicluster.MiniYBClusterBuilder;
+import org.yb.pgsql.ConnectionBuilder;
 import org.yb.pgsql.ConnectionEndpoint;
+import com.google.common.base.Strings;
+import com.google.common.net.HostAndPort;
 import com.yugabyte.PGConnection;
 
-@RunWith(value = YBTestRunnerYsqlConnMgr.class)
+@RequiresLinux
+@RunWith(value = YBTestRunner.class)
 public class TestSessionParameters extends BaseYsqlConnMgr {
 
   @Override
@@ -118,14 +134,25 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       new ExceptionType[] {}),
     new SessionParameter("search_path", "\"$user\", public", "test",
       new ExceptionType[] {}),
-    new SessionParameter("TimeZone", "UTC", "EST",
+    // Conn mgr stores a value inline up to 127 characters (128 bytes with the NUL) and
+    // on the heap beyond, cover both sides of that boundary.
+    new SessionParameter("search_path", "\"$user\", public", buildSearchPath(127),
       new ExceptionType[] {}),
+    new SessionParameter("search_path", "\"$user\", public", buildSearchPath(128),
+      new ExceptionType[] {}),
+    new SessionParameter("search_path", "\"$user\", public", buildSearchPath(129),
+      new ExceptionType[] {}),
+    new SessionParameter("search_path", "\"$user\", public", buildSearchPath(1000),
+      new ExceptionType[] {}),
+    // JDBC sends TimeZone in the startup packet, and it can't be overridden using startup options
+    new SessionParameter("TimeZone", "UTC", "EST",
+      new ExceptionType[] { ExceptionType.INVALID_STARTUP }),
     new SessionParameter("default_transaction_isolation", "read committed", "serializable",
       new ExceptionType[] { ExceptionType.YB_CACHE_MAPPING }),
     new SessionParameter("transaction_isolation", "read committed",
       "read committed", "serializable",
       new ExceptionType[] { ExceptionType.YB_CACHE_MAPPING, ExceptionType.TRANSACTION_SKIP,
-        ExceptionType.SET_UNIQUE }),
+        ExceptionType.SET_UNIQUE, ExceptionType.INVALID_STARTUP }),
     new SessionParameter("geqo", "on", "off",
       new ExceptionType[] {}),
     new SessionParameter("statement_timeout", "0", "999",
@@ -134,7 +161,8 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       new ExceptionType[] { ExceptionType.TIME_UNIT }),
     new SessionParameter("idle_in_transaction_session_timeout", "0", "999",
       new ExceptionType[] { ExceptionType.TIME_UNIT }),
-    new SessionParameter("extra_float_digits", "1", "2",
+    // JDBC sets this to be default value of 2 in startup packet
+    new SessionParameter("extra_float_digits", "2", "3",
       new ExceptionType[] { ExceptionType.EXTRA_FLOAT_DIGITS, ExceptionType.INVALID_STARTUP }),
     new SessionParameter("default_statistics_target", "100", "200",
       new ExceptionType[] {}),
@@ -546,14 +574,14 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       String parameterName = sp.parameterName;
       String expectedValue = sp.expectedValue;
 
-      // (GH#22248) (rbarigidad) Startup parameters with spaces are not parsed
-      // correctly, they are ignored for now as well.
+      String valueWithEscapedSpaces = expectedValue.replace(" ", "\\ ");
+
       if (sp.exceptionSet.contains(ExceptionType.INVALID_STARTUP))
         continue;
 
       try (Connection conn = getConnectionBuilder()
           .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-          .withOptions(String.format("-c %s=%s", parameterName, expectedValue))
+          .withOptions(String.format("-c %s=%s", parameterName, valueWithEscapedSpaces))
           .connect();
           Statement stmt = conn.createStatement()) {
         String fetchedValue = fetchParameterValue(stmt, sp);
@@ -566,34 +594,10 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
 
   @Test
   public void testTimeZoneSetting() throws Exception {
-    try (Connection conn =
-        getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-            .withOptions("-c TimeZone=Asia/Kolkata").connect()) {
-      PGConnection pgConn = (PGConnection) conn;
-      Map<String, String> params = new HashMap<>(pgConn.getParameterStatuses());
-
-      // Get the timezone directly
-      String backendTimeZone = params.get("TimeZone");
-      assertTrue("Backend timezone should be set correctly from startup packet",
-          backendTimeZone.equals("Asia/Kolkata"));
-    }
-
-    try (Connection conn =
-        getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
-            .withOptions("-c timezone=Asia/Kolkata").connect()) {
-      PGConnection pgConn = (PGConnection) conn;
-      Map<String, String> params = new HashMap<>(pgConn.getParameterStatuses());
-
-      // Get the timezone directly
-      String backendTimeZone = params.get("TimeZone");
-      assertTrue("Backend timezone should be set correctly from startup packet",
-          backendTimeZone.equals("Asia/Kolkata"));
-    }
-
-    try (
-        Connection conn = getConnectionBuilder()
-            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).connect();
-        Statement stmt = conn.createStatement()) {
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .connect();
+         Statement stmt = conn.createStatement()) {
       stmt.execute("SET TimeZone = 'Asia/Kolkata'");
       PGConnection pgConn = (PGConnection) conn;
       Map<String, String> params = new HashMap<>(pgConn.getParameterStatuses());
@@ -604,10 +608,10 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
           backendTimeZone.equals("Asia/Kolkata"));
     }
 
-    try (
-        Connection conn = getConnectionBuilder()
-            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).connect();
-        Statement stmt = conn.createStatement()) {
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .connect();
+         Statement stmt = conn.createStatement()) {
       stmt.execute("SET timezone = 'Asia/Kolkata'");
       PGConnection pgConn = (PGConnection) conn;
       Map<String, String> params = new HashMap<>(pgConn.getParameterStatuses());
@@ -616,6 +620,667 @@ public class TestSessionParameters extends BaseYsqlConnMgr {
       String backendTimeZone = params.get("TimeZone");
       assertTrue("Backend timezone should be set correctly from SET command",
           backendTimeZone.equals("Asia/Kolkata"));
+    }
+  }
+
+  @Test
+  public void testSetLocalEmitsParameterStatus() throws Exception {
+    // --- Commit path ---
+    try (Connection conn = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .connect()) {
+      conn.setAutoCommit(false);
+      PGConnection pgConn = (PGConnection) conn;
+      String initialAppName = pgConn.getParameterStatus("application_name");
+
+      try (Statement stmt = conn.createStatement()) {
+        stmt.executeUpdate("SET application_name = 'connmgr_set_local_test_txn'");
+        assertEquals(
+            "regular SET should propagate via ParameterStatus to pgjdbc cache",
+            "connmgr_set_local_test_txn",
+            pgConn.getParameterStatus("application_name"));
+
+        stmt.executeUpdate("SET LOCAL application_name = 'connmgr_set_local_test_local'");
+        assertEquals(
+            "SET LOCAL should propagate via ParameterStatus to pgjdbc cache",
+            "connmgr_set_local_test_local",
+            pgConn.getParameterStatus("application_name"));
+      }
+      conn.commit();
+
+      // After COMMIT the SET LOCAL value is unwound; the post-COMMIT
+      // ParameterStatus from AtEOXact_GUC should restore the value set by the
+      // surrounding plain SET.
+      assertEquals(
+          "After COMMIT, SET LOCAL should be unwound and the surrounding SET value should remain",
+          "connmgr_set_local_test_txn",
+          pgConn.getParameterStatus("application_name"));
+
+      // A new logical connection through ConnMgr must not observe either the
+      // SET LOCAL value or any leaked persistent state -- it should see the
+      // connect-time default that the original connection saw.
+      try (Connection freshConn = getConnectionBuilder()
+          .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+          .connect()) {
+        PGConnection freshPg = (PGConnection) freshConn;
+        assertEquals(
+            "A fresh ConnMgr connection must not inherit the prior session's SET LOCAL value",
+            initialAppName,
+            freshPg.getParameterStatus("application_name"));
+      }
+    }
+
+    // --- Rollback path ---
+    try (Connection conn = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .connect()) {
+      conn.setAutoCommit(false);
+      PGConnection pgConn = (PGConnection) conn;
+      String initialAppName = pgConn.getParameterStatus("application_name");
+
+      try (Statement stmt = conn.createStatement()) {
+        stmt.executeUpdate("SET application_name = 'connmgr_set_local_test_txn'");
+        stmt.executeUpdate("SET LOCAL application_name = 'connmgr_set_local_test_local'");
+        assertEquals(
+            "SET LOCAL should propagate via ParameterStatus to pgjdbc cache (rollback path)",
+            "connmgr_set_local_test_local",
+            pgConn.getParameterStatus("application_name"));
+      }
+      conn.rollback();
+
+      // ROLLBACK unwinds both the plain SET and the SET LOCAL; the cache
+      // should converge back to the connect-time default.
+      assertEquals(
+          "After ROLLBACK, both SET and SET LOCAL should be unwound to the connect-time default",
+          initialAppName,
+          pgConn.getParameterStatus("application_name"));
+    }
+  }
+
+  @Test
+  public void testStartupParameterPrecedence() throws Exception {
+    // Test the precedence between guc setting specified through "options" key and one specified
+    // directly in the startup packet. pgJDBC driver only allows us to use the former method.
+    // See getParametersForStartup() function in pgJDBC driver code.
+    //
+    // To still test for the precedence, we try to set "client_encoding" through "options". The
+    // driver internally adds a (client_encoding, UTF8) pair to the startup packet and we test that
+    // that setting has a higher precedence
+    //
+    // Note: We don't test that setting an option through "options" field works, that is
+    // accomplished in testStartupParameters() above
+
+    SessionParameter sp =
+        new SessionParameter("client_encoding", "SQL_ASCII", "UTF8", new ExceptionType[] {});
+    String parameterName = sp.parameterName;
+    String expectedValue = sp.expectedValue;
+
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .withOptions("-c client_encoding=SQL_ASCII")
+                               .connect();
+         Statement stmt = conn.createStatement()) {
+      String fetchedValue = fetchParameterValue(stmt, sp);
+      assertTrue(String.format("expected value %s for %s, but fetched %s instead", expectedValue,
+                     parameterName, fetchedValue),
+          expectedValue.equals(fetchedValue));
+    }
+  }
+
+  @Test
+  public void testStartupParameterCaseInsensitivity() throws Exception {
+    // Test that sending a startup parameter in a different case than what Postgres sends in
+    // ParameterStatus works correctly.
+    // This mainly tests that whatever state the connection manager stores is case-insensitive:
+    // either by lowercasing all GUC names in case of auth passthrough or forwarding the startup
+    // packet to auth backend and using the name in returned ParameterStatus packet.
+    SessionParameter sp =
+        new SessionParameter("default_transaction_read_only", "off", "on", new ExceptionType[] {});
+    String parameterName = sp.parameterName;
+    String expectedValue = sp.expectedValue;
+
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .withOptions("-c DEFAULT_TRANSACTION_READ_ONLY=on")
+                               .connect();
+         Statement stmt = conn.createStatement()) {
+      String fetchedValue = fetchParameterValue(stmt, sp);
+
+      assertTrue(String.format("expected value %s for %s, but fetched %s instead", expectedValue,
+                     parameterName, fetchedValue),
+          expectedValue.equals(fetchedValue));
+    }
+  }
+
+  // Builds a search_path of exactly `length` characters. Each identifier is kept well under
+  // NAMEDATALEN since conn mgr replays search_path unquoted, and PG truncates longer identifiers.
+  private static String buildSearchPath(int length) {
+    final int maxIdentLen = 40;
+    final String separator = ", ";
+    StringBuilder sb = new StringBuilder();
+    while (sb.length() < length) {
+      if (sb.length() > 0)
+        sb.append(separator);
+      int remaining = length - sb.length();
+      int identLen = maxIdentLen;
+      if (remaining <= maxIdentLen)
+        identLen = remaining;
+      else if (remaining - maxIdentLen <= separator.length())
+        identLen = remaining - separator.length() - 1;
+      sb.append('s').append(Strings.repeat("x", identLen - 1));
+    }
+    return sb.toString();
+  }
+
+  // Long search_path values set via SET are covered through SessionParameters. This covers the
+  // paths that list can't: custom GUCs, and replay of long values received in the startup packet.
+  @Test
+  public void testLongParameterValues() throws Exception {
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .connect();
+         Statement stmt = conn.createStatement()) {
+      // Quoted, since checkSetStatements() sends values unquoted and PG would truncate them.
+      final String customValue = Strings.repeat("v", 1000);
+      SessionParameter customSp = new SessionParameter("test_conn_mgr.long_value", "",
+          customValue, new ExceptionType[] {});
+      stmt.execute(String.format("SET %s = '%s'", customSp.parameterName, customValue));
+      assertEquals("custom GUC value mismatch after SET", customValue,
+          fetchParameterValue(stmt, customSp));
+      checkValueOnNewPhysicalConnection(stmt, customSp, customValue);
+
+      try (Connection otherConn = getConnectionBuilder()
+                                      .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                                      .connect();
+           Statement otherStmt = otherConn.createStatement();
+           ResultSet rs = otherStmt.executeQuery(String.format(
+               "SELECT current_setting('%s', true)", customSp.parameterName))) {
+        assertTrue("expected one row for current_setting", rs.next());
+        String leaked = rs.getString(1);
+        assertTrue(String.format("custom GUC leaked to another logical connection: %s", leaked),
+            leaked == null || leaked.isEmpty());
+      }
+    }
+
+    // Set via the startup packet's options parameter. testStartupParameters() only checks the
+    // value on the first backend, check that it is also replayed on another one.
+    for (SessionParameter sp : SessionParameters) {
+      if (!sp.parameterName.equals("search_path") || sp.expectedValue.length() < 127)
+        continue;
+      try (Connection conn = getConnectionBuilder()
+                                 .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                                 .withOptions(String.format("-c search_path=%s",
+                                     sp.expectedValue.replace(" ", "\\ ")))
+                                 .connect();
+           Statement stmt = conn.createStatement()) {
+        assertEquals(String.format("search_path of length %d from startup options",
+            sp.expectedValue.length()),
+            sp.expectedValue, fetchParameterValue(stmt, sp));
+        checkValueOnNewLogicalConnection(sp);
+        checkValueOnNewPhysicalConnection(stmt, sp, sp.expectedValue);
+      }
+    }
+
+    // Set as a startup packet parameter. PG truncates application_name to NAMEDATALEN - 1.
+    final String applicationName = Strings.repeat("a", 200);
+    final String expectedApplicationName = applicationName.substring(0, 63);
+    SessionParameter appNameSp = new SessionParameter("application_name", "",
+        expectedApplicationName, new ExceptionType[] {});
+    try (Connection conn = getConnectionBuilder()
+                               .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                               .withApplicationName(applicationName)
+                               .connect();
+         Statement stmt = conn.createStatement()) {
+      assertEquals("application_name from startup packet", expectedApplicationName,
+          fetchParameterValue(stmt, appNameSp));
+      checkValueOnNewPhysicalConnection(stmt, appNameSp, expectedApplicationName);
+    }
+  }
+
+  @Test
+  public void testInvalidStartupParameter() throws Exception {
+    // Test that setting an invalid parameter in startup packet fails at the time of database
+    // connection. We use ysqlsh here since we don't want to execute ANY query after connecting,
+    // whereas JDBC tries to execute some SET statements after connecting. With JDBC, we try to
+    // deploy the state to a transactional backend which fails and we're not able to distinguish
+    // it from connection failure.
+
+    // Sleep for some time to wait for the cluster to come up. We have to do this since this
+    // driver doesn't have any retry mechanism
+    Thread.sleep(5000);
+
+    File pgBinDir = new File(TestUtils.getBuildRootDir(), "postgres/bin");
+    File ysqlshExec = new File(pgBinDir, "ysqlsh");
+    final InetSocketAddress postgresAddress = miniCluster.getYsqlConnMgrContactPoints().get(0);
+
+    List<String> args = Arrays.asList(
+      ysqlshExec.toString(),
+      "-h", postgresAddress.getHostName(),
+      "-p", Integer.toString(postgresAddress.getPort()),
+      "-U", "yugabyte",
+      "-v", "ON_ERROR_STOP=1",
+      "-c", "\\q"
+    );
+
+
+    Map<String, String> invalidEnv = new HashMap<String, String>();
+    invalidEnv.put("PGOPTIONS", "-c geqo=abc");
+    assertThrows(
+        IOException.class, () -> { ProcessUtil.runProcess(args, Integer.MAX_VALUE, invalidEnv); });
+
+    Map<String, String> validEnv = new HashMap<String, String>();
+    invalidEnv.put("PGOPTIONS", "-c geqo=off");
+    ProcessUtil.runProcess(args, Integer.MAX_VALUE, validEnv);
+  }
+
+  @Test
+  public void testSettingOverrideVariableInStartupPacket() throws Exception {
+    // Startup parameters are set with the source PGC_S_CLIENT while SET statements are set
+    // with the source PGC_S_SESSION. There can be settings with PGC_S_OVERRIDE which would
+    // not be overridden with startup options but would get overriden with SET statements.
+    // We test this fact with the GUC session_authorization.
+
+    final String roleName = "test_user_session_auth";
+
+    // Connect as yugabyte user to yugabyte db
+    try (
+        Connection conn =
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser("yugabyte").withDatabase("yugabyte").connect();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(String.format("CREATE ROLE %s WITH login", roleName));
+    }
+
+    // Connect as test user to yugabyte db
+    try (
+        Connection connTestUser =
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser(roleName).withDatabase("yugabyte").connect();
+        Statement stmtTestUser = connTestUser.createStatement()) {
+      try (ResultSet rs = stmtTestUser.executeQuery("SELECT 1")) {
+        assertTrue("SELECT 1 should return a row", rs.next());
+      }
+    }
+
+    // Execute a global DDL as a workaround for role not applying when startup packet is processed
+    try (
+        Connection conn =
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser("yugabyte").withDatabase("yugabyte").connect();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "create role tmp1; grant tmp1 to yugabyte; revoke tmp1 from yugabyte; drop role tmp1;");
+    }
+
+    // Try to set session authorization in startup packet
+    String sessionAuthOption = String.format("-c session_authorization=%s", roleName);
+
+    try (
+        Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR).withUser("yugabyte")
+            .withDatabase("yugabyte").withOptions(sessionAuthOption).connect();
+        Statement stmt = conn.createStatement()) {
+
+      try (ResultSet rs = stmt.executeQuery("SHOW SESSION AUTHORIZATION")) {
+        assertTrue("SHOW SESSION AUTHORIZATION should return a row", rs.next());
+        String actualSessionAuth = rs.getString(1);
+        assertEquals("yugabyte", actualSessionAuth);
+      }
+    }
+  }
+
+  @Test
+  public void testExecutingResetWithinATransaction() throws Exception {
+    // Test geqo parameter behavior with startup packet, transaction, SET, RESET, and rollback
+    try (Connection conn = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .withOptions("-c geqo=off")
+        .connect();
+        Statement stmt = conn.createStatement()) {
+
+      // Check that geqo is off from startup packet
+      try (ResultSet rs = stmt.executeQuery("SHOW geqo")) {
+        assertTrue("SHOW geqo should return a row", rs.next());
+        String geqoValue = rs.getString(1);
+        assertEquals("geqo should be off from startup packet", "off", geqoValue);
+      }
+
+      // Start a transaction
+      stmt.execute("BEGIN");
+
+      // Set geqo to on within the transaction
+      stmt.execute("SET geqo = on");
+
+      // Check that geqo is now on
+      try (ResultSet rs = stmt.executeQuery("SHOW geqo")) {
+        assertTrue("SHOW geqo should return a row", rs.next());
+        String geqoValue = rs.getString(1);
+        assertEquals("geqo should be on after SET", "on", geqoValue);
+      }
+
+      // Reset geqo within the transaction
+      stmt.execute("RESET geqo");
+
+      // Check that geqo is back to startup value (off)
+      try (ResultSet rs = stmt.executeQuery("SHOW geqo")) {
+        assertTrue("SHOW geqo should return a row", rs.next());
+        String geqoValue = rs.getString(1);
+        assertEquals("geqo should be off after RESET", "off", geqoValue);
+      }
+
+      // Set geqo to on again to test rollback behavior
+      stmt.execute("SET geqo = on");
+
+      // Verify it's on before rollback
+      try (ResultSet rs = stmt.executeQuery("SHOW geqo")) {
+        assertTrue("SHOW geqo should return a row", rs.next());
+        String geqoValue = rs.getString(1);
+        assertEquals("geqo should be on before rollback", "on", geqoValue);
+      }
+
+      // Rollback the transaction
+      stmt.execute("ROLLBACK");
+
+      // Check that geqo is back to startup value (off) after rollback
+      try (ResultSet rs = stmt.executeQuery("SHOW geqo")) {
+        assertTrue("SHOW geqo should return a row", rs.next());
+        String geqoValue = rs.getString(1);
+        assertEquals("geqo should be off after rollback", "off", geqoValue);
+      }
+    }
+  }
+
+  @Test
+  public void testSettingBackendContextVariable() throws Exception {
+    try (Connection conn = getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .withOptions("-c ignore_system_indexes=true")
+        .connect();
+        Statement stmt = conn.createStatement()) {
+
+      // Verify the startup option works correctly on all backends in the pool
+      for (int i = 0; i < 5; i++) {
+        try (ResultSet rs = stmt.executeQuery("SHOW ignore_system_indexes")) {
+          assertTrue("SHOW ignore_system_indexes should return a row", rs.next());
+          String value = rs.getString(1);
+          assertEquals("ignore_system_indexes should be on", "on", value);
+        }
+      }
+
+      // PGC_BACKEND parameters cannot be set after connection start
+      try {
+        stmt.execute("SET ignore_system_indexes = on");
+        fail("SET ignore_system_indexes should have failed");
+      } catch (Exception e) {
+        assertTrue("Expected error about parameter cannot be set after connection start",
+            e.getMessage().contains("cannot be set after connection start"));
+      }
+    }
+  }
+
+  // With a single backend, a PGC_BACKEND startup parameter of A must be undone when the backend
+  // is reset for B, and reapplied when A is deployed again.
+  @Test
+  public void testBackendContextStartupParameterDoesNotLeak() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+
+    try (Connection connA = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .withOptions("-c ignore_system_indexes=on")
+            .connect();
+         Connection connB = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .connect();
+         Statement stmtA = connA.createStatement();
+         Statement stmtB = connB.createStatement()) {
+      for (int i = 0; i < 3; i++) {
+        try (ResultSet rs = stmtA.executeQuery("SHOW ignore_system_indexes")) {
+          assertTrue("SHOW ignore_system_indexes should return a row", rs.next());
+          assertEquals("A's startup value should be applied", "on", rs.getString(1));
+        }
+        try (ResultSet rs = stmtB.executeQuery("SHOW ignore_system_indexes")) {
+          assertTrue("SHOW ignore_system_indexes should return a row", rs.next());
+          assertEquals("A's startup value should not leak to B", "off", rs.getString(1));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testUpdatingRuntimeFlagPGCSession() throws Exception {
+    try (
+        Connection conn =
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser("yugabyte").withDatabase("yugabyte").connect();
+        Statement stmt = conn.createStatement()) {
+      try (ResultSet rs = stmt.executeQuery("SHOW yb_ash_sample_size")) {
+        assertTrue("expected one row for yb_ash_sample_size", rs.next());
+        int value = rs.getInt(1);
+        assertEquals("yb_ash_sample_size should be 500", 500, value);
+      }
+
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, "ysql_yb_ash_sample_size", "600");
+      }
+
+      try (ResultSet rs = stmt.executeQuery("SHOW yb_ash_sample_size")) {
+        assertTrue("expected one row for yb_ash_sample_size", rs.next());
+        int value = rs.getInt(1);
+        assertEquals("yb_ash_sample_size should be 600", 600, value);
+      }
+    }
+  }
+
+  private void updateRuntimeFlagPGCBackend() throws Exception {
+    try (
+        Connection conn =
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .withUser("yugabyte").withDatabase("yugabyte").connect();
+        Statement stmt = conn.createStatement()) {
+      try (ResultSet rs = stmt.executeQuery("SHOW ignore_system_indexes")) {
+        assertTrue("expected one row for ignore_system_indexes", rs.next());
+        boolean value = rs.getBoolean(1);
+        assertFalse("ignore_system_indexes should be false", value);
+      }
+
+      for (HostAndPort tServer : miniCluster.getTabletServers().keySet()) {
+        setServerFlag(tServer, "ysql_pg_conf_csv", "ignore_system_indexes=true");
+      }
+
+      try (ResultSet rs = stmt.executeQuery("SHOW ignore_system_indexes")) {
+        assertTrue("expected one row for ignore_system_indexes", rs.next());
+        boolean value = rs.getBoolean(1);
+        assertFalse("ignore_system_indexes should be false in the same session even after SIGHUP",
+            value);
+      }
+
+      try (
+          Connection newConn =
+              getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                  .withUser("yugabyte").withDatabase("yugabyte").connect();
+          Statement newStmt = newConn.createStatement()) {
+        try (ResultSet rs = newStmt.executeQuery("SHOW ignore_system_indexes")) {
+          assertTrue("expected one row for ignore_system_indexes", rs.next());
+          boolean value = rs.getBoolean(1);
+          assertTrue("ignore_system_indexes should be true in the new session", value);
+        }
+      }
+
+      try (ResultSet rs = stmt.executeQuery("SHOW ignore_system_indexes")) {
+        assertTrue("expected one row for ignore_system_indexes", rs.next());
+        boolean value = rs.getBoolean(1);
+        assertFalse("ignore_system_indexes should be false in the same session even after SIGHUP",
+            value);
+      }
+    }
+  }
+
+  @Test
+  public void testUpdatingRuntimeFlagPGCBackendAuthBackend() throws Exception {
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("ysql_conn_mgr_alter_guc_adoption_strategy", "connection_static");
+    tserverFlags.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", Integer.toString(-1));
+    tserverFlags.put("ysql_conn_mgr_max_conns_per_db", "6");
+    tserverFlags.put("ysql_conn_mgr_use_auth_backend", "true");
+    restartClusterWithAdditionalFlags(java.util.Collections.emptyMap(), tserverFlags);
+
+    updateRuntimeFlagPGCBackend();
+  }
+
+  @Test
+  public void testUpdatingRuntimeFlagPGCBackendAuthPassthrough() throws Exception {
+    Map<String, String> tserverFlags = new HashMap<>();
+    tserverFlags.put("ysql_conn_mgr_alter_guc_adoption_strategy", "connection_static");
+    tserverFlags.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", Integer.toString(-1));
+    tserverFlags.put("ysql_conn_mgr_max_conns_per_db", "6");
+    tserverFlags.put("ysql_conn_mgr_use_auth_backend", "false");
+    restartClusterWithAdditionalFlags(java.util.Collections.emptyMap(), tserverFlags);
+
+    updateRuntimeFlagPGCBackend();
+  }
+
+  private List<Double> fetchRandomValues(Statement stmt, int count) throws Exception {
+    List<Double> values = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      ResultSet rs = stmt.executeQuery("SELECT random()");
+      assertTrue(rs.next());
+      values.add(rs.getDouble(1));
+    }
+    return values;
+  }
+
+  @Test
+  public void testSeedMakesConnectionSticky() throws Exception {
+    for (String setSeed : Arrays.asList("SET seed = 0.5", "SELECT setseed(0.5)")) {
+      try (Connection conn = getConnectionBuilder()
+              .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+              .connect();
+           Statement stmt = conn.createStatement()) {
+        stmt.execute(setSeed);
+        List<Double> first = fetchRandomValues(stmt, 5);
+        assertConnectionStickyState(stmt, true);
+
+        stmt.execute(setSeed);
+        assertEquals(first, fetchRandomValues(stmt, 5));
+
+        stmt.execute("RESET seed");
+        stmt.execute("DISCARD ALL");
+        assertConnectionStickyState(stmt, true);
+      }
+    }
+
+    // Setting seed through startup packet doesn't do anything in vanilla PG
+    // since its check hook only allows interactive sets (>= PGC_S_INTERACTIVE).
+    // So we don't make the connection sticky with ConnMgr.
+    try (Connection conn = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+            .withOptions("-c seed=0.5")
+            .connect();
+         Statement stmt = conn.createStatement()) {
+      assertConnectionStickyState(stmt, false);
+    }
+  }
+
+  @Test
+  public void testTextSearchConfigMakesConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    for (boolean startupPacket : new boolean[] {false, true}) {
+      for (boolean rename : new boolean[] {false, true}) {
+        String cfg = "cm_ts_cfg_" + (startupPacket ? "startup" : "set") +
+            (rename ? "_rename" : "_drop");
+        checkStickyAfterObjectChange("default_text_search_config", "public." + cfg,
+            startupPacket,
+            "CREATE TEXT SEARCH CONFIGURATION public." + cfg + " (COPY = english)",
+            rename ?
+                "ALTER TEXT SEARCH CONFIGURATION public." + cfg + " RENAME TO " + cfg + "_new" :
+                "DROP TEXT SEARCH CONFIGURATION public." + cfg,
+            "DROP TEXT SEARCH CONFIGURATION IF EXISTS public." + cfg,
+            "DROP TEXT SEARCH CONFIGURATION IF EXISTS public." + cfg + "_new");
+      }
+    }
+  }
+
+  @Test
+  public void testTableAccessMethodMakesConnectionSticky() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+    checkStickyAfterObjectChange("default_table_access_method", "cm_am_set",
+        false /* startupPacket */,
+        "CREATE ACCESS METHOD cm_am_set TYPE TABLE HANDLER heap_tableam_handler",
+        "DROP ACCESS METHOD cm_am_set",
+        "DROP ACCESS METHOD IF EXISTS cm_am_set");
+  }
+
+  // The client sets guc to value, then another session changes the object it names. With a single
+  // backend, a second client is queued behind the client. If the client were not sticky, the
+  // second client would take the backend, and the client's next query would replay value on it
+  // and fail, since the name no longer resolves.
+  private void checkStickyAfterObjectChange(String guc, String value, boolean startupPacket,
+      String createSql, String changeSql, String... cleanupSqls) throws Exception {
+    try (Connection pg = connectToPostgres();
+         Statement pgStmt = pg.createStatement()) {
+      pgStmt.execute(createSql);
+      try {
+        ConnectionBuilder builder = getConnectionBuilder()
+            .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR);
+        if (startupPacket) {
+          builder = builder.withOptions("-c " + guc + "=" + value);
+        }
+        QueuedClient queued;
+        try (Connection conn = builder.connect();
+             Statement stmt = conn.createStatement()) {
+          if (!startupPacket) {
+            stmt.execute("SET " + guc + " = '" + value + "'");
+          }
+          int pid = queryInt(stmt, "SELECT pg_backend_pid()");
+          pgStmt.execute(changeSql);
+
+          queued = startQueuedClient();
+          queued.assertBlocked();
+          assertEquals(pid, queryInt(stmt, "SELECT pg_backend_pid()"));
+          ResultSet rs = stmt.executeQuery("SHOW " + guc);
+          assertTrue(rs.next());
+          assertEquals(value, rs.getString(1));
+        }
+        queued.assertServed();
+      } finally {
+        for (String sql : cleanupSqls) {
+          pgStmt.execute(sql);
+        }
+      }
+    }
+  }
+
+  // With a single backend, B's query resets the backend to defaults, so A's next query has to
+  // replay both its startup parameter ('G' packet) and its SET on it. Postgres reports those
+  // GUC_REPORT variables again, but A already knows their values and must not be sent a
+  // ParameterStatus for them. A SET issued by A afterwards must still be reported.
+  @Test
+  public void testNoParameterStatusDuringDeploy() throws Exception {
+    restartClusterWithAdditionalFlags(Collections.emptyMap(), SINGLE_BACKEND_FLAGS);
+
+    try (WireConn a = rawConnBuilder().startupParam("application_name", "deploy_a").connect();
+         WireConn b = rawConnBuilder().connect()) {
+      PipelineResult r = a.createPipeline()
+          .query("SET TimeZone = 'America/Sao_Paulo'")
+          .run();
+      assertEquals(Arrays.asList(new Pair<>("TimeZone", "America/Sao_Paulo")),
+          r.parameterStatuses());
+
+      r = b.createPipeline()
+          .query("SHOW TimeZone").rowCount(1)
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SHOW application_name").row("deploy_a")
+          .query("SHOW TimeZone").row("America/Sao_Paulo")
+          .run();
+      assertEquals(Collections.emptyList(), r.parameterStatuses());
+
+      r = a.createPipeline()
+          .query("SET TimeZone = 'UTC'")
+          .run();
+      assertEquals(Arrays.asList(new Pair<>("TimeZone", "UTC")), r.parameterStatuses());
     }
   }
 }

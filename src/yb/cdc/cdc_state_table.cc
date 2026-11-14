@@ -20,6 +20,7 @@
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/ql_value.h"
 #include "yb/common/schema_pbutil.h"
@@ -105,7 +106,7 @@ Result<std::optional<uint32_t>> GetUInt32ValueFromMap(
 }
 
 void SerializeEntry(
-    const CDCStateTableKey& key, client::TableHandle* cdc_table, QLWriteRequestPB* req,
+    const CDCStateTableKey& key, client::TableHandle* cdc_table, QLWriteRequestMsg* req,
     const bool replace_full_map = false) {
   DCHECK(key.stream_id && !key.tablet_id.empty());
 
@@ -114,7 +115,7 @@ void SerializeEntry(
 }
 
 void SerializeEntry(
-    const CDCStateTableEntry& entry, client::TableHandle* cdc_table, QLWriteRequestPB* req,
+    const CDCStateTableEntry& entry, client::TableHandle* cdc_table, QLWriteRequestMsg* req,
     const bool replace_full_map = false) {
   SerializeEntry(entry.key, cdc_table, req);
 
@@ -127,7 +128,7 @@ void SerializeEntry(
   }
 
   if (replace_full_map) {
-    QLMapValuePB* map_value_pb = nullptr;
+    QLMapValueMsg* map_value_pb = nullptr;
     auto get_map_value_pb = [&map_value_pb, &req, &cdc_table]() {
       if (!map_value_pb) {
         map_value_pb = client::AddMapColumn(req, cdc_table->ColumnId(kCdcData));
@@ -369,10 +370,34 @@ Result<CDCStateTableEntry> DeserializeRow(
   }
   return entry;
 }
+
+class FlushCallbackState {
+ public:
+  FlushCallbackState() : callback_done(false) {}
+
+  static std::shared_ptr<FlushCallbackState> Create() {
+    return std::make_shared<FlushCallbackState>();
+  }
+
+  void CallbackDone(client::FlushStatus&& other, const ShutDownState& shutdown) {
+    flush_status = std::move(other);
+    shutdown.UpdateAndBroadcast(callback_done);
+  }
+
+  Status GetStatus() { return flush_status.status; }
+
+  Status WaitForCallbackOrShutdown(const ShutDownState& shutdown) {
+    return shutdown.WaitForShutdownOr(callback_done);
+  }
+
+ private:
+  bool callback_done;
+  client::FlushStatus flush_status;
+};
 }  // namespace
 
 CDCStateTable::CDCStateTable(std::shared_future<client::YBClient*> client_future)
-    : client_future_(std::move(client_future)) {
+    : client_future_(std::move(client_future)), shutdown_(std::make_shared<ShutDownState>()) {
   CHECK(client_future_.valid());
 }
 
@@ -505,18 +530,26 @@ Status CDCStateTable::WaitForCreateTableToFinishWithCache() {
   return Status::OK();
 }
 
+Result<client::YBClient&> CDCStateTable::client() {
+  auto* client = client_future_.get();
+  SCHECK(client, ShutdownInProgress, "YB client is not available");
+  return *client;
+}
+
 Status CDCStateTable::WaitForCreateTableToFinishWithoutCache() {
-  return client().WaitForCreateTableToFinish(kCdcStateYBTableName);
+  return VERIFY_RESULT_REF(client()).WaitForCreateTableToFinish(kCdcStateYBTableName);
 }
 
 Result<std::shared_ptr<client::TableHandle>> CDCStateTable::OpenTable() {
+  auto& c = VERIFY_RESULT_REF(client());
   auto cdc_table = std::make_shared<client::TableHandle>();
-  RETURN_NOT_OK(cdc_table->Open(kCdcStateYBTableName, &client()));
+  RETURN_NOT_OK(cdc_table->Open(kCdcStateYBTableName, &c));
+  table_opened_.store(true, std::memory_order_release);
   return cdc_table;
 }
 
 Result<std::shared_ptr<client::TableHandle>> CDCStateTable::GetTable() {
-  bool use_cache = GetAtomicFlag(&FLAGS_enable_cdc_state_table_caching);
+  bool use_cache = FLAGS_enable_cdc_state_table_caching;
   if (!use_cache) {
     RETURN_NOT_OK(WaitForCreateTableToFinishWithoutCache());
     return OpenTable();
@@ -537,8 +570,8 @@ Result<std::shared_ptr<client::TableHandle>> CDCStateTable::GetTable() {
   return cdc_table_;
 }
 
-std::shared_ptr<client::YBSession> CDCStateTable::MakeSession() {
-  auto& c = client();
+Result<std::shared_ptr<client::YBSession>> CDCStateTable::MakeSession() {
+  auto& c = VERIFY_RESULT_REF(client());
   return c.NewSession(c.default_rpc_timeout());
 }
 
@@ -553,12 +586,12 @@ Status CDCStateTable::WriteEntriesAsync(
   }
 
   auto cdc_table = VERIFY_RESULT(GetTable());
-  auto session = MakeSession();
+  auto session = VERIFY_RESULT(MakeSession());
 
   std::vector<client::YBOperationPtr> ops;
   ops.reserve(entries.size() * 2);
   for (const auto& entry : entries) {
-    const auto op = cdc_table->NewWriteOp(statement_type);
+    const auto op = cdc_table->NewWriteOp(session->arena(), statement_type);
     auto* const req = op->mutable_request();
 
     SerializeEntry(entry, cdc_table.get(), req, replace_full_map);
@@ -574,7 +607,7 @@ Status CDCStateTable::WriteEntriesAsync(
   if (!replace_full_map && !keys_to_delete.empty()) {
     if constexpr (std::is_same<CDCEntry, CDCStateTableEntry>::value) {
       for (const auto& entry : entries) {
-        const auto op = cdc_table->NewWriteOp(QLWriteRequestPB::QL_STMT_DELETE);
+        const auto op = cdc_table->NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_DELETE);
         auto* const req = op->mutable_request();
 
         SerializeEntry(entry.key, cdc_table.get(), req);
@@ -666,9 +699,17 @@ Result<CDCStateTableRange> CDCStateTable::GetTableRange(
 Result<CDCStateTableRange> CDCStateTable::GetTableRangeAsync(
     CDCStateTableEntrySelector&& field_filter, Status* iteration_status) {
   bool creation_in_progress = false;
-  RETURN_NOT_OK(client().IsCreateTableInProgress(kCdcStateYBTableName, &creation_in_progress));
+  RETURN_NOT_OK(VERIFY_RESULT_REF(client()).IsCreateTableInProgress(
+      kCdcStateYBTableName, &creation_in_progress));
   SCHECK(!creation_in_progress, Uninitialized, "CDC State Table creation is in progress");
   return GetTableRange(std::move(field_filter), iteration_status);
+}
+
+Result<bool> CDCStateTable::TableExists() {
+  if (table_opened_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  return VERIFY_RESULT_REF(client()).TableExists(kCdcStateYBTableName);
 }
 
 Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
@@ -684,9 +725,9 @@ Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
       narrow_cast<ColumnIdRep>(Schema::first_column_id() + kCdcStreamIdIdx);
 
   auto cdc_table = VERIFY_RESULT(GetTable());
-  auto session = MakeSession();
+  auto session = VERIFY_RESULT(MakeSession());
 
-  const auto read_op = cdc_table->NewReadOp();
+  const auto read_op = cdc_table->NewReadOp(session->arena());
   auto* const req_read = read_op->mutable_request();
   QLAddStringHashValue(req_read, key.tablet_id);
   QLSetStringCondition(
@@ -695,8 +736,14 @@ Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
   req_read->mutable_column_refs()->add_ids(kCdcStreamIdColumnId);
 
   cdc_table->AddColumns(columns, req_read);
-  // TODO(async_flush): https://github.com/yugabyte/yugabyte-db/issues/12173
-  RETURN_NOT_OK(session->TEST_ApplyAndFlush(read_op));
+  session->Apply(read_op);
+  auto callback_state = FlushCallbackState::Create();
+  session->FlushAsync(
+      [callback_state, local_shutdown = shutdown_](client::FlushStatus* flush_status) {
+        callback_state->CallbackDone(std::move(*flush_status), *local_shutdown);
+      });
+  RETURN_NOT_OK(callback_state->WaitForCallbackOrShutdown(*shutdown_));
+  RETURN_NOT_OK(callback_state->GetStatus());
   auto row_block = ql::RowsResult(read_op.get()).GetRowBlock();
   if (row_block->row_count() == 0) {
     return std::nullopt;
@@ -712,6 +759,41 @@ Result<std::optional<CDCStateTableEntry>> CDCStateTable::TryFetchEntry(
 
   VLOG(1) << "TryFetchEntry row: " << entry.ToString();
   return entry;
+}
+
+void CDCStateTable::Shutdown() {
+  shutdown_->SetShuttingDown();
+}
+
+bool ShutDownState::SetShuttingDown() {
+  {
+    std::lock_guard lock(mutex_);
+    if (shutting_down_) {
+      return false;
+    }
+    shutting_down_ = true;
+  }
+  cv_.Broadcast();
+  return true;
+}
+
+Status ShutDownState::WaitForShutdownOr(bool& state) const {
+  UniqueLock lock(mutex_);
+  while (!shutting_down_ && !state) {
+    cv_.Wait();
+  }
+  if (shutting_down_) {
+    return STATUS(ShutdownInProgress, "Shutting down");
+  }
+  return Status::OK();
+}
+
+void ShutDownState::UpdateAndBroadcast(bool& var) const {
+  {
+    std::lock_guard lock(mutex_);
+    var = true;
+  }
+  cv_.Broadcast();
 }
 
 Result<CDCStateTableEntry> CdcStateTableIterator::operator*() const {

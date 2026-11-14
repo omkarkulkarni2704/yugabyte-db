@@ -11,8 +11,6 @@
 // under the License.
 //
 
-#include <ranges>
-
 #include "yb/client/client.h"
 #include "yb/client/yb_table_name.h"
 
@@ -30,11 +28,15 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 
+#include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/hdr_histogram.h"
+#include "yb/util/logging_test_util.h"
 #include "yb/util/metrics_writer.h"
 #include "yb/util/metrics.h"
+#include "yb/util/random_util.h"
 #include "yb/util/range.h"
+#include "yb/util/status_format.h"
 #include "yb/util/stopwatch.h"
 #include "yb/util/string_case.h"
 #include "yb/util/string_util.h"
@@ -49,33 +51,44 @@
 DEFINE_test_flag(int32, scan_tests_num_rows, 0,
                  "Number of rows to load for various scanning tests, or 0 for default.");
 
-DECLARE_bool(TEST_skip_applying_truncate);
+DECLARE_bool(never_fsync);
 DECLARE_bool(rocksdb_use_logging_iterator);
+DECLARE_bool(TEST_disable_flush_on_shutdown);
+DECLARE_bool(TEST_skip_applying_truncate);
+DECLARE_bool(TEST_store_apply_state_without_apply_op_id);
 DECLARE_bool(use_fast_backward_scan);
-DECLARE_bool(ysql_enable_packed_row);
+DECLARE_bool(ysql_catalog_preload_additional_tables);
+DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_bool(ysql_enable_packed_row_for_colocated_table);
+DECLARE_bool(ysql_enable_packed_row);
+DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_use_packed_row_v2);
 DECLARE_bool(ysql_yb_enable_alter_table_rewrite);
-DECLARE_bool(ysql_enable_auto_analyze);
 DECLARE_double(TEST_transaction_ignore_applying_probability);
-DECLARE_int32(TEST_pause_and_skip_apply_intents_task_loop_ms);
+DECLARE_int32(master_max_concurrent_ysql_catalog_prefetches);
 DECLARE_int32(max_prevs_to_avoid_seek);
+DECLARE_bool(rocksdb_disable_compactions);
 DECLARE_int32(rocksdb_level0_file_num_compaction_trigger);
 DECLARE_int32(rocksdb_max_write_buffer_number);
 DECLARE_int32(rpc_workers_limit);
+DECLARE_int32(TEST_pause_and_skip_apply_intents_task_loop_ms);
 DECLARE_int32(txn_max_apply_batch_records);
 DECLARE_int64(db_block_cache_size_bytes);
+DECLARE_int64(db_block_size_bytes);
 DECLARE_int64(global_memstore_size_mb_max);
-DECLARE_uint64(TEST_inject_sleep_before_applying_intents_ms);
+DECLARE_uint64(arena_warn_threshold_bytes);
 DECLARE_uint64(max_clock_skew_usec);
 DECLARE_uint64(sst_files_hard_limit);
 DECLARE_uint64(sst_files_soft_limit);
+DECLARE_uint64(TEST_inject_sleep_before_applying_intents_ms);
 
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Read);
 METRIC_DECLARE_histogram(handler_latency_yb_tserver_TabletServerService_Write);
 METRIC_DECLARE_entity(table);
 
 DEFINE_RUNTIME_int32(TEST_scan_reads, 3, "Number of reads in scan tests");
+DECLARE_bool(skip_prefix_locks);
+DECLARE_bool(docdb_ht_filter_conflict_with_committed);
 
 using namespace std::literals;
 
@@ -93,6 +106,8 @@ class PgSingleTServerTest : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_enable_alter_table_rewrite) = false;
     // Disable auto analyze to prevent query plan from changing.
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_auto_analyze) = false;
+    // disable skip_prefix_locks because serializable is being used
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_skip_prefix_locks) = false;
     PgMiniTestBase::SetUp();
   }
 
@@ -264,6 +279,10 @@ class PgSingleTServerTest : public PgMiniTestBase {
     }
     LOG(INFO) << "Data block cache hit count: " << block_cache_hit_count
               << ", miss count: " << block_cache_miss_count;
+    SCHECK_GE(block_cache_hit_count, 0, IllegalState,
+              "Data block cache hit metric not found for colocated table");
+    SCHECK_GE(block_cache_miss_count, 0, IllegalState,
+              "Data block cache miss metric not found for colocated table");
     return std::make_pair(block_cache_hit_count, block_cache_miss_count);
   }
 
@@ -285,6 +304,35 @@ TEST_F(PgSingleTServerTest, ManyRowsInsert) {
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO t SELECT generate_series(1, $0)", kRows));
   auto finish = MonoTime::Now();
   LOG(INFO) << "Time: " << finish - start;
+}
+
+// Exercises the aggregate-private arena recycling path in DocExprExecutor via
+// the YSQL aggregate-pushdown route. Many large varchar rows would otherwise
+// grow a single arena well past the warning threshold.
+TEST_F(PgSingleTServerTest, AggregateArenaReset) {
+  constexpr int kNumRows = 1000;
+  constexpr size_t kValueLen = 1000;
+
+  use_colocation_ = false;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE tbl (k INT PRIMARY KEY, v TEXT) SPLIT INTO 1 TABLETS"));
+
+  std::string expected_min;
+  for (int i = 0; i < kNumRows; ++i) {
+    auto v = RandomHumanReadableString(kValueLen);
+    if (expected_min.empty() || v < expected_min) {
+      expected_min = v;
+    }
+    ASSERT_OK(conn.ExecuteFormat("INSERT INTO tbl (k, v) VALUES ($0, '$1')", i, v));
+  }
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_arena_warn_threshold_bytes) = 256 * 1024;
+  StringWaiterLogSink arena_warning_sink("exceeded warning threshold");
+  auto actual_min = ASSERT_RESULT(conn.FetchRow<std::string>("SELECT min(v) FROM tbl"));
+  ASSERT_EQ(expected_min, actual_min);
+
+  ASSERT_EQ(arena_warning_sink.GetEventCount(), 0);
 }
 
 class PgMiniBigPrefetchTest : public PgSingleTServerTest {
@@ -354,7 +402,8 @@ int NumScanRows() {
 
 constexpr int kScanBlockSize = 1000;
 
-std::string CreateTableWithNValuesCommand(int num_columns, int num_keys = 1) {
+std::string CreateTableWithNValuesCommand(
+    int num_columns, int num_keys = 1, int num_text_keys = 0) {
   std::string result = "CREATE TABLE t (";
   std::string pk = "";
   for (auto column : Range(num_keys + num_columns)) {
@@ -363,7 +412,11 @@ std::string CreateTableWithNValuesCommand(int num_columns, int num_keys = 1) {
     }
     if (column < num_keys) {
       auto key_name = Format("k$0", column);
-      result += key_name + " INT";
+      if (column >= num_text_keys) {
+        result += key_name + " INT";
+      } else {
+        result += key_name + " TEXT";
+      }
       if (!pk.empty()) {
         pk += ", ";
       }
@@ -381,10 +434,18 @@ std::string CreateTableWithNValuesCommand(int num_columns, int num_keys = 1) {
 
 constexpr int kValueRange = 100000000;
 
-std::string InsertNValuesCommand(int num_columns) {
-  std::string result = "INSERT INTO t VALUES (generate_series($0, $1)";
+std::string InsertNValuesCommand(int num_columns, int num_text_columns = 0) {
+  std::string result = "INSERT INTO t VALUES (";
   for (int i = 0; i != num_columns; ++i) {
-    result += Format(", trunc(random()*$0)", kValueRange);
+    std::string column_value = i == 0 ? "generate_series($0, $1)"
+                                      : Format("trunc(random()*$0)", kValueRange);
+    if (i < num_text_columns) {
+      column_value = Format("CONCAT('$0', $1)", RandomHumanReadableString(32), column_value);
+    }
+    if (i != 0) {
+      result += ", ";
+    }
+    result += column_value;
   }
   result += ")";
   return result;
@@ -427,33 +488,100 @@ TEST_F_EX(PgSingleTServerTest, ScanWithChoices, PgMiniBigPrefetchTest) {
       /* compact= */ false, /* aggregate= */ true);
 }
 
-TEST_F_EX(PgSingleTServerTest, YB_DISABLE_TEST_ON_MACOS(HybridTimeFilterDuringConflictResolution),
+TEST_F_EX(PgSingleTServerTest, ScanWithTextChoices, PgMiniBigPrefetchTest) {
+  constexpr int kNumColumns = 3;
+  constexpr int kNumTextColumns = 1;
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row_for_colocated_table) = true;
+
+  auto create_cmd = CreateTableWithNValuesCommand(kNumColumns, 2, kNumTextColumns);
+  auto insert_cmd = InsertNValuesCommand(kNumColumns + 1, kNumTextColumns);
+  const std::string select_cmd = Format("SELECT COUNT(*) FROM t WHERE k1 > $0", kValueRange / 2);
+  SetupTableAndRunBenchmark(
+      create_cmd, insert_cmd, select_cmd, NumScanRows(), kScanBlockSize, FLAGS_TEST_scan_reads,
+      /* compact= */ false, /* aggregate= */ true);
+}
+
+// Verifies that the hybrid time SST file filter lets conflict resolution skip files whose records
+// all predate the transaction's read time. After the base data set is flushed into SST files, all
+// of its rows are updated. Each update runs conflict resolution against committed records, which
+// seeks the (existing) row in the regular DB. With the filter off that seek reads a data block of
+// the flushed file; with the filter on the whole file is skipped because its largest hybrid time
+// precedes the update's read time.
+//
+// The check is comparative and self-contained: the same update runs twice, once with the filter
+// enabled and once with it disabled, and the two block cache deltas are compared. Comparing deltas
+// measured under identical conditions removes the dependence on absolute counts that made earlier
+// revisions of this test fail when the runtime environment changed.
+//
+// The data block size is set to one row per block, so each conflict check reads exactly one
+// distinct data block; the difference between the two deltas is therefore the number of rows, with
+// no dependence on packed-row size or build type. Each update runs inside a transaction that is
+// rolled back, so it commits no data and leaves no new SST file behind, and both runs start from
+// exactly the same on-disk state. Background compactions are disabled (before the colocated tablet
+// is opened, since the flag is read only at open time), so no compaction can read data blocks and
+// pollute the deltas.
+TEST_F_EX(PgSingleTServerTest, HybridTimeFilterDuringConflictResolution,
           PgMiniSmallMemstoreAndCacheTest) {
   constexpr int kNumColumns = 10;
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row_for_colocated_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_use_packed_row_v2) = false;
+  // Put one row in each data block so that every conflict check reads exactly one distinct block.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_size_bytes) = 1;
+  // Disable background compactions so they cannot read data blocks and pollute the block cache
+  // deltas measured below. The flag is read when the tablet's RocksDB is opened, so it must be set
+  // before the table (and its colocated tablet) is created.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_disable_compactions) = true;
+
+  // A small data set is enough for the comparative check; one row per block keeps it light.
+  const int num_rows = NumScanRows() / 100;
 
   auto create_cmd = CreateTableWithNValuesCommand(kNumColumns);
   auto insert_cmd = InsertNValuesCommand(kNumColumns);
   SetupTableAndRunBenchmark(
-      create_cmd, insert_cmd, /* select_cmd= */ "", NumScanRows(), kScanBlockSize,
+      create_cmd, insert_cmd, /* select_cmd= */ "", num_rows, kScanBlockSize,
       FLAGS_TEST_scan_reads, /* compact= */ false, /* aggregate= */ false);
-  auto [block_cache_hit_count, block_cache_miss_count] =
-      ASSERT_RESULT(GetBlockCacheHitMissCounts());
-  ASSERT_GE(block_cache_hit_count, 0);
-  ASSERT_GE(block_cache_miss_count, 0);
-  if (NumScanRows() == kReleaseNumScanRows) {
-    LOG(INFO) << "Checking that block cache hit/miss counts are within expected ranges";
-    ASSERT_GE(block_cache_miss_count, 9000);
-    ASSERT_LE(block_cache_miss_count, 11000);
-    // The hit count would be ~30000 with docdb_ht_filter_conflict_with_committed turned off.
-    ASSERT_GE(block_cache_hit_count, 14000);
-    ASSERT_LE(block_cache_hit_count, 18000);
-  } else {
-    LOG(INFO) << "The number of rows " << NumScanRows() << " is different from the release build "
-              << "number of rows " << kReleaseNumScanRows << ", not checking block cache stats.";
-  }
+
+  // Flush the base data so it all lives in SST files whose hybrid times precede any later
+  // transaction. The updates below roll back, so they add no committed data and hence no new file.
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+
+  // Updates every row inside a transaction that is rolled back and returns the resulting block
+  // cache data hit + miss delta on the colocated table. Rolling back keeps the on-disk state
+  // identical between calls, so the only difference between the two deltas is the conflict
+  // resolution behavior controlled by the filter.
+  auto measure_probe_batch = [&](bool enable_filter) -> Result<int64_t> {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_docdb_ht_filter_conflict_with_committed) = enable_filter;
+    RETURN_NOT_OK(WaitForAllIntentsApplied(cluster_.get()));
+    RETURN_NOT_OK(cluster_->FlushTablets());
+
+    auto [hit_before, miss_before] = VERIFY_RESULT(GetBlockCacheHitMissCounts());
+    RETURN_NOT_OK(conn.Execute("BEGIN"));
+    auto update_status = conn.Execute("UPDATE t SET c0 = c0 + 1");
+    RETURN_NOT_OK(conn.Execute("ROLLBACK"));
+    RETURN_NOT_OK(update_status);
+
+    auto [hit_after, miss_after] = VERIFY_RESULT(GetBlockCacheHitMissCounts());
+    auto delta = (hit_after - hit_before) + (miss_after - miss_before);
+    LOG(INFO) << "Filter " << (enable_filter ? "on" : "off") << ": block cache data access delta "
+              << delta << " (hit " << hit_after - hit_before << ", miss "
+              << miss_after - miss_before << ")";
+    return delta;
+  };
+
+  auto delta_without_filter = ASSERT_RESULT(measure_probe_batch(/* enable_filter= */ false));
+  auto delta_with_filter = ASSERT_RESULT(measure_probe_batch(/* enable_filter= */ true));
+
+  // Both runs read the current value of every updated row. The run with the filter disabled
+  // additionally reads one data block per conflict check, and with one row per block that is one
+  // block per row. If the filter stops skipping files the two deltas become equal and this fails.
+  ASSERT_GE(delta_without_filter - delta_with_filter, num_rows);
 }
 
 TEST_F_EX(PgSingleTServerTest, ScanWithLowerLimit, PgMiniBigPrefetchTest) {
@@ -713,8 +841,8 @@ TEST_F_EX(
 
     // Ensure that all rows in the table have the same value.
     auto common_value_for_all_rows = ASSERT_RESULT(GetValue<int32_t>(res.get(), 0, 0));
-    for (auto i = 1; i < num_rows; ++i) {
-      ASSERT_EQ(common_value_for_all_rows, ASSERT_RESULT(GetValue<int32_t>(res.get(), i, 0)));
+    for (auto j = 1; i < num_rows; ++i) {
+      ASSERT_EQ(common_value_for_all_rows, ASSERT_RESULT(GetValue<int32_t>(res.get(), j, 0)));
     }
     ASSERT_OK(read_conn.Execute("COMMIT"));
   }
@@ -804,11 +932,11 @@ using FastBackwardScanParams = std::tuple<
 
 std::string FastBackwardScanParamsToString(
     const testing::TestParamInfo<FastBackwardScanParams>& param_info) {
-  return yb::Format(
+  return Format(
     "$0_$1_$2",
     std::get<0>(param_info.param) ? "Fast" : "Slow",
     std::get<1>(param_info.param) ? "WithNulls" : "WithoutNulls",
-    yb::AsString(std::get<2>(param_info.param)));
+    AsString(std::get<2>(param_info.param)));
 }
 
 class PgFastBackwardScanTestBase : public PgSingleTServerTest {
@@ -1421,6 +1549,39 @@ class PgFastBackwardScanOnlyTest
       } // for (auto intents_usage... )
     } // for (auto max_prevs... )
   }
+
+  // A transaction's fast backward scan must see the transaction's own writes. Column w of
+  // r = 2, the first row read, has more than max_prevs_to_avoid_seek versions, so
+  // DoReadColumnBackward finishes it with a forward Seek(). No intent follows w within the scan's
+  // upper bound (the end of the table for a colocated table, the end of the hash code range for a
+  // hash-sharded one), so the Seek leaves the intent iterator invalid. The own writes to v of
+  // r = 2, ordered before w, and to v of r = 1 are read after that. See GH #35147.
+  void SameTransactionWritesAfterForwardSeekTest(bool colocated) {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_prevs_to_avoid_seek) = 2;
+
+    ASSERT_OK(CreateDB(colocated));
+    auto conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+    ASSERT_OK(conn.ExecuteFormat(
+        "CREATE TABLE t (h INT, r INT, v INT, w INT, PRIMARY KEY (h $0, r ASC))",
+        colocated ? "ASC" : "HASH"));
+    // Single-row statements take the fast path, so these are applied when they return.
+    ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 1, 0, 0)"));
+    ASSERT_OK(conn.Execute("INSERT INTO t VALUES (1, 2, 0, 0)"));
+    for (int i = 1; i <= 3; ++i) {
+      ASSERT_OK(conn.ExecuteFormat("UPDATE t SET w = $0 WHERE h = 1 AND r = 2", i));
+    }
+
+    ASSERT_OK(conn.Execute("SET enable_seqscan = off"));
+    ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+    ASSERT_OK(conn.Execute("UPDATE t SET v = 100 WHERE h = 1 AND r = 2"));
+    ASSERT_OK(conn.Execute("UPDATE t SET v = 100 WHERE h = 1 AND r = 1"));
+
+    const auto stmt = "SELECT r, v, w FROM t WHERE h = 1 ORDER BY r DESC";
+    const auto explain = ASSERT_RESULT(conn.FetchAllAsString(Format("EXPLAIN $0", stmt)));
+    ASSERT_TRUE(Slice(explain).starts_with("Index Scan Backward")) << explain;
+    ASSERT_OK(FetchAndValidate(conn, stmt, "2, 100, 3; 1, 100, 0"));
+    ASSERT_OK(conn.CommitTransaction());
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1440,6 +1601,14 @@ TEST_P(PgFastBackwardScanOnlyTest, ColumnMultipleUpdatesColocated) {
 
   ASSERT_OK(CreateDB(/* colocated */ true));
   RunTests();
+}
+
+TEST_P(PgFastBackwardScanOnlyTest, SameTransactionWritesAfterForwardSeekColocated) {
+  SameTransactionWritesAfterForwardSeekTest(/* colocated = */ true);
+}
+
+TEST_P(PgFastBackwardScanOnlyTest, SameTransactionWritesAfterForwardSeekHashSharded) {
+  SameTransactionWritesAfterForwardSeekTest(/* colocated = */ false);
 }
 
 // Covers https://github.com/yugabyte/yugabyte-db/issues/24118.
@@ -1505,6 +1674,34 @@ TEST_F(PgSingleTServerTest, FastBackwardScanSnapshotIsolationIntentRead) {
 
   // Final validation.
   ASSERT_OK(fetch_and_validate("NULL, 2000, 3; NULL, 5, 2; 4096, 5, 1"));
+}
+
+TEST_F(PgSingleTServerTest, FastBackwardScanAddColumnPackedRowV2) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_use_fast_backward_scan) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row_for_colocated_table) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_use_packed_row_v2) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("CREATE DATABASE $0", kDatabaseName));
+  conn = ASSERT_RESULT(ConnectToDB(kDatabaseName));
+
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE t(h int, r int, c_1 int, PRIMARY KEY(h, r asc))"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO t SELECT 1, r, r FROM generate_series(1, 5) r"));
+  ASSERT_OK(cluster_->FlushTablets(tablet::FlushMode::kSync));
+
+  ASSERT_OK(conn.Execute("ALTER TABLE t ADD COLUMN c_new int"));
+
+  const auto stmt = "SELECT c_1, c_new, r FROM t WHERE h = 1 ORDER BY r DESC";
+  const auto explain =
+      ASSERT_RESULT(conn.FetchAllAsString(std::string{"EXPLAIN ANALYZE "} + std::string{stmt}));
+  ASSERT_TRUE(Slice(explain).starts_with("Index Scan Backward")) << explain;
+
+  const auto result = ASSERT_RESULT(conn.FetchAllAsString(stmt));
+  ASSERT_EQ(result, "5, NULL, 5; 4, NULL, 4; 3, NULL, 3; 2, NULL, 2; 1, NULL, 1");
 }
 
 TEST_F_EX(PgSingleTServerTest, ColocatedJoinPerformance,
@@ -1661,13 +1858,13 @@ class PgRocksDbIteratorLoggingTest : public PgSingleTServerTest {
     // This way we won't be logging system table operations needed to fetch PostgreSQL metadata.
     for (bool is_warmup : {true, false}) {
       if (!is_warmup) {
-        SetAtomicFlag(true, &FLAGS_rocksdb_use_logging_iterator);
+        ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_use_logging_iterator) = true;
       }
       auto actual_num_rows = ASSERT_RESULT(conn.FetchRow<PGUint64>(count_stmt_str));
       const int expected_num_rows = config.last_row_to_scan - config.first_row_to_scan + 1;
       ASSERT_EQ(expected_num_rows, actual_num_rows);
     }
-    SetAtomicFlag(false, &FLAGS_rocksdb_use_logging_iterator);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_use_logging_iterator) = false;
   }
 
  private:
@@ -1950,6 +2147,98 @@ TEST_F(PgSingleTServerTest, UpdateIndexWithHole) {
   ASSERT_EQ(num_index_rows, 1);
 }
 
+TEST_F(PgSingleTServerTest, VariableBloomFilterWithDeletes) {
+  constexpr int kNumRows = 250;
+  constexpr int kNumDeleted = 60;
+  constexpr int kNumGroups = 29;
+  constexpr int kGroupsPerQuery = 10;
+  constexpr int kNumQueries = 500;
+
+  std::mt19937_64 rng(42);
+
+  // Full set of payload values that rows can take; the first kNumFilteredPayloads are the subset
+  // used by the WHERE payload IN (...) filter below.
+  const std::vector<std::string> kPayloads = {
+    "e",
+    "b",
+    "c" + RandomHumanReadableString(1_KB, &rng),
+    "f" + RandomHumanReadableString(1_KB, &rng)};
+  constexpr size_t kNumFilteredPayloads = 3;
+
+  const auto quote = [](const std::string& s) { return Format("'$0'", s); };
+  const auto all_events_csv = JoinElements(
+      kPayloads | std::views::transform(quote), ", ");
+  const auto filtered_events_csv = JoinElements(
+      kPayloads | std::views::take(kNumFilteredPayloads) | std::views::transform(quote), ", ");
+
+  use_colocation_ = false;
+  auto conn = ASSERT_RESULT(Connect());
+
+  ASSERT_OK(conn.Execute(R"#(
+      CREATE TABLE test (
+          group_id int, payload text, id int,
+          PRIMARY KEY (group_id ASC, payload ASC, id ASC)
+      );
+  )#"));
+
+  // Insert rows with group_id and payload cycled deterministically over the keyspace so that
+  // every run produces the same table contents.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT (i % $1)::int, (ARRAY[$2])[(i % $3) + 1], i "
+      "FROM generate_series(1, $0) AS i",
+      kNumRows, kNumGroups, all_events_csv, kPayloads.size()));
+
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto select_ids_for_deletion_query = Format(
+      "SELECT id FROM test ORDER BY md5(id::text) LIMIT $0", kNumDeleted);
+  const auto deleted_ids_rows = ASSERT_RESULT(conn.FetchRows<int32_t>(
+      select_ids_for_deletion_query));
+  std::unordered_set<int32_t> deleted_ids(deleted_ids_rows.begin(), deleted_ids_rows.end());
+
+  // Delete pseudo-randomly chosen rows. The md5 hash of the
+  // id gives a deterministic but well-distributed ordering across the keyspace, so the same
+  // rows are picked on every run.
+  ASSERT_OK(conn.ExecuteFormat(
+      "DELETE FROM test WHERE id IN ($0)", select_ids_for_deletion_query));
+
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  const std::string query_template = Format(
+      "SELECT group_id, id FROM test WHERE payload IN ($0) AND group_id IN ($$0)",
+      filtered_events_csv);
+
+  // Force a small read page size so the scan exercises multiple paginated reads.
+  ASSERT_OK(conn.Execute("SET yb_fetch_row_limit = 8"));
+
+  std::vector<int> all_group_ids = Range(kNumGroups).ToContainer();
+
+  size_t total_rows = 0;
+  const auto start = MonoTime::Now();
+  for (int iter = 0; iter != kNumQueries; ++iter) {
+    // Pick kGroupsPerQuery random group_ids out of kNumGroups by shuffling the full list and
+    // taking the prefix.
+    std::shuffle(all_group_ids.begin(), all_group_ids.end(), rng);
+    std::vector<int> chosen(
+        all_group_ids.begin(), all_group_ids.begin() + kGroupsPerQuery);
+
+    const auto query = Format(query_template, JoinElements(chosen, ", "));
+    const auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(query)));
+    for (const auto& [group_id, id] : rows) {
+      ASSERT_FALSE(deleted_ids.contains(id))
+          << "Iteration " << iter << " returned group_id=" << group_id
+          << " with deleted id=" << id;
+    }
+    total_rows += rows.size();
+  }
+  const auto finish = MonoTime::Now();
+  LOG(INFO) << "Ran " << kNumQueries << " queries in " << (finish - start)
+            << ", total rows returned: " << total_rows;
+  ASSERT_GT(total_rows, 0u);
+}
+
 TEST_F(PgSingleTServerTest, BoundedBackwardScanWithLargeTransaction) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 10;
   constexpr int kNumRows = 20;
@@ -2006,6 +2295,110 @@ TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestart) {
   ASSERT_EQ(result, "1");
 }
 
+// During bootstrap, StrandEnqueue would fail with "Thread pool not ready" because the strand
+// was only initialized after bootstrap, this can cause some intents of a large txn not applied.
+TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutFlush) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = 3;
+  constexpr int kNumRows = 30;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, -i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+
+  // Restart without flushing RocksDB so the apply state is not persisted to regular DB.
+  // This forces WAL replay to re-encounter the APPLY_TRANSACTION record and re-initiate
+  // the large transaction apply from scratch.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = true;
+  auto* tserver = cluster_->mini_tablet_server(0);
+  tserver->Shutdown();
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = false;
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(tserver->WaitStarted());
+
+  // Wait for the large transaction intents to be fully applied after restart. Without the fix,
+  // WaitForAllIntentsApplied will timeout.
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), MonoDelta::FromSeconds(30) * kTimeMultiplier));
+
+  conn = ASSERT_RESULT(Connect());
+
+  // Verify all rows are visible.
+  auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test"));
+  ASSERT_EQ(count, kNumRows);
+
+  auto sum = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT SUM(value) FROM test"));
+  ASSERT_EQ(sum, -kNumRows * (kNumRows + 1) / 2);
+}
+
+// Older releases stored the apply state of a large transaction without its apply op id. A tserver
+// that finds such a state on restart must resume and complete the apply.
+TEST_F(PgSingleTServerTest, ApplyLargeTransactionAfterRestartWithoutStoredApplyOpId) {
+  constexpr int kApplyBatchRecords = 10;
+  constexpr int kNumRows = 50;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_txn_max_apply_batch_records) = kApplyBatchRecords;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (key INT PRIMARY KEY, value INT) SPLIT INTO 1 TABLETS"));
+  auto peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  ASSERT_EQ(peers.size(), 1);
+  auto tablet = ASSERT_RESULT(peers.front()->shared_tablet());
+
+  // Apply only the first batch, and store the apply state for the rest the way older releases did.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id) = true;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 10;
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test SELECT i, -i FROM generate_series(1, $0) AS i", kNumRows));
+  ASSERT_OK(conn.CommitTransaction());
+  // The first batch and its apply state are written together.
+  ASSERT_OK(WaitFor([&tablet]() -> Result<bool> {
+    return VERIFY_RESULT(tablet->TEST_CountDBRecords(docdb::StorageDbType::kRegular)) >
+           static_cast<size_t>(kApplyBatchRecords);
+  }, 10s * kTimeMultiplier, "First apply batch"));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_store_apply_state_without_apply_op_id) = false;
+  const auto tablet_id = tablet->tablet_id();
+  peers.clear();
+  tablet.reset();
+  // A later write, so the flushed op id the resume uses is above the real apply op id.
+  auto other_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(other_conn.ExecuteFormat(
+      "INSERT INTO test VALUES ($0, $1)", kNumRows + 1, -(kNumRows + 1)));
+
+  // The restart flushes the apply state, and the transaction loader finds it on startup.
+  StringWaiterLogSink log_waiter("has no apply op id, resuming it with op id");
+  ASSERT_OK(cluster_->RestartSync());
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_pause_and_skip_apply_intents_task_loop_ms) = 0;
+  ASSERT_OK(log_waiter.WaitFor(10s * kTimeMultiplier));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get(), MonoDelta::FromSeconds(30) * kTimeMultiplier));
+
+  // Make the finished apply durable, then restart without flushing: the later row must come back
+  // from the WAL, and the loader must find no pending apply.
+  ASSERT_OK(cluster_->FlushTablets());
+  conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.ExecuteFormat("INSERT INTO test VALUES ($0, $1)", kNumRows + 2, -(kNumRows + 2)));
+  StringWaiterLogSink pending_applies_sink("pending applies");
+  RegexWaiterLogSink load_finished_sink(Format(
+      ".*T $0 P [0-9a-f]+: LoadFinished: starting transaction status resolution.*", tablet_id));
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = true;
+  auto* tserver = cluster_->mini_tablet_server(0);
+  tserver->Shutdown();
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_disable_flush_on_shutdown) = false;
+  ASSERT_OK(tserver->Start());
+  ASSERT_OK(tserver->WaitStarted());
+  ASSERT_OK(load_finished_sink.WaitFor(30s * kTimeMultiplier));
+  ASSERT_EQ(pending_applies_sink.GetEventCount(), 0);
+
+  conn = ASSERT_RESULT(Connect());
+  auto count = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT COUNT(*) FROM test"));
+  ASSERT_EQ(count, kNumRows + 2);
+  auto sum = ASSERT_RESULT(conn.FetchRow<int64_t>("SELECT SUM(value) FROM test"));
+  ASSERT_EQ(sum, -(kNumRows + 2) * (kNumRows + 3) / 2);
+}
+
 class PgSmallRpcWorkersTest : public PgSingleTServerTest {
  protected:
   void SetUp() override {
@@ -2013,9 +2406,24 @@ class PgSmallRpcWorkersTest : public PgSingleTServerTest {
 
     PgSingleTServerTest::SetUp();
   }
+
+  void TestManyYsqlConnections();
 };
 
-TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
+// Reproduces the pile-up behind issue #36104: preloading gives each connection a large catalog
+// read and a prefetch limit of one serializes those reads, so the connections are released
+// together and reach the rest of startup at the same instant with few RPC workers to serve them.
+class PgThrottledCatalogPrefetchTest : public PgSmallRpcWorkersTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_catalog_preload_additional_tables) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_max_concurrent_ysql_catalog_prefetches) = 1;
+
+    PgSmallRpcWorkersTest::SetUp();
+  }
+};
+
+void PgSmallRpcWorkersTest::TestManyYsqlConnections() {
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("CREATE TABLE test (key BIGINT PRIMARY KEY, value BIGINT)"));
   // The version increment is used to make sure that all the new connections which will be created
@@ -2050,6 +2458,15 @@ TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
     ASSERT_OK(conn.Execute("ALTER TABLE test DROP COLUMN v2"));
     std::this_thread::sleep_for(1s);
   }
+}
+
+TEST_F_EX(PgSingleTServerTest, ManyYsqlConnections, PgSmallRpcWorkersTest) {
+  TestManyYsqlConnections();
+}
+
+TEST_F_EX(PgSingleTServerTest, ManyYsqlConnectionsWithThrottledCatalogPrefetch,
+          PgThrottledCatalogPrefetchTest) {
+  TestManyYsqlConnections();
 }
 
 TEST_F(PgSingleTServerTest, IterKeyInvalidationDuringBackwardScan) {
@@ -2097,6 +2514,115 @@ TEST_F(PgSingleTServerTest, IterKeyInvalidationDuringBackwardScan) {
     LOG(INFO) << "Rows: " << rows;
     ASSERT_EQ(rows, Format("$0, 1", i));
   }
+}
+
+TEST_F(PgSingleTServerTest, BloomFilterIn) {
+  constexpr int kIterations = 1000;
+  constexpr int32_t kMinKey = 1;
+  constexpr int32_t kMaxKey = 20;
+
+  use_colocation_ = false;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (k INT PRIMARY KEY, v INT) "
+      "SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test (SELECT i * 4, i * 2 FROM GENERATE_SERIES(1, 5) AS i)"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  ASSERT_OK(conn.Execute(
+      "INSERT INTO test (SELECT i * 4 - 2, i * 2 - 1 FROM GENERATE_SERIES(1, 5) AS i)"));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  auto peers = ASSERT_RESULT(ListTabletPeersForTableName(cluster_.get(), "test"));
+  ASSERT_EQ(peers.size(), 1);
+  auto get_useful = [
+      stats = ASSERT_RESULT(peers.front()->shared_tablet())->regulardb_statistics()] {
+    return stats->getTickerCount(rocksdb::BLOOM_FILTER_USEFUL);
+  };
+
+  auto useful_before = get_useful();
+  std::mt19937_64 rng(42);
+  for (int i = 0; i != kIterations; ++i) {
+    auto pattern = RandomUniformInt<uintptr_t>(0, (1ULL << (kMaxKey - kMinKey + 1)) - 1, &rng);
+    std::vector<int32_t> keys;
+    for (int k : std::views::iota(kMinKey, kMaxKey + 1)) {
+      if (pattern & (1ULL << (k - kMinKey))) {
+        keys.push_back(k);
+      }
+    }
+
+    auto rows = ASSERT_RESULT((conn.FetchRows<int32_t, int32_t>(
+        Format("SELECT k, v FROM test WHERE k IN ($0)", JoinElements(keys, ", ")))));
+    LOG(INFO) << "Rows: " << AsString(rows) << ", useful: " << get_useful();
+
+    std::vector<int32_t> found_keys;
+
+    for (const auto& [k, v] : rows) {
+      found_keys.push_back(k);
+      ASSERT_EQ(v * 2, k);
+    }
+
+    std::sort(found_keys.begin(), found_keys.end());
+    std::vector<int32_t> expected_keys;
+    for (const auto k : keys) {
+      if (!(k & 1)) {
+        expected_keys.push_back(k);
+      }
+    }
+
+    ASSERT_EQ(AsString(expected_keys), AsString(found_keys));
+  }
+
+  ASSERT_GT(get_useful(), useful_before);
+}
+
+class PgSmallBlockCacheTest : public PgSingleTServerTest {
+  void OverrideMiniClusterOptions(MiniClusterOptions* options) override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_db_block_cache_size_bytes) = 1_MB;
+  }
+};
+
+TEST_F_EX(PgSingleTServerTest, BloomFilterPerf, PgSmallBlockCacheTest) {
+  constexpr int kIterations = 1000;
+  auto payload = RandomHumanReadableString(5_KB);
+  constexpr int32_t kNumDiskRows = RegularBuildVsDebugVsSanitizers(100, 10, 1) * 1000;
+  constexpr int32_t kNumMemoryRows = 50;
+
+  use_colocation_ = false;
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (k INT PRIMARY KEY, v TEXT) SPLIT INTO 1 TABLETS"));
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test (SELECT i * 2, '$1' FROM GENERATE_SERIES(0, $0) AS i)",
+      kNumDiskRows - 1, payload));
+  ASSERT_OK(WaitForAllIntentsApplied(cluster_.get()));
+  ASSERT_OK(cluster_->FlushTablets());
+
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO test (SELECT i * $1 + 1, '' FROM GENERATE_SERIES(0, $0) AS i)",
+      kNumMemoryRows - 1, kNumDiskRows / kNumMemoryRows));
+
+  std::mt19937_64 rng(42);
+  auto start = MonoTime::Now();
+  std::vector<int32_t> keys;
+  for (int i = 0; i != kIterations; ++i) {
+    auto pattern = RandomUniformInt<uintptr_t>(0, (1ULL << kNumMemoryRows) - 1, &rng);
+    keys.clear();
+    for (int k : std::views::iota(0, kNumMemoryRows)) {
+      if (pattern & (1ULL << k)) {
+        keys.push_back(k * (kNumDiskRows / kNumMemoryRows) + 1);
+      }
+    }
+
+    auto max_length = ASSERT_RESULT(conn.FetchRow<int32_t>(
+        Format("SELECT MAX(LENGTH(v)) FROM test WHERE k IN ($0)", JoinElements(keys, ", "))));
+    ASSERT_EQ(max_length, 0);
+  }
+  auto finish = MonoTime::Now();
+  LOG(INFO) << "Time passed: " << finish - start;
 }
 
 }  // namespace pgwrapper

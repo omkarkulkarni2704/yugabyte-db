@@ -22,7 +22,6 @@
 #include "postgres.h"
 
 #include "access/relscan.h"
-#include "access/yb_scan.h"
 #include "executor/execdebug.h"
 #include "executor/nodeIndexscan.h"
 #include "executor/nodeYbBitmapIndexscan.h"
@@ -69,12 +68,15 @@ yb_init_bitmap_index_scandesc(YbBitmapIndexScanState *node)
 	 * primary keys on colocated indexes don't have a secondary index in their
 	 * request
 	 */
+	YbResetScanPushdownCxt(node->biss_pushdown_cxt);
 	if (is_colocated && is_primary)
 		scandesc->yb_rel_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_idx_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->biss_pushdown_cxt, estate,
+										   &plan->yb_idx_pushdown);
 	else
 		scandesc->yb_idx_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_idx_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->biss_pushdown_cxt, estate,
+										   &plan->yb_idx_pushdown);
 }
 
 /* ----------------------------------------------------------------
@@ -238,15 +240,6 @@ ExecEndYbBitmapIndexScan(YbBitmapIndexScanState *node)
 		FreeExprContext(node->biss_RuntimeContext, true);
 #endif
 
-	if (IsYugaByteEnabled())
-	{
-		if (indexScanDesc && indexScanDesc->yb_idx_pushdown)
-		{
-			pfree(indexScanDesc->yb_idx_pushdown);
-			indexScanDesc->yb_idx_pushdown = NULL;
-		}
-	}
-
 	/*
 	 * close the index relation (no-op if we didn't open it)
 	 */
@@ -354,7 +347,8 @@ ExecInitYbBitmapIndexScan(YbBitmapIndexScan *node, EState *estate, int eflags)
 	 * any runtime (parametrized) keys at all.
 	 */
 	indexstate->biss_might_recheck = indexstate->biss_NumRuntimeKeys > 0 ||
-		yb_index_might_recheck(relation, index, true /* xs_want_itup */ ,
+		yb_index_might_recheck((Scan *) node, relation, index,
+							   true /* xs_want_itup */ ,
 							   indexstate->biss_ScanKeys,
 							   indexstate->biss_NumScanKeys);
 

@@ -7,8 +7,9 @@
  * http://github.com/YugaByte/yugabyte-db/blob/master/licenses/POLYFORM-FREE-TRIAL-LICENSE-1.0.0.txt
  */
 
-import { Field, FormikProps } from 'formik';
 import { FC, useState } from 'react';
+import { useDispatch } from 'react-redux';
+import { Field, FormikProps } from 'formik';
 import { Col, Row } from 'react-bootstrap';
 import { useMutation, useQuery, useQueryClient } from 'react-query';
 import { get } from 'lodash';
@@ -21,6 +22,8 @@ import { YBModalForm } from '../../common/forms';
 import { YBButton, YBControlledNumericInput } from '../../common/forms/fields';
 import { YBLoading } from '../../common/indicators';
 import { ThrottleParameters, ThrottleParamsVal } from '../common/IBackup';
+import { useRefetchTasks } from '@app/redesign/features/tasks/TaskUtils';
+import { fetchUniverseInfo, fetchUniverseInfoResponse } from '@app/actions/universe';
 import * as Yup from 'yup';
 
 import { toast } from 'react-toastify';
@@ -43,6 +46,15 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
   const [showRestoreDefaultModal, setShowRestoreDefaultModal] = useState(false);
 
   const queryClient = useQueryClient();
+  const dispatch = useDispatch();
+  const refetchTasks = useRefetchTasks();
+
+  const refreshCurrentUniverse = () => {
+    dispatch(fetchUniverseInfo(currentUniverseUUID) as any).then((response: any) => {
+      dispatch(fetchUniverseInfoResponse(response.payload));
+      refetchTasks();
+    });
+  };
 
   const { data: throttleParameters, isLoading } = useQuery(
     ['throttle_parameters', currentUniverseUUID],
@@ -61,8 +73,9 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
       setThrottleParameters(currentUniverseUUID, values),
     {
       onSuccess: () => {
-        toast.success(`Parameters updated successfully!.`);
+        toast.success(`Parameters are being updated!.`);
         queryClient.invalidateQueries(['throttle_parameters', currentUniverseUUID]);
+        refreshCurrentUniverse();
         onHide();
       },
       onError: (err: any) => {
@@ -73,8 +86,9 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
 
   const resetParameters = useMutation(() => resetThrottleParameterToDefaults(currentUniverseUUID), {
     onSuccess: () => {
-      toast.success(`Parameters restored to defaults`);
+      toast.success(`Parameters are being reset to their default values.`);
       queryClient.invalidateQueries(['throttle_parameters', currentUniverseUUID]);
+      refreshCurrentUniverse();
       onHide();
     },
     onError: (err: any) => {
@@ -233,7 +247,7 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
               currentValue: convertMBToBytes(values.disk_write_bytes_per_sec.currentValue)
             }
           };
-          
+
           configureThrottleParameters.mutateAsync(payload);
         }}
         render={(formikProps: FormikProps<ThrottleParameters['throttleParamsMap']>) => {
@@ -260,9 +274,9 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
                     </YBTag>
                   </div>
                   <div>
-                    Use appropriate <b>disk throttling</b> values to throttle disk usage. 0 means use maximum available.
+                    To limit disk usage, set <b>disk throughput</b> limits. Enter 0 for no limit.
                     <YBTag type={YBTag_Types.YB_GRAY}>
-                      Min {convertBytesToMB(getPresetValues('disk_read_bytes_per_sec', 'min')).toFixed(0)} MB/s
+                      Min {convertBytesToMB(getPresetValues('disk_read_bytes_per_sec', 'min')).toFixed(0)} MiB/s
                     </YBTag>
                   </div>
                 </Col>
@@ -316,10 +330,10 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
                   </Row>
                   <Row>
                     <Col lg={12} className="no-padding">
-                      Disk read bytes per second to throttle disk usage during backups
-                        <span className="text-secondary">
-                          - Default {initialValues.disk_read_bytes_per_sec.presetValues.defaultValue}
-                        </span>
+                      Maximum disk read throughput (MiB/s) during backups
+                      <span className="text-secondary">
+                        - Default {initialValues.disk_read_bytes_per_sec.presetValues.defaultValue}{Number(initialValues.disk_read_bytes_per_sec.presetValues.defaultValue) === 0 && ' (unlimited)'}
+                      </span>
                     </Col>
                     <Col lg={5} className="no-padding">
                       <Field
@@ -390,9 +404,9 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
                   </Row>
                   <Row>
                     <Col lg={12} className="no-padding">
-                      Disk write bytes per second to throttle disk usage during restore
+                      Maximum disk write throughput (MiB/s) during restores
                       <span className="text-secondary">
-                        - Default {initialValues.disk_write_bytes_per_sec.presetValues.defaultValue}
+                        - Default {initialValues.disk_write_bytes_per_sec.presetValues.defaultValue}{Number(initialValues.disk_write_bytes_per_sec.presetValues.defaultValue) === 0 && ' (unlimited)'}
                       </span>
                     </Col>
                     <Col lg={5} className="no-padding">
@@ -437,8 +451,10 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
           <b>{initialValues.per_upload_num_objects.presetValues.defaultValue}</b>
         </div>
         <div>
-          Disk read bytes per second to throttle disk usage during backups ={' '}
-          <b>{initialValues.disk_read_bytes_per_sec.presetValues.defaultValue}</b>
+          Maximum disk read throughput (MiB/s) during backups ={' '}
+          <b>
+            {initialValues.disk_read_bytes_per_sec.presetValues.defaultValue}{Number(initialValues.disk_read_bytes_per_sec.presetValues.defaultValue) === 0 && ' (unlimited)'}
+          </b>
         </div>
         <br />
         <h5>Restore</h5>
@@ -451,8 +467,10 @@ export const BackupThrottleParameters: FC<BackupThrottleParametersProps> = ({
           <b>{initialValues.per_download_num_objects.presetValues.defaultValue}</b>
         </div>
         <div>
-          Disk write bytes per second to throttle disk usage during restores ={' '}
-          <b>{initialValues.disk_write_bytes_per_sec.presetValues.defaultValue}</b>
+          Maximum disk write throughput (MiB/s) during restores ={' '}
+          <b>
+            {initialValues.disk_write_bytes_per_sec.presetValues.defaultValue}{Number(initialValues.disk_write_bytes_per_sec.presetValues.defaultValue) === 0 && ' (unlimited)'}
+          </b>
         </div>
       </YBConfirmModal>
     </>

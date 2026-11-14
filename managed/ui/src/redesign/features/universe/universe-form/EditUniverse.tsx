@@ -11,7 +11,6 @@ import {
   FullMoveModal,
   KubernetesPlacementModal,
   PlacementModal,
-  ResizeNodeModal,
   SmartResizeModal
 } from './action-modals';
 import { YBLoading } from '../../../../components/common/indicators';
@@ -51,7 +50,8 @@ import {
   TOAST_AUTO_DISMISS_INTERVAL,
   TOTAL_NODES_FIELD,
   USER_TAGS_FIELD,
-  SPOT_INSTANCE_FIELD
+  SPOT_INSTANCE_FIELD,
+  K8S_AZ_OVERRIDES_FIELD
 } from './utils/constants';
 import { providerQueryKey, api as helperApi } from '../../../helpers/api';
 import { TaskDetailDrawer } from '../../tasks';
@@ -70,7 +70,6 @@ export const EditUniverse: FC<EditUniverseProps> = ({ uuid, isViewMode }) => {
 
   //Local states
   const [showFMModal, setFMModal] = useState(false); //FM -> Full Move
-  const [showRNModal, setRNModal] = useState(false); //RN -> Resize Nodes
   const [showSRModal, setSRModal] = useState(false); //SR -> Smart Resize
   const [showPlacementModal, setPlacementModal] = useState(false);
   const [showK8Modal, setK8Modal] = useState(false);
@@ -203,6 +202,8 @@ export const EditUniverse: FC<EditUniverseProps> = ({ uuid, isViewMode }) => {
         // In case of K8 universe, user intent dedicatedNodes will be false,
         // hence we need to set masterDeviceInfo here as well
         userIntent.masterDeviceInfo = _.get(formData, MASTER_DEVICE_INFO_FIELD);
+        const k8sAzOverrides = _.get(formData, K8S_AZ_OVERRIDES_FIELD, {});
+        userIntent.userIntentOverrides = { azOverrides: k8sAzOverrides };
       }
 
       payload.clusters[primaryIndex].placementInfo.cloudList[0].regionList = getPlacements(
@@ -214,11 +215,10 @@ export const EditUniverse: FC<EditUniverseProps> = ({ uuid, isViewMode }) => {
 
       if (!isK8sUniverse) {
         if (
-          _.intersection(updateOptions, [UpdateActions.SMART_RESIZE, UpdateActions.FULL_MOVE])
-            .length > 1
+          updateOptions.includes(UpdateActions.SMART_RESIZE) ||
+          updateOptions.includes(UpdateActions.SMART_RESIZE_NON_RESTART)
         )
           setSRModal(true);
-        else if (updateOptions.includes(UpdateActions.SMART_RESIZE_NON_RESTART)) setRNModal(true);
         else if (updateOptions.includes(UpdateActions.FULL_MOVE)) setFMModal(true);
         else setPlacementModal(true);
       } else setK8Modal(true);
@@ -240,14 +240,6 @@ export const EditUniverse: FC<EditUniverseProps> = ({ uuid, isViewMode }) => {
       <TaskDetailDrawer />
       {universePayload && (
         <>
-          {showRNModal && (
-            <ResizeNodeModal
-              open={showRNModal}
-              isPrimary={true}
-              universeData={universePayload}
-              onClose={() => setRNModal(false)}
-            />
-          )}
           {showSRModal && (
             <SmartResizeModal
               open={showSRModal}
@@ -255,11 +247,8 @@ export const EditUniverse: FC<EditUniverseProps> = ({ uuid, isViewMode }) => {
               oldConfigData={originalData.universeDetails}
               newConfigData={universePayload}
               onClose={() => setSRModal(false)}
-              handleSmartResize={() => {
-                setSRModal(false);
-                setRNModal(true);
-              }}
-              handleFullMove={(runOnlyPrechecks: boolean) =>
+              handlePrechecks={(runOnlyPrechecks: boolean) =>
+                // Just runs prechecks, does not submit the form if prechecks is true
                 submitEditUniverse(universePayload, runOnlyPrechecks)
               }
             />

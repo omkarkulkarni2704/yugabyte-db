@@ -13,16 +13,25 @@
 
 #include "yb/yql/pggate/pg_client.h"
 
+#include <chrono>
+#include <concepts>
+#include <mutex>
+
+#include "opentelemetry/nostd/shared_ptr.h"
+#include "opentelemetry/trace/span.h"
+
 #include "yb/ash/rpc_wait_state.h"
 
 #include "yb/cdc/cdc_service.proxy.h"
 #include "yb/client/client-internal.h"
+#include "yb/client/session.h"
 #include "yb/client/table.h"
 #include "yb/client/table_info.h"
 #include "yb/client/tablet_server.h"
 #include "yb/client/yb_table_name.h"
 
 #include "yb/common/wire_protocol.h"
+#include "yb/common/common_net.pb.h"
 
 #include "yb/docdb/object_lock_shared_state.h"
 
@@ -32,28 +41,31 @@
 #include "yb/rpc/outbound_call.h"
 #include "yb/rpc/poller.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/rpc/serialization.h"
 
 #include "yb/tserver/pg_client.messages.h"
 #include "yb/tserver/pg_client.pb.h"
 #include "yb/tserver/pg_client.proxy.h"
+#include "yb/tserver/pg_shared_mem_trace.h"
 #include "yb/tserver/tserver_shared_mem.h"
 
+#include "yb/util/dist_trace.h"
 #include "yb/util/flag_validators.h"
 #include "yb/util/logging.h"
 #include "yb/util/result.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/shared_mem.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 
 #include "yb/yql/pggate/pg_op.h"
 #include "yb/yql/pggate/pg_shared_mem.h"
 #include "yb/yql/pggate/pg_tabledesc.h"
 #include "yb/yql/pggate/pggate_flags.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
+#include "yb/yql/pggate/ybc_pggate.h"
 
 DECLARE_bool(enable_object_lock_fastpath);
-DECLARE_bool(use_node_hostname_for_local_tserver);
-DECLARE_int32(backfill_index_client_rpc_timeout_ms);
 DECLARE_int32(yb_client_admin_operation_timeout_sec);
 DECLARE_uint32(ddl_verification_timeout_multiplier);
 
@@ -65,14 +77,22 @@ DEFINE_NON_RUNTIME_int32(pg_client_extra_timeout_ms, 2000,
    "Adding this value to RPC call timeout, so postgres could detect timeout by it's own mechanism "
    "and report it.");
 
+DEFINE_RUNTIME_int32(remote_pg_query_execution_rpc_timeout_ms, 15000,
+    "Timeout for RPCs of remote PG queries from PG to remote tserver "
+    "in milliseconds.");
+TAG_FLAG(remote_pg_query_execution_rpc_timeout_ms, advanced);
+
+DEFINE_test_flag(bool, emulate_op_lost_on_write, false,
+    "Emulate lost of operation with serial_no by incrementing counter twice.");
+
 DECLARE_bool(TEST_index_read_multiple_partitions);
 DECLARE_bool(TEST_ash_fetch_wait_states_for_raft_log);
 DECLARE_bool(TEST_ash_fetch_wait_states_for_rocksdb_flush_and_compaction);
 DECLARE_bool(TEST_export_wait_state_names);
-DECLARE_bool(ysql_enable_db_catalog_version_mode);
 DECLARE_int32(ysql_yb_ash_sample_size);
 DECLARE_bool(ysql_yb_enable_consistent_replication_from_hash_range);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
+DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
 
 extern int yb_locks_min_txn_age;
 extern int yb_locks_max_transactions;
@@ -84,7 +104,156 @@ using yb::cdc::CDCServiceProxy;
 using yb::ash::PggateRPC;
 
 namespace yb::pggate {
+
+MonoDelta DefaultRpcTimeout() {
+  return MonoDelta::FromMilliseconds(client::YsqlClientReadWriteTimeoutMs()) +
+      MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms);
+}
+
 namespace {
+// The following two terms are used to express how long an operation can take to complete:
+// - Timeout: the maximum duration of time that an operation is allowed to run for.
+//            For example: '30s'. Timeouts are relative.
+// - Deadline: the fixed point in time by which an operation must complete.
+//            For example: '13450s since epoch'. Deadlines are absolute.
+//
+// Pggate encounters the following classes of timeouts/deadlines:
+// 1. Global timeout/deadline (from postgres): GUCs such as 'statement_timeout',
+//    'transaction_timeout' (PG 17+) represent a timeout for a group of RPCs. These timeouts are
+//    expressed as deadlines in pggate. These deadlines are enforced by postgres' timer mechanism
+//    since pggate does not know how many RPCs the given statement/query will generate.
+// 2. RPC timeout (from pggate): This represents how long a specific RPC is allowed to take. If the
+//    deadline for the RPC exceeds the global deadline, the RPC timeout is clamped to the global
+//    deadline.
+// 3. Operation timeout (from postgres): GUCs such as 'lock_timeout', 'deadlock_timeout' represent
+//    timeouts for specific operations. Each RPC may be composed of multiple operations. While
+//    global and RPC timeouts are client-side timeouts (ie. enforced by pggate::PgClient), operation
+//    timeouts must be implemented on the server side (ie. enforced by the tservers). Consequently,
+//    operation timeouts must be communicated to the server as part of the RPC.
+//
+// There exists another class of timeouts, which does not affect pggate:
+// 4. Idle timeout (from postgres): GUCs such as 'idle_in_transaction_session_timeout',
+//    'idle_session_timeout' represent how long a session can be idle. These timeouts are enforced
+//    in postgres and are not propagated to pggate.
+class PgTimeout {
+ public:
+  void SetPGTimeoutAsGlobalDeadline(int timeout_ms) {
+    const MonoDelta adjusted_timeout =
+        MonoDelta::FromMilliseconds(timeout_ms) +
+        MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms);
+
+    global_deadline_ = CoarseMonoClock::now() + adjusted_timeout;
+  }
+
+  void ClearGlobalDeadline() {
+    global_deadline_ = CoarseTimePoint();
+  }
+
+  void SetLockTimeout(int timeout_ms) {
+    if (timeout_ms <= 0) {
+      // TODO(kramanathan): When disabled by PG, evaluate whether the lock timeout should be set to
+      // a default value.
+      lock_timeout_ = GetDefaultRpcTimeout();
+      return;
+    }
+
+    lock_timeout_ =
+        MonoDelta::FromMilliseconds(timeout_ms) +
+        MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms);
+  }
+
+  // TODO: Lock timeouts are the only operation timeouts currently supported and are implemented as
+  // both client-side (RPC timeout) and server-side timeouts (tserver RPC timeout). They instead
+  // need to be a part of the RPC message (since each RPC may have multiple operations, each of
+  // which may have its own timeout).
+  template<typename T>
+  std::pair<CoarseTimePoint, MonoDelta> GetDeadlineAndTimeoutForRPC(
+      CoarseTimePoint rpc_deadline = CoarseTimePoint()) const {
+
+    const auto now = CoarseMonoClock::now();
+    const auto operation_timeout = GetOperationTimeout<T>();
+
+    // Prioritize the minimum of RPC and global deadline, if supplied.
+    auto deadline = MinDeadline(rpc_deadline, global_deadline_);
+
+    // If an operation timeout is applicable, apply it to further clamp the deadline.
+    if (operation_timeout.Initialized()) {
+      deadline = MinDeadline(deadline, now + operation_timeout);
+    }
+
+    // If none of the timeouts/deadlines are applicable, set it to a default value.
+    if (deadline == CoarseTimePoint()) {
+      deadline = now + GetDefaultRpcTimeout();
+    }
+
+    // If an RPC is being scheduled while we're in the grace period, it is likely that the
+    // statement timer has already fired in postgres. Therefore check for interrupts.
+    if (global_deadline_ != CoarseTimePoint() &&
+        (global_deadline_ - FLAGS_pg_client_extra_timeout_ms * 1ms) < now &&
+        !CheckForPgInterrupts().ok()) [[unlikely]] {
+        deadline = now;
+    }
+
+    return {deadline, deadline - now};
+  }
+
+ private:
+  template<typename T>
+  MonoDelta GetOperationTimeout() const {
+    if constexpr (std::is_same_v<T, tserver::PgAcquireAdvisoryLockRequestPB> ||
+                  std::is_same_v<T, tserver::LWPgAcquireObjectLockRequestPB>) {
+      return lock_timeout_;
+    }
+
+    return MonoDelta();
+  }
+
+  static MonoDelta GetDefaultRpcTimeout() {
+    return DefaultRpcTimeout();
+  }
+
+  const CoarseTimePoint& MinDeadline(const CoarseTimePoint& a, const CoarseTimePoint& b) const {
+    if (a == CoarseTimePoint()) {
+      return b;
+    }
+    if (b == CoarseTimePoint()) {
+      return a;
+    }
+
+    return a < b ? a : b;
+  }
+
+  // The deadline representing statement timeout in postgres.
+  // Unset if statement_timeout is set to 0 (ie. no timeout).
+  // This deadline is not applicable to heartbeats.
+  CoarseTimePoint global_deadline_;
+  // The timeout representing lock_timeout in postgres.
+  MonoDelta lock_timeout_;
+};
+
+constexpr int32_t kUnknownClusterConfigVersion = -1;
+
+class BigSharedMemoryDescriptor {
+ public:
+  uint64_t id() const { return id_; }
+  void* data() const { return region_.get_address(); }
+
+  static Result<BigSharedMemoryDescriptor> Make(const std::string& instance_id, uint64_t id) {
+    auto object = VERIFY_RESULT(InterprocessSharedMemoryObject::Open(
+        tserver::MakeSharedMemoryBigSegmentName(instance_id, id)));
+    return BigSharedMemoryDescriptor(id, std::move(object), VERIFY_RESULT(object.Map()));
+  }
+
+ private:
+  BigSharedMemoryDescriptor(
+      uint64_t id, InterprocessSharedMemoryObject&& object, InterprocessMappedRegion&& region)
+      : id_(id), object_(std::move(object)), region_(std::move(region)) {
+  }
+
+  uint64_t id_;
+  InterprocessSharedMemoryObject object_;
+  InterprocessMappedRegion region_;
+};
 
 class FetchBigDataCallback {
  public:
@@ -104,6 +273,11 @@ class BigDataFetcher {
  public:
   virtual void FetchBigData(uint64_t data_id, FetchBigDataCallback* callback) = 0;
   virtual Result<Slice> FetchBigSharedMemory(uint64_t id, size_t size) = 0;
+  // Marks whether a response stored in a big shared memory segment has been announced via the
+  // exchange but not yet loaded and released. Used as a sanity check: the exchange must not be
+  // reused for the next request while such a response is pending, otherwise the tserver could
+  // reclaim the still-in-use segment.
+  virtual void SetBigSharedMemoryResponsePending(bool pending) = 0;
   virtual ~BigDataFetcher() = default;
 };
 
@@ -208,6 +382,7 @@ template <class Data>
 void ExchangeFuture<Data>::wait() const {
   if (!value_) {
     value_ = MakeExchangeResult(*data_, data_->Complete());
+    tserver::EndSharedMemSpan(&data_->otel_span, value_->status);
   }
 }
 
@@ -223,8 +398,16 @@ ExchangeFuture<Data>::Result ExchangeFuture<Data>::get() {
   return *value_;
 }
 
+// True iff T has a generated TracingAttributes() (emitted only for (yb.rpc.trace)-tagged messages).
+template <class T, class = void>
+struct HasTracingAttributes : std::false_type {};
+template <class T>
+struct HasTracingAttributes<
+    T, std::void_t<decltype(std::declval<const T&>().TracingAttributes())>> : std::true_type {};
+
 template <class LWReqPB, class LWRespPB, class ResTp, tserver::PgSharedExchangeReqType ShExcReqType>
 struct PgClientData : public FetchBigDataCallback {
+  using RequestType = LWReqPB;
   using ResultType = ResTp;
   static constexpr tserver::PgSharedExchangeReqType kSharedExchangeRequestType = ShExcReqType;
 
@@ -243,14 +426,34 @@ struct PgClientData : public FetchBigDataCallback {
   std::optional<Result<Slice>> exchange_result GUARDED_BY(exchange_mutex);
   bool fetching_big_data GUARDED_BY(exchange_mutex) = false;
   rpc::CallData big_call_data GUARDED_BY(exchange_mutex);
+  // Only the owning future accesses this span while starting or finishing the shared-memory
+  // request. Exchange callbacks do not touch it, so it does not need exchange_mutex protection.
+  opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> otel_span;
 
   PgClientData(const LWReqPB& req_, ThreadSafeArena* arena_) : req(req_), resp(arena_) {}
 
+  void StartSharedMemorySpan() {
+    if constexpr (HasTracingAttributes<LWReqPB>::value) {
+      if (dist_trace::HasActiveContext()) {
+        for (auto& p : req.TracingAttributes()) {
+          dist_trace::AddPendingRpcStringAttr(std::move(p.first), std::move(p.second));
+        }
+      }
+    }
+    otel_span = dist_trace::StartClientSpan(
+        tserver::GetSharedMemSpanName(kSharedExchangeRequestType));
+    if (otel_span) {
+      // Mirror the attributes the RPC outbound span carries (outbound_call.cc).
+      otel_span->SetAttribute("rpc.system", "yb_shmem");
+    }
+  }
+
   void SetupExchange(
-      tserver::SharedExchange* exchange_, BigDataFetcher* big_data_fetcher_, MonoDelta timeout) {
+      tserver::SharedExchange* exchange_, BigDataFetcher* big_data_fetcher_,
+      CoarseTimePoint deadline_) {
     exchange = exchange_;
     big_data_fetcher = big_data_fetcher_;
-    deadline = CoarseMonoClock::now() + timeout;
+    deadline = deadline_;
   }
 
   bool BigDataReady() const REQUIRES(exchange_mutex) {
@@ -260,24 +463,26 @@ struct PgClientData : public FetchBigDataCallback {
   template <class Res>
   Res FetchBigSharedMemory(size_t encoded_id_and_size) {
     if constexpr (std::is_same_v<Res, bool>) {
+      // The response is ready, but its load is deferred to the blocking fetch below. Mark the
+      // segment as pending, so that reusing the exchange before the deferred load releases the
+      // segment is caught as a sanity check.
+      big_data_fetcher->SetBigSharedMemoryResponsePending(true);
       return true;
-    }
-    using Traits = ResponseReadyTraits<Res>;
-    auto id = encoded_id_and_size >> tserver::kBigSharedMemoryIdShift;
-    auto size = encoded_id_and_size & ((1ULL << tserver::kBigSharedMemoryIdShift) - 1);
-    auto slice_res = big_data_fetcher->FetchBigSharedMemory(id, size);
-    if (!slice_res) {
-      if constexpr (std::is_same_v<Res, bool>) {
-        return true;
-      } else {
+    } else {
+      using Traits = ResponseReadyTraits<Res>;
+      auto id = encoded_id_and_size >> tserver::kBigSharedMemoryIdShift;
+      auto size = encoded_id_and_size & ((1ULL << tserver::kBigSharedMemoryIdShift) - 1);
+      auto slice_res = big_data_fetcher->FetchBigSharedMemory(id, size);
+      big_data_fetcher->SetBigSharedMemoryResponsePending(false);
+      if (!slice_res) {
         return slice_res.status();
       }
+      auto slice = *slice_res;
+      auto& in_use = *pointer_cast<std::atomic<bool>*>(slice.mutable_data());
+      auto result = Traits::FromSlice(slice.WithoutPrefix(sizeof(std::atomic<bool>)));
+      in_use.store(false);
+      return result;
     }
-    auto slice = *slice_res;
-    auto& in_use = *pointer_cast<std::atomic<bool>*>(slice.mutable_data());
-    auto result = Traits::FromSlice(slice.WithoutPrefix(sizeof(std::atomic<bool>)));
-    in_use.store(false);
-    return result;
   }
 
   template <class Res>
@@ -309,16 +514,16 @@ struct PgClientData : public FetchBigDataCallback {
       if (Traits::AllowNotReady()) {
         return Traits::NotReady();
       }
-      data_id = tserver::kTooBigResponseMask;
+      data_id = tserver::kTooBigResponseMark;
     } else {
-      data_id = (**exchange_result).size() ^ tserver::kTooBigResponseMask;
-      if (data_id & tserver::kBigSharedMemoryMask) {
-        return FetchBigSharedMemory<Res>(data_id ^ tserver::kBigSharedMemoryMask);
+      data_id = (**exchange_result).size() ^ tserver::kTooBigResponseMark;
+      if (data_id & tserver::kBigSharedMemoryMark) {
+        return FetchBigSharedMemory<Res>(data_id ^ tserver::kBigSharedMemoryMark);
       }
       fetching_big_data = true;
     }
     lock.unlock();
-    if (data_id != tserver::kTooBigResponseMask) {
+    if (data_id != tserver::kTooBigResponseMark) {
       big_data_fetcher->FetchBigData(data_id, this);
     }
     if (Traits::AllowNotReady()) {
@@ -380,7 +585,6 @@ struct PerformData : public PgClientData<tserver::LWPgPerformRequestPB,
       } else {
         operations[i]->set_response(&op_response);
       }
-      metrics.RecordRequestMetrics(op_response.metrics(), operations[i]->is_read());
       ++i;
     }
     return Status::OK();
@@ -426,9 +630,11 @@ Status DoProcessResponse(
   RETURN_NOT_OK(ResponseStatus(data.resp));
   RETURN_NOT_OK(data.Process());
   if (data.resp.has_catalog_read_time()) {
+    VLOG(2) << "Got catalog_read_time: " << data.resp.catalog_read_time().ShortDebugString();
     result.catalog_read_time = ReadHybridTime::FromPB(data.resp.catalog_read_time());
   }
   result.used_in_txn_limit = HybridTime::FromPB(data.resp.used_in_txn_limit_ht());
+  result.operations = std::move(data.operations);
   return Status::OK();
 }
 
@@ -485,41 +691,53 @@ static PggateRPC kDebugLogRPCs[] = {
   PggateRPC::kAcquireAdvisoryLock,
   PggateRPC::kReleaseAdvisoryLock,
   PggateRPC::kAcquireObjectLock,
-  PggateRPC::kTruncateTable
+  PggateRPC::kTruncateTable,
+  PggateRPC::kReleaseSessionObjectLock,
+  PggateRPC::kWaitForLockersMultiple
+};
+
+class RequestSequenceNum {
+ public:
+  explicit RequestSequenceNum(std::atomic<uint64_t>& next_op_serial_no)
+      : next_serial_no_(next_op_serial_no) {}
+
+  void Register(tserver::LWPgPerformRequestPB& req) {
+    auto& sn = *req.mutable_sequence_num();
+    if (last_serial_no_) {
+      sn.mutable_predecessor_serial_no()->set_value(*last_serial_no_);
+    }
+    last_serial_no_ = next_serial_no_.fetch_add(1, std::memory_order_acq_rel);
+    sn.set_serial_no(*last_serial_no_);
+  }
+
+ private:
+  std::atomic<uint64_t>& next_serial_no_;
+  std::optional<uint64_t> last_serial_no_;
 };
 
 class PgClient::Impl : public BigDataFetcher {
  public:
   Impl(
+      const ProxyInitInfo& proxy_init_info,
       std::reference_wrapper<const WaitEventWatcher> wait_event_watcher,
       std::atomic<uint64_t>& next_perform_op_serial_no)
-    : heartbeat_poller_(std::bind(&Impl::Heartbeat, this, false)),
-      wait_event_watcher_(wait_event_watcher),
-      next_perform_op_serial_no_(next_perform_op_serial_no) {
+      : proxy_(
+            &proxy_init_info.cache, proxy_init_info.host_port, nullptr /* protocol */,
+            proxy_init_info.resolve_cache_timeout),
+        local_cdc_service_proxy_(
+            &proxy_init_info.cache, proxy_init_info.host_port, nullptr /* protocol */,
+            proxy_init_info.resolve_cache_timeout),
+        heartbeat_poller_(std::bind(&Impl::Heartbeat, this, false)),
+        wait_event_watcher_(wait_event_watcher),
+        request_sequence_num_(next_perform_op_serial_no) {
     tablet_server_count_cache_.fill(0);
   }
 
   ~Impl() {
-    CHECK(!proxy_);
+    heartbeat_poller_.Shutdown();
   }
 
-  Status Start(rpc::ProxyCache* proxy_cache,
-               rpc::Scheduler* scheduler,
-               const tserver::TServerSharedData& tserver_shared_data,
-               std::optional<uint64_t> session_id) {
-    MonoDelta resolve_cache_timeout;
-    HostPort host_port(tserver_shared_data.endpoint());
-    if (FLAGS_use_node_hostname_for_local_tserver) {
-      host_port = HostPort(tserver_shared_data.host().ToBuffer(),
-                           tserver_shared_data.endpoint().port());
-      resolve_cache_timeout = MonoDelta::kMax;
-    }
-    LOG(INFO) << "Using TServer host_port: " << host_port;
-    proxy_ = std::make_unique<PgClientServiceProxy>(
-        proxy_cache, host_port, nullptr /* protocol */, resolve_cache_timeout);
-    local_cdc_service_proxy_ = std::make_unique<CDCServiceProxy>(
-        proxy_cache, host_port, nullptr /* protocol */, resolve_cache_timeout);
-
+  Status Start(rpc::Scheduler& scheduler, std::optional<uint64_t> session_id) {
     if (!session_id) {
       auto future = create_session_promise_.get_future();
       Heartbeat(true);
@@ -528,17 +746,23 @@ class PgClient::Impl : public BigDataFetcher {
       session_id_ = *session_id;
     }
     LOG_WITH_PREFIX(INFO) << "Session id acquired. Postgres backend pid: " << getpid();
-    heartbeat_poller_.Start(scheduler, FLAGS_pg_client_heartbeat_interval_ms * 1ms);
+    heartbeat_poller_.Start(&scheduler, FLAGS_pg_client_heartbeat_interval_ms * 1ms);
     return Status::OK();
   }
 
-  void Shutdown() {
-    heartbeat_poller_.Shutdown();
-    proxy_ = nullptr;
-    local_cdc_service_proxy_ = nullptr;
+  void Interrupt() {
+    if (session_shared_mem_) {
+      session_shared_mem_->exchange().SignalStop();
+    }
   }
 
   uint64_t SessionID() { return session_id_; }
+
+  void PublishOldestReadPointSerialNo(uint64_t serial_no) {
+    if (session_shared_mem_) {
+      session_shared_mem_->SetOldestReadPointSerialNo(serial_no);
+    }
+  }
 
   void Heartbeat(bool create) {
     {
@@ -554,10 +778,17 @@ class PgClient::Impl : public BigDataFetcher {
     } else {
       req.set_session_id(session_id_);
     }
-    proxy_->HeartbeatAsync(
+    if (auto v = cluster_config_.version.load(std::memory_order_acquire);
+        v != kUnknownClusterConfigVersion) {
+      req.set_cluster_config_version(v);
+    }
+    proxy_.HeartbeatAsync(
         req, &heartbeat_resp_, PrepareHeartbeatController(),
         [this, create] {
-      auto status = ResponseStatus(heartbeat_resp_);
+      auto status = heartbeat_controller_.status();
+      if (status.ok()) {
+        status = ResponseStatus(heartbeat_resp_);;
+      }
       if (create) {
         if (!status.ok()) {
           create_session_promise_.set_value(status);
@@ -574,6 +805,12 @@ class PgClient::Impl : public BigDataFetcher {
           }
           create_session_promise_.set_value(heartbeat_resp_.session_id());
         }
+      }
+      if (heartbeat_resp_.has_cluster_config()) {
+        const auto& config = heartbeat_resp_.cluster_config();
+        std::lock_guard l(cluster_config_.mutex);
+        cluster_config_.replication_info = config.replication_info();
+        cluster_config_.version.store(config.version(), std::memory_order_release);
       }
       heartbeat_running_ = false;
       if (!status.ok()) {
@@ -596,12 +833,20 @@ class PgClient::Impl : public BigDataFetcher {
     });
   }
 
-  void SetTimeout(MonoDelta timeout) {
-    timeout_ = timeout + MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms);
+  void SetTimeout(int timeout_ms) {
+    timeouts_.SetPGTimeoutAsGlobalDeadline(timeout_ms);
   }
 
-  void SetLockTimeout(MonoDelta lock_timeout) {
-    lock_timeout_ = lock_timeout + MonoDelta::FromMilliseconds(FLAGS_pg_client_extra_timeout_ms);
+  void SetOriginationHt(uint64_t origination_ht) {
+    origination_ht_ = origination_ht;
+  }
+
+  void ClearTimeout() {
+    timeouts_.ClearGlobalDeadline();
+  }
+
+  void SetLockTimeout(int timeout_ms) {
+    timeouts_.SetLockTimeout(timeout_ms);
   }
 
   Result<PgTableDescPtr> OpenTable(
@@ -646,6 +891,26 @@ class PgClient::Impl : public BigDataFetcher {
     return resp;
   }
 
+  Result<tserver::PgQueryAutoAnalyzeResponsePB> QueryAutoAnalyze(PgOid db_oid) {
+    tserver::PgQueryAutoAnalyzeRequestPB req;
+    tserver::PgQueryAutoAnalyzeResponsePB resp;
+    req.set_database_oid(db_oid);
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::QueryAutoAnalyze,
+        req, resp, PggateRPC::kQueryAutoAnalyze));
+    return resp;
+  }
+
+  Status ResetAutoAnalyzeMutationCounters(const PgObjectId& table_id) {
+    tserver::PgResetAutoAnalyzeMutationCountersRequestPB req;
+    tserver::PgResetAutoAnalyzeMutationCountersResponsePB resp;
+    req.set_database_oid(table_id.database_oid);
+    req.set_table_relfilenode_oid(table_id.object_oid);
+    RETURN_NOT_OK(DoSyncRPC(
+        &PgClientServiceProxy::ResetAutoAnalyzeMutationCounters, req, resp,
+        PggateRPC::kResetAutoAnalyzeMutationCounters));
+    return ResponseStatus(resp);
+  }
+
   Status FinishTransaction(Commit commit, const std::optional<DdlMode>& ddl_mode) {
     tserver::PgFinishTransactionRequestPB req;
     req.set_session_id(session_id_);
@@ -674,8 +939,13 @@ class PgClient::Impl : public BigDataFetcher {
         CoarseMonoClock::Now() +
             MonoDelta::FromSeconds((FLAGS_ddl_verification_timeout_multiplier + 1) *
                                    FLAGS_yb_client_admin_operation_timeout_sec);
+
+    auto wait_event = commit ?
+        ash::WaitStateCode::kTransactionCommit :
+        ash::WaitStateCode::kTransactionTerminate;
+
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::FinishTransaction,
-        req, resp, PggateRPC::kFinishTransaction, deadline));
+        req, resp, wait_event, deadline));
 
     return ResponseStatus(resp);
   }
@@ -686,9 +956,23 @@ class PgClient::Impl : public BigDataFetcher {
 
     tserver::PgGetDatabaseInfoResponsePB resp;
 
-    RETURN_NOT_OK(proxy_->GetDatabaseInfo(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.GetDatabaseInfo(req, &resp, PrepareController()));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp.info();
+  }
+
+  Result<PgClient::DbColocationInfo> IsDatabaseColocated(uint32_t oid) {
+    tserver::PgIsDatabaseColocatedRequestPB req;
+    req.set_database_oid(oid);
+
+    tserver::PgIsDatabaseColocatedResponsePB resp;
+
+    RETURN_NOT_OK(DoSyncRPC(
+        &PgClientServiceProxy::IsDatabaseColocated, req, resp, PggateRPC::kIsDatabaseColocated));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return PgClient::DbColocationInfo{
+        .colocated = resp.colocated(),
+        .legacy_colocated_database = resp.legacy_colocated_database()};
   }
 
   Result<bool> PollVectorIndexReady(const PgObjectId& table_id) {
@@ -714,26 +998,23 @@ class PgClient::Impl : public BigDataFetcher {
     tserver::PgRollbackToSubTransactionResponsePB resp;
 
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RollbackToSubTransaction,
-        req, resp, PggateRPC::kRollbackToSubTransaction));
+        req, resp, ash::WaitStateCode::kTransactionRollbackToSavepoint));
     return ResponseStatus(resp);
   }
 
   Status InsertSequenceTuple(int64_t db_oid,
                              int64_t seq_oid,
                              uint64_t ysql_catalog_version,
-                             bool is_db_catalog_version_mode,
+                             bool is_using_table_locks,
                              int64_t last_val,
                              bool is_called) {
     tserver::PgInsertSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
+    req.set_origination_ht(origination_ht_);
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
-    if (is_db_catalog_version_mode) {
-      DCHECK(FLAGS_ysql_enable_db_catalog_version_mode);
-      req.set_ysql_db_catalog_version(ysql_catalog_version);
-    } else {
-      req.set_ysql_catalog_version(ysql_catalog_version);
-    }
+    req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_is_using_table_locks(is_using_table_locks);
     req.set_last_val(last_val);
     req.set_is_called(is_called);
 
@@ -747,21 +1028,18 @@ class PgClient::Impl : public BigDataFetcher {
   Result<bool> UpdateSequenceTuple(int64_t db_oid,
                                    int64_t seq_oid,
                                    uint64_t ysql_catalog_version,
-                                   bool is_db_catalog_version_mode,
+                                   bool is_using_table_locks,
                                    int64_t last_val,
                                    bool is_called,
                                    std::optional<int64_t> expected_last_val,
                                    std::optional<bool> expected_is_called) {
     tserver::PgUpdateSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
+    req.set_origination_ht(origination_ht_);
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
-    if (is_db_catalog_version_mode) {
-      DCHECK(FLAGS_ysql_enable_db_catalog_version_mode);
-      req.set_ysql_db_catalog_version(ysql_catalog_version);
-    } else {
-      req.set_ysql_catalog_version(ysql_catalog_version);
-    }
+    req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_is_using_table_locks(is_using_table_locks);
     req.set_last_val(last_val);
     req.set_is_called(is_called);
     if (expected_last_val && expected_is_called) {
@@ -781,7 +1059,7 @@ class PgClient::Impl : public BigDataFetcher {
   Result<std::pair<int64_t, int64_t>> FetchSequenceTuple(int64_t db_oid,
                                                          int64_t seq_oid,
                                                          uint64_t ysql_catalog_version,
-                                                         bool is_db_catalog_version_mode,
+                                                         bool is_using_table_locks,
                                                          uint32_t fetch_count,
                                                          int64_t inc_by,
                                                          int64_t min_value,
@@ -789,14 +1067,11 @@ class PgClient::Impl : public BigDataFetcher {
                                                          bool cycle) {
     tserver::PgFetchSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
+    req.set_origination_ht(origination_ht_);
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
-    if (is_db_catalog_version_mode) {
-      DCHECK(FLAGS_ysql_enable_db_catalog_version_mode);
-      req.set_ysql_db_catalog_version(ysql_catalog_version);
-    } else {
-      req.set_ysql_catalog_version(ysql_catalog_version);
-    }
+    req.set_ysql_db_catalog_version(ysql_catalog_version);
+    req.set_is_using_table_locks(is_using_table_locks);
     req.set_fetch_count(fetch_count);
     req.set_inc_by(inc_by);
     req.set_min_value(min_value);
@@ -813,19 +1088,15 @@ class PgClient::Impl : public BigDataFetcher {
 
   Result<std::pair<int64_t, bool>> ReadSequenceTuple(
       int64_t db_oid, int64_t seq_oid, std::optional<uint64_t> ysql_catalog_version,
-      bool is_db_catalog_version_mode, std::optional<uint64_t> read_time) {
+      bool is_using_table_locks, std::optional<uint64_t> read_time) {
     tserver::PgReadSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
     if (ysql_catalog_version) {
-      if (is_db_catalog_version_mode) {
-        DCHECK(FLAGS_ysql_enable_db_catalog_version_mode);
-        req.set_ysql_db_catalog_version(*ysql_catalog_version);
-      } else {
-        req.set_ysql_catalog_version(*ysql_catalog_version);
-      }
+      req.set_ysql_db_catalog_version(*ysql_catalog_version);
     }
+    req.set_is_using_table_locks(is_using_table_locks);
 
     if (read_time) {
       req.set_read_time(*read_time);
@@ -842,6 +1113,7 @@ class PgClient::Impl : public BigDataFetcher {
   Status DeleteSequenceTuple(int64_t db_oid, int64_t seq_oid) {
     tserver::PgDeleteSequenceTupleRequestPB req;
     req.set_session_id(session_id_);
+    req.set_origination_ht(origination_ht_);
     req.set_db_oid(db_oid);
     req.set_seq_oid(seq_oid);
 
@@ -855,6 +1127,7 @@ class PgClient::Impl : public BigDataFetcher {
   Status DeleteDBSequences(int64_t db_oid) {
     tserver::PgDeleteDBSequencesRequestPB req;
     req.set_session_id(session_id_);
+    req.set_origination_ht(origination_ht_);
     req.set_db_oid(db_oid);
 
     tserver::PgDeleteDBSequencesResponsePB resp;
@@ -864,42 +1137,67 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
-  template <class Data, typename MethodPtr, class... Args>
-  ResultFuture<Data> PrepareAndSend(MethodPtr method, Args&&... args) {
+  template <class Data, class Method, class... Args>
+  ResultFuture<Data> PrepareAndSend(Method method, Args&&... args) {
     auto data = std::make_shared<Data>(std::forward<Args>(args)...);
     if (session_shared_mem_ && session_shared_mem_->exchange().ReadyToSend()) {
       ash::MetadataSerializer metadata(rpc::MetadataSerializationMode::kWriteOnZero);
       constexpr size_t kHeaderSize = sizeof(uint8_t) + sizeof(uint64_t);
       const size_t kMetadataSize = metadata.SerializedSize();
+      // Sized before the span exists, so a too-large request falls back to RPC without having
+      // consumed the pending span attributes.
+      const size_t kTraceContextSize =
+          rpc::TraceContextSerializer::SerializedSizeFor(dist_trace::HasActiveContext());
       auto& exchange = session_shared_mem_->exchange();
-      auto out = exchange.Obtain(kHeaderSize + kMetadataSize + data->req.SerializedSize());
+      // Sanity check: the exchange must not be reused while a big shared memory response from a
+      // previous request has been announced but not yet loaded and released. Otherwise the tserver
+      // would observe the in-use segment on this request and reclaim it as abandoned, while we
+      // still intend to load it (see PgClientSession::ReleaseAbandonedBigSharedMemSegment).
+      LOG_IF(DFATAL, big_shared_memory_response_pending_)
+          << "Reusing shared exchange while a big shared memory response is still pending";
+      const size_t obtained_size =
+          kHeaderSize + kMetadataSize + kTraceContextSize + data->req.SerializedSize();
+      auto out = exchange.Obtain(obtained_size);
       if (out) {
+        // The request fits, so it goes over shared memory: start its span only now.
+        data->StartSharedMemorySpan();
+        rpc::TraceContextSerializer trace_context;
+        if (data->otel_span) {
+          trace_context.SetTraceContext(data->otel_span->GetContext());
+        }
+        const auto [rpc_deadline, rpc_timeout] =
+            timeouts_.GetDeadlineAndTimeoutForRPC<typename Data::RequestType>();
+        const auto* start = out;
         *reinterpret_cast<uint8_t *>(out) = Data::kSharedExchangeRequestType;
         out += sizeof(uint8_t);
-        LittleEndian::Store64(out, timeout_.ToMilliseconds());
+        LittleEndian::Store64(out, rpc_timeout.ToMilliseconds());
         out += sizeof(uint64_t);
         out = pointer_cast<std::byte*>(metadata.SerializeToArray(to_uchar_ptr(out)));
-        const auto size = data->req.SerializedSize();
+        out = pointer_cast<std::byte*>(trace_context.SerializeToArray(to_uchar_ptr(out)));
         auto* end = pointer_cast<std::byte*>(
             data->req.SerializeToArray(pointer_cast<uint8_t*>(out)));
         Status status;
-        if ((size_t)(end - out) != size) {
+        if ((size_t)(end - start) != obtained_size) {
           status = STATUS(InternalError, "Obtained size does not match serialized size");
         }
         if (status.ok()) {
           status = exchange.SendRequest();
         }
         if (!status.ok()) {
-          data->promise.set_value(MakeExchangeResult(*data, status));
+          auto result = MakeExchangeResult(*data, status);
+          tserver::EndSharedMemSpan(&data->otel_span, result.status);
+          data->promise.set_value(std::move(result));
           return data->promise.get_future();
         }
-        data->SetupExchange(&exchange, this, timeout_);
+        data->SetupExchange(&exchange, this, rpc_deadline);
         return ExchangeFuture<Data>(std::move(data));
       }
     }
     data->controller.set_invoke_callback_mode(rpc::InvokeCallbackMode::kReactorThread);
-    (proxy_.get()->*method)(
-        data->req, &data->resp, SetupController(&data->controller), [data] {
+    method(
+        &proxy_, data->req, &data->resp,
+        SetupController<typename Data::RequestType>(&data->controller),
+        [data] {
           data->promise.set_value(MakeExchangeResult(*data, data->controller.CheckedResponse()));
         });
     return data->promise.get_future();
@@ -911,51 +1209,69 @@ class PgClient::Impl : public BigDataFetcher {
     tserver::LWPgPerformRequestPB req(&arena);
     req.set_session_id(session_id_);
     *req.mutable_options() = std::move(*options);
-    req.set_serial_no(next_perform_op_serial_no_.fetch_add(1, std::memory_order_acq_rel));
+    request_sequence_num_.Register(req);
+    if (FLAGS_TEST_emulate_op_lost_on_write &&
+        !options->ddl_mode() &&
+        operations.size() == 1 &&
+        operations.front()->is_write()) [[unlikely]] {
+      const auto lost_serial_no = req.sequence_num().serial_no();
+      request_sequence_num_.Register(req);
+      LOG(INFO) << "Emulating lost of operation with serial_no=" << lost_serial_no;
+    }
+
     PrepareOperations(&req, operations);
-    return PrepareAndSend<PerformData>(
-        &tserver::PgClientServiceProxy::PerformAsync, req, &arena, std::move(operations), metrics);
+    auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
+      proxy->PerformAsync(req, resp, controller, std::move(callback));
+    };
+    return PrepareAndSend<PerformData>(method, req, &arena, std::move(operations), metrics);
   }
 
   Status AcquireObjectLock(
       tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id,
-      YbcObjectLockMode mode) {
+      YbcObjectLockMode mode, bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
     object_locks_arena_.Reset(ResetMode::kKeepLast);
     tserver::LWPgAcquireObjectLockRequestPB req(&object_locks_arena_);
     req.set_session_id(session_id_);
     *req.mutable_options() = std::move(*options);
-    auto* lock_oid = req.mutable_lock_oid();
-    lock_oid->set_database_oid(lock_id.db_oid);
-    lock_oid->set_relation_oid(lock_id.relation_oid);
-    lock_oid->set_object_oid(lock_id.object_oid);
-    lock_oid->set_object_sub_oid(lock_id.object_sub_oid);
-    req.set_lock_type(static_cast<tserver::ObjectLockMode>(mode));
+    auto& lock_oid = *req.mutable_lock_oid();
+    lock_oid.set_database_oid(lock_id.db_oid);
+    lock_oid.set_relation_oid(lock_id.relation_oid);
+    lock_oid.set_object_oid(lock_id.object_oid);
+    lock_oid.set_object_sub_oid(lock_id.object_sub_oid);
+    if (tablespace_oid) {
+      lock_oid.set_tablespace_oid(*tablespace_oid);
+    }
+    const auto lock_type = static_cast<tserver::ObjectLockMode>(mode);
+    req.set_lock_type(lock_type);
+    req.set_is_session_lock(is_session_lock);
 
-    auto result_future = PrepareAndSend<AcquireObjectLockData>(
-        &tserver::PgClientServiceProxy::AcquireObjectLockAsync, req, &object_locks_arena_);
-    return result_future.Get().status;
+    auto method = [](auto* proxy, const auto& req, auto* resp, auto* controller, auto callback) {
+      proxy->AcquireObjectLockAsync(req, resp, controller, std::move(callback));
+    };
+    return VERIFY_RESULT(
+        PrepareAndSend<AcquireObjectLockData>(method, req, &object_locks_arena_).Get()).status;
   }
 
   bool TryAcquireObjectLockInSharedMemory(
       SubTransactionId subtxn_id, const YbcObjectLockId& lock_id,
       docdb::ObjectLockFastpathLockType lock_type) {
-    if (!FLAGS_enable_object_lock_fastpath) {
-      return false;
+    if (auto lock_shared = GetObjectLockSharedState()) {
+      return (*lock_shared)->Lock({
+          .subtxn_id = subtxn_id,
+          .database_oid = lock_id.db_oid,
+          .relation_oid = lock_id.relation_oid,
+          .object_oid = lock_id.object_oid,
+          .object_sub_oid = lock_id.object_sub_oid,
+          .lock_type = lock_type});
     }
+    return false;
+  }
 
-    auto* lock_shared = PgSharedMemoryManager().SharedData()->object_lock_state();
-    if (!lock_shared || !session_shared_mem_) {
-      LOG(WARNING) << "Not using object locking fastpath: shared memory not ready";
-      return false;
+  bool TryReleaseAllObjectLocksInSharedMemory() {
+    if (auto lock_shared = GetObjectLockSharedState()) {
+      return (*lock_shared)->UnlockAll();
     }
-    return lock_shared->Lock({
-        .owner = SHARED_MEMORY_LOAD(session_shared_mem_->object_locking_data()),
-        .subtxn_id = subtxn_id,
-        .database_oid = lock_id.db_oid,
-        .relation_oid = lock_id.relation_oid,
-        .object_oid = lock_id.object_oid,
-        .object_sub_oid = lock_id.object_sub_oid,
-        .lock_type = lock_type});
+    return false;
   }
 
   void FetchBigData(uint64_t data_id, FetchBigDataCallback* callback) override {
@@ -965,7 +1281,7 @@ class PgClient::Impl : public BigDataFetcher {
       tserver::LWPgFetchDataResponsePB* fetch_resp;
       rpc::RpcController* controller;
     };
-    auto arena = SharedArena();
+    auto arena = SharedThreadSafeArena();
     auto info = std::shared_ptr<FetchBigDataInfo>(arena, arena->NewObject<FetchBigDataInfo>());
     info->callback = callback;
     info->fetch_req = arena->NewArenaObject<tserver::LWPgFetchDataRequestPB>();
@@ -973,7 +1289,7 @@ class PgClient::Impl : public BigDataFetcher {
     info->fetch_req->set_data_id(data_id);
     info->fetch_resp = arena->NewArenaObject<tserver::LWPgFetchDataResponsePB>();
     info->controller = arena->NewObject<rpc::RpcController>();
-    proxy_->FetchDataAsync(
+    proxy_.FetchDataAsync(
         *info->fetch_req, info->fetch_resp, SetupController(info->controller), [info]() {
       auto se = ScopeExit([&info] {
         info->controller->~RpcController();
@@ -984,16 +1300,16 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   Result<Slice> FetchBigSharedMemory(uint64_t id, size_t size) override {
-    if (id != big_shared_memory_id_) {
-      big_mapped_region_ = {};
-      big_shared_memory_object_ = {};
-      big_shared_memory_object_ = VERIFY_RESULT(InterprocessSharedMemoryObject::Open(
-          tserver::MakeSharedMemoryBigSegmentName(session_shared_mem_->instance_id(), id)));
-      big_mapped_region_ = VERIFY_RESULT(big_shared_memory_object_.Map());
+    if (!big_shared_memory_ || big_shared_memory_->id() != id) {
+      big_shared_memory_.emplace(
+          VERIFY_RESULT(BigSharedMemoryDescriptor::Make(session_shared_mem_->instance_id(), id)));
     }
     return Slice(
-        static_cast<const char*>(big_mapped_region_.get_address()),
-        size + sizeof(std::atomic<bool>));
+        static_cast<const char*>(big_shared_memory_->data()), size + sizeof(std::atomic<bool>));
+  }
+
+  void SetBigSharedMemoryResponsePending(bool pending) override {
+    big_shared_memory_response_pending_ = pending;
   }
 
   void PrepareOperations(tserver::LWPgPerformRequestPB* req, const PgsqlOps& operations) {
@@ -1043,7 +1359,7 @@ class PgClient::Impl : public BigDataFetcher {
     tserver::PgIsInitDbDoneRequestPB req;
     tserver::PgIsInitDbDoneResponsePB resp;
 
-    RETURN_NOT_OK(proxy_->IsInitDbDone(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.IsInitDbDone(req, &resp, PrepareController()));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp.done();
   }
@@ -1052,7 +1368,7 @@ class PgClient::Impl : public BigDataFetcher {
     tserver::PgGetCatalogMasterVersionRequestPB req;
     tserver::PgGetCatalogMasterVersionResponsePB resp;
 
-    RETURN_NOT_OK(proxy_->GetCatalogMasterVersion(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.GetCatalogMasterVersion(req, &resp, PrepareController()));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp.version();
   }
@@ -1075,7 +1391,7 @@ class PgClient::Impl : public BigDataFetcher {
     tserver::PgCreateSequencesDataTableRequestPB req;
     tserver::PgCreateSequencesDataTableResponsePB resp;
 
-    RETURN_NOT_OK(proxy_->CreateSequencesDataTable(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.CreateSequencesDataTable(req, &resp, PrepareController()));
     return ResponseStatus(resp);
   }
 
@@ -1120,8 +1436,19 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
+  Status StartTableBackfill(
+      tserver::PgStartTableBackfillRequestPB* req, CoarseTimePoint deadline) {
+    tserver::PgStartTableBackfillResponsePB resp;
+    req->set_session_id(session_id_);
+
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::StartTableBackfill,
+        *req, resp, PggateRPC::kStartTableBackfill, deadline));
+    return ResponseStatus(resp);
+  }
+
   Status GetIndexBackfillProgress(const std::vector<PgObjectId>& index_ids,
-                                uint64_t** backfill_statuses) {
+                                  uint64_t* num_rows_read_from_table,
+                                  double* num_rows_backfilled) {
     tserver::PgGetIndexBackfillProgressRequestPB req;
     tserver::PgGetIndexBackfillProgressResponsePB resp;
 
@@ -1132,12 +1459,25 @@ class PgClient::Impl : public BigDataFetcher {
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::GetIndexBackfillProgress,
         req, resp, PggateRPC::kGetIndexBackfillProgress));
     RETURN_NOT_OK(ResponseStatus(resp));
-    uint64_t* backfill_status = *backfill_statuses;
-    for (const auto entry : resp.rows_processed_entries()) {
-      *backfill_status = entry;
-      backfill_status++;
+    for (int i = 0; i < resp.num_rows_read_from_table_for_backfill_size(); ++i) {
+      num_rows_read_from_table[i] = resp.num_rows_read_from_table_for_backfill(i);
+      if (num_rows_backfilled) {
+        num_rows_backfilled[i] = resp.num_rows_backfilled_in_index(i);
+      }
     }
     return Status::OK();
+  }
+
+  std::optional<PgClient::ReplicationInfo> RefreshClusterReplicationInfo(
+      std::optional<int32_t> version) {
+    const auto current_version = cluster_config_.version.load(std::memory_order_acquire);
+    if ((version && current_version <= *version) ||
+        current_version == kUnknownClusterConfigVersion) {
+      return std::nullopt;
+    }
+    std::lock_guard lock(cluster_config_.mutex);
+    return PgClient::ReplicationInfo{
+        cluster_config_.version.load(std::memory_order_acquire), cluster_config_.replication_info};
   }
 
   Result<yb::tserver::PgGetLockStatusResponsePB> GetLockStatusData(
@@ -1201,20 +1541,28 @@ class PgClient::Impl : public BigDataFetcher {
     return ResponseStatus(resp);
   }
 
-  Result<client::TableSizeInfo> GetTableDiskSize(
-      const PgObjectId& table_oid) {
+  Result<client::TableSizeInfo> GetTableDiskSizeFromRequest(
+      tserver::PgGetTableDiskSizeRequestPB& req) {
     tserver::PgGetTableDiskSizeResponsePB resp;
-
-    tserver::PgGetTableDiskSizeRequestPB req;
-    table_oid.ToPB(req.mutable_table_id());
-
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::GetTableDiskSize,
         req, resp, PggateRPC::kGetTableDiskSize));
     if (resp.has_status()) {
       return StatusFromPB(resp.status());
     }
-
     return client::TableSizeInfo{resp.size(), resp.num_missing_tablets()};
+  }
+
+  Result<client::TableSizeInfo> GetTableDiskSize(
+      const PgObjectId& table_oid) {
+    tserver::PgGetTableDiskSizeRequestPB req;
+    table_oid.ToPB(req.mutable_table_id());
+    return GetTableDiskSizeFromRequest(req);
+  }
+
+  Result<client::TableSizeInfo> GetTableDiskSizeByYbTableId(const TableId& yb_table_id) {
+    tserver::PgGetTableDiskSizeRequestPB req;
+    req.set_yb_table_id(yb_table_id);
+    return GetTableDiskSizeFromRequest(req);
   }
 
   Result<bool> CheckIfPitrActive() {
@@ -1238,6 +1586,18 @@ class PgClient::Impl : public BigDataFetcher {
       return StatusFromPB(resp.status());
     }
     return resp.is_object_part_of_xrepl();
+  }
+
+  Result<bool> IsNamespacePartOfCDCSDK(uint32_t database_oid) {
+    tserver::PgIsNamespacePartOfCDCSDKRequestPB req;
+    tserver::PgIsNamespacePartOfCDCSDKResponsePB resp;
+    req.set_database_oid(database_oid);
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::IsNamespacePartOfCDCSDK,
+        req, resp, PggateRPC::kIsNamespacePartOfCDCSDK));
+    if (resp.has_status()) {
+      return StatusFromPB(resp.status());
+    }
+    return resp.is_namespace_part_of_cdcsdk();
   }
 
   Status EnumerateActiveTransactions(
@@ -1352,6 +1712,15 @@ class PgClient::Impl : public BigDataFetcher {
     return resp;
   }
 
+  Status TriggerRelcacheInitConnection(std::string dbname) {
+    tserver::PgTriggerRelcacheInitConnectionRequestPB req;
+    tserver::PgTriggerRelcacheInitConnectionResponsePB resp;
+    req.set_database_name(dbname);
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::TriggerRelcacheInitConnection,
+        req, resp, PggateRPC::kTriggerRelcacheInitConnection));
+    return ResponseStatus(resp);
+  }
+
   #define YB_PG_CLIENT_SIMPLE_METHOD_IMPL(r, data, method) \
   Status method( \
       tserver::BOOST_PP_CAT(BOOST_PP_CAT(Pg, method), RequestPB)* req, \
@@ -1376,7 +1745,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_transaction_id(transaction_id, kUuidSize);
     tserver::PgCancelTransactionResponsePB resp;
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::CancelTransaction,
-        req, resp, PggateRPC::kCancelTransaction));
+        req, resp, ash::WaitStateCode::kTransactionCancel));
     return ResponseStatus(resp);
   }
 
@@ -1386,6 +1755,16 @@ class PgClient::Impl : public BigDataFetcher {
     req->set_session_id(session_id_);
     RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::CreateReplicationSlot,
         *req, resp, PggateRPC::kCreateReplicationSlot, deadline));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    return resp;
+  }
+
+  Result<tserver::PgListSlotEntriesResponsePB> ListSlotEntries() {
+    tserver::PgListSlotEntriesRequestPB req;
+    tserver::PgListSlotEntriesResponsePB resp;
+
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::ListSlotEntries,
+        req, resp, PggateRPC::kListSlotEntries));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
   }
@@ -1459,7 +1838,7 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_sample_size(FLAGS_ysql_yb_ash_sample_size);
     tserver::PgActiveSessionHistoryResponsePB resp;
 
-    RETURN_NOT_OK(proxy_->ActiveSessionHistory(req, &resp, PrepareController()));
+    RETURN_NOT_OK(proxy_.ActiveSessionHistory(req, &resp, PrepareController()));
     RETURN_NOT_OK(ResponseStatus(resp));
     return resp;
   }
@@ -1474,6 +1853,7 @@ class PgClient::Impl : public BigDataFetcher {
 
   Result<cdc::InitVirtualWALForCDCResponsePB> InitVirtualWALForCDC(
       const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
+      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
       const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
       const std::vector<PgOid>& publication_oids, bool pub_all_tables) {
     cdc::InitVirtualWALForCDCRequestPB req;
@@ -1483,6 +1863,12 @@ class PgClient::Impl : public BigDataFetcher {
     req.set_active_pid(active_pid);
     for (const auto& table_id : table_ids) {
       *req.add_table_id() = table_id.GetYbTableId();
+    }
+
+    if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+      for (const auto& e : oid_to_relfilenode) {
+        req.mutable_oid_to_relfilenode()->emplace(e.first, e.second);
+      }
     }
 
     if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
@@ -1524,12 +1910,19 @@ class PgClient::Impl : public BigDataFetcher {
   }
 
   Result<cdc::UpdatePublicationTableListResponsePB> UpdatePublicationTableList(
-      const std::string& stream_id, const std::vector<PgObjectId>& table_ids) {
+      const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
+      const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode) {
     cdc::UpdatePublicationTableListRequestPB req;
     req.set_session_id(session_id_);
     req.set_stream_id(stream_id);
     for (const auto& table_id : table_ids) {
       *req.add_table_id() = table_id.GetYbTableId();
+    }
+
+    if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+      for (const auto& e : oid_to_relfilenode) {
+        req.mutable_oid_to_relfilenode()->emplace(e.first, e.second);
+      }
     }
 
     cdc::UpdatePublicationTableListResponsePB resp;
@@ -1589,6 +1982,20 @@ class PgClient::Impl : public BigDataFetcher {
     return resp;
   }
 
+  Result<std::string> GetTabletForKey(
+      const std::string& table_id, const std::string& partition_key) {
+    tserver::PgGetTabletForKeyRequestPB req;
+    req.set_table_id(table_id);
+    req.set_partition_key(partition_key);
+
+    tserver::PgGetTabletForKeyResponsePB resp;
+    RETURN_NOT_OK(DoSyncRPC(
+        &PgClientServiceProxy::GetTabletForKey, req, resp, PggateRPC::kGetTabletForKey));
+    RETURN_NOT_OK(ResponseStatus(resp));
+
+    return resp.tablet_id();
+  }
+
   Result<tserver::PgServersMetricsResponsePB> ServersMetrics() {
     tserver::PgServersMetricsRequestPB req;
     tserver::PgServersMetricsResponsePB resp;
@@ -1619,6 +2026,58 @@ class PgClient::Impl : public BigDataFetcher {
     return resp.last_minute();
   }
 
+  Status GetYbSystemTableInfo(
+      PgOid namespace_oid, std::string_view table_name, PgOid* oid, PgOid* relfilenode) {
+    tserver::PgGetYbSystemTableInfoRequestPB req;
+    tserver::PgGetYbSystemTableInfoResponsePB resp;
+    req.set_namespace_oid(namespace_oid);
+    req.set_table_name(table_name.data(), table_name.size());
+    RETURN_NOT_OK(DoSyncRPC(
+        &PgClientServiceProxy::GetYbSystemTableInfo, req, resp, PggateRPC::kGetYbSystemTableInfo));
+    RETURN_NOT_OK(ResponseStatus(resp));
+    *oid = resp.table_oid();
+    *relfilenode = resp.relfilenode();
+    return Status::OK();
+  }
+
+  Result<RemoteExecData> RemoteExec(
+      std::string_view query, std::string_view database_name, std::string_view tserver_uuid,
+      const std::vector<std::optional<std::string>>& params) {
+    tserver::PgRemoteExecRequestPB req;
+    RemoteExecData data;
+
+    req.set_query(query.data(), query.size());
+    req.set_tserver_uuid(tserver_uuid.data(), tserver_uuid.size());
+    req.set_database_name(database_name.data(), database_name.size());
+
+    for (const auto& p : params) {
+      auto* param = req.add_params();
+      if (p.has_value()) {
+        param->set_value(*p);
+      }
+    }
+
+    const auto [deadline, _] = timeouts_.GetDeadlineAndTimeoutForRPC<void>(
+        CoarseMonoClock::now() +
+        MonoDelta::FromMilliseconds(FLAGS_remote_pg_query_execution_rpc_timeout_ms));
+
+    auto* controller = PrepareController<tserver::PgRemoteExecRequestPB>(deadline);
+    RETURN_NOT_OK(DoSyncRPC(&PgClientServiceProxy::RemoteExec,
+        req, data.resp, PggateRPC::kRemotePgExec, controller));
+
+    RETURN_NOT_OK(ResponseStatus(data.resp));
+
+    if (data.resp.reached_size_limit()) {
+      LOG(WARNING) << "Reached max RPC size limit for remote pg exec query. "
+                      "Received truncated response.";
+    }
+
+    if (data.resp.has_rows_sidecar()) {
+      data.rows_data = VERIFY_RESULT(controller->ExtractSidecar(data.resp.rows_sidecar()));
+    }
+    return data;
+  }
+
  private:
   std::string LogPrefix() const {
     return Format("Session id $0: ", session_id_);
@@ -1627,22 +2086,21 @@ class PgClient::Impl : public BigDataFetcher {
   template <typename T = void>
   rpc::RpcController* SetupController(
       rpc::RpcController* controller,
-      CoarseTimePoint deadline = CoarseTimePoint()) {
-    if (deadline != CoarseTimePoint()) {
-      controller->set_deadline(deadline);
-    } else if constexpr (std::is_same_v<T, tserver::PgAcquireAdvisoryLockRequestPB>) {
-      controller->set_timeout(std::min(timeout_, lock_timeout_));
-    } else {
-      controller->set_timeout(timeout_);
-    }
+      CoarseTimePoint rpc_deadline = CoarseTimePoint()) {
+    const auto [_, timeout] = timeouts_.GetDeadlineAndTimeoutForRPC<T>(rpc_deadline);
+    controller->set_timeout(timeout);
     return controller;
   }
 
   template <typename T = void>
-  rpc::RpcController* PrepareController(
-      CoarseTimePoint deadline = CoarseTimePoint()) {
+  rpc::RpcController* PrepareController(CoarseTimePoint rpc_deadline = CoarseTimePoint()) {
     controller_.Reset();
-    return SetupController<T>(&controller_, deadline);
+    return SetupController<T>(&controller_, rpc_deadline);
+  }
+
+  template <typename T = void>
+  rpc::RpcController* PrepareController(rpc::RpcController* controller) {
+    return controller;
   }
 
   rpc::RpcController* PrepareHeartbeatController() {
@@ -1659,52 +2117,86 @@ class PgClient::Impl : public BigDataFetcher {
   template <class Proxy, class Req, class Resp>
   Status DoSyncRPCImpl(
       Proxy& proxy, SyncRPCFunc<Proxy, Req, Resp> func, Req& req, Resp& resp,
-      PggateRPC rpc_enum, rpc::RpcController* controller) {
+      PggateRPC rpc_enum, rpc::RpcController* controller, ash::WaitStateCode wait_event) {
 
     const auto log_detail =
         yb_debug_log_docdb_requests &&
         std::ranges::any_of(kDebugLogRPCs, [rpc_enum](auto value) { return value == rpc_enum; });
 
-    if (log_detail) {
-      LOG(INFO) << "DoSyncRPC " << GetTypeName<Req>() << ":\n " << req.DebugString();
-    }
+    LOG_IF_WITH_FUNC(INFO, log_detail) << GetTypeName<Req>() << ":\n " << req.ShortDebugString();
 
-    auto watcher = wait_event_watcher_(ash::WaitStateCode::kWaitingOnTServer, rpc_enum);
+    auto watcher = wait_event_watcher_(wait_event, rpc_enum, 0 /* aux */);
     const auto s = (proxy.*func)(req, &resp, controller);
 
-    if (log_detail) {
-      LOG(INFO) << "DoSyncRPC " << GetTypeName<Resp>() << " response:\n"
-                << "status " << s << "\n" << resp.DebugString();
-    }
+    LOG_IF_WITH_FUNC(INFO, log_detail)
+        << GetTypeName<Resp>() << " response:\n"
+        << "status " << s << "\n" << resp.ShortDebugString();
+
+    RETURN_NOT_OK(CheckForPgInterrupts());
 
     return s;
   }
 
-  template <class T>
-  auto* GetRpcController(CoarseTimePoint deadline = CoarseTimePoint()) {
-    return PrepareController<T>(deadline);
+  template <class Proxy>
+  Proxy& GetProxy() {
+    if constexpr (std::same_as<Proxy, PgClientServiceProxy>) {
+      return proxy_;
+    } else {
+      return local_cdc_service_proxy_;
+    }
   }
-
-  template <class T>
-  auto* GetRpcController(rpc::RpcController* controller) { return controller; }
-
-  auto* GetProxy(PgClientServiceProxy*) const { return proxy_.get(); }
-  auto* GetProxy(CDCServiceProxy*) const { return local_cdc_service_proxy_.get(); }
 
   template <class Proxy, class Req, class Resp, class... Args>
   Status DoSyncRPC(
       SyncRPCFunc<Proxy, Req, Resp> func,
       Req& req, Resp& resp, PggateRPC rpc_enum, Args&&... args) {
     return DoSyncRPCImpl(
-        *DCHECK_NOTNULL(GetProxy(static_cast<Proxy*>(nullptr))), func, req, resp, rpc_enum,
-        GetRpcController<Req>(std::forward<Args>(args)...));
+        GetProxy<Proxy>(), func, req, resp, rpc_enum,
+        PrepareController<Req>(std::forward<Args>(args)...), ash::WaitStateCode::kWaitingOnTServer);
   }
 
-  std::unique_ptr<PgClientServiceProxy> proxy_;
-  std::unique_ptr<CDCServiceProxy> local_cdc_service_proxy_;
+  // Overload for when wait_event is specific enough and RPC name is not needed.
+  template <class Proxy, class Req, class Resp, class... Args>
+  Status DoSyncRPC(
+      SyncRPCFunc<Proxy, Req, Resp> func,
+      Req& req, Resp& resp, ash::WaitStateCode wait_event, Args&&... args) {
+    return DoSyncRPCImpl(
+        GetProxy<Proxy>(), func, req, resp, PggateRPC::kNoRPC,
+        PrepareController<Req>(std::forward<Args>(args)...), wait_event);
+  }
+
+  std::optional<RobustLentObjectReference<docdb::ObjectLockSharedState>>
+  GetObjectLockSharedState() {
+    if (!FLAGS_enable_object_lock_fastpath) {
+      return std::nullopt;
+    }
+
+    if (!session_shared_mem_) {
+      LOG(WARNING) << "Not using object locking fastpath: session shared memory not ready";
+      return std::nullopt;
+    }
+
+    auto lock_shared = session_shared_mem_->object_locking_data().get();
+    if (!lock_shared) {
+      LOG(WARNING) << "Not using object locking fastpath: locking shared memory not ready";
+      return std::nullopt;
+    }
+
+    return std::make_optional(std::move(lock_shared));
+  }
+
+  struct ClusterConfig {
+    std::atomic<int32_t> version{kUnknownClusterConfigVersion};
+    std::mutex mutex;
+    ReplicationInfoPB replication_info GUARDED_BY(mutex);
+  };
+
+  PgClientServiceProxy proxy_;
+  CDCServiceProxy local_cdc_service_proxy_;
 
   rpc::RpcController controller_;
   uint64_t session_id_ = 0;
+  uint64_t origination_ht_ = 0;
 
   rpc::Poller heartbeat_poller_;
   std::atomic<bool> heartbeat_running_{false};
@@ -1713,18 +2205,15 @@ class PgClient::Impl : public BigDataFetcher {
   std::optional<tserver::PgSessionSharedMemoryManager> session_shared_mem_;
   std::promise<Result<uint64_t>> create_session_promise_;
   std::array<int, 2> tablet_server_count_cache_;
-  MonoDelta timeout_ = FLAGS_yb_client_admin_operation_timeout_sec * 1s;
-  // When making a request to acquire an advisory lock or object lock, the RPC timeout
-  // should be the minimum of timeout_ and lock_timeout_.
-  MonoDelta lock_timeout_ = FLAGS_yb_client_admin_operation_timeout_sec * 1s;
+  PgTimeout timeouts_;
 
   const WaitEventWatcher& wait_event_watcher_;
 
-  uint64_t big_shared_memory_id_;
-  InterprocessSharedMemoryObject big_shared_memory_object_;
-  InterprocessMappedRegion big_mapped_region_;
+  std::optional<BigSharedMemoryDescriptor> big_shared_memory_;
+  bool big_shared_memory_response_pending_ = false;
   ThreadSafeArena object_locks_arena_;
-  std::atomic<uint64_t>& next_perform_op_serial_no_;
+  RequestSequenceNum request_sequence_num_;
+  ClusterConfig cluster_config_;
 };
 
 std::string DdlMode::ToString() const {
@@ -1741,32 +2230,42 @@ void DdlMode::ToPB(tserver::PgFinishTransactionRequestPB_DdlModePB* dest) const 
 }
 
 PgClient::PgClient(
+    const ProxyInitInfo& proxy_init_info,
     std::reference_wrapper<const WaitEventWatcher> wait_event_watcher,
     std::atomic<uint64_t>& seq_number)
-    : impl_(new Impl(wait_event_watcher, seq_number)) {}
+    : impl_(new Impl(proxy_init_info, wait_event_watcher, seq_number)) {}
 
 PgClient::~PgClient() = default;
 
-Status PgClient::Start(
-    rpc::ProxyCache* proxy_cache, rpc::Scheduler* scheduler,
-    const tserver::TServerSharedData& tserver_shared_object,
-    std::optional<uint64_t> session_id) {
-  return impl_->Start(proxy_cache, scheduler, tserver_shared_object, session_id);
+Status PgClient::Start(rpc::Scheduler& scheduler, std::optional<uint64_t> session_id) {
+  return impl_->Start(scheduler, session_id);
 }
 
-void PgClient::Shutdown() {
-  impl_->Shutdown();
+void PgClient::Interrupt() {
+  impl_->Interrupt();
 }
 
-void PgClient::SetTimeout(MonoDelta timeout) {
-  impl_->SetTimeout(timeout);
+void PgClient::SetTimeout(int timeout_ms) {
+  impl_->SetTimeout(timeout_ms);
 }
 
-void PgClient::SetLockTimeout(MonoDelta lock_timeout) {
-  impl_->SetLockTimeout(lock_timeout);
+void PgClient::SetOriginationHt(uint64_t origination_ht) {
+  impl_->SetOriginationHt(origination_ht);
+}
+
+void PgClient::ClearTimeout() {
+  impl_->ClearTimeout();
+}
+
+void PgClient::SetLockTimeout(int lock_timeout_ms) {
+  impl_->SetLockTimeout(lock_timeout_ms);
 }
 
 uint64_t PgClient::SessionID() const { return impl_->SessionID(); }
+
+void PgClient::PublishOldestReadPointSerialNo(uint64_t serial_no) {
+  impl_->PublishOldestReadPointSerialNo(serial_no);
+}
 
 Result<PgTableDescPtr> PgClient::OpenTable(
     const PgObjectId& table_id, bool reopen, uint64_t min_ysql_catalog_version,
@@ -1787,8 +2286,21 @@ Result<tserver::PgListClonesResponsePB> PgClient::ListDatabaseClones() {
   return impl_->ListDatabaseClones();
 }
 
+Result<tserver::PgQueryAutoAnalyzeResponsePB> PgClient::QueryAutoAnalyze(PgOid db_oid) {
+    return impl_->QueryAutoAnalyze(db_oid);
+}
+
+Status PgClient::ResetAutoAnalyzeMutationCounters(const PgObjectId& table_id) {
+  return impl_->ResetAutoAnalyzeMutationCounters(table_id);
+}
+
+
 Result<master::GetNamespaceInfoResponsePB> PgClient::GetDatabaseInfo(uint32_t oid) {
   return impl_->GetDatabaseInfo(oid);
+}
+
+Result<PgClient::DbColocationInfo> PgClient::IsDatabaseColocated(uint32_t oid) {
+  return impl_->IsDatabaseColocated(oid);
 }
 
 Result<bool> PgClient::PollVectorIndexReady(const PgObjectId& table_id) {
@@ -1835,10 +2347,23 @@ Status PgClient::BackfillIndex(
   return impl_->BackfillIndex(req, deadline);
 }
 
+Status PgClient::StartTableBackfill(
+    tserver::PgStartTableBackfillRequestPB* req, CoarseTimePoint deadline) {
+  return impl_->StartTableBackfill(req, deadline);
+}
+
 Status PgClient::GetIndexBackfillProgress(
     const std::vector<PgObjectId>& index_ids,
-    uint64_t** backfill_statuses) {
-  return impl_->GetIndexBackfillProgress(index_ids, backfill_statuses);
+    uint64_t* num_rows_read_from_table,
+    double* num_rows_backfilled) {
+  return impl_->GetIndexBackfillProgress(index_ids,
+                                         num_rows_read_from_table,
+                                         num_rows_backfilled);
+}
+
+std::optional<PgClient::ReplicationInfo> PgClient::RefreshClusterReplicationInfo(
+    std::optional<int32_t> known_version) {
+  return impl_->RefreshClusterReplicationInfo(known_version);
 }
 
 Result<yb::tserver::PgGetLockStatusResponsePB> PgClient::GetLockStatusData(
@@ -1868,48 +2393,53 @@ Result<client::TableSizeInfo> PgClient::GetTableDiskSize(
   return impl_->GetTableDiskSize(table_oid);
 }
 
+Result<client::TableSizeInfo> PgClient::GetTableDiskSizeByYbTableId(
+    const TableId& yb_table_id) {
+  return impl_->GetTableDiskSizeByYbTableId(yb_table_id);
+}
+
 Status PgClient::InsertSequenceTuple(int64_t db_oid,
                                      int64_t seq_oid,
                                      uint64_t ysql_catalog_version,
-                                     bool is_db_catalog_version_mode,
+                                     bool is_using_table_locks,
                                      int64_t last_val,
                                      bool is_called) {
   return impl_->InsertSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, is_db_catalog_version_mode, last_val, is_called);
+      db_oid, seq_oid, ysql_catalog_version, is_using_table_locks, last_val, is_called);
 }
 
 Result<bool> PgClient::UpdateSequenceTuple(int64_t db_oid,
                                            int64_t seq_oid,
                                            uint64_t ysql_catalog_version,
-                                           bool is_db_catalog_version_mode,
+                                           bool is_using_table_locks,
                                            int64_t last_val,
                                            bool is_called,
                                            std::optional<int64_t> expected_last_val,
                                            std::optional<bool> expected_is_called) {
   return impl_->UpdateSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, is_db_catalog_version_mode, last_val, is_called,
+      db_oid, seq_oid, ysql_catalog_version, is_using_table_locks, last_val, is_called,
       expected_last_val, expected_is_called);
 }
 
 Result<std::pair<int64_t, int64_t>> PgClient::FetchSequenceTuple(int64_t db_oid,
                                                                  int64_t seq_oid,
                                                                  uint64_t ysql_catalog_version,
-                                                                 bool is_db_catalog_version_mode,
+                                                                 bool is_using_table_locks,
                                                                  uint32_t fetch_count,
                                                                  int64_t inc_by,
                                                                  int64_t min_value,
                                                                  int64_t max_value,
                                                                  bool cycle) {
   return impl_->FetchSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, is_db_catalog_version_mode, fetch_count, inc_by,
+      db_oid, seq_oid, ysql_catalog_version, is_using_table_locks, fetch_count, inc_by,
       min_value, max_value, cycle);
 }
 
 Result<std::pair<int64_t, bool>> PgClient::ReadSequenceTuple(
     int64_t db_oid, int64_t seq_oid, std::optional<uint64_t> ysql_catalog_version,
-    bool is_db_catalog_version_mode, std::optional<uint64_t> read_time) {
+    bool is_using_table_locks, std::optional<uint64_t> read_time) {
   return impl_->ReadSequenceTuple(
-      db_oid, seq_oid, ysql_catalog_version, is_db_catalog_version_mode, read_time);
+      db_oid, seq_oid, ysql_catalog_version, is_using_table_locks, read_time);
 }
 
 Status PgClient::DeleteSequenceTuple(int64_t db_oid, int64_t seq_oid) {
@@ -1926,14 +2456,19 @@ PerformResultFuture PgClient::PerformAsync(
 }
 
 bool PgClient::TryAcquireObjectLockInSharedMemory(
-    SubTransactionId subtxn_id, const YbcObjectLockId& lock_id,
+    SubTransactionId subtxn_id, const YbcObjectLockId& pg_lock_id,
     docdb::ObjectLockFastpathLockType lock_type) {
-  return impl_->TryAcquireObjectLockInSharedMemory(subtxn_id, lock_id, lock_type);
+  return impl_->TryAcquireObjectLockInSharedMemory(subtxn_id, pg_lock_id, lock_type);
+}
+
+bool PgClient::TryReleaseAllObjectLocksInSharedMemory() {
+  return impl_->TryReleaseAllObjectLocksInSharedMemory();
 }
 
 Status PgClient::AcquireObjectLock(
-    tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode) {
-  return impl_->AcquireObjectLock(options, lock_id, mode);
+    tserver::PgPerformOptionsPB* options, const YbcObjectLockId& lock_id, YbcObjectLockMode mode,
+    bool is_session_lock, std::optional<PgTablespaceOid> tablespace_oid) {
+  return impl_->AcquireObjectLock(options, lock_id, mode, is_session_lock, tablespace_oid);
 }
 
 Result<bool> PgClient::CheckIfPitrActive() {
@@ -1942,6 +2477,10 @@ Result<bool> PgClient::CheckIfPitrActive() {
 
 Result<bool> PgClient::IsObjectPartOfXRepl(const PgObjectId& table_id) {
   return impl_->IsObjectPartOfXRepl(table_id);
+}
+
+Result<bool> PgClient::IsNamespacePartOfCDCSDK(uint32_t database_oid) {
+  return impl_->IsNamespacePartOfCDCSDK(database_oid);
 }
 
 Result<TableKeyRanges> PgClient::GetTableKeyRanges(
@@ -1969,6 +2508,10 @@ Result<tserver::PgSetTserverCatalogMessageListResponsePB> PgClient::SetTserverCa
                                              new_catalog_version, message_list);
 }
 
+Status PgClient::TriggerRelcacheInitConnection(const std::string& dbname) {
+  return impl_->TriggerRelcacheInitConnection(dbname);
+}
+
 Status PgClient::EnumerateActiveTransactions(
     const ActiveTransactionCallback& callback, bool for_current_session_only) const {
   return impl_->EnumerateActiveTransactions(callback, for_current_session_only);
@@ -1990,6 +2533,10 @@ Status PgClient::CancelTransaction(const unsigned char* transaction_id) {
 Result<tserver::PgCreateReplicationSlotResponsePB> PgClient::CreateReplicationSlot(
     tserver::PgCreateReplicationSlotRequestPB* req, CoarseTimePoint deadline) {
   return impl_->CreateReplicationSlot(req, deadline);
+}
+
+Result<tserver::PgListSlotEntriesResponsePB> PgClient::ListSlotEntries() {
+  return impl_->ListSlotEntries();
 }
 
 Result<tserver::PgListReplicationSlotsResponsePB> PgClient::ListReplicationSlots() {
@@ -2022,10 +2569,12 @@ Result<tserver::PgYCQLStatementStatsResponsePB> PgClient::YCQLStatementStats() {
 
 Result<cdc::InitVirtualWALForCDCResponsePB> PgClient::InitVirtualWALForCDC(
     const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
+    const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode,
     const YbcReplicationSlotHashRange* slot_hash_range, uint64_t active_pid,
     const std::vector<PgOid>& publication_oids, bool pub_all_tables) {
   return impl_->InitVirtualWALForCDC(
-      stream_id, table_ids, slot_hash_range, active_pid, publication_oids, pub_all_tables);
+      stream_id, table_ids, oid_to_relfilenode, slot_hash_range, active_pid, publication_oids,
+      pub_all_tables);
 }
 
 Result<cdc::GetLagMetricsResponsePB> PgClient::GetLagMetrics(
@@ -2034,8 +2583,9 @@ Result<cdc::GetLagMetricsResponsePB> PgClient::GetLagMetrics(
 }
 
 Result<cdc::UpdatePublicationTableListResponsePB> PgClient::UpdatePublicationTableList(
-    const std::string& stream_id, const std::vector<PgObjectId>& table_ids) {
-  return impl_->UpdatePublicationTableList(stream_id, table_ids);
+    const std::string& stream_id, const std::vector<PgObjectId>& table_ids,
+    const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode) {
+  return impl_->UpdatePublicationTableList(stream_id, table_ids, oid_to_relfilenode);
 }
 
 Result<cdc::DestroyVirtualWALForCDCResponsePB> PgClient::DestroyVirtualWALForCDC() {
@@ -2056,6 +2606,11 @@ Result<tserver::PgTabletsMetadataResponsePB> PgClient::TabletsMetadata(bool loca
   return impl_->TabletsMetadata(local_only);
 }
 
+Result<std::string> PgClient::GetTabletForKey(
+    const std::string& table_id, const std::string& partition_key) {
+  return impl_->GetTabletForKey(table_id, partition_key);
+}
+
 Result<tserver::PgServersMetricsResponsePB> PgClient::ServersMetrics() {
   return impl_->ServersMetrics();
 }
@@ -2065,6 +2620,17 @@ Status PgClient::SetCronLastMinute(int64_t last_minute) {
 }
 
 Result<int64_t> PgClient::GetCronLastMinute() { return impl_->GetCronLastMinute(); }
+
+Status PgClient::GetYbSystemTableInfo(
+    PgOid namespace_oid, std::string_view table_name, PgOid* oid, PgOid* relfilenode) {
+  return impl_->GetYbSystemTableInfo(namespace_oid, table_name, oid, relfilenode);
+}
+
+Result<RemoteExecData> PgClient::RemoteExec(
+    std::string_view query, std::string_view database_name, std::string_view tserver_uuid,
+    const std::vector<std::optional<std::string>>& params) {
+  return impl_->RemoteExec(query, database_name, tserver_uuid, params);
+}
 
 template class pg_client::internal::ExchangeFuture<pg_client::internal::PerformData>;
 template class pg_client::internal::ResultFuture<pg_client::internal::PerformData>;

@@ -14,6 +14,8 @@
 #include "yb/client/transaction_manager.h"
 #include "yb/client/transaction_pool.h"
 
+#include "yb/common/common_flags.h"
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/master/catalog_manager.h"
 
 #include "yb/tablet/tablet_peer.h"
@@ -21,6 +23,7 @@
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
+#include "yb/util/format.h"
 #include "yb/util/logging_test_util.h"
 #include "yb/util/test_thread_holder.h"
 
@@ -36,6 +39,8 @@ DECLARE_bool(auto_promote_nonlocal_transactions_to_global);
 DECLARE_bool(enable_wait_queues);
 DECLARE_bool(force_global_transactions);
 DECLARE_bool(yb_enable_read_committed_isolation);
+DECLARE_bool(TEST_perform_ignore_pg_is_region_local);
+DECLARE_bool(TEST_force_initial_region_local);
 DECLARE_double(transaction_max_missed_heartbeat_periods);
 DECLARE_int32(TEST_old_txn_status_abort_delay_ms);
 DECLARE_int32(TEST_transaction_inject_flushed_delay_ms);
@@ -44,6 +49,7 @@ DECLARE_int32(TEST_txn_status_moved_rpc_send_delay_ms);
 DECLARE_int32(TEST_new_txn_status_initial_heartbeat_delay_ms);
 DECLARE_int64(transaction_rpc_timeout_ms);
 DECLARE_string(ysql_pg_conf_csv);
+DECLARE_string(TEST_transaction_manager_preferred_tablet);
 DECLARE_uint64(TEST_inject_sleep_before_applying_write_batch_ms);
 DECLARE_uint64(TEST_override_transaction_priority);
 DECLARE_uint64(TEST_sleep_before_entering_wait_queue_ms);
@@ -51,8 +57,8 @@ DECLARE_uint64(force_single_shard_waiter_retry_ms);
 DECLARE_uint64(refresh_waiter_timeout_ms);
 DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_uint64(transactions_status_poll_interval_ms);
+DECLARE_int32(ysql_client_read_write_timeout_ms);
 DECLARE_int32(ysql_yb_ash_sampling_interval_ms);
-DECLARE_bool(ysql_yb_ddl_transaction_block_enabled);
 DECLARE_bool(enable_object_locking_for_table_locks);
 
 namespace yb {
@@ -89,16 +95,25 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
     ASSERT_OK(client_->SetReplicationInfo(GetClusterDefaultReplicationInfo()));
     for (int i = 0; i < 3; ++i) {
       auto options = ASSERT_RESULT(MakeTserverOptionsWithPlacement(
-          "cloud0", Format("rack$0", kLocalRegion), kLocalZone));
+          "cloud0", Format("region$0", kLocalRegion), kLocalZone));
       ASSERT_OK(cluster_->AddTabletServer(options));
     }
     num_tservers_ += 3;
 
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = false;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_create_local_transaction_tables) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_auto_promote_nonlocal_transactions_to_global) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_perform_ignore_pg_is_region_local) = true;
 
     SetupTablesAndTablespaces(tables_per_region);
     CreateLocalTransactionTable();
+
+    // Use tablets from the local transaction table we manually created, rather than from
+    // auto-created transaction tables.
+    auto tablets = ASSERT_RESULT(GetStatusTabletsWithTableName(
+        "transactions_local", ExpectedLocality::kLocal));
+    ASSERT_FALSE(tablets.empty());
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_transaction_manager_preferred_tablet) =
+        tablets[0];
   }
 
  protected:
@@ -120,7 +135,7 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
     std::vector<yb::tserver::TabletServerOptions> extra_tserver_options;
     for (int i = 1; i <= 3; ++i) {
       extra_tserver_options.push_back(EXPECT_RESULT(MakeTserverOptionsWithPlacement(
-          "cloud0", strings::Substitute("rack$0", i), "zone")));
+          "cloud0", Format("region$0", i), "zone")));
     }
     return extra_tserver_options;
   }
@@ -139,7 +154,7 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
       auto* placement_block = replication_info.mutable_live_replicas()->add_placement_blocks();
       auto* cloud_info = placement_block->mutable_cloud_info();
       cloud_info->set_placement_cloud("cloud0");
-      cloud_info->set_placement_region(strings::Substitute("rack$0", i));
+      cloud_info->set_placement_region(Format("region$0", i));
       cloud_info->set_placement_zone("zone");
       placement_block->set_min_num_replicas(1);
     }
@@ -155,9 +170,9 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
           "num_replicas": 3,
           "placement_blocks":[{
             "cloud": "cloud0",
-            "region": "rack$0",
+            "region": "region$0",
             "zone": "$1",
-            "min_num_replicas": 1
+            "min_num_replicas": 3
           }]
         }')
     )#", kLocalRegion, kLocalZone));
@@ -172,12 +187,12 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
     replicas->set_num_replicas(3);
     auto pb = replicas->add_placement_blocks();
     pb->mutable_cloud_info()->set_placement_cloud("cloud0");
-    pb->mutable_cloud_info()->set_placement_region("rack1");
+    pb->mutable_cloud_info()->set_placement_region("region1");
     pb->mutable_cloud_info()->set_placement_zone("local_txn_zone");
     pb->set_min_num_replicas(3);
     ASSERT_OK(client_->CreateTransactionsStatusTable(name, &replication_info));
 
-    WaitForStatusTabletsVersion(current_version + 1);
+    current_version = WaitForStatusTabletsVersionForCreate(current_version);
   }
 
   void StartLocalTransactionTableNodes() {
@@ -213,6 +228,10 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
 
     auto conn = ASSERT_RESULT(Connect());
     ASSERT_OK(conn.Execute("SET force_global_transaction = false"));
+    for (size_t i = 1; i <= tables_per_region_; ++i) {
+      ASSERT_OK(WarmupTablespaceCache(conn, Format("$0$1_$2", kTablePrefix, kLocalRegion, i)));
+    }
+    ASSERT_OK(WarmupTablespaceCache(conn, Format("$0$1_1", kTablePrefix, kOtherRegion)));
 
     ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
 
@@ -235,10 +254,10 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
     if (success) {
       // Ensure data written is still fine.
       for (size_t i = 1; i <= tables_per_region_; ++i) {
-        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i))));
       }
-      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
           "SELECT value FROM $0$1_1", kTablePrefix, kOtherRegion))));
     }
 
@@ -266,19 +285,19 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
 
     if (transaction_type == TestTransactionType::kCommit && success) {
       for (size_t i = 1; i <= tables_per_region_; ++i) {
-        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i))));
       }
-      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
           "SELECT value FROM $0$1_1", kTablePrefix, kOtherRegion))));
     } else {
       for (size_t i = 1; i <= tables_per_region_; ++i) {
         ASSERT_RESULT(conn.FetchMatrix(
-            strings::Substitute("SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i),
+            Format("SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i),
             0 /* rows */, 1 /* columns */));
       }
       ASSERT_RESULT(conn.FetchMatrix(
-            strings::Substitute("SELECT value FROM $0$1_1", kTablePrefix, kOtherRegion),
+            Format("SELECT value FROM $0$1_1", kTablePrefix, kOtherRegion),
             0 /* rows */, 1 /* columns */));
     }
   }
@@ -292,28 +311,36 @@ class GeoTransactionsPromotionTest : public GeoTransactionsTestBase {
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
 
+    auto local_table = Format("$0$1_1", kTablePrefix, kLocalRegion);
+    auto other_table = Format("$0$1_1", kTablePrefix, kOtherRegion);
+
     auto conn1 = ASSERT_RESULT(Connect());
     auto conn2 = ASSERT_RESULT(Connect());
 
     ASSERT_OK(conn1.Execute("SET force_global_transaction = false"));
+    ASSERT_OK(WarmupTablespaceCache(conn1, local_table));
+    ASSERT_OK(WarmupTablespaceCache(conn1, other_table));
+
     ASSERT_OK(conn2.Execute("SET force_global_transaction = false"));
+    ASSERT_OK(WarmupTablespaceCache(conn2, local_table));
+    ASSERT_OK(WarmupTablespaceCache(conn2, other_table));
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_override_transaction_priority) = 100;
     ASSERT_OK(conn1.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
     ASSERT_OK(conn1.ExecuteFormat(
-        "INSERT INTO $0$1_1(value, other_value) VALUES (1, 1)", kTablePrefix, kLocalRegion));
+        "INSERT INTO $0(value, other_value) VALUES (1, 1)", local_table));
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_override_transaction_priority) = 200;
     ASSERT_OK(conn2.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
     ASSERT_OK(conn2.ExecuteFormat(
-        "INSERT INTO $0$1_1(value, other_value) VALUES (1, 2)", kTablePrefix, kLocalRegion));
+        "INSERT INTO $0(value, other_value) VALUES (1, 2)", local_table));
     ASSERT_OK(conn2.CommitTransaction());
 
     std::this_thread::sleep_for(delay_before_promotion_us * 1us);
 
     // Attempt to trigger promotion to global on conn1. This should not trigger a DFATAL.
     auto insert_status = conn1.ExecuteFormat(
-        "INSERT INTO $0$1_1(value, other_value) VALUES (1, 1)", kTablePrefix, kOtherRegion);
+        "INSERT INTO $0(value, other_value) VALUES (1, 1)", other_table);
     ASSERT_TRUE(!insert_status.ok() || !conn1.CommitTransaction().ok());
   }
 };
@@ -343,6 +370,10 @@ class GeoTransactionsPromotionConflictAbortTest : public GeoTransactionsPromotio
 
     ASSERT_OK(conn1.Execute("SET force_global_transaction = false"));
     ASSERT_OK(conn2.Execute("SET force_global_transaction = false"));
+
+    ASSERT_OK(WarmupTablespaceCache(conn1, Format("$0$1_1", kTablePrefix, kLocalRegion)));
+    ASSERT_OK(WarmupTablespaceCache(conn1, Format("$0$1_1", kTablePrefix, kOtherRegion)));
+    ASSERT_OK(WarmupTablespaceCache(conn2, Format("$0$1_1", kTablePrefix, kLocalRegion)));
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_override_transaction_priority) = 100;
     ASSERT_OK(conn1.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
@@ -406,7 +437,7 @@ class GeoTransactionsPromotionRF1Test : public GeoTransactionsPromotionTest {
       auto* placement_block = replication_info.mutable_live_replicas()->add_placement_blocks();
       auto* cloud_info = placement_block->mutable_cloud_info();
       cloud_info->set_placement_cloud("cloud0");
-      cloud_info->set_placement_region(strings::Substitute("rack$0", i));
+      cloud_info->set_placement_region(Format("region$0", i));
       cloud_info->set_placement_zone("zone");
       placement_block->set_min_num_replicas(0);
     }
@@ -420,6 +451,20 @@ class GeoTransactionsFailOnConflictTest : public GeoTransactionsPromotionTest {
     // This test depends on fail-on-conflict concurrency control to perform its validation.
     // TODO(wait-queues): https://github.com/yugabyte/yugabyte-db/issues/17871
     EnableFailOnConflict();
+    GeoTransactionsPromotionTest::SetUp();
+  }
+};
+
+class GeoTransactionsPromotionShortRpcTimeoutTest : public GeoTransactionsPromotionTest {
+ public:
+  static constexpr auto kClientTimeoutMs = 30000;
+
+  void SetUp() override {
+    // Bounds the FinishTransaction rpc, which is otherwise sent without a deadline: postgres
+    // disables the statement timeout before running CommitTransactionCommand, so pggate falls back
+    // to this flag. Forwarded to the postgres process by PgWrapper as a non-default gflag.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_client_read_write_timeout_ms) =
+        kClientTimeoutMs * kTimeMultiplier;
     GeoTransactionsPromotionTest::SetUp();
   }
 };
@@ -442,7 +487,6 @@ class GeoPartitionedDeadlockTest : public GeoTransactionsPromotionTest {
   // ${ NumRegions() } partitions are created with names T1, T2, T3...
   void SetupPartitionedTable(std::string table_name, size_t num_keys_per_region) {
     auto conn = ASSERT_RESULT(Connect());
-    auto current_version = GetCurrentVersion();
     ASSERT_OK(conn.ExecuteFormat(
         "CREATE TABLE $0(key INT PRIMARY KEY, value INT) PARTITION BY RANGE(key)",
         table_name));
@@ -453,11 +497,6 @@ class GeoPartitionedDeadlockTest : public GeoTransactionsPromotionTest {
           i,
           (i - 1) * num_keys_per_region,
           i * num_keys_per_region));
-
-      if (ANNOTATE_UNPROTECTED_READ(FLAGS_auto_create_local_transaction_tables)) {
-        WaitForStatusTabletsVersion(current_version + 1);
-        ++current_version;
-      }
     }
 
     for (size_t i = 0 ; i < NumRegions() * num_keys_per_region; i++) {
@@ -545,7 +584,7 @@ class DeadlockDetectionWithTxnPromotionTest : public GeoPartitionedDeadlockTest 
 class GeoTransactionsPromotionWithDdlTest : public GeoTransactionsPromotionTest {
  public:
   void SetUp() override {
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_yb_ddl_transaction_block_enabled) = true;
+    ToggleDDLMode(/* use_legacy = */ false);
     GeoTransactionsPromotionTest::SetUp();
   }
 
@@ -585,10 +624,10 @@ class GeoTransactionsPromotionWithDdlTest : public GeoTransactionsPromotionTest 
     if (success) {
       // Ensure data written is still fine.
       for (size_t i = 1; i <= tables_per_region_; ++i) {
-        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i))));
       }
-      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0", kTable2Name))));
     }
 
@@ -606,20 +645,20 @@ class GeoTransactionsPromotionWithDdlTest : public GeoTransactionsPromotionTest 
 
     if (transaction_type == TestTransactionType::kCommit && success) {
       for (size_t i = 1; i <= tables_per_region_; ++i) {
-        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+        ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i))));
       }
-      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(strings::Substitute(
+      ASSERT_EQ(field_value, EXPECT_RESULT(conn.FetchRow<int32_t>(Format(
             "SELECT value FROM $0", kTable2Name))));
     } else {
       for (size_t i = 1; i <= tables_per_region_; ++i) {
         ASSERT_RESULT(conn.FetchMatrix(
-            strings::Substitute("SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i),
+            Format("SELECT value FROM $0$1_$2", kTablePrefix, kLocalRegion, i),
             0 /* rows */, 1 /* columns */));
       }
       if (transaction_type == TestTransactionType::kCommit) {
         ASSERT_RESULT(conn.FetchMatrix(
-            strings::Substitute("SELECT value FROM $0", kTable2Name),
+            Format("SELECT value FROM $0", kTable2Name),
             0 /* rows */, 1 /* columns */));
       }
     }
@@ -634,9 +673,11 @@ TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestSimple)) {
 }
 
 TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestRPCDelayed)) {
+  const auto kTransactionTimeoutMs = static_cast<uint32_t>(
+      FLAGS_transaction_heartbeat_usec * FLAGS_transaction_max_missed_heartbeat_periods / 1000);
   // Commit will timeout due to it taking too long to send the transaction status moved RPCs.
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_txn_status_moved_rpc_send_delay_ms) = static_cast<uint32_t>(
-      2 * FLAGS_transaction_rpc_timeout_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_txn_status_moved_rpc_send_delay_ms) =
+      2 * kTransactionTimeoutMs;
   CheckSimplePromotion(0 /* txn_end_delay */, TestTransactionType::kAbort,
                        TestTransactionSuccess::kTrue);
   CheckSimplePromotion(0 /* txn_end_delay */, TestTransactionType::kCommit,
@@ -664,7 +705,7 @@ TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestLongTransaction
 
 TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestLongTransactionWithoutRPCDelay)) {
   // This is enough delay that looking up both participant tablets, sending
-  // UpdateTransactionStatusLocation rpcs, and sending cleanup abort to the old tablet should all
+  // UpdateTransaction(PROMOTING) rpcs, and sending cleanup abort to the old tablet should all
   // have completed before COMMIT/ROLLBACK are sent.
   auto txn_end_delay = static_cast<int32_t>(6 * FLAGS_transaction_rpc_timeout_ms);
   CheckSimplePromotion(txn_end_delay, TestTransactionType::kAbort, TestTransactionSuccess::kTrue);
@@ -783,6 +824,12 @@ TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestParticipantLead
 
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
 
+  // test_local actually has a placement that's entirely independent of the node we're running
+  // things from. But the case we're testing needs RF3, and the layout of nodes is such that
+  // we only have that on local_txn_zone. So just forcing the transaction here to start region local
+  // regardless.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_force_initial_region_local) = true;
+
   auto conn = ASSERT_RESULT(Connect());
   ASSERT_OK(conn.Execute("SET force_global_transaction = false"));
   ASSERT_OK(conn.ExecuteFormat(
@@ -817,6 +864,8 @@ TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestParticipantLead
 
   LOG(INFO) << "Leader Peer: " << leader_peer->permanent_uuid();
   LOG(INFO) << "Follower Peer: " << follower_peer->permanent_uuid();
+
+  ASSERT_OK(WarmupTablespaceCache(conn, kLocalTable));
 
   ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
   ASSERT_OK(conn.ExecuteFormat("INSERT INTO $0 VALUES (0, 0)", kLocalTable));
@@ -853,6 +902,51 @@ TEST_F(GeoTransactionsPromotionTest, YB_DISABLE_TEST_IN_TSAN(TestParticipantLead
   int64_t count = ASSERT_RESULT(conn.FetchRow<int64_t>(Format(
         "SELECT COUNT(*) FROM $0", kLocalTable)));
   ASSERT_EQ(1, count);
+}
+
+TEST_F_EX(GeoTransactionsPromotionTest,
+          YB_DISABLE_TEST_IN_TSAN(TestCommitWithZeroBatchParticipant),
+          GeoTransactionsPromotionShortRpcTimeoutTest) {
+  constexpr auto kLocalPkTable = "local_pk_table";
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = true;
+  {
+    auto setup_conn = ASSERT_RESULT(Connect());
+    ASSERT_OK(setup_conn.ExecuteFormat(
+        "CREATE TABLE $0(k int PRIMARY KEY, v int) TABLESPACE tablespace$1",
+        kLocalPkTable, kLocalRegion));
+    ASSERT_OK(setup_conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 1)", kLocalPkTable));
+  }
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_force_global_transactions) = false;
+
+  auto conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn.Execute("SET force_global_transaction = false"));
+  ASSERT_OK(WarmupTablespaceCache(conn, kLocalPkTable));
+  ASSERT_OK(WarmupTablespaceCache(conn, Format("$0$1_1", kTablePrefix, kOtherRegion)));
+
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SERIALIZABLE_ISOLATION));
+
+  // Register a local participant tablet whose batch never completes: the duplicate key fails the
+  // write, so num_completed_batches stays at zero, and failing inside a savepoint leaves the
+  // transaction running.
+  ASSERT_OK(conn.Execute("SAVEPOINT sp"));
+  ASSERT_NOK(conn.ExecuteFormat("INSERT INTO $0 VALUES (1, 2)", kLocalPkTable));
+  ASSERT_OK(conn.Execute("ROLLBACK TO SAVEPOINT sp"));
+
+  // Write outside the local region to promote the transaction to global.
+  ASSERT_OK(conn.ExecuteFormat(
+      "INSERT INTO $0$1_1(value) VALUES (1)", kTablePrefix, kOtherRegion));
+
+  // The zero-batch participant is skipped when the PROMOTING rpcs go out, so the commit must drop
+  // it rather than wait on an rpc that is never sent.
+  ASSERT_OK(conn.CommitTransaction());
+
+  auto count = ASSERT_RESULT(conn.FetchRow<int64_t>(
+      Format("SELECT COUNT(*) FROM $0$1_1", kTablePrefix, kOtherRegion)));
+  ASSERT_EQ(1, count);
+  auto value = ASSERT_RESULT(conn.FetchRow<int32_t>(
+      Format("SELECT v FROM $0 WHERE k = 1", kLocalPkTable)));
+  ASSERT_EQ(1, value);
 }
 
 TEST_F_EX(GeoTransactionsPromotionTest,
@@ -1163,8 +1257,7 @@ class GeoPartitionedReadCommittedTest : public GeoTransactionsTestBase {
           table_name, i, partition_list[i - 1], num_tablets));
 
       if (ANNOTATE_UNPROTECTED_READ(FLAGS_auto_create_local_transaction_tables)) {
-        WaitForStatusTabletsVersion(current_version + 1);
-        ++current_version;
+        current_version = WaitForStatusTabletsVersionForCreate(current_version);
       }
     }
     ASSERT_OK(conn.ExecuteFormat(

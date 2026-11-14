@@ -23,8 +23,11 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.mockito.Mockito.mock;
 
 import com.yugabyte.yw.cloud.UniverseResourceDetails.Context;
+import com.yugabyte.yw.cloud.oci.OCIPriceUtil;
 import com.yugabyte.yw.common.FakeDBApplication;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
@@ -36,6 +39,9 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
+import com.yugabyte.yw.models.helpers.PlacementInfo;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.UUID;
@@ -64,9 +70,21 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
   private int throughput = 1000;
   private NodeDetails sampleNodeDetails;
   private Context context;
+  private static final int NUM_NODES = 3;
+
+  private PlacementInfo setupPlacement() {
+    return setupPlacement(setUpNodeDetailsSet());
+  }
+
+  private PlacementInfo setupPlacement(Collection<NodeDetails> nodes) {
+    PlacementInfo placementInfo = new PlacementInfo();
+    PlacementInfoUtil.addPlacementZone(
+        nodes.iterator().next().azUuid, placementInfo, 1, nodes.size());
+    return placementInfo;
+  }
 
   private Set<NodeDetails> setUpNodeDetailsSet() {
-    return setUpNodeDetailsSet(3);
+    return setUpNodeDetailsSet(NUM_NODES);
   }
 
   private Set<NodeDetails> setUpNodeDetailsSet(int numNodes) {
@@ -113,7 +131,7 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
 
     // Set up TaskParams
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
-    params.upsertPrimaryCluster(userIntent, null);
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
     sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
     params.nodeDetailsSet = setUpNodeDetailsSet(numNodes, modifier);
     context = new Context(null, customer, params);
@@ -178,7 +196,7 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
 
     // Set up TaskParams
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
-    params.upsertPrimaryCluster(userIntent, null);
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
     sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
     params.nodeDetailsSet = setUpNodeDetailsSet();
 
@@ -212,7 +230,7 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
 
     // Set up TaskParams
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
-    params.upsertPrimaryCluster(userIntent, null);
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
     sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
     params.nodeDetailsSet = setUpNodeDetailsSet();
     context = new Context(null, customer, params);
@@ -241,10 +259,10 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
 
     // Set up TaskParams
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
-    params.upsertPrimaryCluster(userIntent, null);
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
     sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
-    params.nodeDetailsSet = setUpNodeDetailsSet();
     context = new Context(null, customer, params);
+    params.nodeDetailsSet = setUpNodeDetailsSet();
 
     return params;
   }
@@ -492,7 +510,8 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
   public void testAddCustomPriceDetails() {
     UniverseDefinitionTaskParams params =
         setupSamplePriceDetails(PublicCloudConstants.StorageType.GP2);
-    params.getPrimaryCluster().userIntent.instanceType = "c4.large";
+    TestUtils.existingProviderInitializer(params.getPrimaryCluster().userIntent)
+        .setInstanceType("c4.large");
     UniverseResourceDetails details = new UniverseResourceDetails();
     details.addPrice(params, context);
     double expectedEbsPrice =
@@ -506,7 +525,9 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
   public void testAddNullPriceDetails() {
     UniverseDefinitionTaskParams params =
         setupNullPriceDetails(PublicCloudConstants.StorageType.GP2);
-    params.getPrimaryCluster().userIntent.instanceType = "c4.large";
+
+    TestUtils.existingProviderInitializer(params.getPrimaryCluster().userIntent)
+        .setInstanceType("c4.large");
     UniverseResourceDetails details = new UniverseResourceDetails();
     details.addPrice(params, context);
     assertThat(details.ebsPricePerHour, equalTo(0.0));
@@ -517,6 +538,9 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
   public void testRRWithDiffProvider() {
     InstanceType.upsert(provider.getUuid(), testInstanceType, 10, 5.5, null);
     Provider provider2 = ModelFactory.gcpProvider(customer);
+    Region region2 = Region.create(provider2, "region-2", "Region 2", "yb-image-2");
+    AvailabilityZone az2 =
+        AvailabilityZone.createOrThrow(region2, "az-2", "PlacementAZ 2", "subnet-2");
     String testInstanceType2 = "c4.large";
     InstanceType.upsert(provider2.getUuid(), testInstanceType2, 5, 5.0, null);
 
@@ -535,18 +559,19 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
 
     // Set up TaskParams
     UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
-    params.upsertPrimaryCluster(userIntent, null);
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
     sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
     params.nodeDetailsSet = setUpNodeDetailsSet(2, null);
-    params.upsertCluster(rrIntent, null, UUID.randomUUID());
     NodeDetails nodeDetails = new NodeDetails();
     nodeDetails.cloudInfo = new CloudSpecificInfo();
     nodeDetails.cloudInfo.cloud = provider2.getCode();
     nodeDetails.cloudInfo.instance_type = testInstanceType2;
-    nodeDetails.cloudInfo.region = region.getCode();
-    nodeDetails.cloudInfo.az = az.getCode();
-    nodeDetails.azUuid = az.getUuid();
+    nodeDetails.cloudInfo.region = region2.getCode();
+    nodeDetails.cloudInfo.az = az2.getCode();
+    nodeDetails.azUuid = az2.getUuid();
     nodeDetails.state = NodeDetails.NodeState.Live;
+    params.upsertCluster(
+        rrIntent, null, setupPlacement(Collections.singleton(nodeDetails)), UUID.randomUUID());
     nodeDetails.placementUuid = params.getReadOnlyClusters().get(0).uuid;
     params.nodeDetailsSet.add(nodeDetails);
 
@@ -557,5 +582,183 @@ public class UniverseResourceDetailsTest extends FakeDBApplication {
     assertThat(type1, notNullValue());
     assertThat(type2, notNullValue());
     assertThat(type1, CoreMatchers.not(equalTo(type2)));
+  }
+
+  @Test
+  public void testAddPriceToDetailsOciComputeAndBlockVolume() {
+    provider =
+        ModelFactory.newProvider(customer, com.yugabyte.yw.commissioner.Common.CloudType.oci);
+    region = Region.create(provider, "us-ashburn-1", "US Ashburn", "yb-image");
+    az = AvailabilityZone.createOrThrow(region, "ashburn-ad-1", "Ashburn AD-1", "subnet-1");
+    String ociShape = "VM.Standard.E4.Flex";
+    double ocpuPerHour = 0.025;
+    double memoryGbPerHour = 0.0015;
+    double storagePerHour = OCIPriceUtil.monthlyToHourly(0.0255);
+    double vpuPerHour = OCIPriceUtil.monthlyToHourly(0.0017);
+    int ocpus = 2;
+    double memGb = 32.0;
+
+    InstanceType.upsert(provider.getUuid(), ociShape, ocpus, memGb, null);
+    PriceComponent.PriceDetails ocpuDetails = new PriceComponent.PriceDetails();
+    ocpuDetails.pricePerHour = ocpuPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(), region.getCode(), OCIPriceUtil.ocpuComponentCode("E4"), ocpuDetails);
+    PriceComponent.PriceDetails memDetails = new PriceComponent.PriceDetails();
+    memDetails.pricePerHour = memoryGbPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(), region.getCode(), OCIPriceUtil.memoryComponentCode("E4"), memDetails);
+    PriceComponent.PriceDetails storageDetails = new PriceComponent.PriceDetails();
+    storageDetails.pricePerHour = storagePerHour;
+    PriceComponent.upsert(
+        provider.getUuid(),
+        region.getCode(),
+        OCIPriceUtil.blockStorageComponentCode(),
+        storageDetails);
+    PriceComponent.PriceDetails vpuDetails = new PriceComponent.PriceDetails();
+    vpuDetails.pricePerHour = vpuPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(), region.getCode(), OCIPriceUtil.blockVpuComponentCode(), vpuDetails);
+
+    DeviceInfo deviceInfo = getDummyDeviceInfo(numVolumes, volumeSize);
+    deviceInfo.storageType = StorageType.OCI_Balanced;
+    UserIntent userIntent = getDummyUserIntent(deviceInfo, provider, ociShape);
+
+    sampleNodeDetails.cloudInfo.cloud = provider.getCode();
+    sampleNodeDetails.cloudInfo.instance_type = ociShape;
+    sampleNodeDetails.cloudInfo.region = region.getCode();
+    sampleNodeDetails.cloudInfo.az = az.getCode();
+    sampleNodeDetails.azUuid = az.getUuid();
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
+    sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
+    params.nodeDetailsSet = setUpNodeDetailsSet();
+    context = new Context(null, customer, params);
+
+    UniverseResourceDetails details = new UniverseResourceDetails();
+    details.addPrice(params, context);
+
+    int vpusPerGb = OCIPriceUtil.vpusPerGb(StorageType.OCI_Balanced);
+    double expectedInstance = ocpus * ocpuPerHour + memGb * memoryGbPerHour;
+    double expectedStorage =
+        numVolumes * volumeSize * storagePerHour + numVolumes * volumeSize * vpusPerGb * vpuPerHour;
+    double expectedEbs = Double.parseDouble(String.format("%.4f", NUM_NODES * expectedStorage));
+    double expectedTotal =
+        Double.parseDouble(String.format("%.4f", NUM_NODES * (expectedInstance + expectedStorage)));
+    assertThat(details.ebsPricePerHour, equalTo(expectedEbs));
+    assertThat(details.pricePerHour, equalTo(expectedTotal));
+    assertThat(details.pricingKnown, equalTo(true));
+  }
+
+  @Test
+  public void testAddPriceToDetailsOciDenseIoIncludesNvme() {
+    provider =
+        ModelFactory.newProvider(customer, com.yugabyte.yw.commissioner.Common.CloudType.oci);
+    region = Region.create(provider, "us-ashburn-1", "US Ashburn", "yb-image");
+    az = AvailabilityZone.createOrThrow(region, "ashburn-ad-1", "Ashburn AD-1", "subnet-1");
+    String ociShape = "VM.DenseIO.E4.Flex";
+    double ocpuPerHour = 0.025;
+    double memoryGbPerHour = 0.0015;
+    double nvmeTbPerHour = 0.0612;
+    int ocpus = 8;
+    double memGb = 128.0;
+    int nvmeGb = 6800;
+
+    InstanceType.InstanceTypeDetails typeDetails = new InstanceType.InstanceTypeDetails();
+    typeDetails.setVolumeDetailsList(1, nvmeGb, InstanceType.VolumeType.NVME);
+    InstanceType.upsert(provider.getUuid(), ociShape, ocpus, memGb, typeDetails);
+    PriceComponent.PriceDetails ocpuDetails = new PriceComponent.PriceDetails();
+    ocpuDetails.pricePerHour = ocpuPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(),
+        region.getCode(),
+        OCIPriceUtil.ocpuComponentCode("DenseIOE4"),
+        ocpuDetails);
+    PriceComponent.PriceDetails memDetails = new PriceComponent.PriceDetails();
+    memDetails.pricePerHour = memoryGbPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(),
+        region.getCode(),
+        OCIPriceUtil.memoryComponentCode("DenseIOE4"),
+        memDetails);
+    PriceComponent.PriceDetails nvmeDetails = new PriceComponent.PriceDetails();
+    nvmeDetails.pricePerHour = nvmeTbPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(),
+        region.getCode(),
+        OCIPriceUtil.nvmeComponentCode("DenseIOE4"),
+        nvmeDetails);
+
+    DeviceInfo deviceInfo = getDummyDeviceInfo(1, nvmeGb);
+    deviceInfo.storageType = null;
+    UserIntent userIntent = getDummyUserIntent(deviceInfo, provider, ociShape);
+
+    sampleNodeDetails.cloudInfo.cloud = provider.getCode();
+    sampleNodeDetails.cloudInfo.instance_type = ociShape;
+    sampleNodeDetails.cloudInfo.region = region.getCode();
+    sampleNodeDetails.cloudInfo.az = az.getCode();
+    sampleNodeDetails.azUuid = az.getUuid();
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
+    sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
+    params.nodeDetailsSet = setUpNodeDetailsSet();
+    context = new Context(null, customer, params);
+
+    UniverseResourceDetails details = new UniverseResourceDetails();
+    details.addPrice(params, context);
+
+    double nvmeTb = nvmeGb / OCIPriceUtil.NVME_GB_PER_TB;
+    double expectedInstance =
+        ocpus * ocpuPerHour + memGb * memoryGbPerHour + nvmeTb * nvmeTbPerHour;
+    double expectedTotal = Double.parseDouble(String.format("%.4f", NUM_NODES * expectedInstance));
+    assertThat(details.ebsPricePerHour, equalTo(0.0));
+    assertThat(details.pricePerHour, equalTo(expectedTotal));
+    assertThat(details.pricingKnown, equalTo(true));
+  }
+
+  @Test
+  public void testAddPriceToDetailsOciHpcNvmeIncludedInOcpu() {
+    provider =
+        ModelFactory.newProvider(customer, com.yugabyte.yw.commissioner.Common.CloudType.oci);
+    region = Region.create(provider, "us-ashburn-1", "US Ashburn", "yb-image");
+    az = AvailabilityZone.createOrThrow(region, "ashburn-ad-1", "Ashburn AD-1", "subnet-1");
+    String ociShape = "BM.HPC2.36";
+    double ocpuPerHour = 0.075;
+    int ocpus = 36;
+    double memGb = 384.0;
+
+    InstanceType.InstanceTypeDetails typeDetails = new InstanceType.InstanceTypeDetails();
+    typeDetails.setVolumeDetailsList(1, 6400, InstanceType.VolumeType.NVME);
+    InstanceType.upsert(provider.getUuid(), ociShape, ocpus, memGb, typeDetails);
+    PriceComponent.PriceDetails ocpuDetails = new PriceComponent.PriceDetails();
+    ocpuDetails.pricePerHour = ocpuPerHour;
+    PriceComponent.upsert(
+        provider.getUuid(), region.getCode(), OCIPriceUtil.ocpuComponentCode("HPCX7"), ocpuDetails);
+
+    DeviceInfo deviceInfo = getDummyDeviceInfo(1, 6400);
+    deviceInfo.storageType = null;
+    UserIntent userIntent = getDummyUserIntent(deviceInfo, provider, ociShape);
+
+    sampleNodeDetails.cloudInfo.cloud = provider.getCode();
+    sampleNodeDetails.cloudInfo.instance_type = ociShape;
+    sampleNodeDetails.cloudInfo.region = region.getCode();
+    sampleNodeDetails.cloudInfo.az = az.getCode();
+    sampleNodeDetails.azUuid = az.getUuid();
+
+    UniverseDefinitionTaskParams params = new UniverseDefinitionTaskParams();
+    params.upsertPrimaryCluster(userIntent, null, setupPlacement());
+    sampleNodeDetails.placementUuid = params.getPrimaryCluster().uuid;
+    params.nodeDetailsSet = setUpNodeDetailsSet();
+    context = new Context(null, customer, params);
+
+    UniverseResourceDetails details = new UniverseResourceDetails();
+    details.addPrice(params, context);
+
+    double expectedTotal =
+        Double.parseDouble(String.format("%.4f", NUM_NODES * ocpus * ocpuPerHour));
+    assertThat(details.ebsPricePerHour, equalTo(0.0));
+    assertThat(details.pricePerHour, equalTo(expectedTotal));
+    assertThat(details.pricingKnown, equalTo(true));
   }
 }

@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1270
+aliases:
+  - /stable/api/cassandra/ddl_drop_table
+  - /stable/api/ycql/ddl_drop_table
 type: docs
 ---
 
@@ -47,9 +50,9 @@ ycqlsh:example> DROP TABLE users;
 
 ## See also
 
-- [`ALTER TABLE`](../ddl_alter_table)
-- [`CREATE TABLE`](../ddl_create_table)
-- [`DELETE`](../dml_delete/)
-- [`INSERT`](../dml_insert)
-- [`SELECT`](../dml_select/)
-- [`UPDATE`](../dml_update/)
+- [ALTER TABLE](../ddl_alter_table)
+- [CREATE TABLE](../ddl_create_table)
+- [DELETE](../dml_delete/)
+- [INSERT](../dml_insert)
+- [SELECT](../dml_select/)
+- [UPDATE](../dml_update/)

@@ -15,9 +15,12 @@
 
 #include <bitset>
 #include <optional>
+#include <span>
 #include <string>
 
 #include <boost/preprocessor/seq/for_each.hpp>
+
+#include "yb/common/constants.h"
 
 #include "yb/util/enums.h"
 #include "yb/util/math_util.h"
@@ -52,6 +55,9 @@ namespace yb::dockv {
     /* Value type that is greater than any of intent types. */ \
     /* It is NOT stored in DB, so should be updated if we add new intent value type */ \
     ((kGreaterThanIntentType, 21)) \
+    /* Update to transaction metadata. Only used for intentsdb. This is less than kHybridTime */ \
+    /* so that all metadata records are grouped together, before any reverse index records. */ \
+    ((kTransactionMetadataUpdateTime, 25)) \
     /* This indicates the end of the "hashed" or "range" group of components of the primary */ \
     /* key. This needs to sort before all other value types, so that a DocKey that has a prefix */ \
     /* of the sequence of components of another key sorts before the other key. kGroupEnd is */ \
@@ -125,6 +131,8 @@ namespace yb::dockv {
     ((kSubTransactionId, 'n')) /* ASCII code 110 */ \
     ((kBson, 'o')) /* ASCII code 111 */ \
     ((kBsonDescending, 'p')) /* ASCII code 112 */ \
+    /* CDR source metadata, optionally present at the start of a value. */ \
+    ((kCdrMetadata, 'q')) /* ASCII code 113 */ \
     /* Timestamp value in microseconds */ \
     ((kTimestamp, 's'))  /* ASCII code 115 */ \
     /* TTL value in milliseconds, optionally present at the start of a value. */ \
@@ -177,6 +185,7 @@ namespace yb::dockv {
     ((kInt32, 'H'))  /* ASCII code 72 */ \
     ((kInt64, 'I'))  /* ASCII code 73 */ \
     ((kUInt32, 'O'))  /* ASCII code 79 */ \
+    ((kVector, 'R'))  /* ASCII code 82 */ \
     ((kString, 'S'))  /* ASCII code 83 */ \
     ((kTrue, 'T'))  /* ASCII code 84 */ \
     ((kUInt64, 'U')) /* ASCII code 85 */ \
@@ -248,24 +257,26 @@ constexpr inline bool IsCollectionType(const ValueEntryType value_type) {
   return IsObjectType(value_type) || value_type == ValueEntryType::kArray;
 }
 
-constexpr inline bool IsRegulaDBInternalRecordKeyType(const KeyEntryType value_type) {
+constexpr inline bool IsRegularDBMetaKeyType(const KeyEntryType key_entry_type) {
   // For regular db:
+  // - vector index metadata for reverse mapping.
   // - transaction apply state records.
-  return value_type == KeyEntryType::kVectorIndexMetadata ||
-         value_type == KeyEntryType::kTransactionApplyState;
+  // NB! Consider updating GetLiveRanges() functionality if new key entries are supposed to be
+  // a part of regular db metadata section with the code greater than kTransactionApplyState.
+  return key_entry_type == KeyEntryType::kVectorIndexMetadata ||
+         key_entry_type == KeyEntryType::kTransactionApplyState;
 }
 
-constexpr inline bool IsIntentsDBInternalRecordKeyType(const KeyEntryType value_type) {
+constexpr inline bool IsIntentsDBMetaKeyType(const KeyEntryType key_entry_type) {
   // For intents db:
   // - reverse index from transaction id to keys of write intents belonging to that transaction.
   // - external transaction records (transactions that originated on a CDC producer).
-  return value_type == KeyEntryType::kExternalTransactionId ||
-         value_type == KeyEntryType::kTransactionId;
+  return key_entry_type == KeyEntryType::kExternalTransactionId ||
+         key_entry_type == KeyEntryType::kTransactionId;
 }
 
-constexpr inline bool IsInternalRecordKeyType(const KeyEntryType value_type) {
-  return IsRegulaDBInternalRecordKeyType(value_type) ||
-         IsIntentsDBInternalRecordKeyType(value_type);
+constexpr inline bool IsMetaKeyType(const KeyEntryType value_type) {
+  return IsRegularDBMetaKeyType(value_type) || IsIntentsDBMetaKeyType(value_type);
 }
 
 constexpr inline bool IsPrimitiveValueType(const ValueEntryType value_type) {
@@ -277,6 +288,16 @@ constexpr inline bool IsSpecialKeyEntryType(KeyEntryType value_type) {
   return value_type == KeyEntryType::kLowest || value_type == KeyEntryType::kHighest ||
          value_type == KeyEntryType::kMaxByte || value_type == KeyEntryType::kIntentTypeSet ||
          value_type == KeyEntryType::kGreaterThanIntentType;
+}
+
+constexpr inline bool IsInfinity(KeyEntryType entry_type) {
+  return entry_type == KeyEntryType::kLowest || entry_type == KeyEntryType::kHighest;
+}
+
+constexpr inline KeyEntryType NullKeyEntryType(SortingType sorting) {
+  return sorting == SortingType::kAscendingNullsLast || sorting == SortingType::kDescendingNullsLast
+      ? KeyEntryType::kNullHigh
+      : KeyEntryType::kNullLow;
 }
 
 // Decode the first byte of the given slice as a ValueType.
@@ -298,12 +319,16 @@ inline ValueEntryType ConsumeValueEntryType(Slice& slice) {
   return ConsumeValueEntryType(&slice);
 }
 
-inline KeyEntryType DecodeKeyEntryType(const Slice& value) {
+inline KeyEntryType DecodeKeyEntryType(Slice value) {
   return value.empty() ? KeyEntryType::kInvalid : static_cast<KeyEntryType>(value.data()[0]);
 }
 
 constexpr inline KeyEntryType DecodeKeyEntryType(char value_type_byte) {
   return static_cast<KeyEntryType>(value_type_byte);
+}
+
+constexpr inline KeyEntryType DecodeKeyEntryType(std::span<char> value) {
+  return value.empty() ? KeyEntryType::kInvalid : DecodeKeyEntryType(value.front());
 }
 
 inline KeyEntryType ConsumeKeyEntryType(Slice* slice) {
@@ -321,6 +346,27 @@ inline bool IsMergeRecord(const Slice& value) {
 
 inline bool IsColumnId(KeyEntryType type) {
   return type == KeyEntryType::kColumnId || type == KeyEntryType::kSystemColumnId;
+}
+
+// Whether a value begins with a control field rather than with its primitive value. Lets a caller
+// that only wants the primitive value skip the decode on the overwhelmingly common unadorned value.
+// This list has to hold every marker the encoder can write first, and it is maintained by hand
+// alongside the encoder and decoder in value.cc.
+inline bool IsControlFieldMarker(KeyEntryType type) {
+  switch (type) {
+    case KeyEntryType::kMergeFlags: [[fallthrough]];
+    case KeyEntryType::kHybridTime: [[fallthrough]];
+    case KeyEntryType::kTtl: [[fallthrough]];
+    case KeyEntryType::kUserTimestamp: [[fallthrough]];
+    case KeyEntryType::kCdrMetadata:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool StartsWithControlField(Slice value) {
+  return IsControlFieldMarker(DecodeKeyEntryType(value));
 }
 
 YB_DEFINE_ENUM(PackedRowVersion, (kV1)(kV2));

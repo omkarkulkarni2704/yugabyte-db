@@ -36,6 +36,7 @@
 #include "catalog/pg_yb_role_profile.h"
 #include "commands/dbcommands.h"
 #include "common/ip.h"
+#include "common/pg_yb_conn_mgr_protocol.h"
 #include "libpq/libpq-be.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
@@ -82,6 +83,38 @@ bool
 YbIsClientYsqlConnMgr()
 {
 	return IsYugaByteEnabled() && yb_is_client_ysqlconnmgr;
+}
+
+/*
+ * The connection manager sets the addr and port together, so the addr alone
+ * decides, the same way pg_stat_activity does.
+ */
+bool
+YbHasConnMgrLogicalClientAddr(void)
+{
+	return YbIsClientYsqlConnMgr() && yb_ycm_internal_client_addr &&
+		   yb_ycm_internal_client_addr[0] != '\0';
+}
+
+bool		yb_conn_mgr_is_auth_passthrough_backend = false;
+
+bool
+YbIsAuthPassthroughInProgress(struct Port *port)
+{
+	return YbIsClientYsqlConnMgr() && YbIsAuthPassthroughControlBackend() &&
+		   port != NULL && port->yb_is_auth_passthrough_req;
+}
+
+/*
+ * GH #19781: FATAL or ERROR packet leads to a broken physical connection.
+ * Therefore, in auth passthrough, instead of FATAL/ERROR packet, WARNING packet
+ * along with FatalForLogicalConnection packet is used.
+ */
+int
+YbAuthFailedErrorLevel(const bool auth_passthrough)
+{
+	return (YbIsClientYsqlConnMgr() && auth_passthrough == true) ? WARNING :
+																   FATAL;
 }
 
 int
@@ -686,6 +719,10 @@ YbHandleSetSessionParam(int yb_client_id)
  *  		1. Does the role exist.
  * 			2. Is the role permitted to login.
  * 			3. Check whether connection limit is exceeded for the role
+ *
+ * The `session_authorization` GUC is set to the provided rolename to allow the
+ * authenticating backend to masquerade as the authenticating user for the
+ * purposes of fetching user-specific settings like GUC defaults.
  */
 static int8_t
 SetLogicalClientUserDetailsIfValid(const char *rolename, bool *is_superuser,
@@ -731,41 +768,44 @@ SetLogicalClientUserDetailsIfValid(const char *rolename, bool *is_superuser,
 	}
 
 	/*
-	* yb_num_logical_conn: Stores count for all client connections made to conn mgr.
-	* yb_num_physical_conn_from_ysqlconnmgr: Stores physical connection count created from
-	* conn mgr to yb/database.
-	* CountUserBackends: Function returns total number of backend connections made by given
-	* user(roleid). It will be sum of physical connections from connection manager and direct
-	* connections to yb/database.
-	*/
-
-	uint32_t	yb_num_logical_conn = 0,
-				yb_num_physical_conn_from_ysqlconnmgr = 0;
-
-	yb_net_client_connections = CountUserBackends(*roleid);
-
-	if (IsYugaByteEnabled() &&
-		YbGetNumYsqlConnMgrConnections(-1, *roleid, &yb_num_logical_conn,
-									   &yb_num_physical_conn_from_ysqlconnmgr))
+	 * yb_num_logical_conn: Stores count for all client connections made to conn mgr.
+	 * yb_num_physical_conn_from_ysqlconnmgr: Stores physical connection count created from
+	 * conn mgr to yb/database.
+	 * CountUserBackends: Function returns total number of backend connections made by given
+	 * user(roleid). It will be sum of physical connections from connection manager and direct
+	 * connections to yb/database.
+	 */
+	if (rform->rolconnlimit >= 0 && !rform->rolsuper)
 	{
-		yb_net_client_connections +=
-			yb_num_logical_conn - yb_num_physical_conn_from_ysqlconnmgr;
+		uint32_t	yb_num_logical_conn = 0,
+					yb_num_physical_conn_from_ysqlconnmgr = 0;
 
-		if (YbIsYsqlConnMgrWarmupModeEnabled())
-			yb_net_client_connections = yb_num_logical_conn;
+		yb_net_client_connections = CountUserBackends(*roleid);
+
+		if (IsYugaByteEnabled() &&
+			YbGetNumYsqlConnMgrConnections(-1, *roleid, &yb_num_logical_conn,
+										   &yb_num_physical_conn_from_ysqlconnmgr))
+		{
+			yb_net_client_connections +=
+				yb_num_logical_conn - yb_num_physical_conn_from_ysqlconnmgr;
+
+			if (YbIsYsqlConnMgrWarmupModeEnabled())
+				yb_net_client_connections = yb_num_logical_conn;
+		}
+
+		if (yb_net_client_connections + 1 > rform->rolconnlimit)
+		{
+			YbSendFatalForLogicalConnectionPacket();
+			ereport(WARNING,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("too many connections for role \"%s\"", rname)));
+			ReleaseSysCache(roleTup);
+			return -1;
+		}
 	}
 
-	if (rform->rolconnlimit >= 0 &&
-		!rform->rolsuper &&
-		yb_net_client_connections + 1 > rform->rolconnlimit)
-	{
-		YbSendFatalForLogicalConnectionPacket();
-		ereport(WARNING,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				 errmsg("too many connections for role \"%s\"", rname)));
-		ReleaseSysCache(roleTup);
-		return -1;
-	}
+	SetConfigOption("session_authorization", rolename, PGC_BACKEND,
+					PGC_S_OVERRIDE);
 
 	ReleaseSysCache(roleTup);
 	return 0;
@@ -790,8 +830,9 @@ send_oid_info(const char oid_type, const int oid)
 	CHECK_FOR_INTERRUPTS();
 }
 
-static void
-YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user, bool is_superuser)
+static int
+YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user,
+									 bool is_superuser)
 {
 	/* Send back database and role oids */
 	send_oid_info('d', database_oid);
@@ -802,7 +843,7 @@ YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user, bool is_superus
 		ereport(WARNING,
 				(errmsg("database \"%s\" does not exist",
 						MyProcPort->database_name)));
-		return;
+		return -1;
 	}
 
 	if (user == InvalidOid)
@@ -810,7 +851,7 @@ YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user, bool is_superus
 		YbSendFatalForLogicalConnectionPacket();
 		ereport(WARNING,
 				(errmsg("role \"%s\" does not exist", MyProcPort->user_name)));
-		return;
+		return -1;
 	}
 
 	/*
@@ -826,10 +867,11 @@ YbSendDbRoleOidsAndSetupSharedMemory(Oid database_oid, Oid user, bool is_superus
 	else
 		ereport(FATAL, (errmsg("unable to create the shared memory block")));
 #endif
+	return 0;
 }
 
-void
-YbCreateClientId(void)
+int
+YbCreateClientId(Oid *database_oid)
 {
 	bool		is_superuser;
 	Oid			user;
@@ -840,11 +882,17 @@ YbCreateClientId(void)
 
 	if (SetLogicalClientUserDetailsIfValid(MyProcPort->user_name, &is_superuser,
 										   &user) < 0)
-		return;
+		return -1;
 
 	database = get_database_oid(MyProcPort->database_name, true);
+	*database_oid = database;
 
-	YbSendDbRoleOidsAndSetupSharedMemory(database, user, is_superuser);
+	YbCheckMyDatabase(MyProcPort->database_name, is_superuser, false, database);
+
+	if (MyProcPort->yb_has_auth_passthrough_finished)
+		return -1;
+
+	return YbSendDbRoleOidsAndSetupSharedMemory(database, user, is_superuser);
 }
 
 void
@@ -907,17 +955,18 @@ yb_is_client_ysqlconnmgr_check_hook(bool *newval, void **extra,
 	/* Client needs to be connected on unix domain socket */
 	if (MyProcPort->raddr.addr.ss_family != AF_UNIX && !yb_is_auth_backend)
 		ereport(FATAL, (errcode(ERRCODE_PROTOCOL_VIOLATION),
-						errmsg("yb_is_client_ysqlconnmgr can only be set "
-							   "if the connection is made over unix domain "
-							   "socket or if the backend is an authentication "
-							   "backend")));
+						errmsg("%s can only be set if the connection is made "
+							   "over unix domain socket or if the backend is "
+							   "an authentication backend",
+							   YB_YCM_IS_CLIENT_YSQLCONNMGR)));
 
 	/* Authentication method needs to be yb-tserver-key */
 	if (!MyProcPort->yb_is_tserver_auth_method)
 		ereport(FATAL,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
-				 errmsg("yb_is_client_ysqlconnmgr can only be set "
-						"if the authentication method was yb-tserver-key")));
+				 errmsg("%s can only be set if the authentication method was "
+						"yb-tserver-key",
+						YB_YCM_IS_CLIENT_YSQLCONNMGR)));
 
 	return true;
 }
@@ -927,12 +976,15 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 {
 	yb_is_client_ysqlconnmgr = newval;
 
-	if (MyBackendType != YB_YSQL_CONN_MGR && YbIsClientYsqlConnMgr())
+	if (MyBackendType != YB_YSQL_CONN_MGR &&
+		MyBackendType != YB_YSQL_CONN_MGR_CTRL
+		&& YbIsClientYsqlConnMgr())
 	{
 		if (MyBackendType == B_WAL_SENDER)
 			MyBackendType = YB_YSQL_CONN_MGR_WAL_SENDER;
 		else
 			MyBackendType = YB_YSQL_CONN_MGR;
+		/* YB: YB_YSQL_CONN_MGR_CTRL is being set while processing startup packet */
 	}
 
 	/*
@@ -948,7 +1000,7 @@ yb_is_client_ysqlconnmgr_assign_hook(bool newval, void *extras)
 	{
 		send_oid_info('d', get_database_oid(MyProcPort->database_name, false));
 		send_oid_info('u', get_role_oid(MyProcPort->user_name, false));
-		SendLogicalClientCacheVersionToFrontend();
+		YbSendLogicalClientCacheVersionToFrontend();
 	}
 }
 
@@ -967,38 +1019,67 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 							   uint32_t *num_logical_conn,
 							   uint32_t *num_physical_conn)
 {
-	const char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
-
 	/*
-	 * If YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME is not set,
-	 * Ysql Connection Manager is not enabled on the node.
+	 * The stats shared-memory segment is created once by tserver at startup and
+	 * lives for the entire lifetime of this backend, and the environment
+	 * variables describing it never change. This function is on the
+	 * per-connection auth path, so attaching (shmget + shmat) and detaching
+	 * (shmdt) on every call adds several syscalls plus page-table/TLB work per
+	 * connection. Attach lazily once and cache the mapping (and the derived
+	 * pool count) in process-local statics for all subsequent calls. This
+	 * mirrors how Odyssey caches the same mapping in instance->yb_stats.
 	 */
-	if (stats_shm_key == NULL)
-		return false;
+	static struct ConnectionStats *shmp = NULL;
+	static int	max_pools = 0;
 
-	const int32_t shmid = shmget((key_t) atoi(stats_shm_key), 0, 0666);
-
-	if (shmid == -1)
-	{
-		int			save_errno = errno;
-
-		elog(WARNING,
-			 "Unable to attach to the shared memory segment %d, errno: %d",
-			 shmid, save_errno);
-		return false;
-	}
-
-	struct ConnectionStats *shmp;
-
-	shmp = (struct ConnectionStats *) shmat(shmid, NULL, 0);
 	if (shmp == NULL)
 	{
-		int			save_errno = errno;
+		const char *stats_shm_key = getenv(YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME);
 
-		elog(WARNING,
-			 "Unable to read the shared memory segment %d, errno: %d",
-			 shmid, save_errno);
-		return false;
+		/*
+		 * If YSQL_CONN_MGR_SHMEM_KEY_ENV_NAME is not set,
+		 * Ysql Connection Manager is not enabled on the node.
+		 */
+		if (stats_shm_key == NULL)
+			return false;
+
+		const int32_t shmid = shmget((key_t) atoi(stats_shm_key), 0, 0666);
+
+		if (shmid == -1)
+		{
+			int			save_errno = errno;
+
+			elog(WARNING,
+				 "Unable to attach to the shared memory segment, errno: %d",
+				 save_errno);
+			return false;
+		}
+
+		/* shmat() returns (void *) -1 on failure, not NULL. */
+		void	   *addr = shmat(shmid, NULL, 0);
+
+		if (addr == (void *) -1)
+		{
+			int			save_errno = errno;
+
+			elog(WARNING,
+				 "Unable to read the shared memory segment %d, errno: %d",
+				 shmid, save_errno);
+			return false;
+		}
+
+		char *max_pools_char = getenv("FLAGS_ysql_conn_mgr_max_pools");
+		if (max_pools_char == NULL)
+		{
+			ereport(WARNING,
+				(errmsg("unable to fetch ysql_conn_mgr_max_pools when "
+					"counting active connections")));
+			return false;
+		}
+
+		max_pools = atoi(max_pools_char);
+
+		shmp = (struct ConnectionStats *) addr;
 	}
 
 	/*
@@ -1007,7 +1088,7 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 	 */
 	*num_logical_conn = 0;
 	*num_physical_conn = 0;
-	for (int32_t itr = 0; itr < atoi(getenv("FLAGS_ysql_conn_mgr_max_pools")); ++itr)
+	for (int32_t itr = 0; itr < max_pools; ++itr)
 	{
 		if (shmp[itr].user_oid == -1 ||
 			shmp[itr].database_oid == -1)
@@ -1029,7 +1110,6 @@ YbGetNumYsqlConnMgrConnections(const Oid db_oid, const Oid user_oid,
 		*num_physical_conn += shmp[itr].active_servers + shmp[itr].idle_servers;
 	}
 
-	shmdt(shmp);
 	return true;
 }
 
@@ -1051,7 +1131,7 @@ YbSendParameterStatusForConnectionManager(const char *name, const char *value)
 	pq_beginmessage(&msgbuf, 'r');
 	pq_sendstring(&msgbuf, name);
 	pq_sendstring(&msgbuf, value);
-	pq_sendbyte(&msgbuf, 0);	/* flags */
+	pq_sendbyte(&msgbuf, YB_PARAM_STATUS_USERSET_OR_SUSET_SOURCE_SESSION);
 	pq_endmessage(&msgbuf);
 
 	pq_flush();

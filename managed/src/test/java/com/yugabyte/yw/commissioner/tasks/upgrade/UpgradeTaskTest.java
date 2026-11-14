@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -22,16 +23,19 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.Commissioner;
-import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.MockUpgrade;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
+import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.TestHelper;
+import com.yugabyte.yw.common.TestUtils;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagsValidation;
 import com.yugabyte.yw.forms.CertificateParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
@@ -45,7 +49,6 @@ import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
-import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
@@ -62,18 +65,22 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Before;
+import org.yb.client.ChangeConfigResponse;
 import org.yb.client.ChangeMasterClusterConfigResponse;
 import org.yb.client.GetAutoFlagsConfigResponse;
 import org.yb.client.GetLoadMovePercentResponse;
 import org.yb.client.GetMasterClusterConfigResponse;
 import org.yb.client.IsServerReadyResponse;
+import org.yb.client.ListMasterRaftPeersResponse;
 import org.yb.client.PromoteAutoFlagsResponse;
 import org.yb.client.RollbackAutoFlagsResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterClusterOuterClass.GetAutoFlagsConfigResponsePB;
 import org.yb.master.MasterClusterOuterClass.PromoteAutoFlagsResponsePB;
 import org.yb.master.MasterClusterOuterClass.RollbackAutoFlagsResponsePB;
+import org.yb.util.PeerInfo;
+import play.libs.Json;
 
 @Slf4j
 public abstract class UpgradeTaskTest extends CommissionerBaseTest {
@@ -87,7 +94,7 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
     FULL_UPGRADE_TSERVER_ONLY
   }
 
-  protected YBClient mockClient;
+  protected YBClientApi mockClient;
   protected Universe defaultUniverse;
 
   protected Region region;
@@ -135,11 +142,15 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
           TaskType.WaitForMasterLeader,
           TaskType.ModifyBlackList,
           TaskType.WaitForLeaderBlacklistCompletion,
+          TaskType.ChangeMasterConfig,
+          TaskType.CheckFollowerLag,
           TaskType.UpdateClusterUserIntent,
           TaskType.CheckUnderReplicatedTablets,
           TaskType.CheckNodesAreSafeToTakeDown,
           TaskType.WaitStartingFromTime,
-          TaskType.UpdateUniverseFields);
+          TaskType.UpdateUniverseFields,
+          TaskType.DeleteRootVolumes,
+          TaskType.MarkUniverseForHealthScriptReUpload);
 
   @Before
   public void setUp() {
@@ -173,14 +184,15 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
     UniverseDefinitionTaskParams.UserIntent userIntent =
         new UniverseDefinitionTaskParams.UserIntent();
     userIntent.ybSoftwareVersion = "2.21.1.1-b1";
-    userIntent.accessKeyCode = "demo-access";
     userIntent.regionList = ImmutableList.of(region.getUuid());
-    userIntent.providerType = Common.CloudType.valueOf(defaultProvider.getCode());
-    userIntent.provider = defaultProvider.getUuid().toString();
-    userIntent.deviceInfo = new DeviceInfo();
-    userIntent.deviceInfo.volumeSize = 100;
-    userIntent.deviceInfo.numVolumes = 2;
     userIntent.useSystemd = true;
+
+    TestUtils.initUserIntent(
+        userIntent,
+        defaultProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
 
     defaultUniverse = ModelFactory.createUniverse(defaultCustomer.getId(), certUUID);
 
@@ -189,11 +201,15 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
         placementInfo.cloudList.get(0).regionList.get(0).azList.stream()
             .mapToInt(p -> p.numNodesInAZ)
             .sum();
-
     defaultUniverse =
         Universe.saveDetails(
             defaultUniverse.getUniverseUUID(),
             ApiUtils.mockUniverseUpdater(userIntent, placementInfo, true));
+
+    // Speed up tests by removing the sleep time for auto flag updates.
+    factory
+        .forUniverse(defaultUniverse)
+        .setValue(UniverseConfKeys.autoFlagUpdateSleepTimeInMilliSeconds.getKey(), "0ms");
 
     CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
         CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);
@@ -205,14 +221,21 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
         new GetLoadMovePercentResponse(0, "", 100.0, 0, 0, null);
 
     // Setup mocks
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
     try {
       when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
       when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
+      lenient().when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
       when(mockClient.waitForMaster(any(HostAndPort.class), anyLong())).thenReturn(true);
       when(mockClient.waitForServer(any(HostAndPort.class), anyLong())).thenReturn(true);
       when(mockClient.getLeaderMasterHostAndPort())
           .thenReturn(HostAndPort.fromString("10.0.0.2").withDefaultPort(11));
+      ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
+      PeerInfo peerInfo = new PeerInfo();
+      peerInfo.setLastKnownPrivateIps(List.of(HostAndPort.fromParts("10.0.0.2", 11)));
+      peerInfo.setMemberType(PeerInfo.MemberType.VOTER);
+      lenient().when(listMastersResponse.getPeersList()).thenReturn(List.of(peerInfo));
+      lenient().when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
       IsServerReadyResponse okReadyResp = new IsServerReadyResponse(0, "", null, 0, 0);
       when(mockClient.isServerReady(any(HostAndPort.class), anyBoolean())).thenReturn(okReadyResp);
       GetAutoFlagsConfigResponse resp =
@@ -237,6 +260,12 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
       lenient()
           .when(mockClient.changeMasterClusterConfig(any()))
           .thenReturn(mockMasterChangeConfigResponse);
+      ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
+      lenient()
+          .when(
+              mockClient.changeMasterConfig(
+                  anyString(), anyInt(), anyBoolean(), anyBoolean(), anyString()))
+          .thenReturn(mockChangeConfigResponse);
       lenient()
           .when(mockClient.getLeaderBlacklistCompletion())
           .thenReturn(mockGetLoadMovePercentResponse);
@@ -255,13 +284,37 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
               })
           .when(mockYsqlQueryExecutor)
           .executeQueryInNodeShell(any(), any(), any(), anyBoolean(), anyBoolean());
+      // Mock for CheckNodeCommandExecution - specific command only
+      lenient()
+          .when(
+              mockNodeUniverseManager.runCommand(
+                  any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any()))
+          .thenReturn(ShellResponse.create(0, "Command output:\ncommand-execution-test"));
     } catch (Exception ignored) {
       fail();
     }
 
     // Create dummy shell response
     ShellResponse dummyShellResponse = new ShellResponse();
-    when(mockNodeManager.nodeCommand(any(), any())).thenReturn(dummyShellResponse);
+    when(mockNodeManager.nodeCommand(any(), any()))
+        .thenAnswer(
+            invocation -> {
+              if (invocation.getArgument(0) == NodeManager.NodeCommandType.List
+                  && invocation.getArgument(1) instanceof NodeTaskParams) {
+                NodeTaskParams params = invocation.getArgument(1);
+                ObjectNode respJson = Json.newObject();
+                if (params.getUniverseUUID() != null) {
+                  respJson.put("universe_uuid", params.getUniverseUUID().toString());
+                }
+                // Azure provisioning recovers disk LUNs from the host-info output.
+                if (addAzureLunIndexes(respJson, params)) {
+                  ShellResponse listResponse = new ShellResponse();
+                  listResponse.message = respJson.toString();
+                  return listResponse;
+                }
+              }
+              return dummyShellResponse;
+            });
 
     defaultUser = ModelFactory.testUser(defaultCustomer);
 
@@ -425,10 +478,15 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
     userIntent.numNodes = numNodes;
     userIntent.replicationFactor = 3;
     userIntent.ybSoftwareVersion = ybSoftwareVersion;
-    userIntent.accessKeyCode = "demo-access";
-    userIntent.regionList = ImmutableList.of(region.getUuid());
     userIntent.enableYSQL = enableYSQL;
-    userIntent.provider = defaultProvider.getUuid().toString();
+    userIntent.regionList = ImmutableList.of(region.getUuid());
+
+    TestUtils.initUserIntent(
+        userIntent,
+        defaultProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
 
     PlacementInfo pi = new PlacementInfo();
     List<UUID> azUUIDs = Arrays.asList(az1.getUuid(), az2.getUuid(), az3.getUuid());
@@ -472,7 +530,16 @@ public abstract class UpgradeTaskTest extends CommissionerBaseTest {
   }
 
   protected TaskType[] getPrecheckTasks(boolean hasRollingRestarts) {
+    return getPrecheckTasks(hasRollingRestarts, hasRollingRestarts);
+  }
+
+  protected TaskType[] getPrecheckTasks(
+      boolean hasRollingRestarts, boolean includeNodeComprehensivePrechecks) {
     List<TaskType> types = new ArrayList<>();
+    if (includeNodeComprehensivePrechecks) {
+      types.add(TaskType.CheckServiceLiveness);
+      types.add(TaskType.CheckNodeCommandExecution);
+    }
     if (hasRollingRestarts) {
       types.add(TaskType.CheckNodesAreSafeToTakeDown);
     }

@@ -47,6 +47,7 @@
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
 
+#include "yb/util/format.h"
 #include "yb/util/status_format.h"
 #include "yb/util/test_util.h"
 
@@ -70,6 +71,21 @@ std::string GenerateRandomReplicationSlotName() {
   // contain dash. Hence, we remove them from here.
   auto uuid_without_dash = StringReplace(Uuid::Generate().ToString(), "-", "", true);
   return Format("test_replication_slot_$0", uuid_without_dash);
+}
+
+int NumberOfCatalogTablesBeingPolledByCDC() {
+  return FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ? 6 : 4;
+}
+
+void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids) {
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgClassTableOid));
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelOid));
+  table_ids->insert(GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid));
+  table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationOid));
+  if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+    table_ids->insert(GetPgsqlTableId(database_oid, kPgAttributeTableOid));
+    table_ids->insert(GetPgsqlTableId(database_oid, kPgPublicationRelPrpubidIndexOid));
+  }
 }
 
 void CDCSDKTestBase::TearDown() {
@@ -107,12 +123,12 @@ Status CDCSDKTestBase::CreateDatabase(
 // Set up a cluster with the specified parameters.
 Status CDCSDKTestBase::SetUpWithParams(
     uint32_t replication_factor, uint32_t num_masters, bool colocated,
-    bool cdc_populate_safepoint_record, bool set_pgsql_proxy_bind_address) {
+    bool cdc_populate_safepoint_record, bool set_pgsql_proxy_bind_address,
+    bool requires_fresh_db) {
   master::SetDefaultInitialSysCatalogSnapshotFlags();
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_master_auto_run_initdb) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_hide_pg_catalog_table_creation_logs) = true;
-  ANNOTATE_UNPROTECTED_WRITE(FLAGS_pggate_rpc_timeout_secs) = 120;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_replication_factor) = replication_factor;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_pack_full_row_update) = true;
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdc_populate_safepoint_record) = cdc_populate_safepoint_record;
@@ -137,7 +153,9 @@ Status CDCSDKTestBase::SetUpWithParams(
     // The 'pgsql_proxy_bind_address' flag must be set before starting the cluster. Each
     // tserver will store this address when it starts.
     pg_port = test_cluster_.mini_cluster_->AllocateFreePort();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = Format("$0:$1", pg_addr, pg_port);
+    auto host_port = HostPort(pg_addr, pg_port);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_pgsql_proxy_bind_address) = host_port.ToString();
+    test_cluster_.mini_cluster_->SetPgTServerSelected(pg_ts_idx, host_port);
   }
 
   RETURN_NOT_OK(test_cluster()->Start());
@@ -151,7 +169,17 @@ Status CDCSDKTestBase::SetUpWithParams(
   }
   auto pg_ts = test_cluster_.mini_cluster_->mini_tablet_server(test_cluster_.pg_ts_idx_);
   RETURN_NOT_OK(pg_ts->StartPgIfConfigured());
-  RETURN_NOT_OK(CreateDatabase(&test_cluster_, kNamespaceName, colocated));
+
+  // Pick the database the test runs against.  Reuse the snapshot-baked "yugabyte"
+  // database unless the test needs an isolated one (colocated, or explicit opt-in via
+  // requires_fresh_db).  Skipping CreateDatabase here saves the ~10s CopyPgsqlSysTables
+  // cost for the vast majority of CDC tests.
+  if (colocated || requires_fresh_db) {
+    test_namespace_name = "test_namespace";
+    RETURN_NOT_OK(CreateDatabase(&test_cluster_, test_namespace_name, colocated));
+  } else {
+    test_namespace_name = kDefaultYsqlDatabaseName;
+  }
 
   cdc_proxy_ = GetCdcProxy();
 
@@ -164,7 +192,7 @@ Result<google::protobuf::RepeatedPtrField<master::TabletLocationsPB>>
         uint32_t replication_factor, uint32_t num_masters, bool colocated) {
 
   RETURN_NOT_OK(SetUpWithParams(replication_factor, num_masters, colocated));
-  auto table = VERIFY_RESULT(CreateTable(&test_cluster_, kNamespaceName, kTableName));
+  auto table = VERIFY_RESULT(CreateTable(&test_cluster_, test_namespace_name, kTableName));
   google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
   RETURN_NOT_OK(test_client()->GetTablets(table, 0, &tablets, nullptr));
   SCHECK_EQ(tablets.size(), 1, InternalError, "Only 1 tablet was expected");
@@ -316,8 +344,8 @@ Status CDCSDKTestBase::RenameColumn(
 Result<std::string> CDCSDKTestBase::GetNamespaceId(const std::string& namespace_name) {
   master::GetNamespaceInfoResponsePB namespace_info_resp;
 
-  RETURN_NOT_OK(test_client()->GetNamespaceInfo(
-      std::string(), kNamespaceName, YQL_DATABASE_PGSQL, &namespace_info_resp));
+  RETURN_NOT_OK(
+      test_client()->GetNamespaceInfo(namespace_name, YQL_DATABASE_PGSQL, &namespace_info_resp));
 
   // Return namespace_id.
   return namespace_info_resp.namespace_().id();
@@ -366,7 +394,8 @@ void CDCSDKTestBase::InitCreateStreamRequest(
     const CDCCheckpointType& checkpoint_type,
     const CDCRecordType& record_type,
     const std::string& namespace_name,
-    CDCSDKDynamicTablesOption dynamic_tables_option) {
+    CDCSDKDynamicTablesOption dynamic_tables_option,
+    const std::vector<TableId>& bound_table_ids) {
   create_req->set_namespace_name(namespace_name);
   create_req->set_checkpoint_type(checkpoint_type);
   create_req->set_record_type(record_type);
@@ -374,9 +403,16 @@ void CDCSDKTestBase::InitCreateStreamRequest(
   create_req->set_source_type(CDCSDK);
   create_req->mutable_cdcsdk_stream_create_options()->set_cdcsdk_dynamic_tables_option(
       dynamic_tables_option);
+  if (!bound_table_ids.empty()) {
+    auto* bound =
+        create_req->mutable_cdcsdk_stream_create_options()->mutable_bound_table_ids();
+    for (const auto& id : bound_table_ids) {
+      bound->add_table_ids(id);
+    }
+  }
 }
 
-// This creates a DB stream on the database kNamespaceName by default.
+// This creates a DB stream on the database identified by `namespace_name`.
 Result<xrepl::StreamId> CDCSDKTestBase::CreateDBStream(
     CDCCheckpointType checkpoint_type, CDCRecordType record_type, std::string namespace_name,
     CDCSDKDynamicTablesOption dynamic_tables_option) {
@@ -406,7 +442,7 @@ Result<xrepl::StreamId> CDCSDKTestBase::CreateDBStreamWithReplicationSlot(
 Result<xrepl::StreamId> CDCSDKTestBase::CreateDBStreamWithReplicationSlot(
     const std::string& replication_slot_name,
     CDCRecordType record_type) {
-  auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(kNamespaceName));
+  auto conn = VERIFY_RESULT(test_cluster_.ConnectToDB(test_namespace_name));
   RETURN_NOT_OK(conn.FetchFormat(
       "SELECT * FROM pg_create_logical_replication_slot('$0', 'pgoutput', false)",
       replication_slot_name));
@@ -420,24 +456,29 @@ Result<xrepl::StreamId> CDCSDKTestBase::CreateDBStreamWithReplicationSlot(
 
 Result<xrepl::StreamId> CDCSDKTestBase::CreateConsistentSnapshotStreamWithReplicationSlot(
     const std::string& slot_name, CDCSDKSnapshotOption snapshot_option, bool verify_snapshot_name,
-    std::string namespace_name) {
+    std::string namespace_name, const std::string& output_plugin_name,
+    const std::string& bound_publication_name) {
   auto repl_conn = VERIFY_RESULT(test_cluster_.ConnectToDBWithReplication(namespace_name));
 
   std::string snapshot_action;
   switch (snapshot_option) {
     case NOEXPORT_SNAPSHOT:
-      snapshot_action = "NOEXPORT_SNAPSHOT";
+      snapshot_action = "nothing";
       break;
     case USE_SNAPSHOT:
-      snapshot_action = "USE_SNAPSHOT";
+      snapshot_action = "use";
       break;
     case EXPORT_SNAPSHOT:
-      snapshot_action = "EXPORT_SNAPSHOT";
+      snapshot_action = "export";
       break;
+  }
+  std::string options = Format("SNAPSHOT '$0'", snapshot_action);
+  if (!bound_publication_name.empty()) {
+    options += Format(", yb_publication '$0'", bound_publication_name);
   }
 
   auto result = VERIFY_RESULT(repl_conn.FetchFormat(
-      "CREATE_REPLICATION_SLOT $0 LOGICAL pgoutput $1", slot_name, snapshot_action));
+      "CREATE_REPLICATION_SLOT $0 LOGICAL $1 ($2)", slot_name, output_plugin_name, options));
   auto snapshot_name =
       VERIFY_RESULT(pgwrapper::GetValue<std::optional<std::string>>(result.get(), 0, 2));
   LOG(INFO) << "Snapshot Name: " << (snapshot_name.has_value() ? *snapshot_name : "NULL");
@@ -456,6 +497,9 @@ Result<xrepl::StreamId> CDCSDKTestBase::CreateConsistentSnapshotStreamWithReplic
       SCHECK_EQ(
           *snapshot_name, std::to_string(cstime), InternalError,
           "Snapshot Name is not matching the consistent snapshot time");
+    } else if (snapshot_option == EXPORT_SNAPSHOT) {
+      SCHECK(snapshot_name.has_value(), InternalError, "Snapshot name is NULL for EXPORT_SNAPSHOT");
+      SCHECK(!snapshot_name->empty(), InternalError, "Snapshot name is empty for EXPORT_SNAPSHOT");
     }
   }
 
@@ -469,19 +513,22 @@ Result<xrepl::StreamId> CDCSDKTestBase::CreateConsistentSnapshotStreamWithReplic
       slot_name, snapshot_option, verify_snapshot_name);
 }
 
-// This creates a Consistent Snapshot stream on the database kNamespaceName by default.
+// This creates a Consistent Snapshot stream on the database identified by `namespace_name`.
 Result<xrepl::StreamId> CDCSDKTestBase::CreateConsistentSnapshotStream(
     CDCSDKSnapshotOption snapshot_option,
     CDCCheckpointType checkpoint_type,
     CDCRecordType record_type,
-    std::string namespace_name) {
+    std::string namespace_name,
+    const std::vector<TableId>& bound_table_ids) {
   CreateCDCStreamRequestPB req;
   CreateCDCStreamResponsePB resp;
 
   rpc::RpcController rpc;
   rpc.set_timeout(MonoDelta::FromMilliseconds(FLAGS_cdc_write_rpc_timeout_ms));
 
-  InitCreateStreamRequest(&req, checkpoint_type, record_type, namespace_name);
+  InitCreateStreamRequest(
+      &req, checkpoint_type, record_type, namespace_name,
+      CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED, bound_table_ids);
   req.set_cdcsdk_consistent_snapshot_option(snapshot_option);
 
   RETURN_NOT_OK(cdc_proxy_->CreateCDCStream(req, &resp, &rpc));
@@ -519,7 +566,7 @@ Result<master::GetCDCStreamResponsePB> CDCSDKTestBase::GetCDCStream(
 }
 
 Result<master::ListCDCStreamsResponsePB> CDCSDKTestBase::ListDBStreams() {
-  auto ns_id = VERIFY_RESULT(GetNamespaceId(kNamespaceName));
+  auto ns_id = VERIFY_RESULT(GetNamespaceId(test_namespace_name));
 
   master::ListCDCStreamsRequestPB req;
   master::ListCDCStreamsResponsePB resp;
@@ -552,11 +599,11 @@ Result<std::string> CDCSDKTestBase::HybridTimeToReadableString(uint64_t hybrid_t
     return "Invalid time";
   }
   strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_info);
-  return Format("$0.$1+00", buf, StringPrintf("%06" PRIu64, microseconds));
+  return Format("$0.$1+00", buf, ZeroPadded(microseconds, 6));
 }
 
 Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMaster(
-    const xrepl::StreamId& stream_id) {
+    const xrepl::StreamId& stream_id, const CDCSDKCheckpointPB* explicit_checkpoint) {
   GetChangesRequestPB change_req;
   GetChangesResponsePB change_resp;
   change_req.set_stream_id(stream_id.ToString());
@@ -568,12 +615,37 @@ Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMaster(
   rpc::RpcController change_rpc;
   change_rpc.set_timeout(MonoDelta::FromMilliseconds(FLAGS_cdc_write_rpc_timeout_ms));
 
+  if (explicit_checkpoint != nullptr) {
+    change_req.mutable_explicit_cdc_sdk_checkpoint()->set_term(explicit_checkpoint->term());
+    change_req.mutable_explicit_cdc_sdk_checkpoint()->set_index(explicit_checkpoint->index());
+    change_req.mutable_explicit_cdc_sdk_checkpoint()->set_key(explicit_checkpoint->key());
+    change_req.mutable_explicit_cdc_sdk_checkpoint()->set_write_id(explicit_checkpoint->write_id());
+    change_req.mutable_explicit_cdc_sdk_checkpoint()->set_snapshot_time(
+        explicit_checkpoint->snapshot_time());
+  }
+
   // Create CDC service proxy to master.
   CDCServiceProxy master_proxy(
       &test_client()->proxy_cache(),
       VERIFY_RESULT(test_cluster_.mini_cluster_->GetLeaderMasterBoundRpcAddr()));
 
   RETURN_NOT_OK(master_proxy.GetChanges(change_req, &change_resp, &change_rpc));
+  return change_resp;
+}
+
+Result<GetChangesResponsePB> CDCSDKTestBase::GetChangesFromMasterUntilRecordCount(
+    const xrepl::StreamId& stream_id, int expected_records,
+    const CDCSDKCheckpointPB* explicit_checkpoint, MonoDelta timeout) {
+  GetChangesResponsePB change_resp;
+  RETURN_NOT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        change_resp = VERIFY_RESULT(GetChangesFromMaster(stream_id, explicit_checkpoint));
+        if (change_resp.has_error()) {
+          return StatusFromPB(change_resp.error().status());
+        }
+        return change_resp.cdc_sdk_proto_records_size() >= expected_records;
+      },
+      timeout, Format("Waiting for $0 records from sys catalog tablet", expected_records)));
   return change_resp;
 }
 

@@ -29,6 +29,7 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 //
+
 #pragma once
 
 #include <atomic>
@@ -42,41 +43,38 @@
 #include <utility>
 #include <vector>
 
-#include "yb/common/common_util.h"
+#include "yb/common/hybrid_time.h"
 #include "yb/common/pg_catversions.h"
 
-#include "yb/consensus/metadata.pb.h"
-
-#include "yb/cdc/cdc_consumer.fwd.h"
-#include "yb/cdc/xrepl_types.h"
-
 #include "yb/client/client_fwd.h"
+
+#include "yb/consensus/metadata.pb.h"
 
 #include "yb/docdb/object_lock_shared_fwd.h"
 
 #include "yb/encryption/encryption_fwd.h"
 
-#include "yb/gutil/atomicops.h"
 #include "yb/gutil/macros.h"
-
-#include "yb/rpc/rpc_fwd.h"
 
 #include "yb/master/master_fwd.h"
 #include "yb/master/master_heartbeat.pb.h"
 
-#include "yb/server/webserver_options.h"
+#include "yb/rpc/rpc_fwd.h"
 
+#include "yb/tserver/connectivity_poller.h"
 #include "yb/tserver/db_server_base.h"
+#include "yb/tserver/pg_cache_util.h"
 #include "yb/tserver/pg_mutation_counter.h"
 #include "yb/tserver/remote_bootstrap_service.h"
 #include "yb/tserver/tablet_server_interface.h"
 #include "yb/tserver/tablet_server_options.h"
 #include "yb/tserver/tserver.pb.h"
+#include "yb/tserver/ysql_lease_manager.h"
 
 #include "yb/util/atomic.h"
 #include "yb/util/locks.h"
+#include "yb/util/metrics_fwd.h"
 #include "yb/util/net/net_util.h"
-#include "yb/util/net/sockaddr.h"
 #include "yb/util/one_time_bool.h"
 #include "yb/util/status_fwd.h"
 
@@ -88,6 +86,7 @@ class Env;
 
 namespace yb {
 
+class Cgroup;
 class Env;
 class MaintenanceManager;
 class ObjectLockTracker;
@@ -116,26 +115,40 @@ class PgCronLeaderService;
 
 namespace tserver {
 
+class GetYSQLLeaseInfoResponsePB;
+class PgClientServiceImpl;
+class TabletServiceBackupImpl;
+class TServerCgroupManager;
 class TserverAutoFlagsManager;
 class TserverXClusterContext;
 class TserverXClusterContextIf;
-class PgClientServiceImpl;
 class XClusterConsumerIf;
 class YsqlLeaseClient;
-class GetYSQLLeaseInfoResponsePB;
+
+// The active table list last accepted by SetActiveTableIdsForMetrics.
+struct ActiveTableIdsForMetrics {
+  // Null until the first list is accepted.
+  std::shared_ptr<const std::unordered_set<std::string>> table_ids;
+  // Version supplied by the caller with the list, zero if none.
+  uint32_t list_version = 0;
+  // Physical time in microseconds of the last accepted request, zero until then.
+  uint64_t last_update_time = 0;
+};
 
 class TabletServer : public DbServerBase, public TabletServerIf {
  public:
   // TODO: move this out of this header, since clients want to use this
   // constant as well.
-  static const uint16_t kDefaultPort = 9100;
-  static const uint16_t kDefaultWebPort = 9000;
+  static constexpr uint16_t kDefaultPort = 9100;
+  static constexpr uint16_t kDefaultWebPort = 9000;
 
   // Default tserver and consensus RPC queue length per service.
   static constexpr uint32_t kDefaultSvcQueueLength = 5000;
 
+  static constexpr int32_t kUnknownClusterConfigVersion = -1;
+
   explicit TabletServer(const TabletServerOptions& opts);
-  ~TabletServer();
+  ~TabletServer() override;
 
   // Initializes the tablet server, including the bootstrapping of all
   // existing tablets.
@@ -162,6 +175,9 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   std::string ToString() const override;
 
   uint32_t GetAutoFlagConfigVersion() const override;
+  std::map<std::string, std::string> ExtendedFlagValidation(
+      const std::map<std::string, std::string>& flags_to_validate,
+      CoarseTimePoint deadline) override;
   void HandleMasterHeartbeatResponse(
       HybridTime heartbeat_sent_time, std::optional<AutoFlagsConfigPB> new_config);
 
@@ -169,12 +185,28 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   AutoFlagsConfigPB TEST_GetAutoFlagConfig() const;
 
-  TSTabletManager* tablet_manager() override { return tablet_manager_.get(); }
+  Status SetActiveTableIdsForMetrics(
+      std::unordered_set<std::string> table_ids, uint32_t list_version) override;
+
+  // Returns the active table list last accepted by SetActiveTableIdsForMetrics.
+  ActiveTableIdsForMetrics GetActiveTableIdsForMetrics() const;
+
+  void ConfigurePrometheusMetricsOptions(MetricPrometheusOptions* options) const override;
+
+  TSTabletManager* tablet_manager() const override { return tablet_manager_.get(); }
   TabletPeerLookupIf* tablet_peer_lookup() override;
+
   TSLocalLockManagerPtr ts_local_lock_manager() const override {
-    std::lock_guard l(lock_);
-    return ts_local_lock_manager_;
+    return ysql_lease_manager_->ts_local_lock_manager();
   }
+
+#ifdef __linux__
+  TServerCgroupManager* cgroup_manager() const override {
+    return cgroup_manager_.get();
+  }
+
+  Cgroup* PerDbCgroupProvider(rpc::ThreadPoolTag tag);
+#endif
 
   Heartbeater* heartbeater() { return heartbeater_.get(); }
 
@@ -215,14 +247,22 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   }
 
   Status PopulateLiveTServers(const master::TSHeartbeatResponsePB& heartbeat_resp) EXCLUDES(lock_);
-  Status ProcessLeaseUpdate(const master::RefreshYsqlLeaseInfoPB& lease_refresh_info);
   Result<YSQLLeaseInfo> GetYSQLLeaseInfo() const override;
-  Status RestartPG() const override;
-  Status KillPg() const override;
 
-  static bool IsYsqlLeaseEnabled();
-  tserver::TSLocalLockManagerPtr ResetAndGetTSLocalLockManager() EXCLUDES(lock_);
-  bool HasBootstrappedLocalLockManager() const EXCLUDES(lock_);
+  // Conditionally restart PG: while the persistence gate is enforced and this TServer holds no
+  // xCluster-guarded information lease, PG is paused instead and started by MaybeStartPg once the
+  // lease arrives.
+  Status RestartPG() const override EXCLUDES(pg_start_mutex_);
+  Status KillPg() const override EXCLUDES(pg_start_mutex_);
+
+  // Starts PG if RestartPG left it paused for want of the xCluster lease and that no longer
+  // applies.
+  void MaybeStartPg() const EXCLUDES(pg_start_mutex_);
+
+  // Whether this TServer satisfies the xCluster-guarded information lease requirement: it holds the
+  // lease or the persistence gate that requires it is not enforced.  Decides both whether PG may
+  // start and whether this TServer's tablets must give up leadership.
+  bool IsXClusterLeaseRequirementMet() const;
 
   Status GetLiveTServers(std::vector<master::TSInformationPB>* live_tservers) const
       EXCLUDES(lock_) override;
@@ -251,7 +291,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   const TabletServerOptions& options() const { return opts_; }
 
-  void set_cluster_uuid(const std::string& cluster_uuid);
+  void set_cluster_uuid(const std::string& cluster_uuid) EXCLUDES(lock_);
 
   std::string cluster_uuid() const;
 
@@ -277,6 +317,8 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   void SetYsqlDBCatalogInvalMessagesUnlocked(
       const tserver::DBCatalogInvalMessagesDataPB& db_catalog_inval_messages_data,
       uint64_t debug_id) REQUIRES(lock_);
+  void SetYsqlCatalogPrefetchLoad(uint32_t load);
+
   void SetYsqlDBCatalogVersionsWithInvalMessages(
       const tserver::DBCatalogVersionDataPB& db_catalog_version_data,
       const tserver::DBCatalogInvalMessagesDataPB& db_catalog_inval_messages_data)
@@ -284,22 +326,12 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   void ResetCatalogVersionsFingerprint() EXCLUDES(lock_) override;
   void UpdateCatalogVersionsFingerprintUnlocked() REQUIRES(lock_);
 
-  uint32_t get_oid_cache_invalidations_count() const override {
-    return oid_cache_invalidations_count_.load();
-  }
-
-  void set_oid_cache_invalidations_count(uint32_t oid_cache_invalidations_count) {
-    uint32_t old_value = oid_cache_invalidations_count_.load();
-    if (old_value < oid_cache_invalidations_count) {
-      LOG(INFO) << "Received higher oid_cache_invalidations_count value ("
-                << oid_cache_invalidations_count << " > " << old_value << ")";
-      oid_cache_invalidations_count_.store(oid_cache_invalidations_count);
-    }
-  }
+  void UpdateOidCacheInvalidationsCount(uint32_t oid_cache_invalidations_count);
 
   void get_ysql_catalog_version(uint64_t* current_version,
-                                uint64_t* last_breaking_version) const EXCLUDES(lock_) override {
-    std::lock_guard l(lock_);
+                                uint64_t* last_breaking_version,
+                                bool /* use_cache */ = false) const EXCLUDES(lock_) override {
+    SharedLock l(lock_);
     if (current_version) {
       *current_version = ysql_catalog_version_;
     }
@@ -311,8 +343,9 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   void get_ysql_db_catalog_version(
       uint32_t db_oid,
       uint64_t* current_version,
-      uint64_t* last_breaking_version) const EXCLUDES(lock_) override {
-    std::lock_guard l(lock_);
+      uint64_t* last_breaking_version,
+      bool /* use_cache */ = false) const EXCLUDES(lock_) override {
+    SharedLock l(lock_);
     auto it = ysql_db_catalog_version_map_.find(db_oid);
     bool not_found = it == ysql_db_catalog_version_map_.end();
     // If db_oid represents a newly created database, it may not yet exist in
@@ -328,11 +361,6 @@ class TabletServer : public DbServerBase, public TabletServerIf {
     }
   }
 
-  std::optional<bool> catalog_version_table_in_perdb_mode() const EXCLUDES(lock_) {
-    std::lock_guard l(lock_);
-    return catalog_version_table_in_perdb_mode_;
-  }
-
   Status get_ysql_db_oid_to_cat_version_info_map(
       const tserver::GetTserverCatalogVersionInfoRequestPB& req,
       tserver::GetTserverCatalogVersionInfoResponsePB* resp) const EXCLUDES(lock_) override;
@@ -343,14 +371,21 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   Status SetTserverCatalogMessageList(
       uint32_t db_oid, bool is_breaking_change, uint64_t new_catalog_version,
-      const std::optional<std::string>& message_list) override;
+      const std::optional<std::string>& message_list) EXCLUDES(lock_) override;
+
+  void SetYsqlDbLastPrefetchedCatalogVersion(
+      uint32_t db_oid, uint64_t catalog_version) EXCLUDES(lock_) override;
+
+  void TriggerRelcacheInitConnection(
+      const tserver::TriggerRelcacheInitConnectionRequestPB& req,
+      StdStatusCallback callback) EXCLUDES(lock_) override;
 
   void UpdateTransactionTablesVersion(uint64_t new_version);
 
   rpc::Messenger* GetMessenger(ash::Component component) const override;
 
   void SetCQLServer(yb::server::RpcAndWebServerBase* server,
-      server::YCQLStatementStatsProvider* stmt_provider) override;
+      server::YCQLServerExternalInterface* cql_server_if) override;
 
   virtual Env* GetEnv();
 
@@ -361,11 +396,19 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   uint64_t GetSharedMemoryPostgresAuthKey();
 
+  // Opens an internal (yb-tserver-key authenticated) libpq connection to the local postgres.
+  // The connect retry loop is aborted if the tserver starts shutting down, so these connections
+  // never keep a shutdown blocked on a doomed connect (see the definition for details).
+  Result<pgwrapper::PGConn> CreateInternalPGConn(
+      const std::string& database_name, std::string_view user = kDefaultInternalPgUser,
+      bool simple_query_protocol = false,
+      const std::optional<CoarseTimePoint>& deadline = std::nullopt,
+      std::string_view yb_internal_conn_kind = {}) override;
+
   SchemaVersion GetMinXClusterSchemaVersion(const TableId& table_id,
       const ColocationId& colocation_id) const;
 
-  // Currently only used by cdc.
-  virtual int32_t cluster_config_version() const;
+  virtual int32_t cluster_config_version() const override;
 
   Result<uint32_t> XClusterConfigVersion() const;
 
@@ -386,12 +429,17 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   client::LocalTabletFilter CreateLocalTabletFilter() override;
 
   void RegisterCertificateReloader(CertificateReloader reloader) override;
-
   void RegisterPgProcessRestarter(std::function<Status(void)> restarter) override;
-
   void RegisterPgProcessKiller(std::function<Status(void)> killer) override;
+  void RegisterPgConfigGenerator(pgwrapper::PgConfigGenerator generator) override;
+  void RegisterConnectionManagerRestarter(std::function<Status(void)> restarter);
 
   Status StartYSQLLeaseRefresher();
+  void TriggerYSQLLeaseRefresh();
+
+  /// Stops the ysql lease manager threads, which call back into the PG supervisor to restart or
+  /// kill PG. Idempotent, also invoked by Shutdown.
+  void ShutdownYSQLLeaseManager();
 
   TserverXClusterContextIf& GetXClusterContext() const;
 
@@ -404,7 +452,20 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   Status XClusterPopulateMasterHeartbeatRequest(
       master::TSHeartbeatRequestPB& req, bool needs_full_tablet_report);
-  Status XClusterHandleMasterHeartbeatResponse(const master::TSHeartbeatResponsePB& resp);
+
+  Status ClusterConfigHandleMasterHeartbeatResponse(const master::TSHeartbeatResponsePB& resp);
+
+  Status XClusterHandleMasterHeartbeatResponse(
+      const master::TSHeartbeatResponsePB& resp, MonoTime lease_expiration_time);
+
+  // Whether a master heartbeat response has told this tserver if it is an xCluster producer.
+  // Until then xCluster reports no WAL retention for its tablets.
+  bool XClusterProducerStateKnown() const {
+    return xcluster_producer_state_known_.load(std::memory_order_acquire);
+  }
+
+  void ApplyXClusterGuardedInfoIfNewer(const XClusterGuardedInfoPB& info)
+      EXCLUDES(xcluster_guarded_info_version_mutex_);
 
   Status ValidateAndMaybeSetUniverseUuid(const UniverseUuid& universe_uuid);
 
@@ -446,15 +507,45 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   Status ClearMetacache(const std::string& namespace_id) override;
 
+  void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
+
+  Status ClearYCQLMetaDataCache() override;
+
   Result<std::vector<tablet::TabletStatusPB>> GetLocalTabletsMetadata() const override;
 
   Result<std::vector<TserverMetricsInfoPB>> GetMetrics() const override;
 
   Result<PgTxnSnapshot> GetLocalPgTxnSnapshot(const PgTxnSnapshotLocalId& snapshot_id) override;
 
+  // Per-database oldest read HybridTime pinned by live PG sessions on this tserver.
+  master::DbOidToHybridTimeMap GetYsqlDbOldestPinnedReadTimes();
+
+  // Stores the cluster-wide per-database history retention pins aggregated by the master across
+  // all live tservers and returned in the heartbeat response locally. If the response sets
+  // cluster_ysql_db_pins_ready to false, the local map is left unchanged.
+  void UpdateClusterYsqlDbOldestPinnedReadTimes(const master::TSHeartbeatResponsePB& resp)
+      EXCLUDES(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+
+  // Returns the cluster-wide history retention pin for the given database, or HybridTime::kInvalid
+  // if none is known (e.g. no live transaction is pinning a read time for that database).
+  HybridTime GetClusterYsqlDbOldestPinnedReadTime(PgOid db_oid) const
+      EXCLUDES(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+
   Result<std::string> GetUniverseUuid() const override;
 
   void TEST_SetIsCronLeader(bool is_cron_leader);
+
+  std::shared_ptr<ObjectLockTracker> object_lock_tracker() { return object_lock_tracker_; }
+
+  docdb::ObjectLockSharedStateManager* object_lock_shared_state_manager() {
+    return object_lock_shared_state_manager_.get();
+  }
+
+  std::optional<docdb::ObjectLockSharedStateHolder> AllocateObjectLockSharedState() const override;
+
+  ConnectivityStateResponsePB ConnectivityState() override;
+
+  ReplicationInfoPB GetClusterReplicationInfo() const override;
 
  protected:
   virtual Status RegisterServices();
@@ -462,6 +553,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   friend class TabletServerTestBase;
 
   Status DisplayRpcIcons(std::stringstream* output) override;
+  void DisplayGeneralInfoIcons(std::stringstream* output) override;
 
   Status ValidateMasterAddressResolution() const;
 
@@ -474,16 +566,23 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   Result<std::unordered_set<std::string>> GetFlagsForServer() const override;
 
-  void SetCronLeaderLease(MonoTime cron_leader_lease_end);
+  void SetCronLeaseEnd(MonoTime lease_end);
 
-  Result<pgwrapper::PGConn> CreateInternalPGConn(
-      const std::string& database_name, const std::optional<CoarseTimePoint>& deadline) override;
+  void SetCronCanStartJobs(bool can_start);
 
-  void StartTSLocalLockManager() EXCLUDES (lock_);
+  // Loads cluster_ysql_db_oldest_pinned_read_times_ in memory from the persisted pins file
+  // on disk. Called on tserver startup to prevent accidental compaction before heartbeat.
+  // Returns OK immediately if the pins file does not exist.
+  Status LoadClusterYsqlDbOldestPinnedReadTimes()
+      EXCLUDES(cluster_ysql_db_oldest_pinned_read_times_mutex_);
 
-  void StartTSLocalLockManagerUnlocked() REQUIRES (lock_);
+  // Writes pins to disk if at least history_retention_pins_persist_interval_sec has
+  // passed since the last write.
+  void PersistClusterYsqlDbOldestPinnedReadTimesIfNeeded(const master::DbOidToHybridTimeMap& pins);
 
   std::atomic<bool> initted_{false};
+
+  std::atomic<bool> xcluster_producer_state_known_{false};
 
   // If true, all heartbeats will be seen as failed.
   Atomic32 fail_heartbeats_for_tests_;
@@ -501,8 +600,6 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   // Thread responsible for heartbeating to the master.
   std::unique_ptr<Heartbeater> heartbeater_;
-
-  std::unique_ptr<YsqlLeaseClient> ysql_lease_poller_;
 
   std::unique_ptr<client::UniverseKeyClient> universe_key_client_;
 
@@ -541,14 +638,37 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   // Cluster uuid. This is sent by the master leader during the first heartbeat.
   std::string cluster_uuid_;
 
-  // Highest value of SysXClusterConfigEntryPB.oid_cache_invalidations_count received from any
-  // TSHeartbeatResponsePB.  This value is bumped to invalidate all the TServer OID caches.
-  std::atomic<uint32_t> oid_cache_invalidations_count_ = 0;
+  // Serializes ApplyXClusterGuardedInfoIfNewer, whose copies arrive via heartbeat responses and
+  // ApplyXClusterGuardedInfoIfNewer RPCs, and guards the version below.
+  std::mutex xcluster_guarded_info_version_mutex_;
+  // (term, count) of the most recently applied copy; (0, 0) is below any real version.
+  std::pair<int64_t, uint64_t> xcluster_guarded_info_version_
+      GUARDED_BY(xcluster_guarded_info_version_mutex_){0, 0};
 
   // Latest known version from the YSQL catalog (as reported by last heartbeat response).
   uint64_t ysql_catalog_version_ GUARDED_BY(lock_) = 0;
   uint64_t ysql_last_breaking_catalog_version_ GUARDED_BY(lock_) = 0;
   tserver::DbOidToCatalogVersionInfoMap ysql_db_catalog_version_map_ GUARDED_BY(lock_);
+
+  // A prefetch this node has cached for a database it has no shared memory slot for yet. A fill
+  // can complete before this node has learned the database exists, and failing to record it then
+  // is permanent rather than momentary: the response cache keeps the entry that fill left, every
+  // later connection is served from it, and SetYsqlDbLastPrefetchedCatalogVersion is only ever
+  // called from that cache's fill observer, so no fill records the key again. Held here until
+  // the slot arrives, bounded by the number of databases this tserver has yet to hear about.
+  std::unordered_map<uint32_t, uint64_t> ysql_db_pending_last_prefetched_ GUARDED_BY(lock_);
+
+  // Cluster-wide per-database history retention pins, aggregated by the master across all live
+  // tservers and refreshed when a heartbeat response advertises a ready cluster pin map.
+  // Map[db_oid] -> oldest read HybridTime that any live transaction in the cluster may still
+  // need for that database.
+  mutable rw_spinlock cluster_ysql_db_oldest_pinned_read_times_mutex_;
+  master::DbOidToHybridTimeMap cluster_ysql_db_oldest_pinned_read_times_
+      GUARDED_BY(cluster_ysql_db_oldest_pinned_read_times_mutex_);
+
+  // Unsynchronized: only touched by PersistClusterYsqlDbOldestPinnedReadTimesIfNeeded, which runs
+  // on the single heartbeat poller thread.
+  CoarseTimePoint last_ysql_db_pins_persist_time_ = CoarseTimePoint::min();
 
   // This map represents an extended history of pg_yb_invalidation_messages except message_time
   // (i.e., db_oid, current_version, inval messages). For each db_oid, it stores a queue of
@@ -571,9 +691,6 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   using DbOidToInvalidationMessagesMap = std::unordered_map<uint32_t, InvalidationMessagesInfo>;
   DbOidToInvalidationMessagesMap ysql_db_invalidation_messages_map_ GUARDED_BY(lock_);
 
-  // See same variable comments in CatalogManager.
-  std::optional<bool> catalog_version_table_in_perdb_mode_ GUARDED_BY(lock_) {std::nullopt};
-
   // Fingerprint of the catalog versions map.
   std::atomic<std::optional<uint64_t>> catalog_versions_fingerprint_;
 
@@ -593,6 +710,7 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   // An instance to remote bootstrap service. This pointer is no longer valid after
   // RpcAndWebServerBase is shut down.
   std::weak_ptr<RemoteBootstrapServiceImpl> remote_bootstrap_service_;
+  std::weak_ptr<TabletServiceBackupImpl> backup_service_;
 
   struct PgClientServiceHolder;
 
@@ -604,12 +722,28 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   key_t ysql_conn_mgr_stats_shmem_key_ = 0;
 
  private:
+  Status RestartPgUnlocked() const REQUIRES(pg_start_mutex_);
+  Status KillPgUnlocked() const REQUIRES(pg_start_mutex_);
+
+  struct ClusterConfig {
+    std::atomic<int32_t> version{kUnknownClusterConfigVersion};
+    mutable std::mutex mutex;
+    ReplicationInfoPB replication_info GUARDED_BY(mutex);
+  };
+
+  ClusterConfig cluster_config_;
+
+  mutable std::mutex active_table_metrics_mutex_;
+  ActiveTableIdsForMetrics active_table_ids_for_metrics_ GUARDED_BY(active_table_metrics_mutex_);
+  scoped_refptr<AtomicGauge<uint64_t>> active_table_metrics_last_update_time_;
+  scoped_refptr<AtomicGauge<uint64_t>> active_table_metrics_table_count_;
+  scoped_refptr<AtomicGauge<uint64_t>> active_table_metrics_list_version_;
+
   // Auto initialize some of the service flags that are defaulted to -1.
   void AutoInitServiceFlags();
 
-  void InvalidatePgTableCache();
-  void InvalidatePgTableCache(const std::unordered_map<uint32_t, uint64_t>& db_oids_updated,
-                              const std::unordered_set<uint32_t>& db_oids_deleted);
+  void InvalidatePgTableCache(
+      const std::optional<PgTableCacheInvalidationFilter>& filter = std::nullopt);
 
   void ScheduleCheckLaggingCatalogVersions();
   Status CheckYsqlLaggingCatalogVersions();
@@ -637,12 +771,30 @@ class TabletServer : public DbServerBase, public TabletServerIf {
       InvalidationMessagesQueue *db_message_lists,
       uint64_t debug_id) REQUIRES(lock_);
 
+  void MakeRelcacheInitConnection(const std::string& dbname);
+  void RelcacheInitConnectionDone(const std::string& dbname, const Status& status)
+      EXCLUDES(lock_);
+  // Completes every pending relcache-init callback with a ShutdownInProgress error. Backends block
+  // synchronously in TriggerRelcacheInitConnection waiting for this callback; if shutdown leaves
+  // them orphaned they hold their inbound connection open and wedge reactor join at teardown.
+  void AbortInFlightRelcacheInitConnections() EXCLUDES(lock_);
+  void DoUpdateMasterAddresses();
+
+  int64_t GetXClusterGuardedInfoLeaseHeldForMetrics() const;
+
+  std::map<std::string, std::string> ValidateConfCsvViaPg(
+      const std::map<std::string, std::string>& conf_flags, CoarseTimePoint deadline);
+
   std::string log_prefix_;
 
   // Bind address of postgres proxy under this tserver.
   HostPort pgsql_proxy_bind_address_;
 
   std::unique_ptr<TserverXClusterContext> xcluster_context_;
+
+  // Declared after xcluster_context_ so it detaches the lease gauge, which reads
+  // xcluster_context_, before xcluster_context_ is destroyed.
+  std::shared_ptr<void> xcluster_guarded_info_lease_metric_detacher_;
 
   PgMutationCounter pg_node_level_mutation_counter_;
 
@@ -652,8 +804,15 @@ class TabletServer : public DbServerBase, public TabletServerIf {
 
   std::unique_ptr<rpc::SecureContext> secure_context_;
   std::vector<CertificateReloader> certificate_reloaders_;
-  std::function<Status(void)> pg_restarter_;
-  std::function<Status(void)> pg_killer_;
+
+  // Serializes starting and pausing PG between the YSQL lease manager and the heartbeater.
+  mutable std::mutex pg_start_mutex_;
+  mutable bool pg_awaiting_xcluster_lease_ GUARDED_BY(pg_start_mutex_) = false;
+  std::function<Status(void)> pg_restarter_ GUARDED_BY(pg_start_mutex_);
+  std::function<Status(void)> pg_killer_ GUARDED_BY(pg_start_mutex_);
+  std::function<Status(void)> conn_manager_restarter_ GUARDED_BY(pg_start_mutex_);
+
+  pgwrapper::PgConfigGenerator pg_config_generator_;
 
   // xCluster consumer.
   mutable std::mutex xcluster_consumer_mutex_;
@@ -666,15 +825,26 @@ class TabletServer : public DbServerBase, public TabletServerIf {
   std::unique_ptr<encryption::UniverseKeyManager> universe_key_manager_;
 
   std::atomic<yb::server::RpcAndWebServerBase*> cql_server_{nullptr};
-  std::atomic<yb::server::YCQLStatementStatsProvider*> cql_stmt_provider_{nullptr};
+  std::atomic<yb::server::YCQLServerExternalInterface*> cql_server_external_{nullptr};
 
   std::shared_ptr<ObjectLockTracker> object_lock_tracker_;
 
-  // Lock Manager to maintain table/object locking activity in memory.
-  tserver::TSLocalLockManagerPtr ts_local_lock_manager_ GUARDED_BY(lock_);
+  std::optional<YSQLLeaseManager> ysql_lease_manager_;
+  std::optional<ConnectivityPoller> connectivity_poller_;
 
   std::unique_ptr<docdb::ObjectLockSharedStateManager> object_lock_shared_state_manager_;
   OneTimeBool shutting_down_;
+
+  // Per-database list of pending relcache-init callbacks. The first caller for a database creates
+  // the entry and schedules MakeRelcacheInitConnection; subsequent callers append their callback
+  // and return without blocking. RelcacheInitConnectionDone drains the list when the operation
+  // finishes.
+  std::map<std::string, std::vector<StdStatusCallback>> in_flight_superuser_connections_
+      GUARDED_BY(lock_);
+
+#ifdef __linux__
+  std::unique_ptr<TServerCgroupManager> cgroup_manager_;
+#endif
 
   DISALLOW_COPY_AND_ASSIGN(TabletServer);
 };

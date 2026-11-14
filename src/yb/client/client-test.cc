@@ -42,9 +42,12 @@
 #include "yb/client/client-internal.h"
 #include "yb/client/client-test-util.h"
 #include "yb/client/client.h"
+#include "yb/client/client_master_rpc.h"
 #include "yb/client/client_utils.h"
 #include "yb/client/error.h"
+#include "yb/client/client_error.h"
 #include "yb/client/meta_cache.h"
+#include "yb/client/namespace_info.h"
 #include "yb/client/schema.h"
 #include "yb/client/session.h"
 #include "yb/client/table.h"
@@ -57,6 +60,7 @@
 #include "yb/client/xcluster_client.h"
 #include "yb/client/yb_op.h"
 
+#include "yb/dockv/doc_key.h"
 #include "yb/dockv/partial_row.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/ql_value.h"
@@ -64,11 +68,11 @@
 #include "yb/common/wire_protocol.h"
 
 #include "yb/consensus/consensus.proxy.h"
+#include "yb/consensus/metadata.pb.h"
 
 #include "yb/gutil/algorithm.h"
 #include "yb/gutil/atomicops.h"
 #include "yb/gutil/stl_util.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
 #include "yb/integration-tests/mini_cluster.h"
@@ -96,10 +100,13 @@
 #include "yb/tserver/mini_tablet_server.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/flags.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/countdown_latch.h"
+#include "yb/util/format.h"
 #include "yb/util/metrics.h"
 #include "yb/util/net/sockaddr.h"
 #include "yb/util/random_util.h"
@@ -284,7 +291,7 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
   void InsertTestRows(YBClient* client, const TableHandle& table, int num_rows, int first_row = 0) {
     auto session = CreateSession(client);
     for (int i = first_row; i < num_rows + first_row; i++) {
-      session->Apply(BuildTestRow(table, i));
+      session->Apply(BuildTestRow(session->arena(), table, i));
     }
     FlushSessionOrDie(session);
     ASSERT_NO_FATALS(CheckNoRpcOverflow());
@@ -298,7 +305,7 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
   void UpdateTestRows(const TableHandle& table, int lo, int hi) {
     auto session = CreateSession();
     for (int i = lo; i < hi; i++) {
-      session->Apply(UpdateTestRow(table, i));
+      session->Apply(UpdateTestRow(session->arena(), table, i));
     }
     FlushSessionOrDie(session);
     ASSERT_NO_FATALS(CheckNoRpcOverflow());
@@ -307,35 +314,38 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
   void DeleteTestRows(const TableHandle& table, int lo, int hi) {
     auto session = CreateSession();
     for (int i = lo; i < hi; i++) {
-      session->Apply(DeleteTestRow(table, i));
+      session->Apply(DeleteTestRow(session->arena(), table, i));
     }
     FlushSessionOrDie(session);
     ASSERT_NO_FATALS(CheckNoRpcOverflow());
   }
 
-  shared_ptr<YBqlWriteOp> BuildTestRow(const TableHandle& table, int index) {
-    auto insert = table.NewInsertOp();
+  shared_ptr<YBqlWriteOp> BuildTestRow(
+      const ThreadSafeArenaPtr& arena, const TableHandle& table, int index) {
+    auto insert = table.NewInsertOp(arena);
     auto req = insert->mutable_request();
     QLAddInt32HashValue(req, index);
     const auto& columns = table.schema().columns();
     table.AddInt32ColumnValue(req, columns[1].name(), index * 2);
-    table.AddStringColumnValue(req, columns[2].name(), StringPrintf("hello %d", index));
+    table.AddStringColumnValue(req, columns[2].name(), Format("hello $0", index));
     table.AddInt32ColumnValue(req, columns[3].name(), index * 3);
     return insert;
   }
 
-  shared_ptr<YBqlWriteOp> UpdateTestRow(const TableHandle& table, int index) {
-    auto update = table.NewUpdateOp();
+  shared_ptr<YBqlWriteOp> UpdateTestRow(
+      const ThreadSafeArenaPtr& arena, const TableHandle& table, int index) {
+    auto update = table.NewUpdateOp(arena);
     auto req = update->mutable_request();
     QLAddInt32HashValue(req, index);
     const auto& columns = table.schema().columns();
     table.AddInt32ColumnValue(req, columns[1].name(), index * 2 + 1);
-    table.AddStringColumnValue(req, columns[2].name(), StringPrintf("hello again %d", index));
+    table.AddStringColumnValue(req, columns[2].name(), Format("hello again $0", index));
     return update;
   }
 
-  shared_ptr<YBqlWriteOp> DeleteTestRow(const TableHandle& table, int index) {
-    auto del = table.NewDeleteOp();
+  shared_ptr<YBqlWriteOp> DeleteTestRow(
+      const ThreadSafeArenaPtr& arena, const TableHandle& table, int index) {
+    auto del = table.NewDeleteOp(arena);
     QLAddInt32HashValue(del->mutable_request(), index);
     return del;
   }
@@ -376,7 +386,8 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
   }
 
   void DoTestScanWithKeyPredicate() {
-    auto op = client_table_.NewReadOp();
+    auto session = client_->NewSession(60s);
+    auto op = client_table_.NewReadOp(session->arena());
     auto req = op->mutable_request();
 
     auto* const condition = req->mutable_where_expr()->mutable_condition();
@@ -384,7 +395,6 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
     client_table_.AddInt32Condition(condition, "key", QL_OP_GREATER_THAN_EQUAL, 5);
     client_table_.AddInt32Condition(condition, "key", QL_OP_LESS_THAN_EQUAL, 10);
     client_table_.AddColumns({"key"}, req);
-    auto session = client_->NewSession(60s);
     ASSERT_OK(session->TEST_ApplyAndFlush(op));
     ASSERT_EQ(QLResponsePB::YQL_STATUS_OK, op->response().status());
     auto rowblock = ql::RowsResult(op.get()).GetRowBlock();
@@ -478,7 +488,7 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
       }
     }
     if (!ts_found) {
-      return STATUS(InvalidArgument, strings::Substitute("Could not find tablet server $1", uuid));
+      return STATUS(InvalidArgument, Format("Could not find tablet server $0", uuid));
     }
 
     return Status::OK();
@@ -543,8 +553,8 @@ class ClientTest: public YBMiniClusterTestBase<MiniCluster> {
 
   Result<NamespaceId> GetPGNamespaceId() {
     master::GetNamespaceInfoResponsePB namespace_info;
-    RETURN_NOT_OK(client_->GetNamespaceInfo(
-        "" /* namespace_id */, kPgsqlKeyspaceName, YQL_DATABASE_PGSQL, &namespace_info));
+    RETURN_NOT_OK(
+        client_->GetNamespaceInfo(kPgsqlKeyspaceName, YQL_DATABASE_PGSQL, &namespace_info));
     return namespace_info.namespace_().id();
   }
 
@@ -615,8 +625,8 @@ class ClientTestForceMasterLookup :
   void SetUp() override {
     ClientTest::SetUp();
     // Do we want to force going to the master instead of using cache.
-    SetAtomicFlag(GetParam(), &FLAGS_TEST_force_master_lookup_all_tablets);
-    SetAtomicFlag(0.5, &FLAGS_TEST_simulate_lookup_timeout_probability);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_force_master_lookup_all_tablets) = GetParam();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_simulate_lookup_timeout_probability) = 0.5;
   }
 
 
@@ -690,8 +700,13 @@ TEST_F(ClientTest, TestPointThenRangeLookup) {
   ASSERT_EQ(tablets.size(), kNumTabletsPerTable);
 }
 
+// FindPartitionStartIndex is a free function, so this test needs no cluster. ASSERT_DEATH forks,
+// and forking a process with the mini cluster's hundreds of threads deadlocks the child under
+// TSAN, so run it on a fixture that starts nothing.
+class ClientTestNoCluster : public YBTest {};
+
 // Test sanity checks in FindPartitionStartIndex
-TEST_F(ClientTest, TestBadKeyRanges) {
+TEST_F_EX(ClientTest, TestBadKeyRanges, ClientTestNoCluster) {
   std::vector<std::string> partition_starts;
   const std::string low_key = "1111";
   const std::string high_key = "9999";
@@ -707,6 +722,98 @@ TEST_F(ClientTest, TestBadKeyRanges) {
   ASSERT_DEATH({
     FindPartitionStartIndex(partition_starts, high_key);
   }, "Invalid table partition list");
+}
+
+namespace {
+
+std::vector<size_t> SelectedPartitions(
+    const std::vector<std::string>& partitions, const std::vector<std::string>& prefixes) {
+  boost::dynamic_bitset<> mask(partitions.size());
+  for (const auto& prefix : prefixes) {
+    CHECK_OK(SelectPartitionsForPartitionKeyPrefix(partitions, prefix, mask));
+  }
+  std::vector<size_t> result;
+  for (size_t i = 0; i != mask.size(); ++i) {
+    if (mask[i]) {
+      result.push_back(i);
+    }
+  }
+  return result;
+}
+
+std::string HashPartitionKey(uint16_t hash) {
+  return PartitionSchema::EncodeMultiColumnHashValue(hash);
+}
+
+std::string RangeKey(
+    std::initializer_list<int32_t> values, SortOrder sort_order = SortOrder::kAscending) {
+  dockv::KeyEntryValues components;
+  for (auto value : values) {
+    components.push_back(dockv::KeyEntryValue::Int32(value, sort_order));
+  }
+  return dockv::DocKey(std::move(components)).Encode().ToStringBuffer();
+}
+
+// Encoded leading range components without the closing group end.
+std::string RangeKeyPrefix(
+    std::initializer_list<int32_t> values, SortOrder sort_order = SortOrder::kAscending) {
+  auto key = RangeKey(values, sort_order);
+  key.pop_back();
+  return key;
+}
+
+} // namespace
+
+TEST_F_EX(ClientTest, SelectPartitionsForHashPartitionKeys, ClientTestNoCluster) {
+  const std::vector<std::string> partitions = {
+      "", HashPartitionKey(0x4000), HashPartitionKey(0x8000), HashPartitionKey(0xC000)};
+  using Partitions = std::vector<size_t>;
+  ASSERT_EQ(SelectedPartitions(partitions, {}), Partitions{});
+  ASSERT_EQ(SelectedPartitions(partitions, {HashPartitionKey(0)}), Partitions{0});
+  ASSERT_EQ(SelectedPartitions(partitions, {HashPartitionKey(0x3FFF)}), Partitions{0});
+  ASSERT_EQ(SelectedPartitions(partitions, {HashPartitionKey(0x4000)}), Partitions{1});
+  ASSERT_EQ(SelectedPartitions(partitions, {HashPartitionKey(0xFFFF)}), Partitions{3});
+  ASSERT_EQ(
+      SelectedPartitions(partitions, {HashPartitionKey(0x9000), HashPartitionKey(0x9001)}),
+      Partitions{2});
+  ASSERT_EQ(
+      SelectedPartitions(partitions, {HashPartitionKey(0xC001), HashPartitionKey(0x10)}),
+      (Partitions{0, 3}));
+
+  boost::dynamic_bitset<> mask(partitions.size());
+  ASSERT_NOK(SelectPartitionsForPartitionKeyPrefix(partitions, "", mask));
+}
+
+TEST_F_EX(ClientTest, SelectPartitionsForRangePartitionKeyPrefixes, ClientTestNoCluster) {
+  const std::vector<std::string> partitions = {
+      "",
+      RangeKey({10}),
+      RangeKey({20, 5}),
+      RangeKey({30}),
+  };
+  using Partitions = std::vector<size_t>;
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({5})}), Partitions{0});
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({15})}), Partitions{1});
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({40})}), Partitions{3});
+  // Keys starting with 20 are split between the partitions starting at {10} and {20, 5}.
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({20})}), (Partitions{1, 2}));
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({20, 4})}), Partitions{1});
+  // A prefix sorts before a start key that extends it, so when a split point starts with the
+  // prefix, the partition before it is selected too. That costs a search, never a row.
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({20, 5})}), (Partitions{1, 2}));
+  ASSERT_EQ(SelectedPartitions(partitions, {RangeKeyPrefix({30})}), (Partitions{2, 3}));
+  ASSERT_EQ(
+      SelectedPartitions(partitions, {RangeKeyPrefix({5}), RangeKeyPrefix({40})}),
+      (Partitions{0, 3}));
+
+  // A descending key: 0 encodes as 7f ff ff ff, so the prefix ends in 0xff bytes. Keys starting
+  // with 0 sort between 10 and -5 and are split by the split point (0, 5).
+  constexpr auto kDesc = SortOrder::kDescending;
+  const std::vector<std::string> desc_partitions = {
+      "", RangeKey({10}, kDesc), RangeKey({0, 5}, kDesc), RangeKey({-5}, kDesc)};
+  ASSERT_EQ(SelectedPartitions(desc_partitions, {RangeKeyPrefix({0}, kDesc)}), (Partitions{1, 2}));
+  ASSERT_EQ(SelectedPartitions(desc_partitions, {RangeKeyPrefix({20}, kDesc)}), Partitions{0});
+  ASSERT_EQ(SelectedPartitions(desc_partitions, {RangeKeyPrefix({-9}, kDesc)}), Partitions{3});
 }
 
 TEST_F(ClientTest, TestKeyRangeFiltering) {
@@ -748,72 +855,6 @@ TEST_F(ClientTest, TestKeyRangeFiltering) {
     ASSERT_NO_FATALS(VerifyKeyRangeFiltering(partition_starts, tablets,
                      PartitionSchema::EncodeMultiColumnHashValue(start_idx),
                      PartitionSchema::EncodeMultiColumnHashValue(end_idx)));
-  }
-}
-
-TEST_F(ClientTest, TestKeyRangeUpperBoundFiltering) {
-  ASSERT_NO_FATALS(CreateTable(kTable3Name, 8, &client_table3_));
-
-  std::shared_ptr<YBTable> table;
-  ASSERT_OK(client_->OpenTable(kTable3Name, &table));
-
-  ASSERT_OK(ASSERT_RESULT(cluster_->GetLeaderMiniMaster())->master()->
-            WaitUntilCatalogManagerIsLeaderAndReadyForTests());
-
-  auto tablets = ASSERT_RESULT(client_->LookupAllTabletsFuture(
-      table, CoarseMonoClock::Now() + MonoDelta::FromSeconds(kLookupWaitTimeSecs)).get());
-
-  std::vector<std::string> partitions;
-  partitions.reserve(tablets.size());
-  for (const auto& tablet : tablets) {
-    partitions.push_back(tablet->partition().partition_key_start());
-  }
-  std::sort(partitions.begin(), partitions.end());
-
-  // Special case: upper bound is not set, means upper bound is +Inf.
-  PgsqlReadRequestPB req;
-  auto wrapper = ASSERT_RESULT(TEST_FindPartitionKeyByUpperBound(partitions, req));
-  ASSERT_EQ(wrapper.get(), partitions.back());
-
-  // General cases.
-  for (bool is_inclusive : { true, false }) {
-    for (size_t idx = 0; idx < partitions.size(); ++idx) {
-      auto check_key = [&partitions, &req, idx, is_inclusive](const std::string& key) -> Status {
-        SCHECK(!key.empty(), IllegalState, "Invalid key");
-        req.clear_upper_bound();
-        req.mutable_upper_bound()->set_key(key);
-        req.mutable_upper_bound()->set_is_inclusive(is_inclusive);
-        auto* expected = &partitions[idx];
-        // If the key is the same as the lower partition bound and exclusive, the previous partition
-        // is the correct target.
-        if (!is_inclusive && *expected == key) {
-          SCHECK_GT(idx, 0, IllegalState, "Invalid partitions, first partition key must be empty");
-          expected = &partitions[idx - 1];
-        }
-        auto result = VERIFY_RESULT_REF(TEST_FindPartitionKeyByUpperBound(partitions, req));
-        SCHECK_EQ(*expected, result, IllegalState, Format(
-            "idx = $0, is_inclusive = $1, upper_bound = \"$2\"",
-            idx, is_inclusive, FormatBytesAsStr(req.upper_bound().key())));
-        return Status::OK();
-      };
-
-      // Get key and calculate bounds.
-      const auto& key = partitions[idx];
-      const uint16_t start = key.empty() ? 0 : PartitionSchema::DecodeMultiColumnHashValue(key);
-      const uint16_t last  = (idx < partitions.size() - 1 ?
-          PartitionSchema::DecodeMultiColumnHashValue(partitions[idx + 1]) :
-          std::numeric_limits<decltype(start)>::max()) - 1;
-
-      // 1. Upper bound matches partition start.
-      ASSERT_OK(check_key(PartitionSchema::EncodeMultiColumnHashValue(start)));
-
-      // 2. Upper bound matches partition last key.
-      ASSERT_OK(check_key(PartitionSchema::EncodeMultiColumnHashValue(last)));
-
-      // 3. Upper bound matches some middle key from partition.
-      const auto middle = start + ((last - start) / 2);
-      ASSERT_OK(check_key(PartitionSchema::EncodeMultiColumnHashValue(middle)));
-    }
   }
 }
 
@@ -929,10 +970,10 @@ TEST_F(ClientTest, TestScanMultiTablet) {
   // tablet, except the first which is empty.
     auto session = CreateSession();
   for (int i = 1; i < 5; i++) {
-    session->Apply(BuildTestRow(table, 2 + (i * 10)));
-    session->Apply(BuildTestRow(table, 3 + (i * 10)));
-    session->Apply(BuildTestRow(table, 5 + (i * 10)));
-    session->Apply(BuildTestRow(table, 7 + (i * 10)));
+    session->Apply(BuildTestRow(session->arena(), table, 2 + (i * 10)));
+    session->Apply(BuildTestRow(session->arena(), table, 3 + (i * 10)));
+    session->Apply(BuildTestRow(session->arena(), table, 5 + (i * 10)));
+    session->Apply(BuildTestRow(session->arena(), table, 7 + (i * 10)));
   }
   FlushSessionOrDie(session);
 
@@ -941,8 +982,8 @@ TEST_F(ClientTest, TestScanMultiTablet) {
 
   // Update every other row
   for (int i = 1; i < 5; ++i) {
-    session->Apply(UpdateTestRow(table, 2 + i * 10));
-    session->Apply(UpdateTestRow(table, 5 + i * 10));
+    session->Apply(UpdateTestRow(session->arena(), table, 2 + i * 10));
+    session->Apply(UpdateTestRow(session->arena(), table, 5 + i * 10));
   }
   FlushSessionOrDie(session);
 
@@ -951,8 +992,8 @@ TEST_F(ClientTest, TestScanMultiTablet) {
 
   // Delete half the rows
   for (int i = 1; i < 5; ++i) {
-    session->Apply(DeleteTestRow(table, 5 + i*10));
-    session->Apply(DeleteTestRow(table, 7 + i*10));
+    session->Apply(DeleteTestRow(session->arena(), table, 5 + i*10));
+    session->Apply(DeleteTestRow(session->arena(), table, 7 + i*10));
   }
   FlushSessionOrDie(session);
 
@@ -961,8 +1002,8 @@ TEST_F(ClientTest, TestScanMultiTablet) {
 
   // Delete rest of rows
   for (int i = 1; i < 5; ++i) {
-    session->Apply(DeleteTestRow(table, 2 + i*10));
-    session->Apply(DeleteTestRow(table, 3 + i*10));
+    session->Apply(DeleteTestRow(session->arena(), table, 2 + i*10));
+    session->Apply(DeleteTestRow(session->arena(), table, 3 + i*10));
   }
   FlushSessionOrDie(session);
 
@@ -1185,7 +1226,7 @@ TEST_F(ClientTest, DISABLED_TestInsertSingleRowManualBatch) {
   auto session = CreateSession();
   ASSERT_FALSE(session->TEST_HasPendingOperations());
 
-  auto insert = client_table_.NewInsertOp();
+  auto insert = client_table_.NewInsertOp(session->arena());
   // Try inserting without specifying a key: should fail.
   client_table_.AddInt32ColumnValue(insert->mutable_request(), "int_val", 54321);
   client_table_.AddStringColumnValue(insert->mutable_request(), "string_val", "hello world");
@@ -1208,7 +1249,7 @@ void ApplyInsertToSession(YBSession* session,
                                     int int_val,
                                     const char* string_val,
                                     std::shared_ptr<YBqlOp>* op = nullptr) {
-  auto insert = table.NewInsertOp();
+  auto insert = table.NewInsertOp(session->arena());
   QLAddInt32HashValue(insert->mutable_request(), row_key);
   table.AddInt32ColumnValue(insert->mutable_request(), "int_val", int_val);
   table.AddStringColumnValue(insert->mutable_request(), "string_val", string_val);
@@ -1219,19 +1260,19 @@ void ApplyInsertToSession(YBSession* session,
 }
 
 void ApplyUpdateToSession(YBSession* session,
-                                    const TableHandle& table,
-                                    int row_key,
-                                    int int_val) {
-  auto update = table.NewUpdateOp();
+                          const TableHandle& table,
+                          int row_key,
+                          int int_val) {
+  auto update = table.NewUpdateOp(session->arena());
   QLAddInt32HashValue(update->mutable_request(), row_key);
   table.AddInt32ColumnValue(update->mutable_request(), "int_val", int_val);
   session->Apply(update);
 }
 
 void ApplyDeleteToSession(YBSession* session,
-                                    const TableHandle& table,
-                                    int row_key) {
-  auto del = table.NewDeleteOp();
+                          const TableHandle& table,
+                          int row_key) {
+  auto del = table.NewDeleteOp(session->arena());
   QLAddInt32HashValue(del->mutable_request(), row_key);
   session->Apply(del);
 }
@@ -1254,16 +1295,16 @@ TEST_F(ClientTest, TestWriteTimeout) {
     ASSERT_TRUE(error->status().IsTimedOut()) << error->status().ToString();
     ASSERT_TRUE(std::regex_match(
         error->status().ToString(),
-        std::regex(".*GetTableLocations \\{.*\\} timed out after deadline expired, passed.*")))
+        std::regex(".*LookupByKeyRpc \\{.*\\} timed out after deadline expired, passed.*")))
         << error->status().ToString();
   }
 
   LOG(INFO) << "Time out the actual write on the tablet server";
   {
     google::FlagSaver saver;
-    SetAtomicFlag(true, &FLAGS_log_inject_latency);
-    SetAtomicFlag(110, &FLAGS_log_inject_latency_ms_mean);
-    SetAtomicFlag(0, &FLAGS_log_inject_latency_ms_stddev);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_inject_latency) = true;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_inject_latency_ms_mean) = 110;
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_log_inject_latency_ms_stddev) = 0;
 
     ApplyInsertToSession(session.get(), client_table_, 1, 1, "row");
     const auto flush_status = session->TEST_FlushAndGetOpsErrors();
@@ -1292,6 +1333,22 @@ TEST_F(ClientTest, TestAsyncFlushResponseAfterSessionDropped) {
   ASSERT_FALSE(session->HasNotFlushedOperations());
   session.reset();
   ASSERT_EQ(flush_future.wait_for(3min), std::future_status::ready);
+}
+
+// The session releases the buffers holder before the flush callback, so the caller can reuse the
+// buffers right away.
+TEST_F(ClientTest, FlushReleasesBuffersHolderBeforeCallback) {
+  auto session = CreateSession();
+  ApplyInsertToSession(session.get(), client_table_, 1, 1, "row");
+  auto holder = std::make_shared<int>(0);
+  std::weak_ptr<int> weak_holder = holder;
+  std::promise<std::pair<Status, bool>> promise;
+  session->FlushAsync([&weak_holder, &promise](FlushStatus* flush_status) {
+    promise.set_value({flush_status->status, weak_holder.expired()});
+  }, std::move(holder));
+  auto [status, released] = promise.get_future().get();
+  ASSERT_OK(status);
+  ASSERT_TRUE(released);
 }
 
 TEST_F(ClientTest, TestSessionClose) {
@@ -2237,7 +2294,7 @@ TEST_F(ClientTest, TestCreateTableWithTooManyTablets) {
   ASSERT_TRUE(s.IsInvalidArgument());
   ASSERT_STR_CONTAINS(
       s.ToString(),
-      strings::Substitute(
+      Format(
           "The requested number of tablets ($0) is over the permitted maximum ($1)", many_tablets,
           FLAGS_replication_factor));
 }
@@ -2345,7 +2402,8 @@ TEST_F(ClientTest, TestReadFromFollower) {
   // rejected due to staleness. To avoid this situation, we'll wait until all followers
   // have at least 1 op from the leader.
   ASSERT_NO_FATALS(InsertTestRows(table, 1));
-  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(cluster_.get(), CoarseMonoClock::Now() + 5s));
+  ASSERT_OK(WaitAllReplicasSynchronizedWithLeader(
+      cluster_.get(), CoarseMonoClock::Now() + 5s, RequireLeaderIsReady::kFalse));
 
   ASSERT_NO_FATALS(InsertTestRows(table, FLAGS_test_scan_num_rows));
 
@@ -2420,7 +2478,7 @@ TEST_F(ClientTest, TestReadFromFollower) {
       ASSERT_FALSE(seen_key[key]);
       seen_key[key] = true;
       ASSERT_EQ(key * 2, row.column(1).int32_value());
-      ASSERT_EQ(StringPrintf("hello %d", key), row.column(2).string_value());
+      ASSERT_EQ(Format("hello $0", key), row.column(2).string_value());
       ASSERT_EQ(key * 3, row.column(3).int32_value());
     }
   }
@@ -2462,12 +2520,13 @@ TEST_F(ClientTest, TestCreateTableWithRangePartition) {
   // Write to the PGSQL table.
   shared_ptr<YBTable> pgsq_table;
   EXPECT_OK(client_->OpenTable(kPgsqlTableId , &pgsq_table));
+  auto arena = SharedThreadSafeArena();
   rpc::Sidecars sidecars;
-  auto pgsql_write_op = client::YBPgsqlWriteOp::NewInsert(pgsq_table, &sidecars);
-  PgsqlWriteRequestPB* psql_write_request = pgsql_write_op->mutable_request();
+  auto pgsql_write_op = client::YBPgsqlWriteOp::NewInsert(pgsq_table, arena, &sidecars);
+  auto* psql_write_request = pgsql_write_op->mutable_request();
 
-  psql_write_request->add_range_column_values()->mutable_value()->set_string_value("pgsql_key1");
-  PgsqlColumnValuePB* pgsql_column = psql_write_request->add_column_values();
+  psql_write_request->add_range_column_values()->mutable_value()->ref_string_value("pgsql_key1");
+  auto* pgsql_column = psql_write_request->add_column_values();
   // 1 is the index for column value.
 
   pgsql_column->set_column_id(pgsq_table->schema().ColumnId(kColIdx));
@@ -2488,10 +2547,10 @@ TEST_F(ClientTest, TestCreateTableWithRangePartition) {
   // Write to the YQL table.
   client::TableHandle table;
   EXPECT_OK(table.Open(yql_table_name, client_.get()));
-  std::shared_ptr<YBqlWriteOp> write_op = table.NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
-  QLWriteRequestPB* const req = write_op->mutable_request();
-  req->add_range_column_values()->mutable_value()->set_string_value("key1");
-  QLColumnValuePB* column = req->add_column_values();
+  auto write_op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
+  auto* const req = write_op->mutable_request();
+  req->add_range_column_values()->mutable_value()->ref_string_value("key1");
+  auto* column = req->add_column_values();
   // 1 is the index for column value.
   column->set_column_id(pgsq_table->schema().ColumnId(kColIdx));
   column->mutable_expr()->mutable_value()->set_int64_value(kKeyValue);
@@ -2665,22 +2724,19 @@ TEST_F(ClientTest, GetNamespaceInfo) {
       nullptr /* txn */, true /* colocated */));
 
   // CQL non-colocated.
-  ASSERT_OK(
-      client_->GetNamespaceInfo("" /* namespace_id */, kKeyspaceName, YQL_DATABASE_CQL, &resp));
+  ASSERT_OK(client_->GetNamespaceInfo(kKeyspaceName, YQL_DATABASE_CQL, &resp));
   ASSERT_EQ(resp.namespace_().name(), kKeyspaceName);
   ASSERT_EQ(resp.namespace_().database_type(), YQL_DATABASE_CQL);
   ASSERT_FALSE(resp.colocated());
 
   // SQL colocated.
-  ASSERT_OK(client_->GetNamespaceInfo(
-      "" /* namespace_id */, kPgsqlKeyspaceName, YQL_DATABASE_PGSQL, &resp));
+  ASSERT_OK(client_->GetNamespaceInfo(kPgsqlKeyspaceName, YQL_DATABASE_PGSQL, &resp));
   ASSERT_EQ(resp.namespace_().name(), kPgsqlKeyspaceName);
   ASSERT_EQ(resp.namespace_().database_type(), YQL_DATABASE_PGSQL);
   ASSERT_TRUE(resp.colocated());
   auto namespace_id = resp.namespace_().id();
 
-  ASSERT_OK(
-      client_->GetNamespaceInfo(namespace_id, "" /* namespace_name */, YQL_DATABASE_PGSQL, &resp));
+  ASSERT_OK(client_->GetNamespaceInfo(namespace_id, &resp));
   ASSERT_EQ(resp.namespace_().id(), namespace_id);
   ASSERT_EQ(resp.namespace_().name(), kPgsqlKeyspaceName);
   ASSERT_EQ(resp.namespace_().database_type(), YQL_DATABASE_PGSQL);
@@ -2795,12 +2851,13 @@ TEST_F(ClientTest, TestMetacacheRefreshWhenSentToWrongLeader) {
   shared_ptr<YBTable> pgsql_table;
   EXPECT_OK(client_->OpenTable(kPgsqlTableId, &pgsql_table));
   std::shared_ptr<YBSession> session = CreateSession(client_.get());
+  auto arena = SharedThreadSafeArena();
   rpc::Sidecars sidecars;
   auto create_insert_pgsql_row = [&](const std::string& key) -> YBPgsqlWriteOpPtr {
-    auto pgsql_write_op = client::YBPgsqlWriteOp::NewInsert(pgsql_table, &sidecars);
-    PgsqlWriteRequestPB* psql_write_request = pgsql_write_op->mutable_request();
-    psql_write_request->add_range_column_values()->mutable_value()->set_string_value(key);
-    PgsqlColumnValuePB* pgsql_column = psql_write_request->add_column_values();
+    auto pgsql_write_op = client::YBPgsqlWriteOp::NewInsert(pgsql_table, arena, &sidecars);
+    auto* psql_write_request = pgsql_write_op->mutable_request();
+    psql_write_request->add_range_column_values()->mutable_value()->dup_string_value(key);
+    auto* pgsql_column = psql_write_request->add_column_values();
     pgsql_column->set_column_id(pgsql_table->schema().ColumnId(1));
     pgsql_column->mutable_expr()->mutable_value()->set_int64_value(3);
     return pgsql_write_op;
@@ -2899,6 +2956,185 @@ TEST_F(ClientTest, TestMetacacheRefreshWhenSentToWrongLeader) {
   ASSERT_EQ(attempt_num, 2);
 }
 
+namespace {
+
+constexpr auto kInsertMissingPeersSyncPoint =
+    "MetaCache::DoRefreshTabletInfoWithConsensusInfo:BeforeInsertMissingPeers";
+
+// Builds a TabletConsensusInfoPB from the master's tablet locations, as a tablet server would
+// piggyback onto a response.
+tserver::TabletConsensusInfoPB MakeTabletConsensusInfo(
+    const master::TabletLocationsPB& locations, const std::string& leader_uuid,
+    int64_t committed_op_index) {
+  tserver::TabletConsensusInfoPB info;
+  info.set_tablet_id(locations.tablet_id());
+  auto& consensus_state = *info.mutable_consensus_state();
+  consensus_state.set_current_term(1);
+  consensus_state.set_leader_uuid(leader_uuid);
+  auto& config = *consensus_state.mutable_config();
+  config.set_committed_op_index(committed_op_index);
+  for (const auto& replica : locations.replicas()) {
+    const auto& ts_info = replica.ts_info();
+    auto& peer = *config.add_peers();
+    peer.set_permanent_uuid(ts_info.permanent_uuid());
+    peer.set_member_type(consensus::PeerMemberType::VOTER);
+    *peer.mutable_last_known_private_addr() = ts_info.private_rpc_addresses();
+    *peer.mutable_last_known_broadcast_addr() = ts_info.broadcast_addresses();
+    *peer.mutable_cloud_info() = ts_info.cloud_info();
+  }
+  return info;
+}
+
+struct RefreshBurstResult {
+  int num_accepted = 0;
+  // Number of threads that took the exclusive lock to cache an unknown peer.
+  int num_escalated = 0;
+};
+
+// Hands the same consensus info to num_threads threads and releases them together.
+RefreshBurstResult ApplyConsensusInfoConcurrently(
+    YBClient* client, const tserver::TabletConsensusInfoPB& info, int num_threads) {
+  std::atomic<int> num_accepted{0};
+  std::atomic<int> num_escalated{0};
+  auto* sync_point = yb::SyncPoint::GetInstance();
+  sync_point->SetCallBack(kInsertMissingPeersSyncPoint, [&num_escalated](void*) {
+    num_escalated.fetch_add(1, std::memory_order_relaxed);
+  });
+  sync_point->EnableProcessing();
+
+  {
+    CountDownLatch start(1);
+    TestThreadHolder threads;
+    for (int i = 0; i != num_threads; ++i) {
+      threads.AddThreadFunctor([client, &info, &num_accepted, &start] {
+        start.Wait();
+        if (client->RefreshTabletInfoWithConsensusInfo(info)) {
+          num_accepted.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+    start.CountDown();
+    threads.JoinAll();
+  }
+
+  sync_point->DisableProcessing();
+  sync_point->ClearAllCallBacks();
+  return {
+      .num_accepted = num_accepted.load(std::memory_order_relaxed),
+      .num_escalated = num_escalated.load(std::memory_order_relaxed)};
+}
+
+}  // namespace
+
+// A burst of identical consensus info refreshes should apply exactly once, with the rest
+// discarded without taking the exclusive lock.
+TEST_F(ClientTest, TestMetacachePartialRefreshDiscardsRedundantResponses) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_metacache_partial_refresh) = true;
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(client_->GetTabletsFromTableId(kPgsqlTableId, 0, &tablets));
+  const auto& locations = tablets.Get(0);
+  const auto& tablet_id = locations.tablet_id();
+
+  // Populates ts_cache_ with an entry for every peer of this tablet.
+  auto remote_tablet =
+      ASSERT_RESULT(GetRemoteTablet(tablet_id, /* use_cache= */ false, client_.get()));
+
+  std::vector<std::string> peer_uuids;
+  for (const auto& replica : locations.replicas()) {
+    peer_uuids.push_back(replica.ts_info().permanent_uuid());
+  }
+  ASSERT_EQ(peer_uuids.size(), 3);
+
+  // Concurrent readers that should never observe the opid index go backwards or the replica list
+  // partially rebuilt.
+  TestThreadHolder readers;
+  for (int i = 0; i != 4; ++i) {
+    readers.AddThreadFunctor([this, &tablet_id, &remote_tablet, &peer_uuids, &readers] {
+      auto last_opid_index = internal::RemoteTablet::kUnknownOpIdIndex;
+      while (!readers.stop_flag().load(std::memory_order_relaxed)) {
+        auto opid_index = client_->GetRaftConfigOpidIndex(tablet_id);
+        ASSERT_GE(opid_index, last_opid_index);
+        last_opid_index = opid_index;
+        ASSERT_EQ(remote_tablet->GetRemoteTabletServers().size(), peer_uuids.size());
+      }
+    });
+  }
+
+  const auto base_opid_index = remote_tablet->raft_config_opid_index();
+  for (size_t round = 0; round != 5; ++round) {
+    const auto& leader_uuid = peer_uuids[round % peer_uuids.size()];
+    const auto opid_index = base_opid_index + 1 + static_cast<int64_t>(round);
+    const auto info = MakeTabletConsensusInfo(locations, leader_uuid, opid_index);
+
+    const auto result =
+        ApplyConsensusInfoConcurrently(client_.get(), info, /* num_threads= */ 16);
+    ASSERT_EQ(result.num_accepted, 1) << "round " << round;
+    ASSERT_EQ(result.num_escalated, 0) << "round " << round;
+
+    ASSERT_EQ(remote_tablet->raft_config_opid_index(), opid_index);
+    ASSERT_EQ(remote_tablet->current_leader_uuid(), leader_uuid);
+    auto* leader = remote_tablet->LeaderTServer();
+    ASSERT_ONLY_NOTNULL(leader);
+    ASSERT_EQ(leader->permanent_uuid(), leader_uuid)
+        << "replicas: " << remote_tablet->ReplicasAsString();
+  }
+
+  readers.Stop();
+}
+
+// A refresh with a previously-unseen peer must escalate to the exclusive lock to cache it, then
+// retry. A burst racing through that path should still apply exactly once.
+TEST_F(ClientTest, TestMetacachePartialRefreshCachesUnknownRaftPeer) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_metacache_partial_refresh) = true;
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> tablets;
+  ASSERT_OK(client_->GetTabletsFromTableId(kPgsqlTableId, 0, &tablets));
+  const auto& locations = tablets.Get(0);
+  const auto& tablet_id = locations.tablet_id();
+
+  auto remote_tablet =
+      ASSERT_RESULT(GetRemoteTablet(tablet_id, /* use_cache= */ false, client_.get()));
+
+  const auto& leader_uuid = locations.replicas(0).ts_info().permanent_uuid();
+  const auto opid_index = remote_tablet->raft_config_opid_index() + 1;
+  auto info = MakeTabletConsensusInfo(locations, leader_uuid, opid_index);
+
+  // A peer not in ts_cache_ yet.
+  const std::string kUnknownPeerUuid(32, 'a');
+  auto& config = *info.mutable_consensus_state()->mutable_config();
+  auto unknown_peer = config.peers(0);
+  unknown_peer.set_permanent_uuid(kUnknownPeerUuid);
+  *config.add_peers() = unknown_peer;
+
+  const auto result = ApplyConsensusInfoConcurrently(client_.get(), info, /* num_threads= */ 16);
+  ASSERT_EQ(result.num_accepted, 1);
+  ASSERT_GE(result.num_escalated, 1);
+
+  ASSERT_EQ(remote_tablet->raft_config_opid_index(), opid_index);
+  ASSERT_EQ(remote_tablet->current_leader_uuid(), leader_uuid);
+
+  std::vector<std::string> replica_uuids;
+  for (auto* ts : remote_tablet->GetRemoteTabletServers()) {
+    replica_uuids.push_back(ts->permanent_uuid());
+  }
+  ASSERT_EQ(replica_uuids.size(), locations.replicas_size() + 1);
+  ASSERT_EQ(std::count(replica_uuids.begin(), replica_uuids.end(), kUnknownPeerUuid), 1)
+      << "replicas: " << remote_tablet->ReplicasAsString();
+
+  // The peer is now cached, so this should not need the exclusive lock again.
+  auto next_info = info;
+  next_info.mutable_consensus_state()->mutable_config()->set_committed_op_index(opid_index + 1);
+  const auto next_result =
+      ApplyConsensusInfoConcurrently(client_.get(), next_info, /* num_threads= */ 16);
+  ASSERT_EQ(next_result.num_accepted, 1);
+  ASSERT_EQ(next_result.num_escalated, 0);
+}
+
+// Note: This class has custom initialization for postgres instead of using
+// MiniTabletServer::SetPgServerHandlers. Hence tests would not work if they restart the tserver
+// hosting the ysql connections, and try to create a new connection. Avoid inheriting this class
+// for other tests.
 class ColocationClientTest: public ClientTest {
  public:
   void SetUp() override {
@@ -2939,7 +3175,7 @@ class ColocationClientTest: public ClientTest {
 
   Status InitPostgres() {
     auto pg_ts = RandomElement(cluster_->mini_tablet_servers());
-    auto port = cluster_->AllocateFreePort();
+    auto port = pg_ts->server()->pgsql_proxy_bind_address().port();
     pgwrapper::PgProcessConf pg_process_conf =
         VERIFY_RESULT(pgwrapper::PgProcessConf::CreateValidateAndRunInitDb(
             AsString(Endpoint(pg_ts->bound_rpc_addr().address(), port)),
@@ -2952,9 +3188,11 @@ class ColocationClientTest: public ClientTest {
               << ":" << pg_process_conf.pg_port << ", data: " << pg_process_conf.data_dir
               << ", pgsql webserver port: " << FLAGS_pgsql_proxy_webserver_port;
     pg_supervisor_ = std::make_unique<pgwrapper::PgSupervisor>(pg_process_conf, pg_ts->server());
-    RETURN_NOT_OK(pg_supervisor_->Start());
+    RETURN_NOT_OK(pg_supervisor_->StartAndMaybePause());
 
     pg_host_port_ = HostPort(pg_process_conf.listen_addresses, pg_process_conf.pg_port);
+
+    RETURN_NOT_OK(pg_ts->server()->StartYSQLLeaseRefresher());
     return Status::OK();
   }
 
@@ -3080,6 +3318,112 @@ TEST_F(ClientTest, LegacyColocatedDBColocatedTablesLookupTablet) {
   ASSERT_EQ(lookup_serial_stop, lookup_serial_start + 1);
 }
 
+namespace {
+
+auto MakePartitionList(PartitionListVersion version) -> VersionedTablePartitionListPtr {
+  auto partition_list = std::make_shared<VersionedTablePartitionList>();
+  partition_list->version = version;
+  return partition_list;
+}
+
+} // namespace
+
+TEST_F(ClientTest, MetaCacheIgnoreNonTargetTable) {
+  const TableId kMainTableId = "main_table";
+  const TableId kVectorTableId = "vector_table";
+  const TabletId kTabletId = "tablet_1";
+  constexpr PartitionListVersion kMainTableVersion = 100;
+  constexpr PartitionListVersion kVectorTableVersion = 200;
+
+  auto& meta_cache = *client_->data_->meta_cache_;
+  meta_cache.InvalidateTableCache(kMainTableId, MakePartitionList(kMainTableVersion));
+  meta_cache.InvalidateTableCache(kVectorTableId, MakePartitionList(kVectorTableVersion));
+
+  master::TabletLocationsPB location;
+  location.set_tablet_id(kTabletId);
+  location.mutable_partition()->set_partition_key_start("");
+  location.mutable_partition()->set_partition_key_end("");
+  location.add_table_ids(kMainTableId);
+  location.add_table_ids(kVectorTableId);
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> locations;
+  *locations.Add() = location;
+
+  // Process tablet locations should ignore non-target tables.
+  ASSERT_OK(meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext { kVectorTableId, kVectorTableVersion }));
+
+  // Standard read path.
+  const auto stale_status = meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext { kMainTableId, kVectorTableVersion });
+  ASSERT_NOK(stale_status);
+  ASSERT_EQ(ClientError(stale_status), ClientErrorCode::kTablePartitionListIsStale);
+}
+
+TEST_F(ClientTest, MetaCacheAllowsMissingTargetTableForDeletedLocation) {
+  const TableId kTargetTableId = "target_table";
+  const TableId kOtherTableId = "other_table";
+  constexpr PartitionListVersion kTargetTableVersion = 100;
+
+  auto& meta_cache = *client_->data_->meta_cache_;
+  meta_cache.InvalidateTableCache(kTargetTableId, MakePartitionList(kTargetTableVersion));
+  meta_cache.InvalidateTableCache(kOtherTableId, MakePartitionList(kTargetTableVersion));
+
+  master::TabletLocationsPB location;
+  location.set_tablet_id("tablet_1");
+  location.mutable_partition()->set_partition_key_start("");
+  location.mutable_partition()->set_partition_key_end("");
+  location.set_stale(false);
+  location.set_is_deleted(true);
+  location.add_table_ids(kOtherTableId);
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> locations;
+  *locations.Add() = location;
+
+  ASSERT_OK(meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext{kTargetTableId, kTargetTableVersion}));
+}
+
+TEST_F(ClientTest, MetaCacheVectorLookupKeepsMainTableLookupUsable) {
+  const TableId kMainTableId = "main_table";
+  const TableId kVectorTableId = "vector_table";
+  const TabletId kTabletId = "tablet_1";
+  constexpr PartitionListVersion kMainTableVersion = 100;
+  constexpr PartitionListVersion kVectorTableVersion = 200;
+
+  auto& meta_cache = *client_->data_->meta_cache_;
+  meta_cache.InvalidateTableCache(kMainTableId, MakePartitionList(kMainTableVersion));
+  meta_cache.InvalidateTableCache(kVectorTableId, MakePartitionList(kVectorTableVersion));
+
+  master::TabletLocationsPB location;
+  location.set_tablet_id(kTabletId);
+  location.mutable_partition()->set_partition_key_start("");
+  location.mutable_partition()->set_partition_key_end("");
+  location.add_table_ids(kMainTableId);
+  location.add_table_ids(kVectorTableId);
+
+  google::protobuf::RepeatedPtrField<master::TabletLocationsPB> locations;
+  *locations.Add() = location;
+
+  ASSERT_OK(meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext{kVectorTableId, kVectorTableVersion}));
+
+  // Main table should still use its own partition list version and process successfully.
+  ASSERT_OK(meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext{kMainTableId, kMainTableVersion}));
+
+  const auto stale_status = meta_cache.ProcessTabletLocations(
+      locations, internal::AllowSplitTablet::kFalse,
+      internal::LookupContext{kMainTableId, kVectorTableVersion});
+  ASSERT_NOK(stale_status);
+  ASSERT_EQ(ClientError(stale_status), ClientErrorCode::kTablePartitionListIsStale);
+}
+
 class ClientTestWithHashAndRangePk : public ClientTest {
  public:
   void SetUp() override {
@@ -3093,8 +3437,9 @@ class ClientTestWithHashAndRangePk : public ClientTest {
     ClientTest::SetUp();
   }
 
-  shared_ptr<YBqlWriteOp> BuildTestRow(const TableHandle& table, int h, int r, int v) {
-    auto insert = table.NewInsertOp();
+  shared_ptr<YBqlWriteOp> BuildTestRow(
+      const ThreadSafeArenaPtr& arena, const TableHandle& table, int h, int r, int v) {
+    auto insert = table.NewInsertOp(arena);
     auto req = insert->mutable_request();
     QLAddInt32HashValue(req, h);
     const auto& columns = table.schema().columns();
@@ -3132,7 +3477,7 @@ TEST_F_EX(ClientTest, EmptiedBatcherFlush, ClientTestWithHashAndRangePk) {
         }
         auto session = CreateSession(client_.get());
         for (int r = 0; r < num_rows_per_batch; r++) {
-          session->Apply(BuildTestRow(client_table_, batch_hash_key, r, 0));
+          session->Apply(BuildTestRow(session->arena(), client_table_, batch_hash_key, r, 0));
         }
         auto flush_future = session->FlushFuture();
         ASSERT_EQ(flush_future.wait_for(kFlushTimeout), std::future_status::ready)
@@ -3204,6 +3549,48 @@ TEST_F_EX(ClientTest, IsMultiMasterWithFailingHostnameResolution, ClientTestWith
   // master addresses currently doesn't resolve. Thus, we should be able to find the new master
   // leader and complete the request.
   ASSERT_RESULT(client_->ListTables());
+}
+
+// Supplies the response directly. Reaching ClientMasterRpcBase::Finished with a response error
+// while the client is shutting down would otherwise require the master reply to land inside the
+// window after YBClient::Shutdown sets closing_.
+class ResponseErrorRpc : public internal::ClientMasterRpc<
+    master::GetNamespaceInfoRequestPB, master::GetNamespaceInfoResponsePB> {
+ public:
+  ResponseErrorRpc(YBClient* client, CoarseTimePoint deadline)
+      : ClientMasterRpc(client, deadline) {
+    auto& error = *resp_.mutable_error();
+    error.set_code(master::MasterErrorPB::OBJECT_NOT_FOUND);
+    StatusToPB(STATUS(NotFound, "Keyspace not found"), error.mutable_status());
+  }
+
+  using internal::ClientMasterRpcBase::Finished;
+
+  std::string ToString() const override { return "ResponseErrorRpc"; }
+
+  const std::optional<Status>& processed_status() const { return processed_status_; }
+
+ private:
+  void CallRemoteMethod() override {}
+
+  void ProcessResponse(const Status& status) override { processed_status_ = status; }
+
+  std::optional<Status> processed_status_;
+};
+
+TEST_F(ClientTest, MasterRpcReportsResponseErrorWhileShuttingDown) {
+  auto client = ASSERT_RESULT(YBClientBuilder()
+      .add_master_server_addr(ToString(cluster_->mini_master()->bound_rpc_addr()))
+      .Build());
+  auto rpc = std::make_shared<ResponseErrorRpc>(client.get(), CoarseMonoClock::Now() + 10s);
+
+  client->Shutdown();
+  rpc->Finished(Status::OK());
+
+  ASSERT_TRUE(rpc->processed_status().has_value());
+  ASSERT_TRUE(rpc->processed_status()->IsNotFound()) << *rpc->processed_status();
+  ASSERT_EQ(master::MasterError(*rpc->processed_status()),
+            master::MasterErrorPB::OBJECT_NOT_FOUND);
 }
 
 }  // namespace client

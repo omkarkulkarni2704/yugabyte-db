@@ -34,10 +34,9 @@
 #include "yb/consensus/retryable_requests.h"
 
 #include "yb/docdb/consensus_frontier.h"
-#include "yb/dockv/doc_key.h"
 #include "yb/docdb/docdb_rocksdb_util.h"
+#include "yb/dockv/doc_key.h"
 
-#include "yb/rocksdb/metadata.h"
 #include "yb/rocksdb/utilities/checkpoint.h"
 
 #include "yb/rpc/messenger.h"
@@ -102,14 +101,14 @@ METRIC_DECLARE_counter(majority_sst_files_rejections);
 using namespace std::literals;
 
 using rocksdb::checkpoint::CreateCheckpoint;
-using rocksdb::UserFrontierPtr;
-using yb::tablet::TabletOptions;
-using yb::docdb::InitRocksDBOptions;
 
 DECLARE_bool(enable_ysql);
 
-namespace yb {
-namespace client {
+namespace yb::client {
+
+using storage::UserFrontierPtr;
+using tablet::TabletOptions;
+using docdb::InitRocksDBOptions;
 
 namespace {
 
@@ -124,7 +123,7 @@ class QLStressTest : public QLDmlTestBase<MiniCluster> {
 
   void SetUp() override {
     // To prevent automatic creation of the transaction status table.
-    SetAtomicFlag(false, &FLAGS_enable_ysql);
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_ysql) = false;
 
     ASSERT_NO_FATALS(QLDmlTestBase::SetUp());
 
@@ -134,6 +133,13 @@ class QLStressTest : public QLDmlTestBase<MiniCluster> {
 
     ASSERT_OK(table_.Create(kTableName, NumTablets(), client_.get(), &b));
     ASSERT_OK(WaitForTabletLeaders());
+  }
+
+  void DoTearDown() override {
+    QLDmlTestBase<MiniCluster>::DoTearDown();
+    // A transaction could be released by a client reactor thread, and its destructor accesses the
+    // transaction manager. So destroy the manager only after the client has been shut down.
+    txn_manager_.reset();
   }
 
   virtual void CompleteSchemaBuilder(YBSchemaBuilder* b) {}
@@ -155,7 +161,7 @@ class QLStressTest : public QLDmlTestBase<MiniCluster> {
                            const TableHandle& table,
                            int32_t key,
                            const std::string& value) {
-    auto op = table.NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
+    auto op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
     auto* const req = op->mutable_request();
     QLAddInt32HashValue(req, key);
     table.AddStringColumnValue(req, kValueColumn, value);
@@ -178,7 +184,7 @@ class QLStressTest : public QLDmlTestBase<MiniCluster> {
   }
 
   YBqlReadOpPtr SelectRow(const YBSessionPtr& session, const TableHandle& table, int32_t key) {
-    auto op = table.NewReadOp();
+    auto op = table.NewReadOp(session->arena());
     auto* const req = op->mutable_request();
     QLAddInt32HashValue(req, key);
     table.AddColumns({kValueColumn}, req);
@@ -238,6 +244,7 @@ class QLStressTest : public QLDmlTestBase<MiniCluster> {
   void TestWriteRejection();
 
   TableHandle table_;
+  std::optional<TransactionManager> txn_manager_;
 
   int checkpoint_index_ = 0;
 };
@@ -347,12 +354,11 @@ void QLStressTest::TestRetryWrites(bool restarts) {
   // Used only when table is transactional.
   const double kTransactionalWriteProbability = 0.5;
 
-  SetAtomicFlag(0.25, &FLAGS_TEST_respond_write_failed_probability);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_respond_write_failed_probability) = 0.25;
 
   const bool transactional = table_.table()->schema().table_properties().is_transactional();
-  std::optional<TransactionManager> txn_manager;
   if (transactional) {
-    txn_manager = CreateTxnManager();
+    txn_manager_ = CreateTxnManager();
   }
 
   TestThreadHolder thread_holder;
@@ -360,13 +366,13 @@ void QLStressTest::TestRetryWrites(bool restarts) {
   for (int i = 0; i != kConcurrentWrites; ++i) {
     thread_holder.AddThreadFunctor(
         [this, &key_source, &stop_requested = thread_holder.stop_flag(),
-         &txn_manager, kTransactionalWriteProbability] {
+         kTransactionalWriteProbability] {
       auto session = NewSession();
       while (!stop_requested.load(std::memory_order_acquire)) {
         int32_t key = key_source.fetch_add(1, std::memory_order_acq_rel);
         YBTransactionPtr txn;
-        if (txn_manager && RandomActWithProbability(kTransactionalWriteProbability)) {
-          txn = std::make_shared<YBTransaction>(&txn_manager.value());
+        if (txn_manager_ && RandomActWithProbability(kTransactionalWriteProbability)) {
+          txn = std::make_shared<YBTransaction>(&txn_manager_.value());
           ASSERT_OK(txn->Init(IsolationLevel::SNAPSHOT_ISOLATION));
           session->SetTransaction(txn);
         } else {
@@ -411,18 +417,23 @@ void QLStressTest::TestRetryWrites(bool restarts) {
 
   size_t total_entries = 0;
   size_t expected_leaders = table_.table()->GetPartitionCount();
+  size_t entries_per_row = FLAGS_ycql_enable_packed_row ? 1 : 2;
+  size_t expected_entries = written_keys * entries_per_row;
+  // Intents of a committed transaction are applied to the regular DB asynchronously, so the rows
+  // could be readable before they are counted as regular DB entries.
   ASSERT_OK(WaitFor(
-      std::bind(&QLStressTest::CheckRetryableRequestsCountsAndLeaders, this,
-                expected_leaders, &total_entries),
+      [this, expected_leaders, expected_entries, &total_entries] {
+        return CheckRetryableRequestsCountsAndLeaders(expected_leaders, &total_entries) &&
+               total_entries >= expected_entries;
+      },
       15s, "Retryable requests cleanup and leader wait"));
 
-  size_t entries_per_row = FLAGS_ycql_enable_packed_row ? 1 : 2;
   if (FLAGS_detect_duplicates_for_retryable_requests) {
-    ASSERT_EQ(total_entries, written_keys * entries_per_row);
+    ASSERT_EQ(total_entries, expected_entries);
   } else {
     // If duplicate request tracking is disabled, then total_entries should be greater than
     // written keys, otherwise test does not work.
-    ASSERT_GT(total_entries, written_keys * entries_per_row);
+    ASSERT_GT(total_entries, expected_entries);
   }
 
   ASSERT_GE(written_keys, RegularBuildVsSanitizers(100, 40));
@@ -453,7 +464,7 @@ void SetTransactional(YBSchemaBuilder* builder) {
 class QLTransactionalStressTest : public QLStressTest {
  public:
   void SetUp() override {
-    FLAGS_transaction_rpc_timeout_ms =
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_rpc_timeout_ms) =
         std::chrono::duration_cast<std::chrono::milliseconds>(1min).count();
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_transaction_max_missed_heartbeat_periods) = 1000000;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_retryable_request_range_time_limit_secs) = 600;
@@ -496,7 +507,7 @@ TEST_F_EX(QLStressTest, Increment, QLStressTestIntValue) {
 
   auto session = NewSession();
   {
-    auto op = table_.NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
+    auto op = table_.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
     auto* const req = op->mutable_request();
     QLAddInt32HashValue(req, kKey);
     table_.AddInt64ColumnValue(req, kValueColumn, 0);
@@ -509,7 +520,7 @@ TEST_F_EX(QLStressTest, Increment, QLStressTestIntValue) {
 
   auto value_column_id = table_.ColumnId(kValueColumn);
   for (int i = 0; i != kIncrements; ++i) {
-    auto op = table_.NewWriteOp(QLWriteRequestPB::QL_STMT_UPDATE);
+    auto op = table_.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_UPDATE);
     auto* const req = op->mutable_request();
     QLAddInt32HashValue(req, kKey);
     req->mutable_column_refs()->add_ids(value_column_id);
@@ -562,13 +573,19 @@ TEST_F_EX(QLStressTest, ShortTimeLeaderDoesNotReplicateNoOp, QLStressTestSingleT
   tablet::TabletPeerPtr temp_leader = followers[0];
   tablet::TabletPeerPtr always_follower = followers[1];
 
+  // Both followers must have the leader's last op before they reject updates: temp_leader takes
+  // over below through a non-forced step-down, which a follower that is behind can never accept.
   ASSERT_OK(WaitFor(
-      [old_leader, always_follower]() -> Result<bool> {
+      [old_leader, &followers]() -> Result<bool> {
         auto leader_op_id = VERIFY_RESULT(old_leader->GetConsensus())->GetLastReceivedOpId();
-        auto follower_op_id = VERIFY_RESULT(always_follower->GetConsensus())->GetLastReceivedOpId();
-        return follower_op_id == leader_op_id;
+        for (const auto& follower : followers) {
+          if (VERIFY_RESULT(follower->GetConsensus())->GetLastReceivedOpId() != leader_op_id) {
+            return false;
+          }
+        }
+        return true;
       },
-      5s, "Follower catch up"));
+      5s, "Followers catch up"));
 
   for (const auto& follower : followers) {
     ASSERT_RESULT(follower->GetRaftConsensus())->TEST_RejectMode(consensus::RejectMode::kAll);
@@ -655,7 +672,8 @@ void QLStressTest::VerifyFlushedFrontiers() {
       rocksdb::Options options;
       auto tablet_options = TabletOptions();
       tablet_options.rocksdb_env = db->GetEnv();
-      InitRocksDBOptions(&options, "", "", nullptr, tablet_options);
+      InitRocksDBOptions(
+          &options, "", "", nullptr, tablet_options, docdb::StorageDbType::kRegular);
       std::unique_ptr<rocksdb::DB> checkpoint_db;
       rocksdb::DB* checkpoint_db_raw_ptr = nullptr;
 
@@ -807,10 +825,14 @@ void QLStressTest::AddWriter(
                                    value_prefix = std::move(value_prefix), allow_failures,
                                    txn_manager, transactional_write_probability] {
     auto session = NewSession();
-    session->SetRejectionScoreSource(std::make_shared<RejectionScoreSource>());
     ASSERT_TRUE(txn_manager || transactional_write_probability == 0.0);
 
     while (!stop.load(std::memory_order_acquire)) {
+      // RejectionScoreSource caches one random score per attempt number, so it must be recreated
+      // per write, like the YCQL executor does per statement. A single source shared by the whole
+      // thread pins one score forever, and if none of the writers happens to draw a score above
+      // the SST files soft limit threshold, no write is ever rejected.
+      session->SetRejectionScoreSource(std::make_shared<RejectionScoreSource>());
       YBTransactionPtr txn;
       if (txn_manager && RandomActWithProbability(transactional_write_probability)) {
         txn = std::make_shared<YBTransaction>(txn_manager);
@@ -940,14 +962,14 @@ void QLStressTest::TestWriteRejection() {
   }, 30s, "Waiting tablets to sync up"));
 }
 
-typedef QLStressTestDelayWrite<4, 10> QLStressTestDelayWrite_4_10;
+using QLStressTestDelayWrite_4_10 = QLStressTestDelayWrite<4, 10>;
 
 TEST_F_EX(QLStressTest, DelayWrite, QLStressTestDelayWrite_4_10) {
   TestWriteRejection();
 }
 
 // Soft limit == hard limit to test write stop and recover after it.
-typedef QLStressTestDelayWrite<6, 6> QLStressTestDelayWrite_6_6;
+using QLStressTestDelayWrite_6_6 = QLStressTestDelayWrite<6, 6>;
 
 TEST_F_EX(QLStressTest, WriteStop, QLStressTestDelayWrite_6_6) {
   TestWriteRejection();
@@ -985,22 +1007,28 @@ TEST_F_EX(QLStressTest, LongRemoteBootstrap, QLStressTestLongRemoteBootstrap) {
 
   std::this_thread::sleep_for(20s); // Wait some time to have logs.
 
-  ASSERT_OK(WaitFor([this]() -> Result<bool> {
-    RETURN_NOT_OK(cluster_->CleanTabletLogs());
-    auto leaders = ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders);
-    if (leaders.empty()) {
-      return false;
-    }
+  ASSERT_OK(WaitFor(
+      [this]() -> Result<bool> {
+        RETURN_NOT_OK(cluster_->CleanTabletLogs());
+        auto leaders = ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders);
+        if (leaders.empty()) {
+          return false;
+        }
 
-    RETURN_NOT_OK(VERIFY_RESULT(leaders.front()->shared_tablet())->Flush(tablet::FlushMode::kSync));
-    RETURN_NOT_OK(leaders.front()->RunLogGC());
+        RETURN_NOT_OK(VERIFY_RESULT(leaders.front()->shared_tablet())
+                          ->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+        RETURN_NOT_OK(leaders.front()->RunLogGC());
 
-    // Check that first log was garbage collected, so remote bootstrap will be required.
-    consensus::ReplicateMsgs replicates;
-    int64_t starting_op_segment_seq_num;
-    return !leaders.front()->log()->GetLogReader()->ReadReplicatesInRange(
-        100, 101, 0, &replicates, &starting_op_segment_seq_num).ok();
-  }, 30s, "Logs cleaned"));
+        // Check that first log was garbage collected, so remote bootstrap will be required.
+        consensus::ReplicateMsgs replicates;
+        int64_t starting_op_segment_seq_num;
+        return !VERIFY_RESULT(leaders.front()->log()->GetLogReader())
+                    ->ReadReplicatesInRange(
+                        100, 101, 0, log::ObeyMemoryLimit::kFalse, &replicates,
+                        &starting_op_segment_seq_num)
+                    .ok();
+      },
+      30s, "Logs cleaned"));
 
   LOG(INFO) << "Bring replica back, keys written: " << key.load(std::memory_order_acquire);
   ASSERT_OK(cluster_->mini_tablet_server(0)->Start(tserver::WaitTabletsBootstrapped::kFalse));
@@ -1083,7 +1111,7 @@ TEST_F_EX(QLStressTest, DynamicCompactionPriority, QLStressDynamicCompactionPrio
       } else {
         --left_writes_to_current_table;
       }
-      const auto op = table->NewWriteOp(QLWriteRequestPB::QL_STMT_INSERT);
+      const auto op = table->NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_INSERT);
       auto* const req = op->mutable_request();
       QLAddInt32HashValue(req, key);
       table_.AddStringColumnValue(req, kValueColumn, value);
@@ -1203,5 +1231,4 @@ TEST_F_EX(QLStressTest, SyncOldLeader, QLStressTestSingleTablet) {
   thread_holder.Stop();
 }
 
-} // namespace client
-} // namespace yb
+} // namespace yb::client

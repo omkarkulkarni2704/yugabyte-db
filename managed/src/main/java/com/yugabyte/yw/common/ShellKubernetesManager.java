@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
@@ -44,6 +45,7 @@ import java.io.BufferedWriter;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -56,6 +58,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
@@ -70,8 +74,8 @@ import play.libs.Json;
 @Slf4j
 public class ShellKubernetesManager extends KubernetesManager {
 
-  private final ShellProcessHandler shellProcessHandler;
-  private final FileHelperService fileHelperService;
+  // How often deleteUnusedPVCs re-checks the StatefulSet while waiting for it to be ready.
+  @VisibleForTesting long statefulSetReadyPollSecs = 10;
 
   @Inject
   public ShellKubernetesManager(
@@ -453,6 +457,38 @@ public class ShellKubernetesManager extends KubernetesManager {
   }
 
   @Override
+  public void deleteStatefulSet(
+      Map<String, String> config,
+      String namespace,
+      String helmReleaseName,
+      String appName,
+      boolean newNamingStyle) {
+    String appLabel = newNamingStyle ? "app.kubernetes.io/name" : "app";
+    String labelSelector = String.format("%s=%s,release=%s", appLabel, appName, helmReleaseName);
+    List<String> getCommandList =
+        ImmutableList.of(
+            "kubectl", "--namespace", namespace, "get", "sts", "-l", labelSelector, "-o", "json");
+    ShellResponse response =
+        execCommand(config, getCommandList, false)
+            .processErrors(String.format("Unable to get StatefulSets in namespace {}", namespace));
+    List<StatefulSet> stsList =
+        deserialize(response.getMessage(), StatefulSetList.class).getItems();
+    if (CollectionUtils.isEmpty(stsList)) {
+      log.warn(
+          "No StatefulSet found for release {} and app type {} in namespace {}, skipping delete",
+          helmReleaseName,
+          appName,
+          namespace);
+      return;
+    }
+    for (StatefulSet sts : stsList) {
+      String stsName = sts.getMetadata().getName();
+      log.info("Deleting StatefulSet {} in namespace {}", stsName, namespace);
+      deleteStatefulSet(config, namespace, stsName);
+    }
+  }
+
+  @Override
   public List<Quantity> getPVCSizeList(
       Map<String, String> config,
       String namespace,
@@ -475,14 +511,16 @@ public class ShellKubernetesManager extends KubernetesManager {
       String helmReleaseName,
       String appLabelValue,
       boolean newNamingStyle,
-      int replicaCount) {
+      int replicaCount,
+      Duration readyTimeout) {
 
     String appLabel = newNamingStyle ? "app.kubernetes.io/name" : "app";
     String labelSelector =
         String.format("%s=%s,release=%s", appLabel, appLabelValue, helmReleaseName);
-    if (!checkStatefulSetStatus(config, namespace, labelSelector, replicaCount)) {
-      String message = "Statefulset is not ready: " + namespace + labelSelector;
-      throw new RuntimeException(message);
+    // The chart renders no StatefulSet for a server type with 0 replicas, e.g. an AZ that has
+    // tservers but no masters, so there is nothing to wait for there.
+    if (replicaCount > 0) {
+      waitForStatefulSetReady(config, namespace, labelSelector, replicaCount, readyTimeout);
     }
     List<PersistentVolumeClaim> pvcs =
         getPVCs(config, namespace, helmReleaseName, appLabelValue, newNamingStyle);
@@ -498,6 +536,46 @@ public class ShellKubernetesManager extends KubernetesManager {
             ImmutableList.of("kubectl", "--namespace", namespace, "delete", "pvc", pvcName);
         execCommand(config, commandList, true).processErrors("Unable to delete  PVC:" + pvcName);
       }
+    }
+  }
+
+  private void waitForStatefulSetReady(
+      Map<String, String> config,
+      String namespace,
+      String labelSelector,
+      int replicaCount,
+      Duration readyTimeout) {
+    // A surviving pod can be briefly not ready here, e.g. rescheduled and waiting for its volume
+    // to detach from the old node, so wait for the StatefulSet to settle instead of failing.
+    AtomicReference<String> lastStatus = new AtomicReference<>();
+    boolean ready =
+        new RetryTaskUntilCondition<>(
+                () -> {
+                  try {
+                    return getStatefulSetStatus(config, namespace, labelSelector);
+                  } catch (CancellationException e) {
+                    // processErrors throws this when the task is aborted.
+                    throw e;
+                  } catch (RuntimeException e) {
+                    log.info("Retrying StatefulSet status after error: {}", e.getMessage());
+                    lastStatus.set(e.getMessage());
+                    return null;
+                  }
+                },
+                status -> {
+                  if (status == null) {
+                    return false;
+                  }
+                  lastStatus.set(status.toString());
+                  return isStatefulSetReady(status, replicaCount);
+                })
+            .retryUntilCond(statefulSetReadyPollSecs, readyTimeout.getSeconds());
+    if (!ready) {
+      throw new RuntimeException(
+          String.format(
+              "StatefulSet not ready after %d s, not deleting unused PVCs. Namespace: %s, label"
+                  + " selector: %s, expected replicas: %d, last status: %s",
+              readyTimeout.getSeconds(), namespace, labelSelector, replicaCount, lastStatus.get()));
     }
   }
 
@@ -518,8 +596,13 @@ public class ShellKubernetesManager extends KubernetesManager {
         execCommand(config, commandList, true).processErrors("Unable to get Pod Volumes");
 
     List<Pod> podList = deserialize(response.getMessage(), PodList.class).getItems();
-    // Verify all replicas are up.
-    assert podList.size() == replicaCount;
+    // A pod missing from this list would make its live PVC look unused and get it deleted.
+    if (podList.size() < replicaCount) {
+      throw new RuntimeException(
+          String.format(
+              "Found %d of %d pods for %s in namespace %s, not deleting unused PVCs",
+              podList.size(), replicaCount, labelSelector, namespace));
+    }
     List<String> pvcNames = new ArrayList<>();
     for (Pod pod : podList) {
       for (Volume volume : pod.getSpec().getVolumes()) {
@@ -552,6 +635,22 @@ public class ShellKubernetesManager extends KubernetesManager {
   @Override
   public boolean checkStatefulSetStatus(
       Map<String, String> config, String namespace, String labelSelector, int replicaCount) {
+    return isStatefulSetReady(getStatefulSetStatus(config, namespace, labelSelector), replicaCount);
+  }
+
+  // Ready means the StatefulSet has exactly replicaCount pods and all of them are ready. Missing
+  // status fields parse as -1: Kubernetes omits readyReplicas when it is 0, and older clusters do
+  // not report availableReplicas, so either ready count is accepted.
+  private static boolean isStatefulSetReady(Map<String, Integer> status, int replicaCount) {
+    return status.get("replicas") == replicaCount
+        && (replicaCount == 0
+            || status.get("readyReplicas") == replicaCount
+            || status.get("availableReplicas") == replicaCount);
+  }
+
+  // Returns the StatefulSet's replicas, readyReplicas and availableReplicas.
+  private Map<String, Integer> getStatefulSetStatus(
+      Map<String, String> config, String namespace, String labelSelector) {
     List<String> commandList =
         ImmutableList.of(
             "kubectl",
@@ -565,7 +664,14 @@ public class ShellKubernetesManager extends KubernetesManager {
     ShellResponse response =
         execCommand(config, commandList, false).processErrors("Unable to get StatefulSet status");
 
-    String[] statefulSetNames = response.getMessage().trim().split(" ");
+    String trimmedOutput = response.getMessage().trim();
+    // Note: "".split(" ") returns {""} (length 1), so guard against an empty result explicitly
+    // instead of relying solely on the array length below.
+    if (trimmedOutput.isEmpty()) {
+      throw new RuntimeException(
+          "Error: No StatefulSets found for the provided label selector: " + labelSelector);
+    }
+    String[] statefulSetNames = trimmedOutput.split(" ");
     if (statefulSetNames.length != 1) {
       throw new RuntimeException(
           "Error: Multiple or no StatefulSets found for the provided label selector.");
@@ -583,18 +689,9 @@ public class ShellKubernetesManager extends KubernetesManager {
         execCommand(config, commandList, false)
             .processErrors("Unable to get StatefulSet status for " + statefulSetNames[0]);
 
-    Map<String, Integer> parsedValues = parseKubectlOutput(response.getMessage());
-
-    // Access values from the map
-    int replicas = parsedValues.get("replicas");
-    int readyReplicas = parsedValues.get("readyReplicas");
-    int availableReplicas = parsedValues.get("availableReplicas");
-
-    if (replicas <= 0 || replicas == availableReplicas || replicas == readyReplicas) {
-      // Either no replicas or all replicas are available/ready
-      return true;
-    }
-    return false;
+    Map<String, Integer> status = parseKubectlOutput(response.getMessage());
+    log.info("StatefulSet {} in namespace {}: {}", statefulSetNames[0], namespace, status);
+    return status;
   }
 
   private static Map<String, Integer> parseKubectlOutput(String response) {
@@ -1356,10 +1453,10 @@ public class ShellKubernetesManager extends KubernetesManager {
             universe.getName(),
             cluster.clusterType.equals(ClusterType.PRIMARY) ? "primary" : "replica",
             serverType.name().toLowerCase());
-    PlacementInfo pi = cluster.placementInfo;
+    PlacementInfo pi = cluster.getOverallPlacement();
     boolean isReadOnlyCluster = cluster.clusterType == ClusterType.ASYNC;
     KubernetesPlacement placement = new KubernetesPlacement(pi, isReadOnlyCluster);
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+    Provider provider = Util.getSingleProvider(cluster);
     boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
     for (Entry<UUID, Map<String, String>> entry : placement.configs.entrySet()) {
       Map<String, String> config = entry.getValue();
@@ -1405,11 +1502,13 @@ public class ShellKubernetesManager extends KubernetesManager {
           cluster.uuid);
       return;
     }
-    String pdbPolicyYaml = generatePDBPolicyYaml(universe, cluster, serverType);
+    // Get helm overrides to extract commonLabels
+    Map<String, Object> commonLabels = extractCommonLabelsFromHelmOverrides(cluster);
+    String pdbPolicyYaml = generatePDBPolicyYaml(universe, cluster, serverType, commonLabels);
     PlacementInfo pi = cluster.placementInfo;
     boolean isReadOnlyCluster = cluster.clusterType == ClusterType.ASYNC;
     KubernetesPlacement placement = new KubernetesPlacement(pi, isReadOnlyCluster);
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+    Provider provider = Util.getSingleProvider(cluster);
     boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
     // Create a PDB policy for each AZ at the namespace level, filtering the pod selector
     // to match pods across the entire namespace. This results in the PDB policy being applied
@@ -1435,7 +1534,10 @@ public class ShellKubernetesManager extends KubernetesManager {
   }
 
   private String generatePDBPolicyYaml(
-      Universe universe, UniverseDefinitionTaskParams.Cluster cluster, ServerType serverType) {
+      Universe universe,
+      UniverseDefinitionTaskParams.Cluster cluster,
+      ServerType serverType,
+      Map<String, Object> commonLabels) {
     Map<String, Object> policy = new HashMap<String, Object>();
     policy.put("apiVersion", "policy/v1");
     policy.put("kind", "PodDisruptionBudget");
@@ -1445,7 +1547,13 @@ public class ShellKubernetesManager extends KubernetesManager {
             universe.getName(),
             cluster.clusterType.equals(ClusterType.PRIMARY) ? "primary" : "replica",
             serverType.name().toLowerCase());
-    policy.put("metadata", ImmutableMap.of("name", policyName));
+    Map<String, Object> metadata = new HashMap<>();
+    metadata.put("name", policyName);
+    // Add commonLabels to metadata if present
+    if (commonLabels != null && !commonLabels.isEmpty()) {
+      metadata.put("labels", commonLabels);
+    }
+    policy.put("metadata", metadata);
     policy.put("spec", createPDBSpec(cluster, universe, serverType));
     Yaml yaml = new Yaml();
     try {
@@ -1481,17 +1589,17 @@ public class ShellKubernetesManager extends KubernetesManager {
 
   private Optional<Object> createPDBMatchExpressions(
       Universe universe, UniverseDefinitionTaskParams.Cluster cluster) {
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+    Provider provider = Util.getSingleProvider(cluster);
     Set<String> helmReleaseNames = new HashSet<>();
     boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
     for (NodeDetails node : universe.getNodesInCluster(cluster.uuid)) {
-      AvailabilityZone az = AvailabilityZone.getOrBadRequest(node.azUuid);
+      String azCode = isMultiAZ ? AvailabilityZone.getOrBadRequest(node.azUuid).getCode() : null;
       String helmRelease =
           KubernetesUtil.getHelmReleaseName(
               isMultiAZ,
               universe.getUniverseDetails().nodePrefix,
               universe.getName(),
-              az.getName(),
+              azCode,
               cluster.clusterType == ClusterType.ASYNC,
               universe.getUniverseDetails().useNewHelmNamingStyle);
       helmReleaseNames.add(helmRelease);
@@ -1505,6 +1613,43 @@ public class ShellKubernetesManager extends KubernetesManager {
     } else {
       return Optional.empty();
     }
+  }
+
+  /**
+   * Extracts commonLabels from helm overrides. Similar to generateHelmOverride() in
+   * KubernetesCommandExecutor, this checks merged overrides which include provider, universe, and
+   * AZ-level overrides. Returns the first non-empty commonLabels found.
+   *
+   * @param cluster The cluster to extract commonLabels from
+   * @return Map of commonLabels, or empty map if not found
+   */
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> extractCommonLabelsFromHelmOverrides(
+      UniverseDefinitionTaskParams.Cluster cluster) {
+    try {
+      // Get final overrides which merges provider, universe, and AZ overrides
+      // This follows the same precedence as generateHelmOverride() in KubernetesCommandExecutor:
+      // provider overrides -> universe overrides -> AZ overrides
+      Map<UUID, Map<String, Object>> finalOverrides =
+          KubernetesUtil.getFinalOverrides(
+              cluster, cluster.userIntent.universeOverrides, cluster.userIntent.azOverrides);
+
+      // Check merged overrides (which include provider, universe, and AZ overrides)
+      // The merged overrides follow the same precedence as generateHelmOverride()
+      if (finalOverrides != null && !finalOverrides.isEmpty()) {
+        for (Map<String, Object> mergedOverrides : finalOverrides.values()) {
+          if (mergedOverrides != null && mergedOverrides.containsKey("commonLabels")) {
+            Object commonLabelsObj = mergedOverrides.get("commonLabels");
+            if (commonLabelsObj instanceof Map) {
+              return (Map<String, Object>) commonLabelsObj;
+            }
+          }
+        }
+      }
+    } catch (Exception e) {
+      log.warn("Error extracting commonLabels from helm overrides: {}", e.getMessage());
+    }
+    return new HashMap<>();
   }
 
   public void checkOpentelemetryOperatorRunning() {

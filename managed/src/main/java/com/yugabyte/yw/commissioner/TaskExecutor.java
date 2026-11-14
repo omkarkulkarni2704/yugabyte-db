@@ -27,6 +27,7 @@ import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.RedactingService;
 import com.yugabyte.yw.common.RedactingService.RedactionTarget;
 import com.yugabyte.yw.common.ShutdownHookHandler;
+import com.yugabyte.yw.common.ShutdownHookHandler.ShutdownPhase;
 import com.yugabyte.yw.common.TaskExecutionException;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
@@ -43,8 +44,8 @@ import com.yugabyte.yw.models.helpers.KnownAlertLabels;
 import com.yugabyte.yw.models.helpers.TaskType;
 import com.yugabyte.yw.models.helpers.YBAError;
 import com.yugabyte.yw.models.helpers.YBAError.Code;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Summary;
+import io.prometheus.metrics.core.metrics.Summary;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -52,6 +53,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
@@ -154,6 +156,8 @@ public class TaskExecutor {
   // Default wait timeout for subtasks to complete since the abort call.
   private final Duration defaultAbortTaskTimeout = Duration.ofSeconds(30);
 
+  private final ShutdownHookHandler shutdownHookHandler;
+
   // ExecutorService provider for subtasks if explicit ExecutorService
   // is set for the subtasks in a task.
   private final ExecutorServiceProvider executorServiceProvider;
@@ -174,6 +178,9 @@ public class TaskExecutor {
 
   // Skip or perform abortable check for subtasks.
   private final boolean skipSubTaskAbortableCheck;
+
+  // Used for testing to set the max wait time.
+  private volatile Duration maxWaitForTime = Duration.ZERO;
 
   private static final String COMMISSIONER_TASK_WAITING_SEC_METRIC =
       "ybp_commissioner_task_waiting_sec";
@@ -198,18 +205,20 @@ public class TaskExecutor {
           TASK_EXECUTION_SKIPPED_LABEL);
 
   private static Summary buildSummary(String name, String description, String... labelNames) {
-    return Summary.build(name, description)
+    return Summary.builder()
+        .name(name)
+        .help(description)
         .quantile(0.5, 0.05)
         .quantile(0.9, 0.01)
         .labelNames(labelNames)
-        .register(CollectorRegistry.defaultRegistry);
+        .register(PrometheusRegistry.defaultRegistry);
   }
 
   // This writes the waiting time metric.
   private static void writeTaskWaitMetric(
       Map<String, String> taskLabels, Instant scheduledTime, Instant startTime) {
     COMMISSIONER_TASK_WAITING_SEC
-        .labels(
+        .labelValues(
             taskLabels.get(KnownAlertLabels.TASK_TYPE.labelName()),
             taskLabels.get(KnownAlertLabels.PARENT_TASK_TYPE.labelName()))
         .observe(getElapsedTime(scheduledTime, startTime, ChronoUnit.SECONDS));
@@ -223,7 +232,7 @@ public class TaskExecutor {
       State state,
       boolean isTaskSkipped) {
     COMMISSIONER_TASK_EXECUTION_SEC
-        .labels(
+        .labelValues(
             taskLabels.get(KnownAlertLabels.TASK_TYPE.labelName()),
             state.name(),
             taskLabels.get(KnownAlertLabels.PARENT_TASK_TYPE.labelName()),
@@ -283,40 +292,48 @@ public class TaskExecutor {
       Map<TaskType, Provider<ITask>> taskTypeMap,
       Map<Class<? extends ITask>, TaskType> inverseTaskTypeMap,
       RuntimeConfGetter runtimeConfGetter) {
+    this.shutdownHookHandler = shutdownHookHandler;
     this.executorServiceProvider = executorServiceProvider;
     this.replicationManager = replicationManager;
     this.taskOwner = Util.getHostname();
     this.skipSubTaskAbortableCheck = true;
-    shutdownHookHandler.addShutdownHook(
-        this, taskExecutor -> taskExecutor.shutdown(Duration.ofMinutes(2)), 100 /* weight */);
+    this.shutdownHookHandler.addShutdownHook(
+        ShutdownPhase.BEFORE_SERVICE_UNBIND,
+        this,
+        taskExecutor -> {
+          Duration maxWaitTime =
+              runtimeConfGetter.getGlobalConf(GlobalConfKeys.taskExecutorShutdownMaxWaitTime);
+          // Inform running tasks to abort subtasks in maxWaitTime, and then wait for all all the
+          // running tasks to complete within maxWaitTime + defaultAbortTaskTimeout.
+          taskExecutor.shutdownSync(maxWaitTime, maxWaitTime.plus(defaultAbortTaskTimeout));
+        },
+        100 /* weight */);
     this.taskTypeMap = taskTypeMap;
     this.inverseTaskTypeMap = inverseTaskTypeMap;
     this.runtimeConfGetter = runtimeConfGetter;
   }
 
-  // Shuts down the task executor.
-  // It assumes that the executor services will
-  // also be shutdown gracefully.
-  public boolean shutdown(Duration timeout) {
+  // Shuts down the task executor and waits for all the running tasks to complete within the given
+  // timeout.
+  private boolean shutdownSync(Duration abortTimeout, Duration drainTimeout) {
     if (isShutdown.compareAndSet(false, true)) {
-      log.info("TaskExecutor is shutting down");
+      log.info("TaskExecutor is shutting down in {} seconds (max)", abortTimeout.getSeconds());
       runnableTasks.sealMap();
-      Instant abortTime = Instant.now();
-      runnableTasks.forEach(
-          (uuid, runnable) -> {
-            runnable.setAbortTime(abortTime);
-            runnable.cancelWaiterIfAborted();
-          });
+      runnableTasks.forEach((uuid, runnable) -> runnable.abort(abortTimeout));
+      try {
+        runnableTasks.forEach((k, v) -> v.cancelWaiterIfAborted());
+        // Wait for all the RunnableTask to be done.
+        // A task in runnableTasks map is removed when it is cancelled due to executor shutdown or
+        // when it is completed.
+        return runnableTasks.waitForEmpty(drainTimeout);
+      } catch (InterruptedException e) {
+        log.error("Wait for task completion interrupted", e);
+      } finally {
+        log.info(
+            "TaskExecutor shutdown completed with number of running tasks: {}",
+            runnableTasks.size());
+      }
     }
-    try {
-      // Wait for all the RunnableTask to be done.
-      // A task in runnableTasks map is removed when it is cancelled due to executor shutdown or
-      // when it is completed.
-      return runnableTasks.waitForEmpty(timeout);
-    } catch (InterruptedException e) {
-      log.error("Wait for task completion interrupted", e);
-    }
-    log.debug("TaskExecutor shutdown in time");
     return false;
   }
 
@@ -330,6 +347,12 @@ public class TaskExecutor {
     if (HighAvailabilityConfig.isFollower()) {
       throw new IllegalStateException("Can not submit task on HA follower");
     }
+  }
+
+  @VisibleForTesting
+  // Used to speed up tests.
+  public void setMaxWaitForTime(Duration maxWaitForTime) {
+    this.maxWaitForTime = maxWaitForTime;
   }
 
   /** Task params for creating a RunnableTask. */
@@ -365,7 +388,7 @@ public class TaskExecutor {
     ITaskParams taskParams = params.getTaskParams();
     ITask task = taskTypeMap.get(params.getTaskType()).get();
     task.initialize(taskParams);
-    return createRunnableTask(task, null, taskParams.getPreviousTaskUUID());
+    return createRunnableTask(task, params.getTaskUuid(), taskParams.getPreviousTaskUUID());
   }
 
   /* Creates a RunnableTask instance for the given task. */
@@ -492,7 +515,8 @@ public class TaskExecutor {
     if (!force && !isTaskAbortable(task.getClass())) {
       throw new RuntimeException("Task " + task.getName() + " is not abortable");
     }
-    runnableTask.abort(Duration.ZERO);
+    runnableTask.abort(defaultAbortTaskTimeout);
+    runnableTask.cancelWaiterIfAborted();
     // Update the task state in the memory and DB.
     runnableTask.compareAndSetTaskState(
         Sets.immutableEnumSet(State.Initializing, State.Created, State.Running), State.Abort);
@@ -558,7 +582,9 @@ public class TaskExecutor {
       taskInfo = TaskInfo.maybeGet(taskUUID).orElse(null);
     }
     if (taskInfo == null) {
-      taskInfo = new TaskInfo(taskType, null);
+      // A new task takes the caller's UUID if it has one: an idempotent request's task gets the
+      // UUID derived from its key (see IdempotencyService.taskUuidFor).
+      taskInfo = new TaskInfo(taskType, taskUUID);
     } else {
       taskInfo.setTaskState(State.Created);
     }
@@ -572,7 +598,7 @@ public class TaskExecutor {
     if (previousTaskUUID != null
         && runtimeConfGetter.getGlobalConf(GlobalConfKeys.enableTaskRuntimeInfoOnRetry)) {
       TaskInfo previousTaskInfo = TaskInfo.getOrBadRequest(previousTaskUUID);
-      if (taskVersion != previousTaskInfo.getTaskVersion()) {
+      if (taskVersion == previousTaskInfo.getTaskVersion()) {
         log.info("Inherting runtime task info from the previous task {}", previousTaskUUID);
         taskInfo.inherit(previousTaskInfo);
         if (log.isDebugEnabled() && taskInfo.getRuntimeInfo() != null) {
@@ -591,8 +617,7 @@ public class TaskExecutor {
       log.info("Did not inherit runtime info due to unsatisfied conditions");
     }
     // Set the task params.
-    taskInfo.setTaskParams(
-        RedactingService.filterSecretFields(task.getTaskParams(), RedactionTarget.APIS));
+    taskInfo.setTaskParams(RedactingService.filterSecretFieldsForStorage(task.getTaskParams()));
     // Set the owner info.
     taskInfo.setOwner(taskOwner);
     taskInfo.setTaskVersion(taskVersion);
@@ -655,6 +680,8 @@ public class TaskExecutor {
     // Optional executor service for the subtasks.
     private ExecutorService executorService;
     private SubTaskGroupType subTaskGroupType = SubTaskGroupType.Configuring;
+    // If set, parent RunnableTask stops after this group.
+    private volatile boolean pausedAfter = false;
 
     // It is instantiated internally.
     private SubTaskGroup(String name, SubTaskGroupType subTaskGroupType, boolean ignoreErrors) {
@@ -763,7 +790,7 @@ public class TaskExecutor {
             removeCompletedSubTask(iter, runnableSubTask, e.getCause());
             // Call parent task abort if abortOnFailure set.
             if (abortOnFailure && !ignoreErrors) {
-              runnableTask.setAbortTime(Instant.now());
+              runnableTask.abort(Duration.ZERO);
               runnableTask.cancelWaiterIfAborted();
             }
           } catch (TimeoutException e) {
@@ -784,7 +811,7 @@ public class TaskExecutor {
               removeCompletedSubTask(iter, runnableSubTask, e);
             } else if (skipSubTaskAbortableCheck
                 || isTaskAbortable(runnableSubTask.getTask().getClass())) {
-              if (runnableSubTask.isAbortTimeReached(defaultAbortTaskTimeout)) {
+              if (runnableSubTask.isAbortTimeReached()) {
                 // Cancel waiter if it was not done previously.
                 runnableTask.cancelWaiterIfAborted();
                 future.cancel(true);
@@ -796,9 +823,6 @@ public class TaskExecutor {
                 anyEx = (anyEx != null) ? anyEx : thisEx;
                 runnableSubTask.updateTaskDetailsOnError(TaskInfo.State.Aborted, thisEx);
                 removeCompletedSubTask(iter, runnableSubTask, anyEx);
-              } else if (runnableSubTask.isAbortTimeReached(Duration.ZERO)) {
-                // Cancel waiter first.
-                runnableTask.cancelWaiterIfAborted();
               }
             }
 
@@ -908,6 +932,15 @@ public class TaskExecutor {
     public SubTaskGroup setAfterGroupRunListener(Consumer<SubTaskGroup> listener) {
       Preconditions.checkNotNull(listener, "After-subTaskGroup-run listener cannot be null");
       afterGroupRunListenerRef.set(listener);
+      return this;
+    }
+
+    public boolean isPausedAfter() {
+      return pausedAfter;
+    }
+
+    public SubTaskGroup setPausedAfter(boolean pausedAfter) {
+      this.pausedAfter = pausedAfter;
       return this;
     }
 
@@ -1041,7 +1074,7 @@ public class TaskExecutor {
         writeTaskWaitMetric(taskLabels, taskScheduledTime, taskStartTime);
         TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setQueuedTimeMs(queuedTimeMs));
         publishBeforeTask();
-        if (isAbortTimeReached(Duration.ZERO)) {
+        if (shouldAbortBeforeTaskRun()) {
           throw new CancellationException("Task " + task.getName() + " is aborted");
         }
         if (shouldRun()) {
@@ -1057,7 +1090,11 @@ public class TaskExecutor {
       } finally {
         t = handleAfterRun(t);
         if (t == null) {
-          TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setTaskState(TaskInfo.State.Success));
+          if (this instanceof RunnableTask && ((RunnableTask) this).isPaused()) {
+            TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setTaskState(TaskInfo.State.Paused));
+          } else {
+            TaskInfo.updateInTxn(getTaskUUID(), tf -> tf.setTaskState(TaskInfo.State.Success));
+          }
         } else if (ExceptionUtils.hasCause(t, CancellationException.class)) {
           updateTaskDetailsOnError(TaskInfo.State.Aborted, t);
         } else {
@@ -1088,6 +1125,10 @@ public class TaskExecutor {
       return getTaskInfo().hasCompleted();
     }
 
+    public boolean hasTaskTerminated() {
+      return getTaskInfo().hasTerminated();
+    }
+
     @Override
     public String toString() {
       TaskInfo taskInfo = getTaskInfo();
@@ -1116,7 +1157,11 @@ public class TaskExecutor {
 
     protected abstract Map<String, String> getTaskMetricLabels();
 
-    protected abstract boolean isAbortTimeReached(@Nullable Duration graceTime);
+    /** Returns true when abort time is reached and the task should be aborted. */
+    protected abstract boolean isAbortTimeReached();
+
+    /** Returns true when abort time is set and the task should abort before running. */
+    protected abstract boolean shouldAbortBeforeTaskRun();
 
     protected abstract TaskExecutionListener getTaskExecutionListener();
 
@@ -1236,12 +1281,23 @@ public class TaskExecutor {
     private int subTaskPosition = 0;
     private final AtomicReference<TaskExecutionListener> taskExecutionListenerRef =
         new AtomicReference<>();
-    // Time when the abort is set.
+    // Time when abort should happen.
     private final AtomicReference<Supplier<Instant>> abortTimeSupplierRef = new AtomicReference<>();
+    // Set when the task must be aborted before it is run when abort time is set.
+    private volatile boolean abortBeforeTaskRun = false;
+    // Set when the task is paused by a subtask group.
+    private volatile boolean paused = false;
 
     RunnableTask(ITask task, UUID taskUuid) {
       super(task);
       super.setTaskUUID(taskUuid);
+      // When reusing the same parent task row (e.g. canary resume), continue subTaskPosition past
+      // any surviving children so new subtasks get strictly higher positions than prior Success
+      // rows.
+      OptionalInt maxPos = TaskInfo.maxChildPosition(taskUuid);
+      if (maxPos.isPresent()) {
+        this.subTaskPosition = maxPos.getAsInt() + 1;
+      }
     }
 
     /**
@@ -1263,6 +1319,10 @@ public class TaskExecutor {
       return taskCache;
     }
 
+    public boolean isPaused() {
+      return paused;
+    }
+
     /** Invoked by the ExecutorService. Do not invoke this directly. */
     @Override
     public void run() {
@@ -1278,7 +1338,7 @@ public class TaskExecutor {
         taskCache.clear();
         // Update the customer task to a completed state.
         CustomerTask customerTask = CustomerTask.findByTaskUUID(taskUUID);
-        if (customerTask != null && !isShutdown.get()) {
+        if (customerTask != null) {
           customerTask.markAsCompleted();
         }
 
@@ -1311,6 +1371,11 @@ public class TaskExecutor {
           getTaskInfo().getTaskType().name());
     }
 
+    @Override
+    protected boolean shouldAbortBeforeTaskRun() {
+      return abortTimeSupplierRef.get() != null && abortBeforeTaskRun;
+    }
+
     private Instant getAbortTime() {
       Supplier<Instant> supplier = abortTimeSupplierRef.get();
       if (supplier == null) {
@@ -1327,21 +1392,14 @@ public class TaskExecutor {
       abortTimeSupplierRef.set(() -> checkNotNull(abortTime, "Abort time must be set"));
     }
 
-    /**
-     * Checks if the future abort time is reached with the additional graceTime if it is provided.
-     */
+    /** Checks if the future abort time is reached. */
     @Override
-    protected boolean isAbortTimeReached(@Nullable Duration graceTime) {
+    protected boolean isAbortTimeReached() {
       Instant abortTime = getAbortTime();
       if (abortTime == null) {
         return false;
       }
-      long graceMillis = 0L;
-      Instant actualAbortTime = abortTime;
-      if (graceTime != null && (graceMillis = graceTime.toMillis()) > 0) {
-        actualAbortTime = actualAbortTime.plus(graceMillis, ChronoUnit.MILLIS);
-      }
-      return Instant.now().isAfter(actualAbortTime);
+      return Instant.now().compareTo(abortTime) >= 0;
     }
 
     @Override
@@ -1412,6 +1470,7 @@ public class TaskExecutor {
      * @param abortOnFailure boolean whether to abort peer subtasks on failure of one subtask.
      */
     public void runSubTasks(boolean abortOnFailure) {
+      paused = false;
       Throwable anyThrowable = null;
       try {
         fixSubTaskGroupType();
@@ -1442,6 +1501,10 @@ public class TaskExecutor {
             }
             // Invoke post-run method after successful completion of all subtasks.
             subTaskGroup.handleAfterGroupRun();
+            if (subTaskGroup.isPausedAfter()) {
+              paused = true;
+              break;
+            }
           } catch (CancellationException | RejectedExecutionException e) {
             throw new CancellationException(subTaskGroup.toString() + " is cancelled.");
           } catch (Throwable t) {
@@ -1478,6 +1541,11 @@ public class TaskExecutor {
      */
     public void waitFor(Duration waitTime) {
       checkNotNull(waitTime);
+      Duration cappedWaitTime = maxWaitForTime;
+      if (cappedWaitTime != null && cappedWaitTime.toMillis() > 0) {
+        waitTime = waitTime.compareTo(cappedWaitTime) > 0 ? cappedWaitTime : waitTime;
+        log.debug("Using the capped max wait time of {}ms", waitTime.toMillis());
+      }
       try {
         if (waiterLatch.await(waitTime.toMillis(), TimeUnit.MILLISECONDS)) {
           // Count reached zero first, another thread must have decreased it.
@@ -1508,7 +1576,7 @@ public class TaskExecutor {
     }
 
     // Restricted access to package level for internal use.
-    void abort(@Nullable Duration delay) {
+    private void abort(@Nullable Duration delay) {
       Instant abortTime = Instant.now();
       if (delay != null && delay.toMillis() > 0) {
         abortTime = abortTime.plus(delay.toMillis(), ChronoUnit.MILLIS);
@@ -1519,6 +1587,7 @@ public class TaskExecutor {
         log.info("Aborting task {} in {} secs", getTaskUUID(), abortTime);
         setAbortTime(abortTime);
       }
+      abortBeforeTaskRun = true;
     }
 
     @Override
@@ -1607,8 +1676,13 @@ public class TaskExecutor {
     }
 
     @Override
-    protected boolean isAbortTimeReached(@Nullable Duration graceTime) {
-      return parentRunnableTask == null ? false : parentRunnableTask.isAbortTimeReached(graceTime);
+    protected boolean shouldAbortBeforeTaskRun() {
+      return parentRunnableTask == null ? false : parentRunnableTask.shouldAbortBeforeTaskRun();
+    }
+
+    @Override
+    protected boolean isAbortTimeReached() {
+      return parentRunnableTask == null ? false : parentRunnableTask.isAbortTimeReached();
     }
 
     @Override

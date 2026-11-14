@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_create_matview
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_create_matview/
 type: docs
 ---
 
@@ -70,5 +72,5 @@ yugabyte=# SELECT * FROM m1;
 
 ## See also
 
-- [`REFRESH MATERIALIZED VIEW`](../ddl_refresh_matview)
-- [`DROP MATERIALIZED VIEW`](../ddl_drop_matview)
+- [REFRESH MATERIALIZED VIEW](../ddl_refresh_matview)
+- [DROP MATERIALIZED VIEW](../ddl_drop_matview)

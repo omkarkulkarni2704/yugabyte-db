@@ -15,7 +15,10 @@ import com.google.common.collect.Lists;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.DeleteBackupYb;
+import com.yugabyte.yw.common.AWSUtil;
+import com.yugabyte.yw.common.GCPUtil;
 import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
@@ -49,6 +52,7 @@ import com.yugabyte.yw.forms.RestorePreflightParams;
 import com.yugabyte.yw.forms.RestorePreflightResponse;
 import com.yugabyte.yw.forms.UniverseBackupRequestParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.SoftwareUpgradeState;
 import com.yugabyte.yw.forms.backuprestore.AdvancedRestorePreflightParams;
 import com.yugabyte.yw.forms.backuprestore.KeyspaceTables;
@@ -58,6 +62,7 @@ import com.yugabyte.yw.models.Backup.BackupCategory;
 import com.yugabyte.yw.models.Backup.BackupState;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.CustomerTask;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.backuprestore.Tablespace;
@@ -65,7 +70,12 @@ import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.CustomerConfig.ConfigState;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.CrossCloudFederationTarget;
+import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
 import java.io.IOException;
@@ -91,7 +101,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.MDC;
 import org.yb.CommonTypes.TableType;
 import org.yb.CommonTypes.YQLDatabase;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
 import org.yb.master.MasterTypes.RelationType;
 import org.yb.ybc.BackupServiceTaskCreateRequest;
@@ -295,9 +305,7 @@ public class BackupHelper {
           BAD_REQUEST, "Point-In-Time-Restorable backup not allowed for non-YBC universes");
     }
 
-    if (!isSkipConfigBasedPreflightValidation(universe)) {
-      validateStorageConfig(customerConfig);
-    }
+    applyCrossCloudFederationSnapshot(taskParams, universe);
 
     UUID taskUUID = commissioner.submit(TaskType.CreateBackup, taskParams);
     log.info("Submitted task to universe {}, task uuid = {}.", universe.getName(), taskUUID);
@@ -364,6 +372,7 @@ public class BackupHelper {
 
     CustomerConfigStorageData configData =
         (CustomerConfigStorageData) customerConfig.getDataObject();
+    applyCrossCloudFederationAudience(configData, universe);
 
     if (!isSkipConfigBasedPreflightValidation(universe)) {
       storageUtilFactory
@@ -488,7 +497,7 @@ public class BackupHelper {
     int numRetries = 0;
     while (numRetries < maxRetryCount) {
       TaskInfo taskInfo = TaskInfo.get(taskUUID);
-      if (TaskInfo.COMPLETED_STATES.contains(taskInfo.getTaskState())) {
+      if (TaskInfo.TERMINAL_STATES.contains(taskInfo.getTaskState())) {
         return;
       }
       Thread.sleep(1000);
@@ -513,12 +522,160 @@ public class BackupHelper {
   }
 
   public void validateStorageConfig(CustomerConfig config) throws PlatformServiceException {
+    validateStorageConfig(config, null);
+  }
+
+  public void validateStorageConfig(CustomerConfig config, @Nullable Universe universe)
+      throws PlatformServiceException {
     log.info(String.format("Validating storage config %s", config.getConfigName()));
     CustomerConfigStorageData configData = (CustomerConfigStorageData) config.getDataObject();
     if (StringUtils.isBlank(configData.backupLocation)) {
       throw new PlatformServiceException(BAD_REQUEST, "Default backup location cannot be empty");
     }
+    applyCrossCloudFederationAudience(configData, universe);
     storageUtilFactory.getStorageUtil(config.getName()).validateStorageConfig(configData);
+  }
+
+  /**
+   * Stamps the resolved provider federation values on an in-memory storage config so YBA
+   * authenticates to the bucket via in-process WIF (for preflight/delete) instead of default creds:
+   * the GCP audience on a useGcpIam GCS config (GCS-on-AWS), or the AWS role ARN + audience on a
+   * cross-cloud federation S3 config (S3-on-GCP). No-op otherwise, or when no universe context /
+   * value is available.
+   */
+  public void applyCrossCloudFederationAudience(
+      CustomerConfigData configData, @Nullable Universe universe) {
+    if (configData instanceof CustomerConfigStorageGCSData) {
+      CustomerConfigStorageGCSData gcs = (CustomerConfigStorageGCSData) configData;
+      // Only when YBA itself needs to federate. A YBA on GCP reaching a GCS bucket is same-cloud
+      // and must keep its native identity; stamping an audience there would make it build an
+      // AWS-IMDS external_account credential it cannot satisfy.
+      if (GCPUtil.isCrossCloudFederationConfig(gcs)) {
+        CrossCloudFederationTarget target =
+            resolveCrossCloudFederationTarget(universe, CloudType.gcp);
+        if (target != null) {
+          gcs.crossCloudFederationAudience = target.audience;
+        }
+      }
+    } else if (configData instanceof CustomerConfigStorageS3Data) {
+      CustomerConfigStorageS3Data s3 = (CustomerConfigStorageS3Data) configData;
+      if (AWSUtil.isCrossCloudFederationConfig(s3)) {
+        CrossCloudFederationTarget target =
+            resolveCrossCloudFederationTarget(universe, CloudType.aws);
+        if (target != null) {
+          s3.crossCloudFederationAudience = target.audience;
+          s3.crossCloudFederationRoleArn = target.roleArn;
+        }
+      }
+    }
+  }
+
+  /**
+   * Stamps onto {@code configData} the federation identity YBA needs to reach this backup's bucket
+   * itself, for deletion. Prefers the snapshot taken when the backup was created, which survives
+   * deletion of the universe and its provider; falls back to the live universe for backups taken
+   * before the snapshot existed. No-op for a config that is not federated.
+   */
+  public void applyCrossCloudFederationFromBackup(
+      CustomerConfigStorageData configData, Backup backup) {
+    String snapshotAudience = backup.getBackupInfo().crossCloudFederationAudience;
+    String snapshotRoleArn = backup.getBackupInfo().crossCloudFederationRoleArn;
+    if (configData instanceof CustomerConfigStorageGCSData
+        && ((CustomerConfigStorageGCSData) configData).useGcpIam) {
+      if (StringUtils.isNotBlank(snapshotAudience)) {
+        ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience = snapshotAudience;
+        return;
+      }
+    } else if (configData instanceof CustomerConfigStorageS3Data
+        && AWSUtil.isCrossCloudFederationConfig((CustomerConfigStorageS3Data) configData)) {
+      if (StringUtils.isNotBlank(snapshotAudience) && StringUtils.isNotBlank(snapshotRoleArn)) {
+        CustomerConfigStorageS3Data s3 = (CustomerConfigStorageS3Data) configData;
+        s3.crossCloudFederationAudience = snapshotAudience;
+        s3.crossCloudFederationRoleArn = snapshotRoleArn;
+        return;
+      }
+    } else {
+      return;
+    }
+    Universe.maybeGet(backup.getUniverseUUID())
+        .ifPresent(u -> applyCrossCloudFederationAudience(configData, u));
+  }
+
+  /**
+   * Snapshots the cross-cloud federation identity onto the backup request, so the backup can still
+   * be deleted once its universe - and with it the provider link - is gone. Every path that submits
+   * a {@code CreateBackup} task must call this; scheduled backups do not go through {@link
+   * #createBackupTask}. The role ARN is set only when the bucket is on AWS.
+   */
+  public void applyCrossCloudFederationSnapshot(
+      BackupRequestParams taskParams, @Nullable Universe universe) {
+    CrossCloudFederationTarget target =
+        resolveCrossCloudFederationTarget(
+            universe,
+            targetCloudForStorageConfig(taskParams.customerUUID, taskParams.storageConfigUUID));
+    if (target == null) {
+      return;
+    }
+    taskParams.crossCloudFederationAudience = target.audience;
+    taskParams.crossCloudFederationRoleArn = target.roleArn;
+  }
+
+  /**
+   * Cloud the backup's bucket lives on, or null for a storage type that is not a supported
+   * federation target.
+   *
+   * <p>A backup targets one bucket, so the storage type alone says which cloud the nodes need
+   * access to; whether that needs federation depends on the cloud each node runs on, which is
+   * decided per node when federation is configured.
+   */
+  @Nullable
+  private CloudType targetCloudForStorageConfig(UUID customerUUID, UUID storageConfigUUID) {
+    try {
+      CustomerConfig config =
+          customerConfigService.getOrBadRequest(customerUUID, storageConfigUUID);
+      if (CustomerConfigConsts.NAME_S3.equals(config.getName())) {
+        return CloudType.aws;
+      }
+      if (CustomerConfigConsts.NAME_GCS.equals(config.getName())) {
+        return CloudType.gcp;
+      }
+      return null;
+    } catch (Exception e) {
+      log.warn("Could not resolve the storage config to pick a federation target cloud", e);
+      return null;
+    }
+  }
+
+  /**
+   * Provider-level federation settings for reaching {@code targetCloud} from this universe, or null
+   * when federation is off, there is no universe context, or the provider has nothing configured
+   * for that cloud.
+   */
+  @Nullable
+  CrossCloudFederationTarget resolveCrossCloudFederationTarget(
+      @Nullable Universe universe, @Nullable CloudType targetCloud) {
+    if (universe == null || targetCloud == null) {
+      return null;
+    }
+    try {
+      Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
+      // Only universes whose nodes are configured for federation (federationConfigured) need these
+      // settings for YBA-side WIF (preflight/delete); they themselves come from the provider.
+      if (primaryCluster == null
+          || primaryCluster.userIntent == null
+          || !primaryCluster.userIntent.isFederationConfigured()) {
+        return null;
+      }
+      // A multi-provider cluster cannot reach here with federation configured: that combination
+      // is rejected when the universe is created or edited, and by the v2 enable API. So
+      // userIntent.provider is the cluster's only provider, not an arbitrary one.
+      Provider provider =
+          Provider.getOrBadRequest(UUID.fromString(primaryCluster.userIntent.provider));
+      return CloudInfoInterface.getCrossCloudFederationTarget(provider, targetCloud);
+    } catch (Exception e) {
+      log.warn("Could not resolve cross-cloud federation settings: {}", e.getMessage());
+      return null;
+    }
   }
 
   public void validateRestoreOverwrites(
@@ -631,8 +788,9 @@ public class BackupHelper {
     }
     CustomerConfig storageConfig =
         customerConfigService.getOrBadRequest(customerUUID, storageConfigUUID);
-    CustomerConfigData configData = storageConfig.getDataObject();
+    precheckStorageConfig(storageConfig, universe);
     StorageUtil storageUtil = storageUtilFactory.getStorageUtil(storageConfig.getName());
+    CustomerConfigData configData = storageConfig.getDataObject();
     Map<String, String> configLocationMap = storageUtil.getRegionLocationsMap(configData);
     for (YbcBackupResponse successMarker : successMarkers) {
       Map<String, YbcBackupResponse.ResponseCloudStoreSpec.BucketLocation>
@@ -653,6 +811,43 @@ public class BackupHelper {
       // Verify on Universe nodes.
       validateStorageConfigForRestoreOnUniverse(
           storageConfig, universe, successMarker.responseCloudStoreSpec.getBucketLocationsMap());
+    }
+  }
+
+  private void precheckStorageConfig(CustomerConfig storageConfig, Universe universe) {
+    StorageUtil storageUtil = storageUtilFactory.getStorageUtil(storageConfig.getName());
+    if (storageUtil.isIamEnabled(storageConfig)
+        && storageConfig.getName().equals(CustomerConfigConsts.NAME_AZURE)) {
+      validateIfYbdbInbuiltYbcHasAzureIAM(universe);
+    }
+    if (storageUtil.isImmutableStorageEnabled(storageConfig)) {
+      validateIfYbdbInbuiltYbcHasImmutableStorage(universe);
+    }
+  }
+
+  // For k8s universes: if useYbdbInbuiltYbc is true, need to check if Azure IAM feature is
+  // supported
+  private void validateIfYbdbInbuiltYbcHasAzureIAM(Universe universe) {
+    if (Util.isKubernetesBasedUniverse(universe)
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()
+        && !ybcManager.getEnabledBackupFeatures(universe.getUniverseUUID()).getAzureIam()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Azure IAM is not supported in the YB-Controller version running on this Kubernetes"
+              + " Universe.");
+    }
+  }
+
+  // For k8s universes: if useYbdbInbuiltYbc is true, need to check if immutable storage feature
+  // is supported
+  private void validateIfYbdbInbuiltYbcHasImmutableStorage(Universe universe) {
+    if (Util.isKubernetesBasedUniverse(universe)
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()
+        && !ybcManager.getEnabledBackupFeatures(universe.getUniverseUUID()).getImmutableStorage()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST,
+          "Immutable storage is not supported in the YB-Controller version running on this"
+              + " Kubernetes Universe.");
     }
   }
 
@@ -754,7 +949,7 @@ public class BackupHelper {
       throw new PlatformServiceException(
           INTERNAL_SERVER_ERROR, "Masters are not currently queryable.");
     }
-    try (YBClient client = ybClientService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybClientService.getUniverseClient(universe)) {
       return client.getTablesList().getTableInfoList();
     } catch (Exception e) {
       log.warn(e.toString());
@@ -887,9 +1082,10 @@ public class BackupHelper {
 
     UUID backupUUID = preflightParams.getBackupUUID();
     Backup backup = Backup.getOrBadRequest(customerUUID, backupUUID);
-    return restorePreflightWithBackupObject(customerUUID, backup, preflightParams).toBuilder()
-        .loggingID(loggingID)
-        .build();
+    RestorePreflightResponse preflightResponse =
+        restorePreflightWithBackupObject(customerUUID, backup, preflightParams);
+    BackupUtil.validateRestoreFipsMode(preflightResponse.getFipsEnabled(), universe);
+    return preflightResponse.toBuilder().loggingID(loggingID).build();
   }
 
   public RestorePreflightResponse generateAdvancedRestorePreflightAPIResponse(
@@ -907,10 +1103,10 @@ public class BackupHelper {
     CustomerConfig storageConfig =
         customerConfigService.getOrBadRequest(customerUUID, preflightParams.getStorageConfigUUID());
 
-    return restorePreflightWithoutBackupObject(customerUUID, preflightParams, storageConfig, true)
-        .toBuilder()
-        .loggingID(loggingID)
-        .build();
+    RestorePreflightResponse preflightResponse =
+        restorePreflightWithoutBackupObject(customerUUID, preflightParams, storageConfig, true);
+    BackupUtil.validateRestoreFipsMode(preflightResponse.getFipsEnabled(), universe);
+    return preflightResponse.toBuilder().loggingID(loggingID).build();
   }
 
   /**
@@ -953,6 +1149,11 @@ public class BackupHelper {
 
     // Whether backup has KMS history
     preflightResponseBuilder.hasKMSHistory(restorableBackup.isHasKMSHistory());
+
+    preflightResponseBuilder.fipsEnabled(
+        BackupUtil.getBackupFipsMode(
+            restorableBackup.getBackupInfo().fipsEnabled,
+            Collections.singletonList(restorableBackup.getUniverseUUID())));
 
     // Whether selective restore would be supported for this Universe
     boolean selectiveRestoreYbcCheck = false;
@@ -1050,7 +1251,12 @@ public class BackupHelper {
               .generateYBBackupRestorePreflightResponseWithoutBackupObject(
                   preflightParams, storageConfig.getDataObject());
     }
-    return preflightResponse;
+    return preflightResponse.toBuilder()
+        .fipsEnabled(
+            BackupUtil.getBackupFipsMode(
+                preflightResponse.getFipsEnabled(),
+                BackupUtil.getSourceUniverseUUIDs(preflightParams.getBackupLocations())))
+        .build();
   }
 
   /**
@@ -1149,6 +1355,7 @@ public class BackupHelper {
   public Map<String, YbcBackupResponse> getYbcSuccessMarker(
       CustomerConfig storageConfig, Set<String> storageLocationList, UUID universeUUID) {
     Universe universe = Universe.getOrBadRequest(universeUUID);
+    precheckStorageConfig(storageConfig, universe);
     Map<String, String> successMarkerStrs = new HashMap<>();
     try {
       storageLocationList.stream()
@@ -1270,10 +1477,17 @@ public class BackupHelper {
    * @param config
    * @param universe
    */
+  public void validateStorageConfigForBackupOnUniverse(
+      UUID storageConfigUUID, UUID customerUUID, Universe universe) {
+    CustomerConfig config = customerConfigService.getOrBadRequest(customerUUID, storageConfigUUID);
+    validateStorageConfigForBackupOnUniverse(config, universe);
+  }
+
   public void validateStorageConfigForBackupOnUniverse(CustomerConfig config, Universe universe) {
     if (isSkipConfigBasedPreflightValidation(universe)) {
       return;
     }
+    precheckStorageConfig(config, universe);
     List<NodeDetails> nodeDetailsList = universe.getRunningTserversInPrimaryCluster();
     for (NodeDetails node : nodeDetailsList) {
       ybcManager.validateCloudConfigIgnoreIfYbcUnavailable(
@@ -1298,13 +1512,15 @@ public class BackupHelper {
     if (isSkipConfigBasedPreflightValidation(universe)) {
       return;
     }
-    List<NodeDetails> nodeDetailsList = universe.getRunningTserversInPrimaryCluster();
-    for (NodeDetails node : nodeDetailsList) {
-      ybcManager.validateCloudConfigIgnoreIfYbcUnavailable(
-          node.cloudInfo.private_ip,
-          universe,
-          ybcBackupUtil.getCloudStoreConfigWithBucketLocationsMap(
-              config, bucketLocationsMap, universe));
+    for (Cluster cluster : universe.getUniverseDetails().clusters) {
+      List<NodeDetails> nodesInCluster = universe.getRunningTserversinCluster(cluster.uuid);
+      for (NodeDetails node : nodesInCluster) {
+        ybcManager.validateCloudConfigIgnoreIfYbcUnavailable(
+            node.cloudInfo.private_ip,
+            universe,
+            ybcBackupUtil.getCloudStoreConfigWithBucketLocationsMap(
+                config, bucketLocationsMap, universe));
+      }
     }
   }
 
@@ -1313,6 +1529,7 @@ public class BackupHelper {
     if (isSkipConfigBasedPreflightValidation(universe)) {
       return;
     }
+    precheckStorageConfig(config, universe);
     List<NodeDetails> nodeDetailsList = universe.getRunningTserversInPrimaryCluster();
     for (String successMarkerLoc : successMarkerLocations) {
       CloudStoreSpec successMarkerCSSpec =
@@ -1324,7 +1541,7 @@ public class BackupHelper {
               .getStorageUtil(config.getName())
               .createYbcProxyConfig(universe, config.getDataObject());
       CloudStoreConfig csConfig =
-          YbcBackupUtil.getCloudStoreConfig(successMarkerCSSpec, null, proxyConfig);
+          YbcBackupUtil.getCloudStoreConfig(successMarkerCSSpec, null, proxyConfig, true, true);
       for (NodeDetails node : nodeDetailsList) {
         ybcManager.validateCloudConfigIgnoreIfYbcUnavailable(
             node.cloudInfo.private_ip, universe, csConfig);

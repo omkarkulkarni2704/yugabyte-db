@@ -29,19 +29,6 @@
 #include "pg_yb_utils.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
-static bool
-yb_is_role_allowed_for_tserver_auth(const char *role, const char **logdetail)
-{
-	/* Currently disallow any role but "postgres" */
-	if (strcmp(role, "postgres"))
-	{
-		*logdetail = psprintf(_("Role must be \"postgres\": got \"%s\"."),
-							  role);
-		return false;
-	}
-	return true;
-}
-
 /*
  * Fetch stored password for a user, for authentication.
  *
@@ -218,7 +205,8 @@ md5_crypt_verify(const char *role, const char *shadow_pass,
 		return STATUS_ERROR;
 	}
 
-	if (strcmp(client_pass, crypt_pwd) == 0)
+	if (strlen(client_pass) == strlen(crypt_pwd) &&
+		timingsafe_bcmp(client_pass, crypt_pwd, strlen(crypt_pwd)) == 0)
 		retval = STATUS_OK;
 	else
 	{
@@ -280,7 +268,8 @@ plain_crypt_verify(const char *role, const char *shadow_pass,
 				*logdetail = errstr;
 				return STATUS_ERROR;
 			}
-			if (strcmp(crypt_client_pass, shadow_pass) == 0)
+			if (strlen(crypt_client_pass) == strlen(shadow_pass) &&
+				timingsafe_bcmp(crypt_client_pass, shadow_pass, strlen(shadow_pass)) == 0)
 				return STATUS_OK;
 			else
 			{

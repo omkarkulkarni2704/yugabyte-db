@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <future>
 #include <memory>
 #include <optional>
@@ -26,7 +27,9 @@
 
 #include "yb/gutil/thread_annotations.h"
 
-#include "yb/util/status.h"
+#include "yb/util/condition_variable.h"
+#include "yb/util/mutex.h"
+#include "yb/util/status_fwd.h"
 
 namespace yb {
 
@@ -126,6 +129,20 @@ struct CDCStateTableEntrySelector {
 
 class CDCStateTableRange;
 
+class ShutDownState {
+ public:
+  bool SetShuttingDown();
+  // This method does not mutate state. Takes a non-const ref to prevent callers from passing
+  // a temporary.
+  Status WaitForShutdownOr(bool& state) const;
+  void UpdateAndBroadcast(bool& var) const;
+
+ private:
+  mutable Mutex mutex_;
+  mutable ConditionVariable cv_{&mutex_};
+  bool shutting_down_ GUARDED_BY(mutex_) = false;
+};
+
 // CDCStateTable is a wrapper class to access the cdc_state table. This handle the YQL table schema
 // creation, data serialization\deserialization and column name to id conversions. It internally
 // uses the YBClient and YBSession to access the table.
@@ -154,13 +171,21 @@ class CDCStateTable {
   Result<CDCStateTableRange> GetTableRangeAsync(
       CDCStateTableEntrySelector&& field_filter, Status* iteration_status) EXCLUDES(mutex_);
 
+  // Returns whether the CDC state table exists. Unlike GetTableRange, doesn't wait for the table to
+  // be created or take mutex_, which GetTable() holds exclusively while waiting.
+  Result<bool> TableExists();
+
   // Get a single row from the table. If the row is not found, returns an nullopt.
   Result<std::optional<CDCStateTableEntry>> TryFetchEntry(
       const CDCStateTableKey& key, CDCStateTableEntrySelector&& field_filter = {}) EXCLUDES(mutex_);
 
+  void Shutdown();
+
  private:
-  client::YBClient& client() { return *client_future_.get(); }
-  std::shared_ptr<client::YBSession> MakeSession();
+  // Returns ShutdownInProgress if the client initializer published a null client, which happens
+  // when the server shuts down before the client could be built.
+  Result<client::YBClient&> client();
+  Result<std::shared_ptr<client::YBSession>> MakeSession();
   Status WaitForCreateTableToFinishWithCache() REQUIRES(mutex_);
   Status WaitForCreateTableToFinishWithoutCache();
   Result<std::shared_ptr<client::TableHandle>> GetTable() EXCLUDES(mutex_);
@@ -182,7 +207,9 @@ class CDCStateTable {
   std::shared_future<client::YBClient*> client_future_;
 
   std::shared_ptr<client::TableHandle> cdc_table_ GUARDED_BY(mutex_);
+  std::atomic<bool> table_opened_{false};
   bool created_ GUARDED_BY(mutex_) = false;
+  std::shared_ptr<ShutDownState> shutdown_;
 };
 
 class CdcStateTableIterator : public client::TableIterator {

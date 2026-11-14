@@ -35,8 +35,11 @@
 #include "postgres.h"
 
 #include "access/relscan.h"
+#include "access/tableam.h"
 #include "access/xact.h"
-#include "access/yb_scan.h"
+#include "access/yb_parallel_scan.h"
+#include "access/yb_table_scan.h"
+#include "access/yb_table_scan_options.h"
 #include "executor/execdebug.h"
 #include "executor/nodeYbSeqscan.h"
 #include "utils/rel.h"
@@ -61,16 +64,17 @@ YbSeqNext(YbSeqScanState *node)
 	TupleTableSlot *slot;
 	ExprContext *econtext;
 	MemoryContext oldcontext;
-	YbScanDesc	ybScan;
+	TableScanDesc tsdesc;
 
 	estate = node->ss.ps.state;
 	econtext = node->ss.ps.ps_ExprContext;
 	slot = node->ss.ss_ScanTupleSlot;
+	tsdesc = node->ss.ss_currentScanDesc;
 
 	/*
 	 * Initialize the scandesc upon the first invocation.
 	 */
-	if (node->ss.ss_currentScanDesc == NULL)
+	if (tsdesc == NULL)
 	{
 		if (node->aggrefs)
 		{
@@ -89,135 +93,120 @@ YbSeqNext(YbSeqScanState *node)
 		}
 
 		YbSeqScan  *plan = (YbSeqScan *) node->ss.ps.plan;
-		YbPushdownExprs *yb_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_pushdown, estate);
+		YbPushdownExprs *yb_pushdown;
 
-		ybScan = ybcBeginScan(node->ss.ss_currentRelation,
-							  NULL, /* index */
-							  false,	/* xs_want_itup */
-							  0,	/* nkeys */
-							  NULL, /* key */
-							  (Scan *) plan,
-							  yb_pushdown,	/* rel_pushdown */
-							  NULL, /* idx_pushdown */
-							  node->aggrefs,
-							  0,	/* distinct_prefixlen */
-							  &estate->yb_exec_params,
-							  false,	/* is_internal_scan */
-							  false);	/* fetch_ybctids_only */
-		ybScan->pscan = node->pscan;
-		ybScan->rs_base.rs_snapshot = estate->es_snapshot;
-		ybScan->rs_base.rs_flags = SO_TYPE_SEQSCAN;
-		node->ss.ss_currentScanDesc = (TableScanDesc) ybScan;
+		YbResetScanPushdownCxt(node->pushdown_cxt);
+		yb_pushdown = YbInstantiateScanPushdownExprs(&node->pushdown_cxt, estate,
+													 &plan->yb_pushdown);
+		int			rowmark = YBC_NO_ROW_MARK;
+		LockWaitPolicy wait_policy = LockWaitBlock;
+
+		/*
+		 * In case of SERIALIZABLE isolation level we have to take prefix
+		 * range locks to disallow INSERTion of new rows that satisfy the
+		 * query predicate.  So, we set the rowmark on all read requests
+		 * sent to tserver instead of locking each tuple one by one in
+		 * LockRows node.
+		 */
+		if (IsolationIsSerializable())
+		{
+			for (int i = 0;
+				 estate->es_rowmarks && i < estate->es_range_table_size;
+				 i++)
+			{
+				ExecRowMark *erm = estate->es_rowmarks[i];
+
+				/*
+				 * YB_TODO: This block of code is broken on master (GH
+				 * #20704).  With PG commit
+				 * f9eb7c14b08d2cc5eda62ffaf37a356c05e89b93,
+				 * estate->es_rowmarks is an array with potentially NULL
+				 * elements (previously, it was a list).  As a temporary
+				 * fix till #20704 is addressed, ignore any NULL element
+				 * in es_rowmarks.
+				 */
+				if (!erm)
+					continue;
+				/* Do not propagate non-row-locking row marks. */
+				if (erm->markType != ROW_MARK_REFERENCE &&
+					erm->markType != ROW_MARK_COPY)
+				{
+					rowmark = erm->markType;
+					wait_policy = erm->waitPolicy;
+				}
+			}
+		}
+
+		YbTableScanOptions yb_options = {
+			.pg_scan_plan = (Scan *) plan,
+			.rel_pushdown = yb_pushdown,
+			.aggrefs = node->aggrefs,
+			.exec_params = &estate->yb_exec_params,
+			.rowmark = rowmark,
+			.wait_policy = wait_policy,
+			.pscan = node->pscan,
+		};
+
+		node->ss.ss_currentScanDesc = tsdesc =
+			table_beginscan_yb(node->ss.ss_currentRelation,
+							   estate->es_snapshot,
+							   0,	/* nkeys */
+							   NULL,	/* keys */
+							   &yb_options);
 	}
-	else
-		ybScan = (YbScanDesc) node->ss.ss_currentScanDesc;
 
 	/*
-	 * Set up any locking that happens at the time of the scan.
+	 * Aggregate pushdown bypasses tableam: the scan slot has a synthetic
+	 * descriptor matching the pushed aggregates, not the relation's real
+	 * descriptor.
 	 */
-	if (IsYugaByteEnabled() && IsolationIsSerializable())
+	if (node->aggrefs)
 	{
 		/*
-		 * In case of SERIALIZABLE isolation level we have to take prefix range
-		 * locks to disallow INSERTion of new rows that satisfy the query
-		 * predicate. So, we set the rowmark on all read requests sent to
-		 * tserver instead of locking each tuple one by one in LockRows node.
+		 * In the case of parallel scan we need to obtain boundaries from the
+		 * pscan before the scan is executed. Also empty row from parallel range
+		 * scan does not mean scan is done, it means the range is done and we
+		 * need to pick up next. No rows from parallel range is possible, hence
+		 * the loop.
 		 */
-		for (int i = 0; estate->es_rowmarks && i < estate->es_range_table_size;
-			 i++)
+		while (true)
 		{
-			ExecRowMark *erm = estate->es_rowmarks[i];
+			/* Need to execute the request */
+			if (!yb_scan_desc_is_exec_done(tsdesc))
+			{
+				/* Parallel mode: pick up parallel block first */
+				if (yb_scan_desc_pscan(tsdesc) != NULL &&
+					!yb_scan_desc_apply_next_parallel_range(tsdesc))
+					return NULL;
+				yb_scan_desc_exec_select(tsdesc);
+			}
+
+			/* capture all fetch allocations in the short-lived context */
+			oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+			yb_scan_desc_fetch_next(tsdesc, slot,
+									RelationGetRelid(node->ss.ss_currentRelation));
+			MemoryContextSwitchTo(oldcontext);
 
 			/*
-			 * YB_TODO: This block of code is broken on master (GH #20704). With
-			 * PG commit f9eb7c14b08d2cc5eda62ffaf37a356c05e89b93,
-			 * estate->es_rowmarks is an array with
-			 * potentially NULL elements (previously, it was a list). As a
-			 * temporary fix till #20704 is addressed, ignore any NULL element
-			 * in es_rowmarks.
+			 * No more rows in parallel mode: repeat for next range, else break
+			 * to return the result.
 			 */
-			if (!erm)
-				continue;
-			/* Do not propagate non-row-locking row marks. */
-			if (erm->markType != ROW_MARK_REFERENCE &&
-				erm->markType != ROW_MARK_COPY)
-			{
-				ybScan->exec_params->rowmark = erm->markType;
-				ybScan->exec_params->pg_wait_policy = erm->waitPolicy;
-				ybScan->exec_params->docdb_wait_policy =
-					YBGetDocDBWaitPolicy(erm->waitPolicy);
-			}
+			if (TupIsNull(slot) && yb_scan_desc_pscan(tsdesc) != NULL)
+				yb_scan_desc_set_exec_done(tsdesc, false);
+			else
+				break;
 		}
+		return slot;
 	}
 
 	/*
-	 * In the case of parallel scan we need to obtain boundaries from the pscan
-	 * before the scan is executed. Also empty row from parallel range scan does
-	 * not mean scan is done, it means the range is done and we need to pick up
-	 * next. No rows from parallel range is possible, hence the loop.
+	 * Non-aggregate-pushdown path: fetch through tableam.
+	 * Pggate does not perform tablet-level parallelism when a direction is
+	 * set (see CouldBeExecutedInParallel), so use NoMovementScanDirection.
 	 */
-	while (true)
-	{
-		/* Need to execute the request */
-		if (!ybScan->is_exec_done)
-		{
-			/* Parallel mode: pick up parallel block first */
-			if (ybScan->pscan != NULL)
-			{
-				YBParallelPartitionKeys parallel_scan = ybScan->pscan;
-				const char *low_bound;
-				size_t		low_bound_size;
-				const char *high_bound;
-				size_t		high_bound_size;
-
-				/*
-				 * If range is found, apply the boundaries, false means the scan
-				 * is done for that worker.
-				 */
-				if (ybParallelNextRange(parallel_scan,
-										&low_bound, &low_bound_size,
-										&high_bound, &high_bound_size))
-				{
-					HandleYBStatus(YBCPgDmlBindRange(ybScan->handle, low_bound,
-													 low_bound_size, high_bound,
-													 high_bound_size));
-					if (low_bound)
-						pfree((void *) low_bound);
-					if (high_bound)
-						pfree((void *) high_bound);
-				}
-				else
-					return NULL;
-				/*
-				 * Use unlimited fetch.
-				 * Parallel scan range is already of limited size, it is
-				 * unlikely to exceed the message size, but may save some RPCs.
-				 */
-				ybScan->exec_params->limit_use_default = true;
-				ybScan->exec_params->yb_fetch_row_limit = 0;
-				ybScan->exec_params->yb_fetch_size_limit = 0;
-			}
-			HandleYBStatus(YBCPgExecSelect(ybScan->handle,
-										   ybScan->exec_params));
-			ybScan->is_exec_done = true;
-		}
-
-		/* capture all fetch allocations in the short-lived context */
-		oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
-		ybFetchNext(ybScan->handle, slot,
-					RelationGetRelid(node->ss.ss_currentRelation));
-		MemoryContextSwitchTo(oldcontext);
-
-		/*
-		 * No more rows in parallel mode: repeat for next range, else break to
-		 * return the result.
-		 */
-		if (TupIsNull(slot) && ybScan->pscan != NULL)
-			ybScan->is_exec_done = false;
-		else
-			break;
-	}
+	oldcontext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+	table_scan_getnextslot(tsdesc, NoMovementScanDirection, slot);
+	MemoryContextSwitchTo(oldcontext);
 	return slot;
 }
 
@@ -348,7 +337,7 @@ ExecEndYbSeqScan(YbSeqScanState *node)
 	 * close heap scan
 	 */
 	if (tsdesc != NULL)
-		ybc_heap_endscan(tsdesc);
+		table_endscan(tsdesc);
 }
 
 /* ----------------------------------------------------------------
@@ -373,7 +362,7 @@ ExecReScanYbSeqScan(YbSeqScanState *node)
 	tsdesc = node->ss.ss_currentScanDesc;
 	if (tsdesc != NULL)
 	{
-		ybc_heap_endscan(tsdesc);
+		table_endscan(tsdesc);
 		node->ss.ss_currentScanDesc = NULL;
 	}
 
@@ -411,14 +400,12 @@ void
 ExecYbSeqScanInitializeDSM(YbSeqScanState *node,
 						   ParallelContext *pcxt)
 {
-	EState	   *estate = node->ss.ps.state;
 	YBParallelPartitionKeys pscan;
 
 	pscan = shm_toc_allocate(pcxt->toc, node->pscan_len);
 	yb_init_partition_key_data(pscan);
 	shm_toc_insert(pcxt->toc, node->ss.ps.plan->plan_node_id, pscan);
-	ybParallelPrepare(pscan, node->ss.ss_currentRelation,
-					  &estate->yb_exec_params, true /* is_forward */ );
+	ybParallelPrepare(pscan, node->ss.ss_currentRelation, true /* is_forward */ );
 	node->pscan = pscan;
 }
 
@@ -432,12 +419,10 @@ void
 ExecYbSeqScanReInitializeDSM(YbSeqScanState *node,
 							 ParallelContext *pcxt)
 {
-	EState	   *estate = node->ss.ps.state;
 	YBParallelPartitionKeys pscan = node->pscan;
 
-	yb_init_partition_key_data(pscan);
-	ybParallelPrepare(pscan, node->ss.ss_currentRelation,
-					  &estate->yb_exec_params, true /* is_forward */ );
+	yb_rescan_partition_key_data(pscan);
+	ybParallelPrepare(pscan, node->ss.ss_currentRelation, true /* is_forward */ );
 }
 
 /* ----------------------------------------------------------------
@@ -451,10 +436,8 @@ ExecYbSeqScanInitializeWorker(YbSeqScanState *node,
 							  ParallelWorkerContext *pwcxt)
 {
 	YBParallelPartitionKeys pscan;
-	EState	   *estate = node->ss.ps.state;
 
 	pscan = shm_toc_lookup(pwcxt->toc, node->ss.ps.plan->plan_node_id, false);
-	ybParallelPrepare(pscan, node->ss.ss_currentRelation,
-					  &estate->yb_exec_params, true /* is_forward */ );
+	ybParallelPrepare(pscan, node->ss.ss_currentRelation, true /* is_forward */ );
 	node->pscan = pscan;
 }

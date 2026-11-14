@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1430
+aliases:
+  - /stable/api/cassandra/type_number
+  - /stable/api/ycql/type_number
 type: docs
 ---
 
@@ -75,4 +78,4 @@ ycqlsh:example> SELECT * FROM sensor_data;
 
 ## See also
 
-- [Data types](..#data-types)
+- [Data types](../#data-types)

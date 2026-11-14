@@ -56,16 +56,17 @@ add_executable(yb-admin
   yb-admin_cli.cc)
 target_link_libraries(yb-admin
   yb-admin_lib
-  master_error
   master_util
   yb_tools_util
   ${LINK_LIBS})
 
 add_library(yb-admin_lib
+  xcluster_verify.cc
   yb-admin_client.cc
   yb-admin_util.cc)
 target_link_libraries(yb-admin_lib
   encryption
+  server_base_proto
   yb_tools_util
   ${LINK_LIBS})
 
@@ -112,6 +113,16 @@ add_executable(yb-fs_dump fs_dump-tool.cc)
 target_link_libraries(yb-fs_dump
   ${LINK_LIBS}
   fs_tool)
+
+# Standalone check for swapped data mounts, run on the node against the data directories in
+# place, with the server stopped. Links tablet_proto rather than tablet or tablet_metadata on
+# purpose: the survey reads superblocks as raw protobufs, so that it cannot trigger the
+# tier_paths migration that RaftGroupMetadata::LoadFromDisk performs on first read.
+add_executable(yb-fs_pin fs_pin-tool.cc)
+target_link_libraries(yb-fs_pin
+  ${LINK_LIBS}
+  tablet_proto
+  yb_fs)
 
 add_library(ysck
     ysck.cc
@@ -160,17 +171,27 @@ target_link_libraries(yb-bulk_load
   yb-generate_partitions
 )
 
-add_executable(yb-pbc-dump pbc-dump.cc)
-target_link_libraries(yb-pbc-dump
+add_library(pbc_tools_lib pbc_tools_lib.cc)
+target_link_libraries(pbc_tools_lib
   ${LINK_LIBS}
   encryption
+)
+
+add_executable(yb-pbc-dump pbc-dump.cc)
+target_link_libraries(yb-pbc-dump
+  pbc_tools_lib
+)
+
+add_executable(yb-pbc-write pbc-write.cc)
+target_link_libraries(yb-pbc-write
+  pbc_tools_lib
 )
 
 add_library(admin-test-base admin-test-base.cc)
 target_link_libraries(admin-test-base cql_test_util integration-tests yb_test_util yb_util)
 
 add_library(tools_test_utils tools_test_utils.cc)
-target_link_libraries(tools_test_utils yb_util yb_test_util)
+target_link_libraries(tools_test_utils yb_util yb_test_util yb_common_proto)
 
 add_library(test_admin_client test_admin_client.cc)
 target_link_libraries(test_admin_client master_proto integration-tests)
@@ -181,6 +202,7 @@ target_link_libraries(yb-admin-test-base integration-tests ql-dml-test-base)
 set(YB_TEST_LINK_LIBS
   admin-test-base
   ysck
+  yb_common_test_util
   yb-admin_lib
   yb_client
   yb_tools_util
@@ -223,8 +245,10 @@ ADD_YB_TEST(yb-backup/yb-backup-cross-feature-test)
 ADD_YB_TEST(yb-backup/yb-backup-during-ddl-test)
 ADD_YB_TEST(yb-admin-snapshot-test)
 ADD_YB_TEST(yb-admin-xcluster-test)
+ADD_YB_TEST(xcluster_verify-test)
 ADD_YB_TEST(yb-admin_client-test)
 ADD_YB_TEST(yb-admin-are-nodes-safe-test)
+ADD_YB_TEST(pbc_tools_test)
 
 add_executable(run-with-timeout run-with-timeout.cc)
 target_link_libraries(run-with-timeout yb_util)
@@ -236,14 +260,39 @@ set(YB_BACKUP_TEST_BASE_SRCS
     yb-backup/yb-backup-test_base.cc)
 set(YB_BACKUP_TEST_BASE_DEPS
     pg_wrapper_test_base
+    yb_ysql_binary_runner
     admin-test-base)
 ADD_YB_TEST_LIBRARY(yb-backup-test_base
                     SRCS ${YB_BACKUP_TEST_BASE_SRCS}
                     DEPS ${YB_BACKUP_TEST_BASE_DEPS})
 
-add_executable(hnsw_tool hnsw_tool.cc)
-target_link_libraries(hnsw_tool boost_program_options yb_util yb_docdb vector_index)
+# hnsw_tool bundles its own pgvector backend so that the libpq dependency (pulled in via
+# pq_utils) stays scoped to this tool and does not leak into other consumers of ann_methods.
+add_executable(hnsw_tool hnsw_tool.cc pgvector_wrapper.cc)
+target_link_libraries(hnsw_tool
+                      boost_program_options
+                      ann_methods
+                      pq_utils
+                      yb_util
+                      yb_docdb
+                      vector_index)
+add_dependencies(hnsw_tool postgres)
 
 add_executable(clockbound_dump clockbound_dump.cc)
 target_link_libraries(clockbound_dump
   clockbound yb_common yb_util)
+
+macro(yb_add_script SCRIPT_NAME)
+  add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bin/${SCRIPT_NAME}
+    COMMAND ${CMAKE_COMMAND} -E copy
+      ${CMAKE_CURRENT_SOURCE_DIR}/${SCRIPT_NAME}
+      ${CMAKE_BINARY_DIR}/bin/${SCRIPT_NAME}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SCRIPT_NAME}
+    COMMENT "Copying ${SCRIPT_NAME} to bin"
+  )
+  add_custom_target(${SCRIPT_NAME} ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/${SCRIPT_NAME})
+endmacro()
+
+yb_add_script(flamegraph.pl)
+yb_add_script(stackcollapse-perf.pl)

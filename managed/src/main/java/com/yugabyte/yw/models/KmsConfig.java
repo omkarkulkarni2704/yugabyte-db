@@ -13,11 +13,15 @@ package com.yugabyte.yw.models;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_ONLY;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import api.v2.handlers.HandlerPagingSupport;
+import api.v2.utils.NormalizedPaginationSpec;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.kms.util.KeyProvider;
+import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
+import io.ebean.PagedList;
 import io.ebean.annotation.DbJson;
 import io.ebean.annotation.Encrypted;
 import io.ebean.annotation.JsonIgnore;
@@ -75,8 +79,21 @@ public class KmsConfig extends Model {
   @ApiModelProperty(value = "KMS configuration version")
   private int version;
 
-  public static final Finder<UUID, KmsConfig> find =
-      new Finder<UUID, KmsConfig>(KmsConfig.class) {};
+  public static final Finder<UUID, KmsConfig> find = new Finder<>(KmsConfig.class) {};
+
+  public static PagedList<KmsConfig> getPagedList(
+      UUID customerUUID, NormalizedPaginationSpec normalized) {
+    ExpressionList<KmsConfig> expr =
+        KmsConfig.find
+            .query()
+            .where()
+            .eq("customer_UUID", customerUUID)
+            .eq("version", KmsConfig.SCHEMA_VERSION);
+
+    String order = normalized.order();
+    String orderBy = String.format("coalesce(lower(name), '') %s, config_uuid %s", order, order);
+    return HandlerPagingSupport.getPagedList(expr, normalized, orderBy);
+  }
 
   public static KmsConfig get(UUID configUUID) {
     if (configUUID == null) return null;
@@ -108,7 +125,20 @@ public class KmsConfig extends Model {
 
   public static KmsConfig createKMSConfig(
       UUID customerUUID, KeyProvider keyProvider, ObjectNode authConfig, String name) {
+    return createKMSConfig(customerUUID, keyProvider, authConfig, name, null /* configUUID */);
+  }
+
+  /** {@code configUUID} may be pre-minted by the caller; null lets Ebean assign one. */
+  public static KmsConfig createKMSConfig(
+      UUID customerUUID,
+      KeyProvider keyProvider,
+      ObjectNode authConfig,
+      String name,
+      UUID configUUID) {
     KmsConfig kmsConfig = new KmsConfig();
+    if (configUUID != null) {
+      kmsConfig.setConfigUUID(configUUID);
+    }
     kmsConfig.setKeyProvider(keyProvider);
     kmsConfig.setCustomerUUID(customerUUID);
     kmsConfig.setAuthConfig(authConfig);
@@ -144,6 +174,19 @@ public class KmsConfig extends Model {
 
   public static List<KmsConfig> listAllKMSConfigs() {
     return KmsConfig.find.query().where().eq("version", SCHEMA_VERSION).findList();
+  }
+
+  /**
+   * Lists all KMS configs without their auth config, which is decrypted in the database for every
+   * row that loads it. Use {@link #getKMSAuthObj(UUID)} for the auth config of a returned config.
+   */
+  public static List<KmsConfig> listAllKMSConfigsWithoutAuthConfig() {
+    return KmsConfig.find
+        .query()
+        .select("configUUID, name, customerUUID, keyProvider, version")
+        .where()
+        .eq("version", SCHEMA_VERSION)
+        .findList();
   }
 
   public static KmsConfig updateKMSConfig(UUID configUUID, ObjectNode updatedConfig) {

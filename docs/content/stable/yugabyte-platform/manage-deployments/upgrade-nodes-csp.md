@@ -36,7 +36,7 @@ type: docs
 -->
 </ul>
 
-You can apply operating system patches and upgrades to running universes on AWS, GCP, and Azure.
+You can apply operating system patches and upgrades to running universes on AWS, GCP, Azure, and OCI.
 
 Upgrades are performed via a rolling update, where one node in the universe is taken offline, patched, and restarted before updating the next. The universe continues to function normally during this process, however the upgrade can impact performance. For best results, do the following:
 
@@ -50,6 +50,12 @@ If your universe uses a Linux version managed by YugabyteDB Anywhere, updated im
 If your universe uses a custom Linux version and you want to upgrade to a new custom version, you must first add the updated custom Linux version to the universe provider configuration. Refer to [Create cloud provider configuration](../../configure-yugabyte-platform/aws/).
 
 Before patching or upgrading the operating system, verify that the Linux version image that you intend to use can successfully run on a standalone virtual machine (VM) with the same instance type as the nodes you are patching. You can do this by creating a new VM with the same instance type as your universe and using the selected Linux version for the boot disk and verifying that the VM boots successfully.
+
+{{< warning title="Azure SSH user restriction" >}}
+
+For Azure deployments, changing the SSH user from the original image bundle is currently not supported and will cause VM image upgrade to fail. Ensure that the SSH user configured in your new image bundle matches the user of the existing image bundle in the Azure provider.
+
+{{< /warning >}}
 
 ## Upgrade Linux version
 

@@ -500,11 +500,15 @@ class Version {
                             const std::string* fname = nullptr) const;
 
   // REQUIRES: lock is held
-  // On success, *props will be populated with all SSTables' table properties.
-  // The keys of `props` are the sst file name, the values of `props` are the
-  // tables' propertis, represented as shared_ptr.
-  Status GetPropertiesOfAllTables(TablePropertiesCollection* props);
-  Status GetPropertiesOfAllTables(TablePropertiesCollection* props, int level);
+  // On success, *props contains each readable SSTable's table properties. kFail returns the first
+  // read error; kSkip omits unreadable files. The keys are SST file names and the values are table
+  // properties represented as shared_ptr.
+  Status GetPropertiesOfAllTables(
+      TablePropertiesCollection* props,
+      TablePropertiesErrorHandling error_handling = TablePropertiesErrorHandling::kFail);
+  Status GetPropertiesOfAllTables(
+      TablePropertiesCollection* props, int level,
+      TablePropertiesErrorHandling error_handling = TablePropertiesErrorHandling::kFail);
   Status GetPropertiesOfTablesInRange(const Range* range, std::size_t n,
                                       TablePropertiesCollection* props) const;
 
@@ -520,10 +524,34 @@ class Version {
 
   size_t GetMemoryUsageByTableReaders();
 
+  // Returns the sum of SeekOffsetOf(key) for all SST files: an estimate of how much SST data
+  // sorts below `key`. Non-decreasing, but distinct keys can share a value.
+  // Takes an *internal* key, unlike PinnedVersion::Cross().
+  Result<uint64_t> Cross(const Slice& key);
+
+  // Returns the sum of ApproximateOffsetOfDataEnd() for all SST files, or 0 if there are none.
+  // Strictly greater than Cross() of the largest key, so don't use it as a target Cross() is
+  // expected to reach.
+  Result<uint64_t> TotalDataSize();
+
   // Returns weighted middle key of the approximate middle keys of the SST files
   // (see TableReader::GetMiddleKey).
   // Returns Status(Incomplete) if there are no SST files for this version.
-  Result<std::string> GetMiddleKey();
+  Result<std::string> GetMiddleKey(Slice lower_bound_internal_key);
+
+  // Returns an existing internal key whose Cross() is near target_size -- an absolute Cross
+  // value, not one relative to the lower bound -- always inside
+  // [lower_bound_internal_key, upper_bound_internal_key): the result can equal the lower bound but
+  // never the upper. An empty upper bound means none; exclusive matches KeyBounds. "Near" is
+  // bounded by FLAGS_find_target_key_max_deviation_ratio.
+  // Returns Status(Incomplete) when no suitable key exists: there are no SST files, target_size
+  // lies outside the bounds' own Cross range, the closest key the search can reach is further off
+  // than that ratio allows, or no data key could be located near the one chosen. Callers that can
+  // tolerate a worse cut should fall back to GetMiddleKey on Incomplete; any other status is a
+  // real failure (NotSupported for multi-level storage, InvalidArgument for inverted bounds, or a
+  // propagated read error).
+  Result<std::string> FindTargetKey(
+      Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size);
 
   // Returns a table reader for the largest SST file.
   Result<TableReader*> TEST_GetLargestSstTableReader();
@@ -577,7 +605,11 @@ class Version {
   void UpdateFilesByCompactionPri();
 
   Result<TableCache::TableReaderWithHandle> GetLargestSstTableReader();
-  Result<std::string> GetMiddleOfMiddleKeys();
+
+  // The second component of the return value is true iff there are not enough entries in the file
+  // to detect the middle point. In this case, the first component must contain a non-OK status.
+  std::tuple<Result<std::string>, bool> GetMiddleKeyFromFile(
+      const FileMetaData& file, Slice lower_bound);
 
   template <typename IteratorBuilder, typename CreateIteratorFunc>
   void AddLevel0Iterators(
@@ -693,7 +725,7 @@ class VersionSet {
     return last_sequence_.load(std::memory_order_acquire);
   }
 
-  UserFrontier* FlushedFrontier() const {
+  yb::storage::UserFrontier* FlushedFrontier() const {
     return flushed_frontier_.get();
   }
 
@@ -708,7 +740,7 @@ class VersionSet {
   // supplied values for each dimension. This will DFATAL in case the supplied frontier regresses
   // relative to the current frontier in any of its dimensions which have non-default (defined)
   // values.
-  void UpdateFlushedFrontier(UserFrontierPtr values);
+  void UpdateFlushedFrontier(yb::storage::UserFrontierPtr values, FrontierModificationMode mode);
 
   // Mark the specified file number as used.
   // REQUIRED: this is only called during single-threaded recovery
@@ -760,6 +792,10 @@ class VersionSet {
   // This function doesn't support leveldb SST filenames
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData> *metadata);
 
+  // Appends to *out the file numbers of the live SSTs of every non-dropped column family that are
+  // not on db_paths[path_id]. REQUIRES: DB mutex held, like GetLiveFilesMetaData.
+  void GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out);
+
   void GetObsoleteFiles(const FileNumbersProvider& pending_outputs,
                         std::vector<FileMetaData*>* files,
                         std::vector<std::string>* manifest_filenames);
@@ -792,7 +828,7 @@ class VersionSet {
   uint64_t ApproximateSize(Version* v, const FdWithBoundaries& f, const Slice& key);
 
   // Save current contents to *log
-  Status WriteSnapshot(log::Writer* log, UserFrontierPtr flushed_frontier_override);
+  Status WriteSnapshot(log::Writer* log, yb::storage::UserFrontierPtr flushed_frontier_override);
 
   void AppendVersion(ColumnFamilyData* column_family_data, Version* v);
 
@@ -802,9 +838,9 @@ class VersionSet {
   static void EnsureNonDecreasingLastSequence(
       SequenceNumber prev_last_seq, SequenceNumber new_last_seq);
   static void EnsureNonDecreasingFlushedFrontier(
-      const UserFrontier* prev_value, const UserFrontier& new_value);
+      const yb::storage::UserFrontier* prev_value, const yb::storage::UserFrontier& new_value);
 
-  void UpdateFlushedFrontierNoSanityChecking(UserFrontierPtr values);
+  void UpdateFlushedFrontierNoSanityChecking(yb::storage::UserFrontierPtr values);
 
   std::unique_ptr<ColumnFamilySet> column_family_set_;
 
@@ -816,7 +852,7 @@ class VersionSet {
   uint64_t pending_manifest_file_number_ = 0;
   std::atomic<uint64_t> last_sequence_ = {0};
   uint64_t prev_log_number_ = 0; // 0 or backing store for memtable being compacted
-  UserFrontierPtr flushed_frontier_;
+  yb::storage::UserFrontierPtr flushed_frontier_;
 
   // Opened lazily
   std::unique_ptr<log::Writer> descriptor_log_;

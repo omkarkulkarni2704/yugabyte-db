@@ -26,22 +26,25 @@
 
 #include "yb/util/atomic.h"
 #include "yb/util/logging.h"
+#include "yb/util/status_format.h"
 
 #include "yb/util/flags/flag_tags.h"
 
 #include "yb/yql/pggate/pg_select_index.h"
+#include "yb/yql/pggate/pg_tools.h"
 
 #include "yb/yql/pggate/util/ybc_guc.h"
 
 DEFINE_test_flag(bool, refresh_partitions_after_fetched_sample_blocks, false,
     "Force table partitions refresh after sample blocks are fetched.");
-DEFINE_test_flag(int64, delay_after_table_analyze_ms, 0,
-    "Add this delay after each table is analyzed.");
 
-DEFINE_RUNTIME_int32(
-    ysql_docdb_blocks_sampling_method, yb::DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
+DEFINE_RUNTIME_int32(ysql_docdb_blocks_sampling_method,
+    yb::DocDbBlocksSamplingMethod::SPLIT_INTERSECTING_BLOCKS_V3,
     "Controls how we define blocks for 1st phase of block-based sampling.");
 TAG_FLAG(ysql_docdb_blocks_sampling_method, hidden);
+
+DECLARE_uint64(rpc_max_message_size);
+DECLARE_double(max_buffer_size_to_rpc_limit_ratio);
 
 namespace yb::pggate {
 
@@ -54,6 +57,8 @@ class SampleRowsPickerIf {
   virtual Result<bool> ProcessNextBlock() = 0;
   virtual Result<const std::vector<Slice>&> FetchYbctids() = 0;
   virtual double GetEstimatedRowCount() const = 0;
+  // Read time the sample rows ybctids were picked at. Available after Exec.
+  virtual Result<HybridTime> GetReadTime() const = 0;
 };
 
 namespace {
@@ -72,15 +77,25 @@ class PgDocSampleOp : public PgDocReadOp {
     int32 num_rows_collected;
   };
 
-  PgDocSampleOp(const PgSession::ScopedRefPtr& pg_session, PgTable* table, PgsqlReadOpPtr read_op)
+  PgDocSampleOp(
+      const PgSessionPtr& pg_session, PgTable* table, PgsqlReadOpPtr read_op,
+      scoped_refptr<ClockBase> clock)
       : PgDocReadOp(pg_session, table, std::move(read_op)),
+        clock_(std::move(clock)),
         log_prefix_(Format("PgDocSampleOp($0): ", static_cast<void*>(this))) {}
+
+  void SetReadTime(const ReadHybridTime& read_time) {
+    read_time_ = read_time;
+    VLOG_WITH_PREFIX_AND_FUNC(2) << "Set read time: " << *read_time_;
+  }
+
+  const std::optional<ReadHybridTime>& read_time() const { return read_time_; }
 
   // Create one sampling operator per partition and arrange their execution in random order
   Result<bool> DoCreateRequests() override {
     VLOG_WITH_PREFIX_AND_FUNC(1) << "Preparing sampling requests";
 
-    const auto& template_read_req = GetTemplateReadOp().read_request();
+    const auto& template_read_req = GetTemplateReadReq();
     SCHECK(
         template_read_req.has_sampling_state(), IllegalState,
         "PgDocSampleOp is expected to have sampling state");
@@ -112,46 +127,47 @@ class PgDocSampleOp : public PgDocReadOp {
       // server uses this information to operate on correct tablet.
       // - Range partition uses range partition key to identify partition.
       // - Hash partition uses "next_partition_key" and "max_hash_code" to identify partition.
-      auto& read_req = GetReadReq(partition);
+      auto& read_op = GetReadOp(partition);
+      auto& read_req = read_op.read_request();
       if (VERIFY_RESULT(SetLowerUpperBound(&read_req, partition))) {
         // Currently we do not set boundaries on sampling requests other than partition boundaries,
         // so result is going to be always true, though that may change.
         if (!sample_blocks_feed.has_value() ||
             VERIFY_RESULT(AssignSampleBlocks(
                 &read_req, partition_keys, partition, &sample_blocks_feed.value()))) {
-          pgsql_ops_[partition]->set_active(true);
+          read_op.set_active(true);
+          // Each request must have an explicit read time, otherwise it would be subject to the
+          // generic session read time selection (including inheriting the enclosing transaction's
+          // read point and an unclamped uncertainty window). This covers the first request of the
+          // stage, subsequent requests are (re)stamped in CompleteProcessResponse.
+          read_op.set_read_time(NextOpReadTime());
           VLOG_WITH_PREFIX_AND_FUNC(3)
               << "Request #" << partition << " of " << partition_keys.size()
               << " for partition: " << Slice(partition_keys[partition]).ToDebugHexString();
-          ++active_op_count_;
         }
       }
     }
 
-    VLOG_WITH_PREFIX_AND_FUNC(1) << "Number of partitions to sample: " << active_op_count_;
+    const auto active_op_count = MoveInactiveOpsOutside();
 
-    // Got some inactive operations, move them away
-    if (active_op_count_ < pgsql_ops_.size()) {
-      MoveInactiveOpsOutside();
-    }
+    VLOG_WITH_PREFIX_AND_FUNC(1) << "Number of partitions to sample: " << active_op_count;
 
     return true;
   }
 
   Status CompleteProcessResponse() override {
-    const auto send_count = std::min(parallelism_level_, active_op_count_);
-
-    // There can be at most one op at a time for sampling, since any modifications to the random
-    // sampling state need to be propagated after one op completes to the next.
-    SCHECK_LE(
-        send_count, size_t{1}, IllegalState,
-        "We should send at most 1 sampling request at a time.");
-    if (send_count == 0) {
+    if (!HasActiveOps()) {
       // Let super class to complete processing if still needed.
       return PgDocReadOp::CompleteProcessResponse();
     }
 
-    auto& res = *GetReadOp(0).response();
+    // There can be one op at a time for sampling, since any modifications to the random
+    // sampling state need to be propagated after one op completes to the next.
+    RSTATUS_DCHECK(
+        parallelism_level_ < 2 || pgsql_ops_.size() < 2 || !pgsql_ops_[1]->is_active(),
+        IllegalState, "We should send single sampling request at a time.");
+
+    auto& res = *pgsql_ops_.front()->response();
     SCHECK(res.has_sampling_state(), IllegalState, "Sampling response should have sampling state");
     auto* sampling_state = res.mutable_sampling_state();
     VLOG_WITH_PREFIX_AND_FUNC(1) << "Received sampling state: "
@@ -167,12 +183,15 @@ class PgDocSampleOp : public PgDocReadOp {
 
     RETURN_NOT_OK(PgDocReadOp::CompleteProcessResponse());
 
-    if (active_op_count_ > 0) {
+    if (HasActiveOps()) {
       auto& next_active_op = GetReadOp(0);
       next_active_op.read_request().ref_sampling_state(sampling_state);
+      // Note: this also overrides the read time from the response paging state applied by
+      // PrepareNextRequest.
+      next_active_op.set_read_time(NextOpReadTime());
       VLOG_WITH_PREFIX_AND_FUNC(1)
           << "Continue sampling from " << sampling_state->ShortDebugString() << " for "
-          << &next_active_op;
+          << &next_active_op << " at read time " << next_active_op.read_time();
     }
 
     return Status::OK();
@@ -359,6 +378,14 @@ class PgDocSampleOp : public PgDocReadOp {
   const std::string LogPrefix() const { return log_prefix_; }
 
   std::vector<std::pair<KeyBuffer, KeyBuffer>> sorted_sample_blocks_;
+
+  // Read time for the next sampling request to be sent. Returns current time if none set.
+  ReadHybridTime NextOpReadTime() const {
+    return read_time_ ? *read_time_ : ReadHybridTime::SingleTime(clock_->Now());
+  }
+
+  std::optional<ReadHybridTime> read_time_;
+  scoped_refptr<ClockBase> clock_;
   SamplingStats sampling_stats_;
   std::string log_prefix_;
 };
@@ -382,21 +409,23 @@ class SamplePickerBase : public PgSelect {
   }
 
  protected:
-  explicit SamplePickerBase(const PgSession::ScopedRefPtr& pg_session) : PgSelect(pg_session) {
+  SamplePickerBase(const PgSessionPtr& pg_session, scoped_refptr<ClockBase> clock)
+      : PgSelect(pg_session), clock_(std::move(clock)) {
   }
 
-  PgDocSampleOp& GetSampleOp() const { return down_cast<PgDocSampleOp&>(*doc_op_); }
+  PgDocSampleOp& GetSampleOp() { return down_cast<PgDocSampleOp&>(*doc_op_); }
+  const PgDocSampleOp& GetSampleOp() const { return down_cast<const PgDocSampleOp&>(*doc_op_); }
 
-  Status Prepare(const PgObjectId& table_id, bool is_region_local, HybridTime read_time) {
+  Status Prepare(
+      const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info) {
     target_ = PgTable(VERIFY_RESULT(pg_session_->LoadTable(table_id)));
     bind_ = PgTable(nullptr);
     auto read_op = ArenaMakeShared<PgsqlReadOp>(
-        arena_ptr(), &arena(), *target_, is_region_local, pg_session_->metrics().metrics_capture());
-    // Use the same time as PgSample. Otherwise, ybctids may be gone
-    // when PgSample tries to fetch the rows.
-    read_op->set_read_time(ReadHybridTime::SingleTime(read_time));
+        arena_ptr(), &arena(), *target_, locality_info, pg_session_->metrics().metrics_capture());
     read_req_ = std::shared_ptr<LWPgsqlReadRequestPB>(read_op, &read_op->read_request());
-    doc_op_ = std::make_shared<PgDocSampleOp>(pg_session_, &target_, std::move(read_op));
+    RETURN_NOT_OK(ApplySkipIntentsOptimizationInfo(skip_intents_info, *read_req_));
+    doc_op_ = std::make_shared<PgDocSampleOp>(pg_session_, &target_, std::move(read_op), clock_);
     return Status::OK();
   }
 
@@ -416,6 +445,8 @@ class SamplePickerBase : public PgSelect {
     rand.set_s0(rand_state.s0);
     rand.set_s1(rand_state.s1);
   }
+
+  scoped_refptr<ClockBase> clock_;
 };
 
 Result<int32_t> ReadIndexFromPgDocResult(Slice* src) {
@@ -503,27 +534,32 @@ class SampleBlocksPicker : public SamplePickerBase {
   }
 
   static Result<std::unique_ptr<SampleBlocksPicker>> Make(
-      const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-      int targrows, const SampleRandomState& rand_state, HybridTime read_time,
+      const PgSessionPtr& pg_session, const PgObjectId& table_id,
+      const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+      int targrows, const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
-    std::unique_ptr<SampleBlocksPicker> result{new SampleBlocksPicker{pg_session}};
+    std::unique_ptr<SampleBlocksPicker> result{
+        new SampleBlocksPicker{pg_session, std::move(clock)}};
     RETURN_NOT_OK(result->Prepare(
-        table_id, is_region_local, targrows, rand_state, read_time, ysql_sampling_algorithm));
+        table_id, locality_info, skip_intents_info, targrows, rand_state,
+        ysql_sampling_algorithm));
     return result;
   }
 
  private:
-  explicit SampleBlocksPicker(const PgSession::ScopedRefPtr& pg_session)
-      : SamplePickerBase(pg_session) {
+  SampleBlocksPicker(const PgSessionPtr& pg_session, scoped_refptr<ClockBase> clock)
+      : SamplePickerBase(pg_session, std::move(clock)) {
   }
 
   Status Prepare(
-      const PgObjectId& table_id, bool is_region_local, int targrows,
-      const SampleRandomState& rand_state, HybridTime read_time,
+      const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info, int targrows,
+      const SampleRandomState& rand_state,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
 
     RETURN_NOT_OK(
-        SamplePickerBase::Prepare(table_id, is_region_local, read_time));
+        SamplePickerBase::Prepare(table_id, locality_info, skip_intents_info));
     SetSamplingState(targrows, rand_state, ysql_sampling_algorithm);
     read_req_->mutable_sampling_state()->set_is_blocks_sampling_stage(true);
 
@@ -535,6 +571,29 @@ class SampleBlocksPicker : public SamplePickerBase {
 
   std::vector<std::pair<KeyBuffer, KeyBuffer>> blocks_reservoir_;
   bool blocks_reservoir_ready_ = false;
+};
+
+// Fetches sampled rows by their ybctids at the read time the ybctids were picked at.
+class PgDocSampleFetchOp : public PgDocReadOp {
+ public:
+  PgDocSampleFetchOp(const PgSessionPtr& pg_session, PgTable* table, PgsqlReadOpPtr read_op)
+      : PgDocReadOp(pg_session, table, std::move(read_op)) {}
+
+  void SetReadTime(const ReadHybridTime& read_time) { read_time_ = read_time; }
+
+ private:
+  Status DoPopulateByYbctidOps(const YbctidGenerator& generator, KeepOrder keep_order) override {
+    RETURN_NOT_OK(PgDocReadOp::DoPopulateByYbctidOps(generator, keep_order));
+    SCHECK(read_time_.has_value(), IllegalState, "Read time is not set");
+    for (auto& op : pgsql_ops_) {
+      if (op->is_active()) {
+        op->set_read_time(*read_time_);
+      }
+    }
+    return Status::OK();
+  }
+
+  std::optional<ReadHybridTime> read_time_;
 };
 
 } // namespace
@@ -557,6 +616,13 @@ class SampleRowsPicker : public SamplePickerBase, public SampleRowsPickerIf {
   }
 
   Status Exec() override {
+    // Rows sampling requests and sampled rows fetch must use the same read time the ybctids are
+    // picked at (otherwise, ybctids may be gone by the fetch time). Set the read time at the rows
+    // picking stage start rather than at ANALYZE statement start, so it is not affected by the
+    // preceding blocks sampling stage duration, which may exceed the history retention interval
+    // leading to "Snapshot too old" error (see GH #27437).
+    // Use single time to clamp the read uncertainty window and avoid read restart errors.
+    GetSampleOp().SetReadTime(ReadHybridTime::SingleTime(clock_->Now()));
     return SamplePickerBase::Exec(/* exec_params = */ nullptr);
   }
 
@@ -611,30 +677,40 @@ class SampleRowsPicker : public SamplePickerBase, public SampleRowsPickerIf {
     return GetSampleOp().GetSamplingStats().num_rows_processed;
   }
 
+  Result<HybridTime> GetReadTime() const override {
+    const auto& read_time = GetSampleOp().read_time();
+    SCHECK(read_time.has_value(), IllegalState, "Sample rows picker read time is not set");
+    return read_time->read;
+  }
+
   Status SetSampleBlocksBounds(std::vector<std::pair<KeyBuffer, KeyBuffer>>&& sample_blocks) {
     return GetSampleOp().SetSampleBlocksBounds(std::move(sample_blocks));
   }
 
   static Result<std::unique_ptr<SampleRowsPicker>> Make(
-      const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-      int targrows, const SampleRandomState& rand_state, HybridTime read_time,
+      const PgSessionPtr& pg_session, const PgObjectId& table_id,
+      const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+      int targrows, const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
-    std::unique_ptr<SampleRowsPicker> result{new SampleRowsPicker{pg_session}};
+    std::unique_ptr<SampleRowsPicker> result{new SampleRowsPicker{pg_session, std::move(clock)}};
     RETURN_NOT_OK(result->Prepare(
-        table_id, is_region_local, targrows, rand_state, read_time, ysql_sampling_algorithm));
+        table_id, locality_info, skip_intents_info, targrows, rand_state,
+        ysql_sampling_algorithm));
     return result;
   }
 
  protected:
-  explicit SampleRowsPicker(const PgSession::ScopedRefPtr& pg_session)
-      : SamplePickerBase(pg_session) {
+  SampleRowsPicker(const PgSessionPtr& pg_session, scoped_refptr<ClockBase> clock)
+      : SamplePickerBase(pg_session, std::move(clock)) {
   }
 
   Status Prepare(
-      const PgObjectId& table_id, bool is_region_local, int targrows,
-      const SampleRandomState& rand_state, HybridTime read_time,
+      const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+      int targrows, const SampleRandomState& rand_state,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
-    RETURN_NOT_OK(SamplePickerBase::Prepare(table_id, is_region_local, read_time));
+    RETURN_NOT_OK(SamplePickerBase::Prepare(table_id, locality_info, skip_intents_info));
 
     SetSamplingState(targrows, rand_state, ysql_sampling_algorithm);
     read_req_->mutable_sampling_state()->set_is_blocks_sampling_stage(false);
@@ -693,50 +769,59 @@ class TwoStageSampleRowsPicker : public SampleRowsPickerIf {
     return sample_rows_picker_->FetchYbctids();
   }
 
+  Result<HybridTime> GetReadTime() const override {
+    return sample_rows_picker_->GetReadTime();
+  }
+
   static Result<std::unique_ptr<SampleRowsPickerIf>> Make(
-      const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-      int targrows, const SampleRandomState& rand_state, HybridTime read_time,
+      const PgSessionPtr& pg_session, const PgObjectId& table_id,
+      const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+      int targrows, const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
     std::unique_ptr<TwoStageSampleRowsPicker> result{new TwoStageSampleRowsPicker{pg_session}};
     RETURN_NOT_OK(result->Prepare(
-        table_id, is_region_local, targrows, rand_state, read_time, ysql_sampling_algorithm));
+        table_id, locality_info, skip_intents_info, targrows, rand_state, std::move(clock),
+        ysql_sampling_algorithm));
     return result;
   }
 
  private:
-  explicit TwoStageSampleRowsPicker(const PgSession::ScopedRefPtr& pg_session)
+  explicit TwoStageSampleRowsPicker(const PgSessionPtr& pg_session)
       : pg_session_(pg_session) {
   }
 
   Status Prepare(
-      const PgObjectId& table_id, bool is_region_local, int targrows,
-      const SampleRandomState& rand_state, HybridTime read_time,
+      const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info, int targrows,
+      const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock,
       YsqlSamplingAlgorithm ysql_sampling_algorithm) {
     sample_blocks_picker_ = VERIFY_RESULT(SampleBlocksPicker::Make(
-        pg_session_, table_id, is_region_local, targrows, rand_state, read_time,
+        pg_session_, table_id, locality_info, skip_intents_info, targrows, rand_state, clock,
         ysql_sampling_algorithm));
     sample_rows_picker_ = VERIFY_RESULT(SampleRowsPicker::Make(
-        pg_session_, table_id, is_region_local, targrows, rand_state, read_time,
-        ysql_sampling_algorithm));
+        pg_session_, table_id, locality_info, skip_intents_info, targrows, rand_state,
+        std::move(clock), ysql_sampling_algorithm));
     return Status::OK();
   }
 
-  PgSession::ScopedRefPtr pg_session_;
+  PgSessionPtr pg_session_;
   std::unique_ptr<SampleBlocksPicker> sample_blocks_picker_;
   size_t num_blocks_processed_;
   size_t num_blocks_collected_;
   std::unique_ptr<SampleRowsPicker> sample_rows_picker_;
 };
 
-PgSample::PgSample(const PgSession::ScopedRefPtr& pg_session)
+PgSample::PgSample(const PgSessionPtr& pg_session)
     : BaseType(pg_session) {
 }
 
 PgSample::~PgSample() {}
 
 Status PgSample::Prepare(
-    const PgObjectId& table_id, bool is_region_local, int targrows,
-    const SampleRandomState& rand_state, HybridTime read_time) {
+    const PgObjectId& table_id, const YbcPgTableLocalityInfo& locality_info,
+    const YbcPgSkipIntentsOptimizationInfo& skip_intents_info, int targrows,
+    const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock) {
   // Setup target and bind descriptor.
   target_ = PgTable(VERIFY_RESULT(pg_session_->LoadTable(table_id)));
   bind_ = PgTable(nullptr);
@@ -754,27 +839,26 @@ Status PgSample::Prepare(
 
   if (ysql_sampling_algorithm == YsqlSamplingAlgorithm::BLOCK_BASED_SAMPLING) {
     sample_rows_picker_ = VERIFY_RESULT(TwoStageSampleRowsPicker::Make(
-        pg_session_, table_id, is_region_local, targrows, rand_state, read_time,
-        ysql_sampling_algorithm));
+        pg_session_, table_id, locality_info, skip_intents_info, targrows, rand_state,
+        std::move(clock), ysql_sampling_algorithm));
   } else {
     sample_rows_picker_ = VERIFY_RESULT(SampleRowsPicker::Make(
-        pg_session_, table_id, is_region_local, targrows, rand_state, read_time,
-        ysql_sampling_algorithm));
+        pg_session_, table_id, locality_info, skip_intents_info, targrows, rand_state,
+        std::move(clock), ysql_sampling_algorithm));
   }
 
-  // Prepare read op to fetch rows
+  // Prepare read op to fetch rows. The read time is set after sampling is completed, see
+  // PgSample::Exec.
   auto read_op = ArenaMakeShared<PgsqlReadOp>(
-      arena_ptr(), &arena(), *target_, is_region_local,
+      arena_ptr(), &arena(), *target_, locality_info,
       pg_session_->metrics().metrics_capture());
-  // Clamp the read uncertainty window to avoid read restart errors.
-  read_op->set_read_time(ReadHybridTime::SingleTime(read_time));
   read_req_ = std::shared_ptr<LWPgsqlReadRequestPB>(read_op, &read_op->read_request());
-  doc_op_ = make_shared<PgDocReadOp>(pg_session_, &target_, std::move(read_op));
+  RETURN_NOT_OK(ApplySkipIntentsOptimizationInfo(skip_intents_info, *read_req_));
+  doc_op_ = make_shared<PgDocSampleFetchOp>(pg_session_, &target_, std::move(read_op));
 
   VLOG_WITH_FUNC(3)
     << "Sampling table: " << target_->table_name().table_name()
-    << " for " << targrows << " rows"
-    << " using read time: " << read_time;
+    << " for " << targrows << " rows";
 
   return sample_rows_picker_->Exec();
 }
@@ -782,29 +866,73 @@ Status PgSample::Prepare(
 Result<bool> PgSample::SampleNextBlock() {
   const auto continue_sampling = VERIFY_RESULT(sample_rows_picker_->ProcessNextBlock());
   if (!continue_sampling) {
-    const auto& ybctids = VERIFY_RESULT(sample_rows_picker_->FetchYbctids());
-    if (!ybctids.get().empty()) {
-      SetRequestedYbctids(ybctids);
-    }
+    ybctids_ = &VERIFY_RESULT_REF(sample_rows_picker_->FetchYbctids());
   }
   return continue_sampling;
 }
 
+Status PgSample::Exec(const YbcPgExecParameters* exec_params) {
+  // Fetch sampled rows at the same read time as was used by the rows picker for picking
+  // ybctids. Otherwise, ybctids may be gone by the fetch time.
+  down_cast<PgDocSampleFetchOp&>(*doc_op_).SetReadTime(
+      ReadHybridTime::SingleTime(VERIFY_RESULT(sample_rows_picker_->GetReadTime())));
+  return BaseType::Exec(exec_params);
+}
+
 EstimatedRowCount PgSample::GetEstimatedRowCount() {
-  AtomicFlagSleepMs(&FLAGS_TEST_delay_after_table_analyze_ms);
   const auto estimated_total_rows = sample_rows_picker_->GetEstimatedRowCount();
   VLOG_WITH_FUNC(1) << "Returning liverows " << estimated_total_rows;
   // Postgres wants estimation of dead tuples count to trigger vacuuming, but it is unlikely it
   // will be useful for us.
-  return EstimatedRowCount{.live = estimated_total_rows, .dead = 0};
+  return EstimatedRowCount{.sampledrows = static_cast<int>(ybctids_->size()),
+                           .live = estimated_total_rows, .dead = 0};
 }
 
 Result<std::unique_ptr<PgSample>> PgSample::Make(
-    const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-    int targrows, const SampleRandomState& rand_state, HybridTime read_time) {
+    const PgSessionPtr& pg_session, const PgObjectId& table_id,
+    const YbcPgTableLocalityInfo& locality_info,
+    const YbcPgSkipIntentsOptimizationInfo& skip_intents_info,
+    int targrows, const SampleRandomState& rand_state, scoped_refptr<ClockBase> clock) {
   std::unique_ptr<PgSample> result{new PgSample{pg_session}};
-  RETURN_NOT_OK(result->Prepare(table_id, is_region_local, targrows, rand_state, read_time));
+  RETURN_NOT_OK(result->Prepare(table_id, locality_info, skip_intents_info, targrows,
+      rand_state, std::move(clock)));
   return result;
+}
+
+Status PgSample::SetNextBatchYbctids(const YbcPgExecParameters* exec_params) {
+  DCHECK(ybctids_);
+  auto& ybctids = *ybctids_;
+  SCHECK_LT(index_, ybctids.size(), InternalError, "Trying to fetch more rows than expected");
+  // Limits: 0 means 'unlimited'.
+  uint64_t row_limit = exec_params->yb_fetch_row_limit;
+  row_limit = row_limit > 0 ? row_limit : INT_MAX;
+  uint64_t size_limit = exec_params->yb_fetch_size_limit;
+  uint64_t max_size = FLAGS_rpc_max_message_size * FLAGS_max_buffer_size_to_rpc_limit_ratio;
+  if (size_limit == 0 || size_limit > max_size)
+    size_limit = max_size;
+
+  uint64_t start_index = index_;
+  // Estimate the number of ybctids based on row_limit and size_limit.
+  uint64_t size = 0;
+  for (; index_ < ybctids.size(); ++index_) {
+    if (size + ybctids[index_].size() > size_limit || index_ - start_index >= row_limit) {
+      break;
+    }
+    size += ybctids[index_].size();
+  }
+  // In case size_limit is too small, we want to fetch at least one row.
+  if (start_index == index_) {
+    ++index_;
+  }
+
+  // Set request with the next batch of ybctids to fetch the next batch of rows.
+  // Preserve the ybctid order, it is required for proper sampling.
+  SetRequestedYbctids({make_lw_function([it = ybctids.begin() + start_index,
+                                         end = ybctids.begin() + index_]() mutable {
+    return it != end ? *it++ : Slice();
+  }), index_ - start_index}, /* keep_order = */ true);
+  VLOG_WITH_FUNC(3) << "Fetching " << index_ - start_index << " sampled rows";
+  return Status::OK();
 }
 
 } // namespace yb::pggate

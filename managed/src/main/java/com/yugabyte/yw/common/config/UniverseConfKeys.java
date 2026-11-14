@@ -101,6 +101,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + "timeout is reached",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> ybUpgradeBlacklistLeaderWaitAfterCompletion =
+      new ConfKeyInfo<>(
+          "yb.upgrade.blacklist_leader_wait_after_completion",
+          ScopeType.UNIVERSE,
+          "YB Upgrade Wait After Leader Blacklist Completion",
+          "Additional time to wait after the leader-blacklist operation completes and before "
+              + "stopping a tserver during rolling restarts/upgrades, giving resident tablet "
+              + "leaders extra time to drain. Defaults to 0 (disabled).",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> ybUpgradeMaxFollowerLagThresholdMs =
       new ConfKeyInfo<>(
           "yb.upgrade.max_follower_lag_threshold_ms",
@@ -326,6 +336,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Allow users to override default Gflags values",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipPrechecksForNonRollingGFlagsUpgrade =
+      new ConfKeyInfo<>(
+          "yb.gflags.skip_prechecks_for_non_rolling_upgrade",
+          ScopeType.UNIVERSE,
+          "Skip Prechecks for Non-Rolling GFlags Upgrade",
+          "Skip cluster consistency, node data directory disk space, consistency table, and "
+              + "ValidateGFlags checks during a non-rolling gflags upgrade",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> enableTriggerAPI =
       new ConfKeyInfo<>(
           "yb.health.trigger_api.enabled",
@@ -417,55 +436,24 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "If enabled, slow queries data will be stored for universe, once per hour.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<String> ansibleStrategy =
+  public static final ConfKeyInfo<Boolean> slowQueryDisableCommandLogging =
       new ConfKeyInfo<>(
-          "yb.ansible.strategy",
+          "yb.query_stats.slow_queries.disable_command_logging",
           ScopeType.UNIVERSE,
-          "Ansible Strategy",
-          "strategy can be linear, mitogen_linear or debug",
-          ConfDataType.StringType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Integer> ansibleConnectionTimeoutSecs =
-      new ConfKeyInfo<>(
-          "yb.ansible.conn_timeout_secs",
-          ScopeType.UNIVERSE,
-          "Ansible Connection Timeout Duration",
-          "This is the default timeout for connection plugins to use.",
-          ConfDataType.IntegerType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Integer> ansibleVerbosity =
-      new ConfKeyInfo<>(
-          "yb.ansible.verbosity",
-          ScopeType.UNIVERSE,
-          "Ansible Verbosity Level",
-          "verbosity of ansible logs, 0 to 4 (more verbose)",
-          ConfDataType.IntegerType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Boolean> ansibleDebug =
-      new ConfKeyInfo<>(
-          "yb.ansible.debug",
-          ScopeType.UNIVERSE,
-          "Ansible Debug Output",
-          "Debug output (can include secrets in output)",
+          "Disable Slow queries logs in yugabyte anywhere logging",
+          "Disable Slow queries command logging in the Yugabyte Anywhere Logs",
           ConfDataType.BooleanType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Boolean> ansibleDiffAlways =
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> paActiveTableMetricsEnabled =
       new ConfKeyInfo<>(
-          "yb.ansible.diff_always",
+          "yb.pa.active_table_metrics.enabled",
           ScopeType.UNIVERSE,
-          "Ansible Diff Always",
-          "Configuration toggle to tell modules to show differences "
-              + "when in 'changed' status, equivalent to --diff.",
+          "Perf Advisor Collector active table metrics",
+          "Have Perf Advisor Collector push the universe's most active and largest tables to its"
+              + " TServers, so Prometheus scrapes that opt into filtering keep table-level metrics"
+              + " only for those tables",
           ConfDataType.BooleanType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<String> ansibleLocalTemp =
-      new ConfKeyInfo<>(
-          "yb.ansible.local_temp",
-          ScopeType.UNIVERSE,
-          "Ansible Local Temp Directory",
-          "Temporary directory for Ansible to use on the controller.",
-          ConfDataType.StringType,
-          ImmutableList.of(ConfKeyTags.PUBLIC));
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> perfAdvisorEnabled =
       new ConfKeyInfo<>(
           "yb.perf_advisor.enabled",
@@ -645,7 +633,7 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           ScopeType.UNIVERSE,
           "Skip TLS Cert Validation",
           "Used to skip certificates validation for the configure phase."
-              + "Possible values - ALL, HOSTNAME, NONE",
+              + "Possible values - ALL, HOSTNAME, REQUIRE_SAN, NONE",
           ConfDataType.SkipCertValdationEnum,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Boolean> deleteOrphanSnapshotOnStartup =
@@ -664,6 +652,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Allow https on Master/TServer UI for a universe",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> nodeExporterTlsEnabled =
+      new ConfKeyInfo<>(
+          "yb.node_exporter.tls.enabled",
+          ScopeType.UNIVERSE,
+          "Enable TLS on Node Exporter",
+          "Serve node_exporter over HTTPS on universes with node-to-node encryption once every"
+              + " node runs the user-level node_exporter unit. Read whenever YBA decides the"
+              + " exporter's scheme for the universe.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Long> helmTimeoutSecs =
       new ConfKeyInfo<>(
           "yb.helm.timeout_secs",
@@ -688,6 +686,7 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Promotes Auto flags while upgrading YB-DB",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  // FIXME: The milliSeconds suffix does not make sense since the type is Duration.
   public static final ConfKeyInfo<Duration> autoFlagUpdateSleepTimeInMilliSeconds =
       new ConfKeyInfo<>(
           "yb.upgrade.auto_flag_update_sleep_time_ms",
@@ -744,6 +743,25 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Connection Pooling logs regex pattern in support bundle",
           ConfDataType.StringType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<String> systemLogsRegexPattern =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.system_logs_regex_pattern",
+          ScopeType.UNIVERSE,
+          "System logs regex pattern",
+          "System logs under /var/log to collect in the support bundle, with their rotations."
+              + " Defaults to messages (RHEL-family) and syslog (Debian/Ubuntu). Group 1 must"
+              + " capture the base log name.",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> collectJournaldLogs =
+      new ConfKeyInfo<>(
+          "yb.support_bundle.collect_journald_logs",
+          ScopeType.UNIVERSE,
+          "Collect journald logs",
+          "Collect the systemd journal for the requested time window in the support bundle, in"
+              + " addition to (never instead of) the /var/log system log files.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> ysqlUpgradeTimeoutSec =
       new ConfKeyInfo<>(
           "yb.upgrade.ysql_upgrade_timeout_sec",
@@ -752,6 +770,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Controls the yb-client admin operation timeout when performing the runUpgradeYSQL "
               + "subtask rpc calls.",
           ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> nodeCloudDetectionTimeout =
+      new ConfKeyInfo<>(
+          "yb.checks.node_cloud_detection.timeout",
+          ScopeType.UNIVERSE,
+          "Node cloud detection timeout",
+          "Bounds the instance-metadata probe that detects which cloud an on-prem node physically"
+              + " runs on. Each endpoint inside the probe is given 2 seconds, so lowering this"
+              + " below the total can cut the probe short and leave the node's cloud unknown.",
+          ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> underReplicatedTabletsTimeout =
       new ConfKeyInfo<>(
@@ -825,6 +853,14 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Timeout for memory check in secs",
           ConfDataType.LongType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Long> checkCpuCgroupTimeoutSecs =
+      new ConfKeyInfo<>(
+          "yb.checks.cpu_cgroup.timeout",
+          ScopeType.UNIVERSE,
+          "CPU cgroup precheck timeout",
+          "Timeout (in seconds) for the CPU cgroup precheck script executed on each on-prem node",
+          ConfDataType.LongType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> sleepTimeBeforeRestoreXClusterSetup =
       new ConfKeyInfo<>(
           "yb.xcluster.sleep_time_before_restore",
@@ -886,6 +922,17 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + "in sync with replication group in DB. If they are not in sync and this is true, "
               + "getting the xCluster object will throw an exception and the user has to resync "
               + "the xCluster config.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipXClusterSnapshotSchedules =
+      new ConfKeyInfo<>(
+          "yb.xcluster.db_scoped.skip_snapshot_schedules",
+          ScopeType.UNIVERSE,
+          "Skip PITR snapshot schedules for DB-scoped xCluster configs",
+          "When enabled, YBA skips creating PITR snapshot schedules during DB-scoped xCluster/DR"
+              + " setup. DR failover then uses the DB-side XClusterFailover RPC which creates"
+              + " on-demand snapshots at failover time instead of relying on continuous PITR"
+              + " snapshot schedules.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<List> customHealthCheckPorts =
@@ -966,6 +1013,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "The timeout for restoring a universe using a PITR config",
           "It is the maximum time that the restore PITR config subtask waits for the restore"
               + " operation using PITR to be completed; otherwise, it will fail the operation",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> restoreSnapshotScheduleTimeout =
+      new ConfKeyInfo<>(
+          "yb.client.restore_snapshot_schedule_timeout",
+          ScopeType.UNIVERSE,
+          "YB client timeout for restoring a snapshot schedule",
+          "The admin operation and socket read timeout used by the YB client when restoring a"
+              + " snapshot schedule",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration> pitrCreateTimeout =
@@ -1136,6 +1192,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + "and the node does not have any tablets assigned to it in the tserver quorum.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> checkShellConnectivity =
+      new ConfKeyInfo<>(
+          "yb.checks.check_shell_connectivity",
+          ScopeType.UNIVERSE,
+          "Enable shell connectivity check",
+          "If enabled, performs a pre-check to verify YSQL/YCQL client connectivity"
+              + " before kubernetes software upgrades.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Duration> clusterMembershipCheckTimeout =
       new ConfKeyInfo<>(
           "yb.checks.cluster_membership.timeout",
@@ -1186,6 +1251,24 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "If the RPC call to create the bootstrap streams on the source universe does not return"
               + " before this timeout, the task will retry with exponential backoff until it"
               + " fails.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> xclusterStreamRunningStatusWaitTimeout =
+      new ConfKeyInfo<>(
+          "yb.xcluster.stream_running_status_wait_timeout",
+          ScopeType.UNIVERSE,
+          "Maximum timeout for xCluster streams to reach Running status",
+          "Maximum timeout to wait for stream statuses associated with xCluster setup tables to "
+              + "reach Running before failing the task.",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> xclusterPauseRpcTimeout =
+      new ConfKeyInfo<>(
+          "yb.xcluster.pause_rpc_timeout",
+          ScopeType.UNIVERSE,
+          "Timeout for xCluster Pause RPC call",
+          "Timeout for xCluster Pause RPC call; if the SetUniverseReplicationEnabled RPC times out,"
+              + " you can increase this runtime config to alleviate the issue",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Duration>
@@ -1257,6 +1340,27 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Check if nodes are safe to take down before running upgrades",
           "Check if nodes are safe to take down before running upgrades",
           ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+
+  public static final ConfKeyInfo<Boolean> enableComprehensivePrechecks =
+      new ConfKeyInfo<>(
+          "yb.checks.comprehensive_prechecks.enabled",
+          ScopeType.UNIVERSE,
+          "Enable comprehensive prechecks",
+          "When enabled (default), extra runtime prechecks run during universe create/edit and "
+              + "rolling upgrades (e.g. node connectivity and service/command checks). Disable to "
+              + "skip these checks.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+
+  public static final ConfKeyInfo<Duration> comprehensivePrecheckCheckServiceLivenessTimeout =
+      new ConfKeyInfo<>(
+          "yb.checks.comprehensive_prechecks.check_service_liveness_timeout",
+          ScopeType.UNIVERSE,
+          "CheckServiceLiveness timeout for comprehensive prechecks",
+          "Timeout for CheckServiceLiveness subtasks during comprehensive prechecks "
+              + "(universe create/edit and rolling upgrades).",
+          ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.INTERNAL));
 
   public static final ConfKeyInfo<Integer> nodesAreSafeToTakeDownParallelism =
@@ -1365,14 +1469,6 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
               + " process",
           ConfDataType.DurationType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
-  public static final ConfKeyInfo<Boolean> nodeAgentNodeActionUseJavaClient =
-      new ConfKeyInfo<>(
-          "yb.node_agent.node_action.use_java_client",
-          ScopeType.UNIVERSE,
-          "Use Node Agent Java Client for Node Actions",
-          "Use node agent java client to run node actions on the remote nodes",
-          ConfDataType.BooleanType,
-          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> xClusterSyncOnUniverse =
       new ConfKeyInfo<>(
           "yb.xcluster.xcluster_sync_on_universe",
@@ -1531,6 +1627,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "If true, YBA will add commonName to the CertificateRequest sent to cert manager.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipTPsCredsConsistencyCheck =
+      new ConfKeyInfo<>(
+          "yb.universe.skip_tp_creds_consistency_check",
+          ScopeType.UNIVERSE,
+          "Skip Telemetry Provider Credential Consistency Check",
+          "If true, YBA will skip checking for telemetry provider credential consistency validation"
+              + " on the universe, currently only used for AWS and GCP telemetry providers.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
   public static final ConfKeyInfo<Boolean> skipOpentelemetryOperatorCheck =
       new ConfKeyInfo<>(
           "yb.universe.skip_otel_operator_check",
@@ -1539,13 +1644,69 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "If true, YBA will skip checking for Opentelemetry operator installation on the cluster.",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> skipCpuCgroupCheck =
+      new ConfKeyInfo<>(
+          "yb.universe.skip_cpu_cgroup_check",
+          ScopeType.UNIVERSE,
+          "Skip CPU Cgroup Precheck",
+          "If true, YBA will skip the on-prem CPU cgroup precheck that verifies the yb-tserver "
+              + "is in the yugabyte-db cgroup and that the yugabyte user can create child "
+              + "cgroups. This precheck runs during ConfigureDBApis when enabling multi-tenancy "
+              + "QoS on an on-prem universe.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> otelCollectorMaxMemory =
       new ConfKeyInfo<>(
           "yb.universe.otel_collector_max_memory",
           ScopeType.UNIVERSE,
           "Max memory for OpenTelemetry Collector process.",
-          "Hard memory limit for the OpenTelemetry Collector process in the systemd unit file.",
+          "Hard memory limit in MiB for the OpenTelemetry Collector process. Applied as MemoryMax"
+              + " in the systemd unit file on VM universes and as the container memory limit on"
+              + " the collector sidecar for Kubernetes universes. Set to 0 to leave the collector"
+              + " uncapped.",
           ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<String> masterLogsAdditionalDropPatterns =
+      new ConfKeyInfo<>(
+          "yb.universe.telemetry.master_logs_additional_drop_patterns",
+          ScopeType.UNIVERSE,
+          "Additional master log redaction drop patterns",
+          "Comma-separated substrings; matching yb-master log lines are dropped before export, on"
+              + " top of the hardcoded redaction list.",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> emitLegacyExportAttributes =
+      new ConfKeyInfo<>(
+          "yb.universe.telemetry.emit_legacy_export_attributes",
+          ScopeType.UNIVERSE,
+          "Emit legacy export attributes",
+          "If true, the OpenTelemetry collector also emits the legacy yugabyte.-prefixed"
+              + " node identity attributes (yugabyte.node_name, .universe_uuid, .region,"
+              + " .zone, .node_type, .cloud, .purpose) alongside the canonical"
+              + " swamper-aligned names (node_name, universe_uuid, node_region, node_az,"
+              + " node_cluster_type, node_cloud, export_purpose). Log payload attributes"
+              + " such as yugabyte.log_level and yugabyte.audit_type keep their prefix"
+              + " regardless of this flag. Takes effect when the collector config is next"
+              + " regenerated, not at flag-change time.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<String> tserverLogsAdditionalDropPatterns =
+      new ConfKeyInfo<>(
+          "yb.universe.telemetry.tserver_logs_additional_drop_patterns",
+          ScopeType.UNIVERSE,
+          "Additional tserver log redaction drop patterns",
+          "Comma-separated substrings; matching yb-tserver log lines are dropped before export, on"
+              + " top of the hardcoded redaction list.",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Boolean> allowDisableMasterOnNonMasterNodeSubtask =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_disable_master_on_non_master_node_subtask",
+          ScopeType.UNIVERSE,
+          "Allow disable master on non-master node subtask",
+          "If true, YBA runs the subtask that stops the YB-Master process on nodes that are not"
+              + " master nodes in the cluster configuration or YBA configuration.",
+          ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> waitAttemptsForMajorCatalogUpgrade =
       new ConfKeyInfo<>(
@@ -1646,6 +1807,15 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Amount of space (in KB) we want as buffer for NFS precheck",
           ConfDataType.LongType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> k8sMasterPvcGcReadyTimeout =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.master_pvc_gc_ready_timeout",
+          ScopeType.UNIVERSE,
+          "Kubernetes master volume cleanup ready timeout",
+          "How long removing unused master volumes after a Kubernetes edit waits for the master"
+              + " StatefulSet to have all its pods ready before failing the task",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Integer> rollingOpsWaitAfterEachPodMs =
       new ConfKeyInfo<>(
           "yb.kubernetes.operator.rolling_ops_wait_after_each_pod_ms",
@@ -1719,6 +1889,16 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Skip auto flags and YSQL migration files validation",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<String> ysqlMajorUpgradeMinStableDbVersion =
+      new ConfKeyInfo<>(
+          "yb.upgrade.ysql_major_upgrade_min_stable_db_version",
+          ScopeType.UNIVERSE,
+          "YSQL major upgrade minimum stable DB version",
+          "Minimum DB software version required on stable release tracks before a YSQL major"
+              + " version upgrade can proceed. Preview release tracks use a fixed platform"
+              + " minimum. Use a valid YBA DB version string (for example 2024.2.3.0-b1).",
+          ConfDataType.StringType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
   public static final ConfKeyInfo<Long> ybcPerDiskIoRequestSize =
       new ConfKeyInfo<>(
           "ybc.disk_io_request_size_bytes",
@@ -1750,6 +1930,148 @@ public class UniverseConfKeys extends RuntimeConfigKeysModule {
           "Auto Recover from Pending Upgrade",
           "If true, YBA will automatically recover from stuck Helm upgrades before performing Helm"
               + " upgrade operations",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Long> upgradeMasterStagePauseDurationMs =
+      new ConfKeyInfo<>(
+          "yb.upgrade.upgrade_master_stage_pause_duration_ms",
+          ScopeType.UNIVERSE,
+          "Upgrade Master Sleep Time Per AZ",
+          "Time to sleep after upgrading masters in each AZ",
+          ConfDataType.LongType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Long> upgradeTServerStagePauseDurationMs =
+      new ConfKeyInfo<>(
+          "yb.upgrade.upgrade_tserver_stage_pause_duration_ms",
+          ScopeType.UNIVERSE,
+          "Upgrade TServer Sleep Time Per AZ",
+          "Time to sleep after upgrading tservers in each AZ",
+          ConfDataType.LongType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> sleepAfterMasterRestartMs =
+      new ConfKeyInfo<>(
+          "yb.upgrade.sleep_after_master_restart_ms",
+          ScopeType.UNIVERSE,
+          "Delay between master restarts in rolling operations",
+          "Default delay (ms) between master restarts in rolling operations (Delay Between"
+              + " Servers). Used when task params do not override.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Integer> sleepAfterTServerRestartMs =
+      new ConfKeyInfo<>(
+          "yb.upgrade.sleep_after_tserver_restart_ms",
+          ScopeType.UNIVERSE,
+          "Delay between tserver restarts in rolling operations",
+          "Default delay (ms) between tserver restarts in rolling operations (Delay Between"
+              + " Servers). Used when task params do not override.",
+          ConfDataType.IntegerType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> enableNewPerfAdvisorUI =
+      new ConfKeyInfo<>(
+          "yb.ui.feature_flags.enable_new_perf_advisor_ui",
+          ScopeType.UNIVERSE,
+          "Enables new Performance Monitoring UI via Performance Tab if universe"
+              + " is registered with Perf Advisor Service",
+          "Enables new Performance Monitoring UI via Performance Tab",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  // Node Script API configs (Internal)
+  public static final ConfKeyInfo<Boolean> nodeScriptEnabled =
+      new ConfKeyInfo<>(
+          "yb.node_script.enabled",
+          ScopeType.UNIVERSE,
+          "Enable All Nodes Script APIs",
+          "Enables the all node script APIs for this universe",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> enableCanaryUpgrade =
+      new ConfKeyInfo<>(
+          "yb.upgrade.enable_canary_upgrade",
+          ScopeType.UNIVERSE,
+          "Enable Canary Upgrade",
+          "Enable canary upgrade for the universe",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> ociAllowBootVolumeReplaceForMarketplaceBasedImages =
+      new ConfKeyInfo<>(
+          "yb.oci.allow_boot_volume_replace_for_marketplace_based_images",
+          ScopeType.UNIVERSE,
+          "Allow OCI boot volume replacement with Marketplace-based images",
+          "When enabled, the OCI VM image upgrade precheck no longer blocks Marketplace images or"
+              + " custom images built from one. Use only when YBA's record of an image is wrong or"
+              + " missing.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Long> fullMoveRollBatchSize =
+      new ConfKeyInfo<>(
+          "yb.task.full_move.roll_batch_size",
+          ScopeType.UNIVERSE,
+          "Number of nodes to move in a given batch during full move",
+          "Set numer of nodes to move in a given batch during full move. Default is 0 which means"
+              + " no batching, i.e. move all pods in a single go",
+          ConfDataType.LongType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> runImmediateBackupOnResume =
+      new ConfKeyInfo<>(
+          "yb.backup.run_immediate_backup_on_resume",
+          ScopeType.UNIVERSE,
+          "Run Immediate Backup On Schedule Resume",
+          "When true, resumes a stopped backup schedule by running a full or incremental backup"
+              + " immediately instead of waiting for the next scheduled time. This will only change"
+              + " the default functionality, and which can still be overwritten with an api"
+              + " payload.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowMultiTenancy =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_multi_tenancy",
+          ScopeType.UNIVERSE,
+          "Allow users to enable multi-tenancy",
+          "If this flag is enabled, user will be able to enable the multi-tenancy QoS feature on"
+              + " universes.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Duration> flushTabletsTimeoutOnStopTserver =
+      new ConfKeyInfo<>(
+          "yb.task.flush_tablets_timeout_on_stop_tserver",
+          ScopeType.UNIVERSE,
+          "Flush Tablets Timeout on Stop TServer",
+          "Timeout for flushing tablets when stopping tserver",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> multitenancySkipYcqlPrecheck =
+      new ConfKeyInfo<>(
+          "yb.universe.multitenancy_skip_ycql_precheck",
+          ScopeType.UNIVERSE,
+          "Skip YCQL precheck when enabling multi-tenancy",
+          "If this flag is enabled, the precheck that requires YCQL to be disabled is skipped",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> allowMultiTenancyTestUi =
+      new ConfKeyInfo<>(
+          "yb.universe.allow_multi_tenancy_test_ui",
+          ScopeType.UNIVERSE,
+          "Show multi-tenancy controls in the UI for testing",
+          "When true, YugabyteDB Anywhere shows a test UI for multi-tenancy (QoS). API enablement"
+              + " still requires yb.universe.allow_multi_tenancy.",
+          ConfDataType.BooleanType,
+          ImmutableList.of(ConfKeyTags.INTERNAL));
+  public static final ConfKeyInfo<Duration> nodeAgentServerWaitTimeout =
+      new ConfKeyInfo<>(
+          "yb.node_agent.server.wait_timeout",
+          ScopeType.UNIVERSE,
+          "Node Agent Server Wait Timeout",
+          "Timeout for waiting for node agent server to be ready",
+          ConfDataType.DurationType,
+          ImmutableList.of(ConfKeyTags.PUBLIC));
+  public static final ConfKeyInfo<Boolean> k8sNodeExporterEnabled =
+      new ConfKeyInfo<>(
+          "yb.kubernetes.node_exporter.enabled",
+          ScopeType.UNIVERSE,
+          "Enable the node_exporter sidecar on Kubernetes universes",
+          "Run a node_exporter sidecar in every Kubernetes pod for disk and network metrics."
+              + " Pods change at their next Helm operation, for example a Kubernetes overrides"
+              + " edit",
           ConfDataType.BooleanType,
           ImmutableList.of(ConfKeyTags.PUBLIC));
 }

@@ -32,12 +32,16 @@
 
 #include "yb/integration-tests/external_mini_cluster.h"
 
+#include <stdlib.h>
+
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <ranges>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -100,6 +104,7 @@
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/stopwatch.h"
+#include "yb/util/string_util.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/test_util.h"
 #include "yb/util/tsan_util.h"
@@ -166,7 +171,6 @@ DECLARE_bool(node_to_node_encryption_use_client_certificates);
 DECLARE_bool(use_client_to_server_encryption);
 DECLARE_bool(use_libbacktrace);
 DECLARE_bool(use_node_to_node_encryption);
-DECLARE_int32(replication_factor);
 DECLARE_int32(stream_compression_algo);
 DECLARE_int64(outbound_rpc_block_size);
 DECLARE_int64(outbound_rpc_memory_limit);
@@ -370,8 +374,6 @@ Status ExternalMiniCluster::Start(rpc::Messenger* messenger) {
   CHECK(tablet_servers_.empty()) << "Tablet servers are not empty (size: "
       << tablet_servers_.size() << "). Maybe you meant Restart()?";
   RETURN_NOT_OK(HandleOptions());
-  FLAGS_replication_factor =
-    opts_.replication_factor > 0 ? opts_.replication_factor : narrow_cast<int>(opts_.num_masters);
 
   if (messenger == nullptr) {
     auto builder = CreateMiniClusterMessengerBuilder();
@@ -408,6 +410,13 @@ Status ExternalMiniCluster::Start(rpc::Messenger* messenger) {
         opts_.num_tablet_servers, kTabletServerRegistrationTimeout));
   } else {
     LOG(INFO) << "No need to start tablet servers";
+  }
+  // WaitForInitDb is called here, after tservers have launched, rather than inside
+  // StartMasters(). The master gates initdb on the TEST_master_min_live_tservers_before_initdb
+  // flag set in StartMaster(), so initdb only completes after the tservers above register.
+  // StartMasters() is only called from this method, so the deferral is safe.
+  if (opts_.enable_ysql) {
+    RETURN_NOT_OK(WaitForInitDb());
   }
   if (opts_.enable_ysql && opts_.wait_for_tservers_to_accept_ysql_connections) {
     RETURN_NOT_OK(WaitForTabletServersToAcceptYSQLConnection(
@@ -520,20 +529,7 @@ std::string ExternalMiniCluster::GetTServerBinaryPath() const {
 }
 
 bool ExternalMiniCluster::IsYsqlConnMgrEnabledInTests() const {
-  if (!opts_.enable_ysql) {
-    return false;
-  }
-
-  if (opts_.enable_ysql_conn_mgr) {
-    return true;
-  }
-
-  static const char *enableYsqlConnMgr = getenv("YB_ENABLE_YSQL_CONN_MGR_IN_TESTS");
-  if (enableYsqlConnMgr != NULL
-      && strcasecmp(enableYsqlConnMgr, "true") == 0) {
-      return true;
-  }
-  return false;
+  return opts_.IsYsqlConnMgrEnabled();
 }
 
 namespace {
@@ -573,12 +569,31 @@ Result<ExternalMasterPtr> ExternalMiniCluster::StartMaster(
       Format("--transaction_table_num_tablets=$0", NumTabletsPerTransactionTable(opts_)));
   // For sanitizer builds, it is easy to overload the master, leading to quorum changes.
   // This could end up breaking ever trivial DDLs like creating an initial table in the cluster.
-  if (IsSanitizer()) {
+  // Don't override a value explicitly set by the test.
+  if (IsSanitizer() && std::none_of(flags.begin(), flags.end(), [](const auto& flag) {
+        return flag.starts_with("--leader_failure_max_missed_heartbeat_periods=");
+      })) {
     flags.push_back("--leader_failure_max_missed_heartbeat_periods=10");
   }
   if (opts_.enable_ysql) {
     flags.push_back("--enable_ysql=true");
     flags.push_back("--master_auto_run_initdb");
+    // Avoid GitHub #31029 startup race: initdb's postgres bootstrap calls CreateTable on the
+    // master (to create the global transaction status table) and fails with "Not enough live
+    // tablet servers ..." if no tservers have registered yet. Have the master wait for the
+    // tservers we are about to start before launching initdb. Mirrors the Java-side fix in
+    // MiniYBCluster.java. num_tablet_servers is the right ceiling because (a) we are about
+    // to start exactly that many tservers immediately after, and (b) the master's RF
+    // requirement is min(num_tablet_servers, FLAGS_replication_factor), so any test that
+    // survives the bootstrap eventually needs all of them anyway.
+    //
+    // Add the flag to --undefok so that upgrade tests (which boot older yb-master binaries
+    // from build/db-upgrade/) silently ignore it. Older masters never had this race in
+    // upgrade scenarios -- they load a pre-baked sys-catalog snapshot and bypass initdb
+    // altogether -- so being able to skip the flag is safe.
+    AppendCsvFlagValue(flags, "undefok", "TEST_master_min_live_tservers_before_initdb");
+    flags.push_back(Format(
+        "--TEST_master_min_live_tservers_before_initdb=$0", opts_.num_tablet_servers));
     if (opts_.enable_ysql_auth) {
       flags.push_back("--ysql_enable_auth=true");
     }
@@ -1297,14 +1312,19 @@ Status ExternalMiniCluster::StartMasters() {
     masters_.push_back(master);
   }
 
-  if (opts_.enable_ysql) {
-    RETURN_NOT_OK(WaitForInitDb());
-  }
+  // Note: WaitForInitDb() is intentionally not called here. It is called from Start() after
+  // tservers have launched, so that the master's wait on
+  // TEST_master_min_live_tservers_before_initdb does not deadlock against tservers that
+  // haven't been started yet. See the comment block in Start() for details.
 
-  // Trigger an election to avoid an unnecessary 3s wait on every cluster startup.
+  // Trigger an election to avoid an unnecessary 3s wait on every cluster startup. Masters that
+  // already elected a leader on their own (quick_leader_election_on_create) skip it, so it does
+  // not depose that leader.
   if (!masters_.empty()) {
     WARN_NOT_OK(WaitForMastersToCommitUpTo(0), "Masters did not commit opid 0 in time");
-    WARN_NOT_OK(StartElection(RandomElement(masters_).get()), "Could not start election");
+    WARN_NOT_OK(
+        StartElection(RandomElement(masters_).get(), /* initial_election = */ true),
+        "Could not start election");
   }
 
   return Status::OK();
@@ -1376,14 +1396,14 @@ Result<bool> ExternalMiniCluster::is_ts_stale(int ts_idx, MonoDelta deadline) {
   bool is_stale = false, is_ts_found = false;
   for (int i = 0; i < resp.servers_size(); i++) {
     if (!resp.servers(i).has_instance_id()) {
-      return STATUS_SUBSTITUTE(
+      return STATUS_FORMAT(
         Uninitialized,
         "ListTabletServers RPC returned a TS with uninitialized instance id."
       );
     }
 
     if (!resp.servers(i).instance_id().has_permanent_uuid()) {
-      return STATUS_SUBSTITUTE(
+      return STATUS_FORMAT(
         Uninitialized,
         "ListTabletServers RPC returned a TS with uninitialized UUIDs."
       );
@@ -1396,7 +1416,7 @@ Result<bool> ExternalMiniCluster::is_ts_stale(int ts_idx, MonoDelta deadline) {
   }
 
   if (!is_ts_found) {
-    return STATUS_SUBSTITUTE(
+    return STATUS_FORMAT(
         NotFound,
         "Given TS not found in ListTabletServers RPC."
     );
@@ -1428,7 +1448,8 @@ string ExternalMiniCluster::GetBindIpForTabletServer(size_t index) const {
     return Format("127.0.0.$0", index + 1); // Use default 127.0.0.x IPs.
 #else
     const pid_t p = getpid();
-    return Format("127.$0.$1.$2", (p >> 8) & 0xff, p & 0xff, index);
+    // Start the last octet at 1: 127.0.0.0 is unusable and is produced when pid % 65536 == 0.
+    return Format("127.$0.$1.$2", (p >> 8) & 0xff, p & 0xff, index + 1);
 #endif
   } else {
     return "127.0.0.1";
@@ -1886,6 +1907,7 @@ Result<tserver::GetSplitKeyResponsePB> ExternalMiniCluster::GetSplitKey(
 
   tserver::GetSplitKeyRequestPB req;
   req.set_tablet_id(tablet_id);
+  req.set_split_factor(GetSplitFactor());
 
   tserver::GetSplitKeyResponsePB resp;
   RETURN_NOT_OK(GetProxy<TabletServerServiceProxy>(&ts).GetSplitKey(req, &resp, &rpc));
@@ -2093,6 +2115,24 @@ Result<size_t> ExternalMiniCluster::GetTabletLeaderIndex(
       NotFound, Format("Could not find leader of tablet $0 among live tservers.", tablet_id));
 }
 
+Result<std::vector<size_t>> ExternalMiniCluster::GetTabletFollowerIndexes(
+    const TabletId& tablet_id) {
+  std::vector<size_t> result;
+  for (size_t i = 0; i < num_tablet_servers(); ++i) {
+    auto tserver = tablet_server(i);
+    if (tserver->IsProcessAlive() && !tserver->IsProcessPaused()) {
+      auto tablets = VERIFY_RESULT(GetTablets(tserver));
+      for (const auto& tablet : tablets) {
+        if (tablet.tablet_id() == tablet_id && !tablet.is_leader()) {
+          result.push_back(i);
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
 ExternalTabletServer* ExternalMiniCluster::tablet_server_by_uuid(const std::string& uuid) const {
   for (const scoped_refptr<ExternalTabletServer>& ts : tablet_servers_) {
     if (ts->instance_id().permanent_uuid() == uuid) {
@@ -2261,13 +2301,14 @@ uint16_t ExternalMiniCluster::AllocateFreePort() {
   return GetFreePort(&free_port_file_locks_.back());
 }
 
-Status ExternalMiniCluster::StartElection(ExternalMaster* master) {
+Status ExternalMiniCluster::StartElection(ExternalMaster* master, bool initial_election) {
   auto master_sock = master->bound_rpc_addr();
   auto master_proxy = std::make_shared<ConsensusServiceProxy>(proxy_cache_.get(), master_sock);
 
   RunLeaderElectionRequestPB req;
   req.set_dest_uuid(master->uuid());
   req.set_tablet_id(yb::master::kSysCatalogTabletId);
+  req.set_initial_election(initial_election);
   RunLeaderElectionResponsePB resp;
   RpcController rpc;
   rpc.set_timeout(opts_.timeout);
@@ -2311,8 +2352,8 @@ Status ExternalMiniCluster::WaitForLoadBalancerToBecomeIdle(
 }
 
 Result<pgwrapper::PGConn> ExternalMiniCluster::ConnectToDB(
-    const std::string& db_name, std::optional<size_t> tserver_index, bool simple_query_protocol,
-    const std::string& user) {
+    std::string_view db_name, std::optional<size_t> tserver_index, bool simple_query_protocol,
+    std::string_view user) {
   ExternalClusterPGConnectionOptions options;
   options.db_name = db_name;
   if (tserver_index) {
@@ -2432,19 +2473,20 @@ LogWaiter ExternalMiniCluster::GetMasterLogWaiter(const std::string& log_message
 // LogWaiter
 //------------------------------------------------------------
 
-LogWaiter::LogWaiter(ExternalDaemon* daemon, const std::string& string_to_wait)
-    : LogWaiter(std::vector<ExternalDaemon*>({daemon}), string_to_wait) {}
-
-LogWaiter::LogWaiter(std::vector<ExternalDaemon*> daemons, const std::string& string_to_wait)
-    : daemons_(std::move(daemons)), string_to_wait_(string_to_wait) {
+LogWaiter::LogWaiter(std::vector<ExternalDaemon*> daemons, std::vector<std::string> strings_to_wait)
+  : daemons_(std::move(daemons)), strings_to_wait_(std::move(strings_to_wait)) {
   for (auto daemon : daemons_) {
     daemon->SetLogListener(this);
   }
 }
 
 void LogWaiter::Handle(const GStringPiece& s) {
-  if (s.contains(string_to_wait_)) {
-    event_occurred_ = true;
+  for (const auto& string_to_wait : strings_to_wait_) {
+    if (s.contains(string_to_wait)) {
+      std::lock_guard lock(mutex_);
+      matched_log_line_ = s.as_string();
+      event_occurred_ = true;
+    }
   }
 }
 
@@ -2458,9 +2500,15 @@ Status LogWaiter::WaitFor(const MonoDelta timeout) {
 
   return ::yb::LoggedWaitFor(
       [this] { return event_occurred_.load(); }, timeout,
-      Format("Waiting for log record '$0' on $1...", string_to_wait_, ToString(daemons_ids)),
+      Format("Waiting for log record '$0' on $1...", strings_to_wait_, ToString(daemons_ids)),
       kInitialWaitPeriod);
 }
+
+std::string LogWaiter::matched_log_line() const {
+  std::lock_guard lock(mutex_);
+  return matched_log_line_;
+}
+
 
 LogWaiter::~LogWaiter() {
   for (auto daemon : daemons_) {
@@ -2627,7 +2675,15 @@ Status ExternalTabletServer::Launch(
     flags.Add(flag_value.first, flag_value.second);
   }
 
-  return StartProcess(flags.value());
+  // The standalone backends that initdb runs get no explicit port, so pre-PG12 servers derive
+  // their System V shared memory key from the compiled in default port. All tablet servers of
+  // the cluster run initdb at the same time and would then share a single key, which can make
+  // initdb fail with "pre-existing shared memory block is still in use". The child process
+  // inherits this environment, giving each of them its own key.
+  setenv("PGPORT", std::to_string(pgsql_rpc_port_).c_str(), /* overwrite */ 1);
+  auto status = StartProcess(flags.value());
+  unsetenv("PGPORT");
+  return status;
 }
 
 Status ExternalTabletServer::BuildServerStateFromInfoPath() {
@@ -2695,6 +2751,26 @@ Status ExternalTabletServer::SetNumDrives(uint16_t num_drives) {
   num_drives_ = num_drives;
   data_dirs_ = FsDataDirs(root_dir_, "tserver", num_drives_);
   return Status::OK();
+}
+
+void ExternalTabletServer::Shutdown(
+    SafeShutdown safe_shutdown, RequireExitCode0 require_exit_code_0) {
+  auto postmaster_pid = PostmasterPid();
+  ExternalDaemon::Shutdown(safe_shutdown, require_exit_code_0);
+  if (!postmaster_pid.ok()) {
+    return;
+  }
+  // Killing the tablet server does not reap postgres: it gets reparented and only exits
+  // asynchronously in response to its parent death signal. Wait for it, otherwise a following
+  // Restart() races with an orphan postmaster that still holds the YSQL port and keeps writing to
+  // the pg_data directory.
+  const auto pid = *postmaster_pid;
+  const auto pid_file = JoinPathSegments(GetRootDir(), "pg_data", "postmaster.pid");
+  WARN_NOT_OK(
+      WaitFor(
+          [pid, &pid_file] { return kill(pid, 0) != 0 || !Env::Default()->FileExists(pid_file); },
+          30s * kTimeMultiplier, Format("Waiting for postmaster $0 to exit", pid)),
+      LogPrefix() + "Postmaster did not exit");
 }
 
 Result<pid_t> ExternalTabletServer::PostmasterPid() {
@@ -2843,6 +2919,54 @@ Status WaitForTableIntentsApplied(
     ExternalMiniCluster *cluster, const TableId&, MonoDelta timeout) {
   // TODO(jhe) - Check for just table_id, currently checking for all intents.
   return CHECK_NOTNULL(cluster)->WaitForAllIntentsApplied(timeout);
+}
+
+void DumpTabletDistribution(ExternalMiniCluster* cluster, bool running_only) {
+  const auto num_ts = cluster->num_tablet_servers();
+
+  // table_name -> per-tserver replica counts, indexed by tserver index.
+  std::map<std::string, std::vector<int>> table_to_ts_loads;
+  std::vector<int> ts_totals(num_ts, 0);
+  for (size_t i = 0; i < num_ts; ++i) {
+    auto* ts = cluster->tablet_server(i);
+    auto tablets_result = cluster->GetTablets(ts);
+    if (!tablets_result.ok()) {
+      LOG(WARNING) << "Failed to list tablets for tserver " << ts->uuid() << ": "
+                   << tablets_result.status();
+      continue;
+    }
+    for (const auto& tablet : *tablets_result) {
+      // Skip replicas that are not actively serving (e.g. tombstoned replicas left behind after
+      // the load balancer moved a peer to another tserver); counting them would over-report load
+      // and disagree with the committed placement seen through the master.
+      if (running_only && tablet.state() != tablet::RUNNING) {
+        continue;
+      }
+      auto& loads = table_to_ts_loads[tablet.table_name()];
+      if (loads.empty()) {
+        loads.resize(num_ts);
+      }
+      loads[i]++;
+      ts_totals[i]++;
+    }
+  }
+
+  std::ostringstream out;
+  out << "Tablet distribution across " << num_ts << " tservers (replicas per table per tserver):";
+  for (size_t i = 0; i < num_ts; ++i) {
+    out << "\n  TS" << i << " = " << cluster->tablet_server(i)->uuid();
+  }
+  for (const auto& [table_name, loads] : table_to_ts_loads) {
+    out << "\n  " << table_name << ":";
+    for (size_t i = 0; i < num_ts; ++i) {
+      out << " " << (i < loads.size() ? loads[i] : 0);
+    }
+  }
+  out << "\n  TOTAL:";
+  for (size_t i = 0; i < num_ts; ++i) {
+    out << " " << ts_totals[i];
+  }
+  LOG(INFO) << out.str();
 }
 
 }  // namespace yb

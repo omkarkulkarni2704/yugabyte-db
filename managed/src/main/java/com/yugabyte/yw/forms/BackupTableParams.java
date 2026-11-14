@@ -47,10 +47,24 @@ public class BackupTableParams extends TableManagerParams {
   @ApiModelProperty(value = "KMS configuration UUID")
   public UUID kmsConfigUUID = null;
 
+  // Null on backups taken before this was recorded.
+  @ApiModelProperty(value = "YbaApi Internal. Whether the source universe was FIPS-enabled")
+  public Boolean fipsEnabled = null;
+
   // Specifies the backup storage location in case of S3 it would have
   // the S3 url based on universeUUID and timestamp.
   @ApiModelProperty(value = "Storage location")
   public String storageLocation;
+
+  // Cross-cloud federation values captured at backup time, so YBA can rebuild the federated creds
+  // to delete this backup even after the source universe (and its provider link) is gone. The
+  // audience covers both directions; the role ARN is set only for S3-on-GCP. Empty for
+  // non-federated backups.
+  @ApiModelProperty(value = "Cross-cloud federation audience captured at backup time")
+  public String crossCloudFederationAudience;
+
+  @ApiModelProperty(value = "Cross-cloud federation AWS role ARN captured at backup time")
+  public String crossCloudFederationRoleArn;
 
   @ApiModelProperty(value = "Action type")
   public ActionType actionType;
@@ -203,6 +217,18 @@ public class BackupTableParams extends TableManagerParams {
   @Setter
   private KubernetesResourceDetails kubernetesResourceDetails;
 
+  @ApiModelProperty(value = "Backup global ysql roles")
+  @Getter
+  @Setter
+  private Boolean useRoles = false;
+
+  @ApiModelProperty(
+      value = "Backup privileges for roles. If false, --no-privileges will be added",
+      hidden = true)
+  @Getter
+  @Setter
+  private Boolean usePrivileges = true;
+
   // When set, ybc backups will ignore all new flags that came with roles backup. Useful for taking
   // backups on older universes.
   // Default to True for backwards compatibility
@@ -221,6 +247,11 @@ public class BackupTableParams extends TableManagerParams {
   @Getter
   @Setter
   private Boolean enableBackupsDuringDDL = false;
+
+  @ApiModelProperty(hidden = true)
+  @Getter
+  @Setter
+  private Boolean backupStats = true;
 
   @ToString
   public static class ParallelBackupState {
@@ -261,6 +292,8 @@ public class BackupTableParams extends TableManagerParams {
     this.ignoreErrors = true;
     //    this.ignoreErrors = backupRequestParams.ignoreErrors;
     this.storageConfigUUID = backupRequestParams.storageConfigUUID;
+    this.crossCloudFederationAudience = backupRequestParams.crossCloudFederationAudience;
+    this.crossCloudFederationRoleArn = backupRequestParams.crossCloudFederationRoleArn;
     this.setUniverseUUID(backupRequestParams.getUniverseUUID());
     this.sse = backupRequestParams.sse;
     this.parallelism = backupRequestParams.parallelism;
@@ -278,8 +311,10 @@ public class BackupTableParams extends TableManagerParams {
     this.enableVerboseLogs = backupRequestParams.enableVerboseLogs;
     this.setPointInTimeRestoreEnabled(backupRequestParams.enablePointInTimeRestore);
     this.setKubernetesResourceDetails(backupRequestParams.getKubernetesResourceDetails());
-    // this.useRoles = backupRequestParams.getUseRoles();
+    this.useRoles = backupRequestParams.getUseRoles();
+    this.usePrivileges = backupRequestParams.getUsePrivileges();
     this.dumpRoleChecks = backupRequestParams.getDumpRoleChecks();
+    this.backupStats = backupRequestParams.getBackupStats();
   }
 
   @JsonIgnore
@@ -308,6 +343,8 @@ public class BackupTableParams extends TableManagerParams {
     this.backupUuid = tableParams.backupUuid;
     this.ignoreErrors = true;
     this.storageConfigUUID = tableParams.storageConfigUUID;
+    this.crossCloudFederationAudience = tableParams.crossCloudFederationAudience;
+    this.crossCloudFederationRoleArn = tableParams.crossCloudFederationRoleArn;
     this.storageLocation = tableParams.storageLocation;
     this.storageConfigType = tableParams.storageConfigType;
     this.setUniverseUUID(tableParams.getUniverseUUID());
@@ -334,9 +371,11 @@ public class BackupTableParams extends TableManagerParams {
     this.backupParamsIdentifier = tableParams.backupParamsIdentifier;
     this.tableByTableBackup = tableParams.tableByTableBackup;
     this.setPointInTimeRestoreEnabled(tableParams.isPointInTimeRestoreEnabled());
-    // this.useRoles = tableParams.getUseRoles();
+    this.useRoles = tableParams.getUseRoles();
     this.revertToPreRolesBehaviour = tableParams.getRevertToPreRolesBehaviour();
     this.dumpRoleChecks = tableParams.getDumpRoleChecks();
+    this.backupStats = tableParams.getBackupStats();
+    this.enableBackupsDuringDDL = tableParams.getEnableBackupsDuringDDL();
   }
 
   @JsonIgnore

@@ -15,6 +15,7 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
 import com.nimbusds.oauth2.sdk.util.MapUtils;
@@ -28,19 +29,22 @@ import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.PlatformServiceException;
-import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.audit.otel.OtelCollectorConfigGenerator;
+import com.yugabyte.yw.common.audit.otel.OtelCollectorUtil;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.certmgmt.CertConfigType;
 import com.yugabyte.yw.common.certmgmt.CertificateDetails;
 import com.yugabyte.yw.common.certmgmt.CertificateHelper;
 import com.yugabyte.yw.common.certmgmt.EncryptionInTransitUtil;
+import com.yugabyte.yw.common.certmgmt.RpcClientCert;
 import com.yugabyte.yw.common.certmgmt.providers.CertificateProviderInterface;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.export.TelemetryConfig;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.helm.HelmUtils;
+import com.yugabyte.yw.common.helm.PgDataOwnershipPostRenderer;
 import com.yugabyte.yw.common.yaml.SkipNullRepresenter;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
@@ -57,15 +61,16 @@ import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.UpgradeDetails;
 import com.yugabyte.yw.models.helpers.UpgradeDetails.YsqlMajorVersionUpgradeState;
-import com.yugabyte.yw.models.helpers.exporters.audit.AuditLogConfig;
 import com.yugabyte.yw.models.helpers.provider.region.WellKnownIssuerKind;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.Service;
 import java.io.BufferedWriter;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -82,6 +87,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.bouncycastle.asn1.x509.GeneralName;
@@ -184,25 +190,25 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
   }
 
   private final KubernetesManagerFactory kubernetesManagerFactory;
-  private final ReleaseManager releaseManager;
   private final FileHelperService fileHelperService;
   private final YbcManager ybcManager;
   private final OtelCollectorConfigGenerator otelCollectorConfigGenerator;
+  private final PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer;
 
   @Inject
   protected KubernetesCommandExecutor(
       BaseTaskDependencies baseTaskDependencies,
       KubernetesManagerFactory kubernetesManagerFactory,
-      ReleaseManager releaseManager,
       FileHelperService fileHelperService,
       YbcManager ybcManager,
-      OtelCollectorConfigGenerator otelCollectorConfigGenerator) {
+      OtelCollectorConfigGenerator otelCollectorConfigGenerator,
+      PgDataOwnershipPostRenderer pgDataOwnershipPostRenderer) {
     super(baseTaskDependencies);
     this.kubernetesManagerFactory = kubernetesManagerFactory;
-    this.releaseManager = releaseManager;
     this.fileHelperService = fileHelperService;
     this.ybcManager = ybcManager;
     this.otelCollectorConfigGenerator = otelCollectorConfigGenerator;
+    this.pgDataOwnershipPostRenderer = pgDataOwnershipPostRenderer;
   }
 
   static final Pattern nodeNamePattern = Pattern.compile(".*-n(\\d+)+");
@@ -231,9 +237,10 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public String podName;
     public String serviceName;
     public String newDiskSize;
-    public boolean useNewTserverDiskSize;
-    public boolean useNewMasterDiskSize;
     public YsqlMajorVersionUpgradeState ysqlMajorVersionUpgradeState;
+    // If true, we'll use the existing server cert instead of a new one. Used for cert-manager cert
+    // rotate task.
+    public boolean useExistingServerCert = false;
 
     // Master addresses in multi-az case (to have control over different deployments).
     public String masterAddresses = null;
@@ -248,8 +255,17 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     // The target cluster's config.
     public Map<String, String> config = null;
 
-    // YBC server name
+    // YBC server name (NodeDetails.nodeName at the time this params was built).
+    // Kept for backward compatibility and for logging (getTaskDetails). Prefer
+    // resolving the target NodeDetails via {@link #nodeUuid} below, which stays
+    // stable across processNodeInfo re-runs even when nodeName changes (e.g.
+    // after a provider mod that flips PlacementInfoUtil.isMultiAZ(provider)).
     public String ybcServerName = null;
+    // Stable NodeDetails identifier used by COPY_PACKAGE / YBC_ACTION lookups.
+    // Populated alongside ybcServerName by callers in UniverseTaskBase. When
+    // set, the subtask resolves the node by UUID first and only falls back to
+    // ybcServerName for legacy subtasks queued before this field existed.
+    public UUID nodeUuid = null;
     public Map<String, String> ybcGflags = new HashMap<>();
     public String command = null;
     public String azCode = null;
@@ -261,10 +277,21 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     public boolean usePreviousCertChecksum = false;
     public boolean createNamespacedService = false;
     public Set<String> deleteServiceNames;
-    // Opentelemetry collector related params
-    public AuditLogConfig auditLogConfig = null;
+    // Telemetry export state to render into the otel collector overrides, populated via
+    // KubernetesTaskBase.getDesiredTelemetryConfig: the persisted export_telemetry_config row for
+    // regular helm flows, or the desired state while the export-telemetry configure task runs.
+    // When null (no persisted row yet), helm overrides fall back to the userIntent copies.
+    public TelemetryConfig telemetryConfig = null;
     // Only set false for create universe case initially
     public boolean masterJoinExistingCluster = true;
+
+    // For full move case
+    public boolean useNewMasterDeviceInfo = false;
+    public boolean useNewTserverDeviceInfo = false;
+    public FullMoveParams fullMoveParams = null;
+    // Use if populated
+    public Integer oldTsDiskSize, oldMasterDiskSize;
+    public boolean reconcilePgDataOwnershipToRoot = false;
 
     public String getTaskDetails() {
       String details = String.format("Command: %s", commandType);
@@ -292,6 +319,24 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     }
   }
 
+  // A full move counts the new StatefulSet's masters. Read replicas never run masters.
+  static boolean releaseHasMasters(
+      boolean isReadOnlyCluster, int masterReplicas, FullMoveParams fullMoveParams) {
+    if (isReadOnlyCluster) {
+      return false;
+    }
+    return masterReplicas > 0 || (fullMoveParams != null && fullMoveParams.masterReplicas > 0);
+  }
+
+  public static class FullMoveParams {
+    public int tsReplicas = 0;
+    public int masterReplicas = 0;
+    public int tsPartition = 0;
+    public int masterPartition = 0;
+    public int tsStsStartIndex = 0, tsStsEndIndex = 0;
+    public int masterStsStartIndex = 0, masterStsEndIndex = 0;
+  }
+
   protected KubernetesCommandExecutor.Params taskParams() {
     return (KubernetesCommandExecutor.Params) taskParams;
   }
@@ -316,6 +361,27 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     return podName + "_" + commandType + "_started";
   }
 
+  /**
+   * Resolves the target NodeDetails for COPY_PACKAGE / YBC_ACTION subtasks.
+   *
+   * <p>Prefers a lookup by the stable {@link Params#nodeUuid} so it survives a rename of {@link
+   * NodeDetails#nodeName} between subtask queuing and execution (for example, a provider edit that
+   * adds a region flips {@code PlacementInfoUtil.isMultiAZ(provider)} to true, which causes {@code
+   * processNodeInfo} to rebuild the node set with new names). Falls back to {@link
+   * Params#ybcServerName} for backward compatibility with subtasks queued before {@code nodeUuid}
+   * was populated. May return {@code null} if neither lookup succeeds; callers are expected to
+   * handle that as they did before this helper existed.
+   */
+  private NodeDetails resolveTargetNode(Universe universe) {
+    if (taskParams().nodeUuid != null) {
+      NodeDetails byUuid = universe.getNodeByUuid(taskParams().nodeUuid);
+      if (byUuid != null) {
+        return byUuid;
+      }
+    }
+    return universe.getNode(taskParams().ybcServerName);
+  }
+
   @Override
   public void run() {
     if (getTaskUUID() != null) {
@@ -335,10 +401,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           pi = universe.getUniverseDetails().getPrimaryCluster().placementInfo;
         }
       }
-      Map<String, Map<String, String>> k8sConfigMap =
-          KubernetesUtil.getKubernetesConfigPerPodName(
-              pi, Collections.singleton(universe.getNode(taskParams().ybcServerName)));
-      config = k8sConfigMap.get(taskParams().ybcServerName);
+      NodeDetails targetNode = resolveTargetNode(universe);
+      config = null;
+      if (targetNode != null) {
+        Map<String, Map<String, String>> k8sConfigMap =
+            KubernetesUtil.getKubernetesConfigPerPodName(pi, Collections.singleton(targetNode));
+        config = k8sConfigMap.get(targetNode.nodeName);
+      }
       if (config == null) {
         config = getConfig();
       }
@@ -382,15 +451,25 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       case HELM_UPGRADE:
         handleHelmUpgradeAutoRecovery();
         overridesFile = this.generateHelmOverride();
-        kubernetesManagerFactory
-            .getManager()
-            .helmUpgrade(
-                taskParams().getUniverseUUID(),
-                taskParams().ybSoftwareVersion,
-                config,
-                taskParams().helmReleaseName,
-                taskParams().namespace,
-                overridesFile);
+        // Only required for specific upgrade rollback task
+        PgDataOwnershipPostRenderer.PostRenderer postRenderer =
+            maybeCreatePgDataOwnershipPostRenderer(overridesFile);
+        try {
+          kubernetesManagerFactory
+              .getManager()
+              .helmUpgrade(
+                  taskParams().getUniverseUUID(),
+                  taskParams().ybSoftwareVersion,
+                  config,
+                  taskParams().helmReleaseName,
+                  taskParams().namespace,
+                  overridesFile,
+                  postRenderer != null ? postRenderer.getScriptPath() : null);
+        } finally {
+          if (postRenderer != null) {
+            postRenderer.cleanup();
+          }
+        }
         break;
       case UPDATE_NUM_NODES:
         int numNodes = this.getNumNodes();
@@ -427,7 +506,8 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().helmReleaseName,
                 appLabelValue,
                 universe.getUniverseDetails().useNewHelmNamingStyle,
-                taskParams().newPlacementAzMasterCount); // ReplicaCount to Assert.
+                taskParams().newPlacementAzMasterCount, // ReplicaCount to Assert.
+                confGetter.getConfForScope(universe, UniverseConfKeys.k8sMasterPvcGcReadyTimeout));
         break;
       case VOLUME_DELETE:
         kubernetesManagerFactory
@@ -468,12 +548,18 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       case STS_DELETE:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
         newNamingStyle = u.getUniverseDetails().useNewHelmNamingStyle;
-        // Ideally we should have called KubernetesUtil.getHelmFullNameWithSuffix()
         String appType = taskParams().serverType == ServerType.TSERVER ? "yb-tserver" : "yb-master";
-        String appName = (newNamingStyle ? taskParams().helmReleaseName + "-" : "") + appType;
+        // Resolve the actual StatefulSet via release name + app type and delete it. The name can
+        // carry a non-zero STS index suffix (e.g. after a full move), so the manager fetches the
+        // matching StatefulSet(s) and deletes them, ignoring if none are found.
         kubernetesManagerFactory
             .getManager()
-            .deleteStatefulSet(config, taskParams().namespace, appName);
+            .deleteStatefulSet(
+                config,
+                taskParams().namespace,
+                taskParams().helmReleaseName,
+                appType,
+                newNamingStyle);
         break;
       case PVC_EXPAND_SIZE:
         try {
@@ -499,13 +585,13 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         break;
       case COPY_PACKAGE:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        NodeDetails nodeDetails = u.getNode(taskParams().ybcServerName);
+        NodeDetails nodeDetails = resolveTargetNode(u);
         ybcManager.copyYbcPackagesOnK8s(
             config, u, nodeDetails, taskParams().getYbcSoftwareVersion(), taskParams().ybcGflags);
         break;
       case YBC_ACTION:
         u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
-        nodeDetails = u.getNode(taskParams().ybcServerName);
+        nodeDetails = resolveTargetNode(u);
         List<String> commandArgs =
             Arrays.asList(
                 "/bin/bash",
@@ -623,9 +709,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
         // chart as a prefix, we are removing the yb-<server>-N part
         // from it. It is blank in case of old naming style.
         pod.put("helmFullNameWithSuffix", hostname.substring(0, ybIdx));
-        // We leave out the Helm name prefix from the pod hostname,
-        // and use the name like yb-<server>-N[_<az-name>] as nodeName
-        // i.e. yb-master-0, and yb-master-0_az1 in case of multi-az.
+        // We leave out the Helm name prefix from the pod hostname and use the name
+        // yb-<server>-N_<az-name> (e.g. yb-master-0_az1) as nodeName in
+        // multi-AZ case, yb-<server>-N (e.g. yb-master-0) as nodeName in single-AZ case.
         String nodeName = hostname.substring(ybIdx, hostname.length());
         nodeName = isMultiAz ? String.format("%s_%s", nodeName, azName) : nodeName;
 
@@ -649,6 +735,21 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                       ? universe.getUniverseDetails().getReadOnlyClusters().get(0).uuid
                       : universe.getUniverseDetails().getPrimaryCluster().uuid);
           NodeDetails defaultNode = defaultNodes.iterator().next();
+          // Preserve the existing nodeUuid across processNodeInfo re-runs so that
+          // subtasks captured by UUID (KubernetesCommandExecutor.Params.nodeUuid)
+          // still resolve after a rename (e.g. after a provider mod that flips
+          // PlacementInfoUtil.isMultiAZ(provider) - which would rebuild
+          // NodeDetails.nodeName from scratch below). Key on the pod hostname,
+          // which is derived from the immutable statefulset ordinal + AZ.
+          Map<String, UUID> podNameToExistingNodeUuid = new HashMap<>();
+          for (NodeDetails existing : defaultNodes) {
+            if (existing.cloudInfo != null
+                && StringUtils.isNotBlank(existing.cloudInfo.kubernetesPodName)
+                && existing.nodeUuid != null) {
+              podNameToExistingNodeUuid.put(
+                  existing.cloudInfo.kubernetesPodName, existing.nodeUuid);
+            }
+          }
           Set<NodeDetails> nodeDetailsSet = new HashSet<>();
           Iterator<Map.Entry<String, JsonNode>> iter = pods.fields();
           Map<String, String> azConfig;
@@ -719,6 +820,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
                 taskParams().isReadOnlyCluster
                     ? String.format("%s%s", nodeName, Universe.READONLY)
                     : nodeName;
+            // Prefer the previously-assigned UUID so subtask lookups by
+            // nodeUuid keep working even after a rename; only generate a fresh
+            // one for pods we haven't seen before. Deriving from
+            // (universeUuid, initial nodeName) mirrors setCloudNodeUuids for
+            // non-K8s clouds - stable and reproducible.
+            UUID preservedUuid = podNameToExistingNodeUuid.get(hostname);
+            nodeDetail.nodeUuid =
+                preservedUuid != null
+                    ? preservedUuid
+                    : Util.generateNodeUUID(u.getUniverseUUID(), nodeDetail.nodeName);
             nodeDetailsSet.add(nodeDetail);
           }
           // Remove existing cluster nodes and add nodeDetailsSet
@@ -778,6 +889,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> getOrCreateMap(Map<String, Object> parent, String key) {
+    Object value = parent.get(key);
+    if (!(value instanceof Map)) {
+      value = new HashMap<String, Object>();
+      parent.put(key, value);
+    }
+    return (Map<String, Object>) value;
+  }
+
   private String generateHelmOverride() {
     Map<String, Object> overrides = new HashMap<String, Object>();
     Yaml yaml = new Yaml(new SkipNullRepresenter());
@@ -801,21 +922,23 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             ? taskUniverseDetails.getReadOnlyClusters().get(0)
             : taskUniverseDetails.getPrimaryCluster();
     UniverseDefinitionTaskParams.UserIntent userIntent = cluster.userIntent;
+
     // TODO Support overriden instance types
+
     InstanceType instanceType =
-        InstanceType.get(UUID.fromString(userIntent.provider), userIntent.instanceType);
+        InstanceType.get(provider.getUuid(), userIntent.getBaseInstanceType(provider.getUuid()));
     if (instanceType == null && !confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
       log.info(
           "Config parameter {}", confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources));
       log.error(
           "Unable to fetch InstanceType for {}, {}",
-          userIntent.providerType,
-          userIntent.instanceType);
+          provider.getUuid(),
+          userIntent.getBaseInstanceType(provider.getUuid()));
       throw new RuntimeException(
           "Unable to fetch InstanceType "
-              + userIntent.providerType
+              + provider.getUuid()
               + ": "
-              + userIntent.instanceType);
+              + userIntent.getBaseInstanceType(provider.getUuid()));
     }
 
     int numNodes = 0, replicationFactorZone = 0, replicationFactor = 0;
@@ -908,66 +1031,26 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             ? universeFromDBParams.getReadOnlyClusters().get(0).userIntent
             : universeFromDBParams.getPrimaryCluster().userIntent;
 
-    Map<String, Object> storageOverrides =
-        (HashMap) overrides.getOrDefault("storage", new HashMap<>());
+    PlacementInfo savedPi =
+        taskParams().isReadOnlyCluster
+            ? universeFromDBParams.getReadOnlyClusters().get(0).getOverallPlacement()
+            : universeFromDBParams.getPrimaryCluster().getOverallPlacement();
 
-    Map<String, Object> tserverDiskSpecs =
-        (HashMap) storageOverrides.getOrDefault("tserver", new HashMap<>());
-    Map<String, Object> masterDiskSpecs =
-        (HashMap) storageOverrides.getOrDefault("master", new HashMap<>());
-
-    // Override disk count and size for the tserver/master pods according to user intent.
-    DeviceInfo tserverDeviceInfo =
-        taskParams().useNewTserverDiskSize ? userIntent.deviceInfo : userIntentFromDB.deviceInfo;
-    DeviceInfo masterDeviceInfo =
-        taskParams().useNewMasterDiskSize
-            ? userIntent.masterDeviceInfo
-            : userIntentFromDB.masterDeviceInfo;
-
-    if (tserverDeviceInfo != null) {
-      if (tserverDeviceInfo.numVolumes != null) {
-        tserverDiskSpecs.put("count", tserverDeviceInfo.numVolumes);
-      }
-      if (tserverDeviceInfo.volumeSize != null) {
-        tserverDiskSpecs.put("size", String.format("%dGi", tserverDeviceInfo.volumeSize));
-      }
-      // Storage class override applies to both tserver and master.
-      if (tserverDeviceInfo.storageClass != null) {
-        tserverDiskSpecs.put("storageClass", tserverDeviceInfo.storageClass);
-      }
-    }
-    // Override disk count and size for master pods
-    if (masterDeviceInfo != null) {
-      if (masterDeviceInfo.numVolumes != null) {
-        masterDiskSpecs.put("count", masterDeviceInfo.numVolumes);
-      }
-      if (masterDeviceInfo.volumeSize != null) {
-        masterDiskSpecs.put("size", String.format("%dGi", masterDeviceInfo.volumeSize));
-      }
-      if (masterDeviceInfo.storageClass != null) {
-        masterDiskSpecs.put("storageClass", masterDeviceInfo.storageClass);
-      }
-    }
-
-    // Storage class needs to be updated if it is overriden in the zone config.
-    String storageClass =
-        KubernetesUtil.getK8sPropertyFromConfigOrDefault(
-            config, regionConfig, azConfig, "STORAGE_CLASS", null);
-    if (StringUtils.isNoneEmpty(storageClass)) {
-      tserverDiskSpecs.put("storageClass", storageClass);
-      masterDiskSpecs.put("storageClass", storageClass);
-    }
-
-    if (isMultiAz) {
+    if (taskParams().masterAddresses != null && !taskParams().masterAddresses.isEmpty()) {
       overrides.put("masterAddresses", taskParams().masterAddresses);
+    }
+    int masterReplicas;
+    if (isMultiAz) {
       // Don't want to use the AZ tag on minikube since there are no AZ tags
       if (!environment.isDev()) {
         overrides.put("AZ", placementZone);
       }
       overrides.put("isMultiAz", true);
       if (taskParams().isReadOnlyCluster) {
+        masterReplicas = 0;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", 0));
       } else {
+        masterReplicas = replicationFactorZone;
         overrides.put(
             "replicas",
             ImmutableMap.of(
@@ -980,15 +1063,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       }
     } else {
       if (taskParams().isReadOnlyCluster) {
+        masterReplicas = 0;
         overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", 0));
       } else {
-        overrides.put(
-            "replicas", ImmutableMap.of("tserver", numNodes, "master", replicationFactor));
+        // When full move is progress, the userIntent.replicationFactor will not reflect the
+        // correct replication factor for master, so we need to use replicationFactorZone for
+        // master replicas in that case.
+        masterReplicas =
+            taskParams().fullMoveParams != null ? replicationFactorZone : replicationFactor;
+        overrides.put("replicas", ImmutableMap.of("tserver", numNodes, "master", masterReplicas));
       }
-    }
-
-    if (!tserverDiskSpecs.isEmpty()) {
-      storageOverrides.put("tserver", tserverDiskSpecs);
     }
 
     // Override resource request and limit.
@@ -1000,12 +1084,6 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (!confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
       // InstanceType should be defined here in this case.
       String instanceTypeCode = instanceType.getInstanceTypeCode();
-      if (instanceTypeCode.equals("cloud")) {
-        masterDiskSpecs.put("size", String.format("%dGi", 3));
-      }
-      if (!masterDiskSpecs.isEmpty()) {
-        storageOverrides.put("master", masterDiskSpecs);
-      }
 
       tserverResource.put("cpu", instanceType.getNumCores());
       tserverResource.put("memory", String.format("%.2fGi", instanceType.getMemSizeGB()));
@@ -1099,10 +1177,19 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
             : taskParams().ybSoftwareVersion;
     imageInfo.put("tag", imageTag);
 
+    boolean isOpenShift =
+        config.containsKey("KUBECONFIG_PROVIDER")
+            && config.get("KUBECONFIG_PROVIDER").equals("openshift");
     // Since the image registry will remain the same across differnet clusters,
     // it will always be at the provider level.
     if (config.containsKey("KUBECONFIG_IMAGE_REGISTRY")) {
-      imageInfo.put("repository", config.get("KUBECONFIG_IMAGE_REGISTRY"));
+      String imageRegistry = config.get("KUBECONFIG_IMAGE_REGISTRY");
+      imageInfo.put("repository", imageRegistry);
+      // If the image is a UBI image and we are not on OpenShift, we need to set the security
+      // context.
+      if (KubernetesUtil.isUbiImage(imageRegistry) && !isOpenShift) {
+        overrides.put("podSecurityContext", KubernetesUtil.getSecurityContextForUbiImage());
+      }
     }
     if (config.containsKey("KUBECONFIG_IMAGE_PULL_SECRET_NAME")) {
       imageInfo.put("pullSecretName", config.get("KUBECONFIG_IMAGE_PULL_SECRET_NAME"));
@@ -1110,8 +1197,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     overrides.put("Image", imageInfo);
 
     // Override for openshift
-    if (config.containsKey("KUBECONFIG_PROVIDER")
-        && config.get("KUBECONFIG_PROVIDER").equals("openshift")) {
+    if (isOpenShift) {
       Map<String, Object> ocpCompatibility = new HashMap<>();
       ocpCompatibility.put("enabled", true);
       overrides.put("ocpCompatibility", ocpCompatibility);
@@ -1244,9 +1330,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     UUID placementUuid = cluster.uuid;
     UUID azUUID = azByCode != null ? azByCode.getUuid() : null;
     Map<String, Object> gflagOverrides = new HashMap<>();
+    boolean applyNewInstallGFlags = GFlagsUtil.areNewInstallGFlagsApplied(universeFromDB);
     // Go over master flags.
     Map<String, String> masterGFlags =
         GFlagsUtil.getGFlagsForAZ(azUUID, ServerType.MASTER, cluster, taskUniverseDetails.clusters);
+    if (applyNewInstallGFlags) {
+      GFlagsUtil.mergeNewInstallGFlags(masterGFlags, universeFromDB, ServerType.MASTER);
+    }
+    if (universeFromDBParams.fipsEnabled) {
+      masterGFlags.put(GFlagsUtil.OPENSSL_REQUIRE_FIPS, "true");
+    }
     if (placementCloud != null && masterGFlags.get("placement_cloud") == null) {
       masterGFlags.put("placement_cloud", placementCloud);
     }
@@ -1264,12 +1357,11 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           XClusterConfigTaskBase.XCLUSTER_ROOT_CERTS_DIR_GFLAG,
           taskUniverseDetails.xClusterInfo.sourceRootCertDirPath);
     }
-    if (taskParams().masterJoinExistingCluster
-        && universeFromDB
-            .getConfig()
-            .getOrDefault(Universe.K8S_SET_MASTER_EXISTING_UNIVERSE_GFLAG, "false")
-            .equals("true")) {
+    if (taskParams().masterJoinExistingCluster) {
       masterGFlags.put(GFlagsUtil.MASTER_JOIN_EXISTING_UNIVERSE, "true");
+    }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      masterGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
     }
     if (primaryClusterIntent.enableYSQL) {
       if (primaryClusterIntent.enableYSQLAuth) {
@@ -1282,7 +1374,7 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
            * https://docs.google.com/document/d/1SJzZJrAqc0wkXTCuMS7UKi1-5xEuYQKCOOa3QWYpMeM/edit
            */
           GFlagsUtil.processHbaConfFlagIfRequired(
-              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID());
+              null, masterGFlags, confGetter, taskUniverseDetails.getUniverseUUID(), placementUuid);
         }
         GFlagsUtil.mergeCSVs(
             masterGFlags,
@@ -1305,11 +1397,16 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     Map<String, String> tserverGFlags =
         GFlagsUtil.getGFlagsForAZ(
             azUUID, ServerType.TSERVER, cluster, taskUniverseDetails.clusters);
+    if (applyNewInstallGFlags) {
+      GFlagsUtil.mergeNewInstallGFlags(tserverGFlags, universeFromDB, ServerType.TSERVER);
+    }
     if (!primaryClusterIntent
         .enableYSQL) { // In the UI, we can choose not to show these entries for read replica.
       tserverGFlags.put("enable_ysql", "false");
     }
-
+    if (universeFromDBParams.fipsEnabled) {
+      tserverGFlags.put(GFlagsUtil.OPENSSL_REQUIRE_FIPS, "true");
+    }
     if (primaryClusterIntent.enableYSQL) {
       // For now, set a default value for the ysql server rpc port.
       // TO DO:
@@ -1376,6 +1473,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     if (primaryClusterIntent.enableYCQL && primaryClusterIntent.enableYCQLAuth) {
       tserverGFlags.put("use_cassandra_authentication", "true");
     }
+    if (primaryClusterIntent.useNodeToNodeClientCerts) {
+      tserverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+    }
     if (placementCloud != null && tserverGFlags.get("placement_cloud") == null) {
       tserverGFlags.put("placement_cloud", placementCloud);
     }
@@ -1412,20 +1512,74 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           tserverGFlags, TIMESTAMP_HISTORY_RETENTION_GFLAG_MAP);
     }
 
-    // Add overrides for OpenTelemetry
-    if (primaryClusterIntent.auditLogConfig != null) {
-      AuditLogConfig auditLogConfig = primaryClusterIntent.auditLogConfig;
-      tserverGFlags.put(
-          GFlagsUtil.YSQL_PG_CONF_CSV,
-          GFlagsUtil.mergeCSVs(
-              tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
-              GFlagsUtil.getYsqlPgConfCsv(auditLogConfig),
-              true));
-      overrides.put(
-          "otelCollector",
-          otelCollectorConfigGenerator.getOtelHelmValues(
-              auditLogConfig,
-              GFlagsUtil.getLogLinePrefix(tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV))));
+    // Add overrides for OpenTelemetry. The telemetry state arrives in the subtask params
+    // (KubernetesTaskBase.getDesiredTelemetryConfig): the persisted export_telemetry_config row
+    // for regular helm flows, or the full desired state while the export-telemetry configure task
+    // runs. Null means no telemetry has been configured for the universe yet.
+    TelemetryConfig telemetryConfig =
+        taskParams().telemetryConfig != null ? taskParams().telemetryConfig : new TelemetryConfig();
+    if (telemetryConfig.hasAnyConfig()) {
+      // Only audit/query logging contribute PostgreSQL settings; don't touch the gflag for
+      // metrics-only or log-only (master/tserver glog) configs.
+      if (telemetryConfig.requiresYsqlPgConfCsv()) {
+        String combinedPGConfCSV =
+            GFlagsUtil.mergeCSVs(
+                tserverGFlags.getOrDefault(GFlagsUtil.YSQL_PG_CONF_CSV, ""),
+                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getAuditLogConfig()),
+                true);
+        combinedPGConfCSV =
+            GFlagsUtil.mergeCSVs(
+                combinedPGConfCSV,
+                GFlagsUtil.getYsqlPgConfCsv(telemetryConfig.getQueryLogConfig()),
+                true);
+        tserverGFlags.put(GFlagsUtil.YSQL_PG_CONF_CSV, combinedPGConfCSV);
+      }
+      String logLinePrefix =
+          GFlagsUtil.getLogLinePrefix(
+              telemetryConfig.getQueryLogConfig(), tserverGFlags.get(GFlagsUtil.YSQL_PG_CONF_CSV));
+      Map<String, Object> otelOverrides;
+      if (OtelCollectorUtil.supportsOtelConfigPassthrough(imageTag)) {
+        // Newer charts accept the full collector config rendered by YBA via spec.config.
+        OtelCollectorConfigGenerator.K8sPodPlacement podPlacement =
+            new OtelCollectorConfigGenerator.K8sPodPlacement(
+                placementCloud,
+                placementRegion,
+                placementZone,
+                taskParams().isReadOnlyCluster
+                    ? UniverseDefinitionTaskParams.ClusterType.ASYNC
+                    : UniverseDefinitionTaskParams.ClusterType.PRIMARY,
+                releaseHasMasters(
+                    taskParams().isReadOnlyCluster, masterReplicas, taskParams().fullMoveParams));
+        OtelCollectorConfigGenerator.K8sOtelConfig otelConfig =
+            otelCollectorConfigGenerator.getOtelColConfigK8s(
+                provider,
+                universeFromDB,
+                telemetryConfig,
+                podPlacement,
+                logLinePrefix,
+                primaryClusterIntent);
+        otelOverrides = new HashMap<>();
+        otelOverrides.put("enabled", otelConfig.isEnabled());
+        otelOverrides.put("config", otelConfig.getConfig());
+        otelOverrides.put("secretEnv", otelConfig.getSecretEnv());
+        // Metrics are scraped pod-locally and yb-master glog lives in the yb-master pod, so the
+        // chart must also inject the collector sidecar into yb-master pods when either metrics
+        // export or master log export is active.
+        otelOverrides.put(
+            "runOnMaster", OtelCollectorUtil.isOtelSidecarNeededOnK8sMasterPods(telemetryConfig));
+      } else {
+        // Older charts assemble the config themselves from structured Helm values.
+        otelOverrides =
+            otelCollectorConfigGenerator.getOtelHelmValues(
+                telemetryConfig.getAuditLogConfig(), logLinePrefix);
+      }
+      if (otelOverrides != null) {
+        Map<String, Object> otelResources = getOtelCollectorResources(universeFromDB);
+        if (otelResources != null) {
+          otelOverrides.put("resources", otelResources);
+        }
+      }
+      overrides.put("otelCollector", otelOverrides);
     }
 
     if (!tserverGFlags.isEmpty()) {
@@ -1439,6 +1593,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               (long) Math.ceil(Double.parseDouble(tserverResource.get("cpu").toString())));
       ybcGflags.putAll(
           GFlagsUtil.getCommonYbcGflags(confGetter, universeFromDB, hardwareConcurrencyStr));
+      if (RpcClientCert.isClientCertRequired(universeFromDB)) {
+        ybcGflags.put(GFlagsUtil.YBC_REQUIRE_CLIENT_CERTIFICATES, "true");
+      }
       ybcGflags.putAll(primaryClusterIntent.ybcFlags);
       gflagOverrides.put("ybc", ybcGflags);
     }
@@ -1474,10 +1631,40 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
               "PGPASSFILE",
               "value",
               Util.getDataDirectoryPath(
-                      universeFromDB, universeFromDB.getMasterLeaderNode(), this.config)
+                      universeFromDB, universeFromDB.getMasterLeaderNodeOrThrow(), this.config)
                   + "/yw-data/.pgpass"));
       masterOverrides.put("extraEnv", masterExtraEnv);
     }
+
+    // Tell k8s_parent.py the exact suffix that YBA puts after "yb-<server>-N" in
+    // NodeDetails.nodeName, so the pod's EXPORTED_INSTANCE / --metric_node_name
+    // matches the YBA node name used for Prometheus filtering:
+    //   ""                single-AZ primary
+    //   "_<az>"           multi-AZ  primary
+    //   "-readonly"       single-AZ RR
+    //   "_<az>-readonly"  multi-AZ RR
+    // We use PlacementInfoUtil.isMultiAZ(provider) (the same call site
+    // processNodeInfo uses to decide whether to append "_<az>" to nodeName),
+    // NOT the local isMultiAz variable above which is forced true for RR
+    // clusters at line ~851 for helm/partial-universe reasons.
+    String metricSuffixAzPart =
+        PlacementInfoUtil.isMultiAZ(provider) && StringUtils.isNotBlank(placementZone)
+            ? "_" + placementZone
+            : "";
+    String metricSuffixRrPart = taskParams().isReadOnlyCluster ? Universe.READONLY : "";
+    String metricNodeNameSuffix = metricSuffixAzPart + metricSuffixRrPart;
+    Map<String, String> metricSuffixEnv =
+        ImmutableMap.of("name", "YB_METRIC_NODE_NAME_SUFFIX", "value", metricNodeNameSuffix);
+    @SuppressWarnings("unchecked")
+    List<Object> tserverExtraEnvForMetricSuffix =
+        (List<Object>) tserverOverrides.computeIfAbsent("extraEnv", k -> new ArrayList<>());
+    tserverExtraEnvForMetricSuffix.add(metricSuffixEnv);
+    // RR K8s deployments have no masters, but keeping this on masterOverrides
+    // for primary clusters keeps master pods' EXPORTED_INSTANCE aligned too.
+    @SuppressWarnings("unchecked")
+    List<Object> masterExtraEnvForMetricSuffix =
+        (List<Object>) masterOverrides.computeIfAbsent("extraEnv", k -> new ArrayList<>());
+    masterExtraEnvForMetricSuffix.add(metricSuffixEnv);
 
     if (!masterOverrides.isEmpty()) {
       overrides.put("master", masterOverrides);
@@ -1584,9 +1771,57 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
           e);
       throw new RuntimeException("Error in writing overrides map to string.");
     }
-    // TODO gflags which have precedence over helm overrides should be merged here.
+    // The provider, universe and AZ overrides were merged over the generated gflags, so they can
+    // have turned the FIPS gflag off again. The API rejects such overrides, but ones saved before
+    // that check existed are still in the database. Leaves gflags.master.openssl_require_fips and
+    // gflags.tserver.openssl_require_fips at "true" in the rendered values.
+    if (universeFromDBParams.fipsEnabled) {
+      Map<String, Object> gflags = getOrCreateMap(overrides, "gflags");
+      for (String server : List.of("master", "tserver")) {
+        getOrCreateMap(gflags, server).put(GFlagsUtil.OPENSSL_REQUIRE_FIPS, "true");
+      }
+    }
+    // Likewise for client certs, where provider overrides are never validated: the setting decides,
+    // since YBA presents a client cert only when it is on. While on, also drop the identity checks
+    // YBA's client cert can't pass. While off, only an override that set the gflag is changed, so
+    // other universes' gflags checksum, and with it their pods, stay as they were.
+    for (String server : List.of("master", "tserver")) {
+      if (primaryClusterIntent.useNodeToNodeClientCerts) {
+        Map<String, Object> serverGFlags =
+            getOrCreateMap(getOrCreateMap(overrides, "gflags"), server);
+        serverGFlags.put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "true");
+        serverGFlags.remove(GFlagsUtil.NODE_TO_NODE_REQUIRED_UID);
+        serverGFlags.remove(GFlagsUtil.VERIFY_CLIENT_ENDPOINT);
+      } else if (overrides.get("gflags") instanceof Map<?, ?> gflags
+          && gflags.get(server) instanceof Map<?, ?> serverGFlags
+          && serverGFlags.containsKey(GFlagsUtil.USE_CLIENT_CERTIFICATES)) {
+        ((Map<String, Object>) serverGFlags).put(GFlagsUtil.USE_CLIENT_CERTIFICATES, "false");
+      }
+    }
+    // Done after all overrides, so none can turn the sidecar on or off or move its port.
+    if (KubernetesUtil.isNodeExporterSidecarEnabled(
+        taskParams().ybSoftwareVersion, universeFromDB, confGetter)) {
+      Map<String, Object> nodeExporter = getOrCreateMap(overrides, "nodeExporter");
+      nodeExporter.put("enabled", true);
+      nodeExporter.put("port", universeFromDBParams.communicationPorts.nodeExporterPort);
+    } else {
+      getOrCreateMap(overrides, "nodeExporter").put("enabled", false);
+    }
+
+    // For single AZ azUUID may be null, use non-null values
+    UUID azUuid =
+        azUUID != null ? azUUID : AvailabilityZone.getByCode(provider, placementZone).getUuid();
+    // Handle STS index overrides
+    handleStsIndexOverrides(overrides, pi, savedPi, azUuid);
+    // Handle volume overrides
+    handleVolumeOverrides(overrides, userIntent, userIntentFromDB, pi, savedPi, azUuid);
+    // Handle full move overrides
+    handleFullMoveOverrides(overrides, userIntent, pi, azUuid);
 
     validateOverrides(overrides);
+    // Overrides stored before the API checks existed must not reach the pods either.
+    GFlagsUtil.validateHelmValuesGFlags(
+        HelmUtils.flattenMap(overrides), universeFromDBParams.fipsEnabled, "Kubernetes overrides");
 
     boolean helmLegacy =
         Universe.HelmLegacy.valueOf(taskParams().universeConfig.get(Universe.HELM2_LEGACY))
@@ -1645,6 +1880,229 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
     }
   }
 
+  // Same cap the VM path applies as MemoryMax in the otel-collector systemd unit. CPU is left
+  // unset to match the VM unit. 0 means uncapped, as on VMs.
+  private Map<String, Object> getOtelCollectorResources(Universe universe) {
+    int maxMemoryMib =
+        confGetter.getConfForScope(universe, UniverseConfKeys.otelCollectorMaxMemory);
+    if (maxMemoryMib <= 0) {
+      return null;
+    }
+    return ImmutableMap.of("limits", ImmutableMap.of("memory", maxMemoryMib + "Mi"));
+  }
+
+  @SuppressWarnings("unchecked")
+  private void handleStsIndexOverrides(
+      Map<String, Object> overrides, PlacementInfo newPi, PlacementInfo savedPi, UUID azUUID) {
+    Map<String, Object> stsIndexOverrides =
+        (HashMap) overrides.getOrDefault("stsIndex", new HashMap<>());
+    Map<String, Object> tsStsIndexOverrides =
+        (HashMap) stsIndexOverrides.getOrDefault("tserver", new HashMap<>());
+    Map<String, Object> masterStsIndexOverrides =
+        (HashMap) stsIndexOverrides.getOrDefault("master", new HashMap<>());
+
+    // Populate saved stsIndex
+    if (savedPi != null) {
+      PlacementAZ savedPlacementAZ = savedPi.findByAZUUID(azUUID);
+      if (savedPlacementAZ != null) {
+        tsStsIndexOverrides.put("start", savedPlacementAZ.tsStsIndex);
+        tsStsIndexOverrides.put("end", savedPlacementAZ.tsStsIndex);
+        masterStsIndexOverrides.put("start", savedPlacementAZ.masterStsIndex);
+        masterStsIndexOverrides.put("end", savedPlacementAZ.masterStsIndex);
+      }
+    }
+    if (newPi != null) {
+      PlacementAZ newPlacementAZ = newPi.findByAZUUID(azUUID);
+      if (newPlacementAZ != null) {
+        tsStsIndexOverrides.put("start", newPlacementAZ.tsStsIndex);
+        tsStsIndexOverrides.put("end", newPlacementAZ.tsStsIndex);
+        masterStsIndexOverrides.put("start", newPlacementAZ.masterStsIndex);
+        masterStsIndexOverrides.put("end", newPlacementAZ.masterStsIndex);
+      }
+    }
+    FullMoveParams params = taskParams().fullMoveParams;
+    if (params != null) {
+      tsStsIndexOverrides.put("start", params.tsStsStartIndex);
+      tsStsIndexOverrides.put("end", params.tsStsEndIndex);
+      masterStsIndexOverrides.put("start", params.masterStsStartIndex);
+      masterStsIndexOverrides.put("end", params.masterStsEndIndex);
+    }
+
+    // Add back to overrides
+    if (MapUtils.isNotEmpty(tsStsIndexOverrides)) {
+      stsIndexOverrides.put("tserver", tsStsIndexOverrides);
+    }
+    if (MapUtils.isNotEmpty(masterStsIndexOverrides)) {
+      stsIndexOverrides.put("master", masterStsIndexOverrides);
+    }
+    if (MapUtils.isNotEmpty(stsIndexOverrides)) {
+      overrides.put("stsIndex", stsIndexOverrides);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private void handleVolumeOverrides(
+      Map<String, Object> overrides,
+      UserIntent taskUserIntent,
+      UserIntent savedUserIntent,
+      PlacementInfo newPi,
+      PlacementInfo savedPi,
+      UUID azUUID) {
+    // Override disk count and size for the tserver/master pods according to user intent.
+    Map<String, Object> storageOverrides =
+        (HashMap) overrides.getOrDefault("storage", new HashMap<>());
+    Map<String, Object> tserverDiskSpecs =
+        (HashMap) storageOverrides.getOrDefault("tserver", new HashMap<>());
+    Map<String, Object> masterDiskSpecs =
+        (HashMap) storageOverrides.getOrDefault("master", new HashMap<>());
+
+    boolean newlyAddedAZ = savedPi.findByAZUUID(azUUID) == null;
+
+    // Add old deviceInfo/masterDeviceInfo spec if existing AZ
+    if (!newlyAddedAZ) {
+      DeviceInfo savedTsDeviceInfo =
+          savedUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER);
+      DeviceInfo savedMasterDeviceInfo =
+          savedUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER);
+
+      if (savedTsDeviceInfo != null) {
+        if (savedTsDeviceInfo.numVolumes != null) {
+          tserverDiskSpecs.put("count", savedTsDeviceInfo.numVolumes);
+        }
+        if (savedTsDeviceInfo.volumeSize != null) {
+          tserverDiskSpecs.put("size", String.format("%dGi", savedTsDeviceInfo.volumeSize));
+        }
+        // Storage class override applies to both tserver and master.
+        if (savedTsDeviceInfo.storageClass != null) {
+          tserverDiskSpecs.put("storageClass", savedTsDeviceInfo.storageClass);
+        }
+      }
+      // Override disk count and size for master pods
+      if (savedMasterDeviceInfo != null) {
+        if (savedMasterDeviceInfo.numVolumes != null) {
+          masterDiskSpecs.put("count", savedMasterDeviceInfo.numVolumes);
+        }
+        if (savedMasterDeviceInfo.volumeSize != null) {
+          masterDiskSpecs.put("size", String.format("%dGi", savedMasterDeviceInfo.volumeSize));
+        }
+        if (savedMasterDeviceInfo.storageClass != null) {
+          masterDiskSpecs.put("storageClass", savedMasterDeviceInfo.storageClass);
+        }
+      }
+    }
+
+    DeviceInfo taskTsDeviceInfo =
+        taskUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER);
+    DeviceInfo taskMasterDeviceInfo =
+        taskUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER);
+    // For cases when resize is combined with full move and new size was persisted in userIntent
+    // We need to pass the old size explicitly until all full move AZ nodes are moved.
+    if (taskParams().oldMasterDiskSize != null) {
+      masterDiskSpecs.put("size", String.format("%dGi", taskParams().oldMasterDiskSize));
+    }
+    // Use new masterDeviceInfo for newly added AZs or full move
+    if (taskParams().useNewMasterDeviceInfo || newlyAddedAZ) {
+      if (taskMasterDeviceInfo.numVolumes != null) {
+        masterDiskSpecs.put("count", taskMasterDeviceInfo.numVolumes);
+      }
+      if (taskMasterDeviceInfo.volumeSize != null) {
+        masterDiskSpecs.put("size", String.format("%dGi", taskMasterDeviceInfo.volumeSize));
+      }
+      if (taskMasterDeviceInfo.storageClass != null) {
+        masterDiskSpecs.put("storageClass", taskMasterDeviceInfo.storageClass);
+      }
+    }
+
+    if (taskParams().oldTsDiskSize != null) {
+      tserverDiskSpecs.put("size", String.format("%dGi", taskParams().oldTsDiskSize));
+    }
+    // Use new deviceInfo for newly added AZs or full move
+    if (taskParams().useNewTserverDeviceInfo || newlyAddedAZ) {
+      if (taskTsDeviceInfo.numVolumes != null) {
+        tserverDiskSpecs.put("count", taskTsDeviceInfo.numVolumes);
+      }
+      if (taskTsDeviceInfo.volumeSize != null) {
+        tserverDiskSpecs.put("size", String.format("%dGi", taskTsDeviceInfo.volumeSize));
+      }
+      if (taskTsDeviceInfo.storageClass != null) {
+        tserverDiskSpecs.put("storageClass", taskTsDeviceInfo.storageClass);
+      }
+    }
+
+    // Add back to overrides
+    storageOverrides.put("tserver", tserverDiskSpecs);
+    storageOverrides.put("master", masterDiskSpecs);
+    overrides.put("storage", storageOverrides);
+  }
+
+  @SuppressWarnings("unchecked")
+  private void handleFullMoveOverrides(
+      Map<String, Object> overrides, UserIntent taskUserIntent, PlacementInfo newPi, UUID azUUID) {
+
+    // Full move case
+    FullMoveParams params = taskParams().fullMoveParams;
+    if (params != null) {
+      Map<String, Object> moveOpOverrides =
+          (HashMap) overrides.getOrDefault("moveOp", new HashMap<>());
+      Map<String, Object> moveOpStorageOverrides =
+          (HashMap) moveOpOverrides.getOrDefault("storage", new HashMap<>());
+
+      Map<String, Object> moveOpTserverDiskSpecs =
+          (HashMap) moveOpStorageOverrides.getOrDefault("tserver", new HashMap<>());
+      Map<String, Object> moveOpMasterDiskSpecs =
+          (HashMap) moveOpStorageOverrides.getOrDefault("master", new HashMap<>());
+
+      DeviceInfo taskTsDeviceInfo =
+          taskUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER);
+      DeviceInfo taskMasterDeviceInfo =
+          taskUserIntent.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER);
+
+      // moveOp storage attributes should use new volume attributes
+      if (taskMasterDeviceInfo.numVolumes != null) {
+        moveOpMasterDiskSpecs.put("count", taskMasterDeviceInfo.numVolumes);
+      }
+      if (taskMasterDeviceInfo.volumeSize != null) {
+        moveOpMasterDiskSpecs.put("size", String.format("%dGi", taskMasterDeviceInfo.volumeSize));
+      }
+      if (taskMasterDeviceInfo.storageClass != null) {
+        moveOpMasterDiskSpecs.put("storageClass", taskMasterDeviceInfo.storageClass);
+      }
+      moveOpStorageOverrides.put("master", moveOpMasterDiskSpecs);
+
+      // tserver
+      if (taskTsDeviceInfo.numVolumes != null) {
+        moveOpTserverDiskSpecs.put("count", taskTsDeviceInfo.numVolumes);
+      }
+      if (taskTsDeviceInfo.volumeSize != null) {
+        moveOpTserverDiskSpecs.put("size", String.format("%dGi", taskTsDeviceInfo.volumeSize));
+      }
+      if (taskTsDeviceInfo.storageClass != null) {
+        moveOpTserverDiskSpecs.put("storageClass", taskTsDeviceInfo.storageClass);
+      }
+      moveOpStorageOverrides.put("tserver", moveOpTserverDiskSpecs);
+
+      // partition
+      Map<String, Object> moveOpPartition =
+          (HashMap) moveOpOverrides.getOrDefault("partition", new HashMap<>());
+      moveOpPartition.put("tserver", params.tsPartition);
+      moveOpPartition.put("master", params.masterPartition);
+      moveOpOverrides.put("partition", moveOpPartition);
+
+      // replicas
+      Map<String, Object> moveOpReplicas =
+          (HashMap) moveOpOverrides.getOrDefault("replicas", new HashMap<>());
+      moveOpReplicas.put("tserver", params.tsReplicas);
+      moveOpReplicas.put("master", params.masterReplicas);
+      moveOpOverrides.put("replicas", moveOpReplicas);
+
+      // Replicas for old STS will be handled by replicas override separately
+
+      // Add back to overrides
+      moveOpOverrides.put("storage", moveOpStorageOverrides);
+      overrides.put("moveOp", moveOpOverrides);
+    }
+  }
+
   /**
    * Remove all namespace scoped services from service endpoint list
    *
@@ -1694,7 +2152,129 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
       ensureCertManagerSettings(values);
       // do not allow selfsignedBootstrap to be enabled ever from YBA
       preventBootstrapCA(values);
+      ensureFipsCertManagerKey(values);
     }
+  }
+
+  /** Fails before the helm install rather than when the DB processes fail to load the cert. */
+  @SuppressWarnings("unchecked")
+  private void ensureFipsCertManagerKey(Map<String, Object> values) {
+    Universe u = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    if (!u.getUniverseDetails().fipsEnabled || !hasCertManagerOverride(values)) {
+      return;
+    }
+    Map<String, Object> tls = (Map<String, Object>) values.get("tls");
+    Map<String, Object> certManager = (Map<String, Object>) tls.get("certManager");
+    Object certificates = certManager.get("certificates");
+    Map<String, Object> certs =
+        certificates instanceof Map ? (Map<String, Object>) certificates : Map.of();
+    CertificateHelper.verifyFipsCertManagerKey(certs.get("algorithm"), certs.get("keySize"));
+  }
+
+  private Map<String, Object> buildMergedHelmValues(String overridesFile) {
+    String defaultValuesStr =
+        kubernetesManagerFactory
+            .getManager()
+            .helmShowValues(taskParams().ybSoftwareVersion, getConfig());
+    if (defaultValuesStr == null) {
+      return null;
+    }
+    Map<String, Object> values = new Yaml().load(defaultValuesStr);
+    try {
+      Map<String, Object> overrides =
+          HelmUtils.convertYamlToMap(Files.readString(Path.of(overridesFile)));
+      if (overrides != null) {
+        HelmUtils.mergeYaml(values, overrides);
+      }
+    } catch (IOException e) {
+      log.error("Could not read the generated helm overrides {}", overridesFile, e);
+      return null;
+    }
+    return values;
+  }
+
+  @VisibleForTesting
+  @Nullable
+  PgDataOwnershipPostRenderer.PostRenderer maybeCreatePgDataOwnershipPostRenderer(
+      String overridesFile) {
+    if (!taskParams().reconcilePgDataOwnershipToRoot) {
+      return null;
+    }
+    // pg_data only exists on the tserver pods, so the master StatefulSet needs nothing.
+    if (taskParams().serverType != ServerType.TSERVER) {
+      return null;
+    }
+    Map<String, Object> mergedValues = buildMergedHelmValues(overridesFile);
+    if (mergedValues == null) {
+      log.warn(
+          "Could not read the chart values for {}; skipping the pg_data ownership reconcile."
+              + " If the rolled back pods fail to start YSQL, this is why.",
+          taskParams().ybSoftwareVersion);
+      return null;
+    }
+    // The remaining skips are logged at info: each is a decision not to fix an ownership mismatch,
+    // and a wrong diagnosis only surfaces later as a PostgreSQL FATAL.
+    Integer effectiveRunAsUser = KubernetesUtil.getEffectiveDbRunAsUser(mergedValues);
+    if (!Integer.valueOf(0).equals(effectiveRunAsUser)) {
+      log.info(
+          "Rollback target {} runs the DB as {}, not root; skipping the pg_data ownership"
+              + " reconcile",
+          taskParams().ybSoftwareVersion,
+          effectiveRunAsUser);
+      return null;
+    }
+    if (isEphemeralStorage(mergedValues)) {
+      log.info("Storage is ephemeral; skipping the pg_data ownership reconcile");
+      return null;
+    }
+    log.info(
+        "Injecting the pg_data root ownership reconcile into the yb-tserver pods of release {}",
+        taskParams().helmReleaseName);
+    return pgDataOwnershipPostRenderer.create(
+        taskParams().universeDetails.useNewHelmNamingStyle,
+        getDbImage(mergedValues),
+        getImagePullPolicy(mergedValues),
+        KubernetesUtil.getDataVolumeName(
+            taskParams().helmReleaseName, taskParams().universeDetails.useNewHelmNamingStyle));
+  }
+
+  @SuppressWarnings("unchecked")
+  private boolean isEphemeralStorage(Map<String, Object> mergedValues) {
+    Object storage = mergedValues.get("storage");
+    return storage instanceof Map
+        && Boolean.TRUE.equals(((Map<String, Object>) storage).get("ephemeral"));
+  }
+
+  // Use the image the rolled back pods will themselves run, so pull secrets and air-gapped
+  // registries keep working for the init container.
+  private String getDbImage(Map<String, Object> mergedValues) {
+    Map<String, Object> image = getImageValues(mergedValues);
+    Object repository = image.get("repository");
+    Object tag = image.get("tag");
+    if (repository == null || tag == null) {
+      throw new RuntimeException(
+          String.format(
+              "Could not resolve the database image for release %s from the %s chart values"
+                  + " (Image.repository=%s, Image.tag=%s, Image keys=%s); cannot reconcile pg_data"
+                  + " ownership for the rollback.",
+              taskParams().helmReleaseName,
+              taskParams().ybSoftwareVersion,
+              repository,
+              tag,
+              image.keySet()));
+    }
+    return String.format("%s:%s", repository, tag);
+  }
+
+  private String getImagePullPolicy(Map<String, Object> mergedValues) {
+    Object pullPolicy = getImageValues(mergedValues).get("pullPolicy");
+    return pullPolicy == null ? "IfNotPresent" : String.valueOf(pullPolicy);
+  }
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> getImageValues(Map<String, Object> mergedValues) {
+    Object image = mergedValues.get("Image");
+    return image instanceof Map ? (Map<String, Object>) image : Collections.emptyMap();
   }
 
   /*
@@ -1844,6 +2424,9 @@ public class KubernetesCommandExecutor extends UniverseTaskBase {
 
     certManager.put("enabled", true);
     certManager.put("bootstrapSelfsigned", false);
+    if (taskParams().useExistingServerCert) {
+      certManager.put("useExistingServerCertificate", true);
+    }
 
     if (!StringUtils.isEmpty(certManagerIssuerKind)
         && !StringUtils.isEmpty(certManagerIssuerName)) {

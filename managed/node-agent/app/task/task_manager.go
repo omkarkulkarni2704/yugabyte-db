@@ -11,8 +11,12 @@ import (
 	"node-agent/app/scheduler"
 	pb "node-agent/generated/service"
 	"node-agent/util"
+	"os/exec"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -93,7 +97,7 @@ func InitTaskManager(ctx context.Context) *TaskManager {
 		// Start the scanner on a schedule.
 		// Completed tasks are not immediately removed as the client can ask for status.
 		scheduler.GetInstance().
-			Schedule(ctx, TaskPollInterval, func(ctx context.Context) (any, error) {
+			Schedule(ctx, TaskPollInterval, false /* runImmediately */, func(ctx context.Context) (any, error) {
 				taskManager.taskInfos.Range(func(k any, v any) bool {
 					taskID := k.(string)
 					tInfo := v.(*taskInfo)
@@ -156,7 +160,7 @@ func (m *TaskManager) Submit(
 	}
 	util.FileLogger().
 		Infof(ctx, "Submitted task %s with timeout in %.2f secs", taskID, time.Until(deadline).Seconds())
-	parentCtx := util.InheritTracingIDs(ctx, context.Background())
+	parentCtx := util.InheritContextKeys(ctx, context.Background())
 	tInfoCtx, tInfoCancel := context.WithCancel(parentCtx)
 	deadlineCtx, deadlineCancel := context.WithDeadline(tInfoCtx, deadline)
 	cancelFnc := func() {
@@ -216,7 +220,11 @@ func (m *TaskManager) Subscribe(
 		case <-ctx.Done():
 			m.updateTime(taskID)
 			// Client is cancelled or deadline exceeded.
-			return nil
+			// Return the right error code for the client to retry.
+			if ctx.Err() == context.DeadlineExceeded {
+				return status.New(codes.DeadlineExceeded, "Client deadline exceeded").Err()
+			}
+			return status.New(codes.Canceled, "Client cancelled request").Err()
 		case <-tInfo.future.Done():
 			// Task is completed.
 			size := 0
@@ -244,8 +252,15 @@ func (m *TaskManager) Subscribe(
 				result, err := tInfo.future.Get()
 				if err != nil {
 					exitCode = 1
-					if status, ok := err.(*util.StatusError); ok {
-						exitCode = status.Code()
+					// Try to get the exit code from the error.
+					var statusErr *util.StatusError
+					if errors.As(err, &statusErr) {
+						exitCode = statusErr.Code()
+					} else {
+						var exitErr *exec.ExitError
+						if errors.As(err, &exitErr) {
+							exitCode = exitErr.ExitCode()
+						}
 					}
 					callbackData := &TaskCallbackData{
 						State:    tInfo.future.State(),
@@ -313,6 +328,11 @@ func (m *TaskManager) Abort(ctx context.Context, taskID string) (string, error) 
 		return "", nil
 	}
 	tInfo := i.(*taskInfo)
+	tInfo.mutex.Lock()
+	defer tInfo.mutex.Unlock()
+	if tInfo.future == nil {
+		return "", fmt.Errorf("Invalid task %s for abort", taskID)
+	}
 	select {
 	case <-tInfo.future.Done():
 		// It is already cancelled.

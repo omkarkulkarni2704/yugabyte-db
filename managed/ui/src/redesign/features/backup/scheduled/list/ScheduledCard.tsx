@@ -13,27 +13,33 @@ import { Trans, useTranslation } from 'react-i18next';
 import { toast } from 'react-toastify';
 import clsx from 'clsx';
 import cronstrue from 'cronstrue';
-
 import { Grid, makeStyles, Typography } from '@material-ui/core';
 import { DropdownButton, MenuItem } from 'react-bootstrap';
+import { YBTooltip } from '@yugabyte-ui-library/core';
+
 import { YBToggle } from '../../../../components';
+import { YBTag, YBTag_Types } from '../../../../../components/common/YBTag';
 import { YBConfirmModal } from '../../../../../components/modals';
 import EditScheduledPolicyModal from './EditScheduledPolicyModal';
 import ScheduledBackupShowIntervalsModal from './ScheduledBackupShowIntervalsModal';
 import ScheduledPolicyShowTables from './ScheduledPolicyShowTables';
+import { IBackupSchedule, IBackupScheduleStatus } from '../../../../../components/backupv2';
 import { convertMsecToTimeFrame } from '../../../../../components/backupv2/scheduled/ScheduledBackupUtils';
+import {
+  isK8OperatorApiBlocked,
+  RuntimeConfigEntry
+} from '../../../../helpers/k8OperatorResourceUtils';
 import { ybFormatDate } from '../../../../helpers/DateUtils';
 import { RbacValidator } from '../../../rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../rbac/ApiAndUserPermMapping';
 import { deleteSchedulePolicy, toggleScheduledBackupPolicy } from '../api/api';
-import { TableTypeLabel } from '../../../../helpers/dtos';
-import { YBTag, YBTag_Types } from '../../../../../components/common/YBTag';
-import { IBackupSchedule, IBackupScheduleStatus } from '../../../../../components/backupv2';
+import { TableType, TableTypeLabel } from '../../../../helpers/dtos';
 
 interface ScheduledCardProps {
   schedule: IBackupSchedule;
   universeUUID: string;
   storageConfig: Record<string, string> | undefined;
+  runtimeConfigEntries?: RuntimeConfigEntry[] | null;
 }
 const useStyles = makeStyles((theme) => ({
   card: {
@@ -126,7 +132,7 @@ const useStyles = makeStyles((theme) => ({
   inactive: {
     color: theme.palette.grey[500],
     '&:hover': {
-      color: theme.palette.grey[500],
+      color: theme.palette.grey[500]
     }
   }
 }));
@@ -136,7 +142,8 @@ type toogleScheduleProps = Partial<IBackupSchedule> & Pick<IBackupSchedule, 'sch
 export const ScheduledCard: FC<ScheduledCardProps> = ({
   schedule,
   universeUUID,
-  storageConfig
+  storageConfig,
+  runtimeConfigEntries
 }) => {
   const classes = useStyles();
   const [showDeleteModal, setShowDeleteModal] = useState('');
@@ -146,6 +153,10 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
   const { t } = useTranslation('translation', {
     keyPrefix: 'backup.scheduled.list'
   });
+  const isPolicyLocked = isK8OperatorApiBlocked(
+    schedule.isKubernetesOperatorControlled,
+    runtimeConfigEntries
+  );
   let backupInterval = '';
 
   if (schedule.cronExpression) {
@@ -217,21 +228,35 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
           <YBTag type={YBTag_Types.YB_GRAY}>
             {TableTypeLabel[schedule.backupInfo.backupType ?? '-']}
           </YBTag>
-          <YBToggle
-            checked={isScheduleEnabled}
-            label={isScheduleEnabled ? t('enabled') : isScheduleCreating ? t('creating') : t('disabled')}
-            onClick={(e: any) => {
-              toggleSchedule.mutate({
-                scheduleUUID: schedule.scheduleUUID,
-                frequency: schedule.frequency,
-                cronExpression: schedule.cronExpression,
-                status: e.target.checked
-                  ? IBackupScheduleStatus.ACTIVE
-                  : IBackupScheduleStatus.STOPPED,
-                frequencyTimeUnit: schedule.frequencyTimeUnit
-              });
-            }}
-          />
+          <YBTooltip title={isPolicyLocked ? t('operatorControlledPolicy') : ''}>
+            <span>
+              <YBToggle
+                checked={isScheduleEnabled}
+                disabled={isPolicyLocked}
+                label={
+                  isScheduleEnabled
+                    ? t('enabled')
+                    : isScheduleCreating
+                    ? t('creating')
+                    : t('disabled')
+                }
+                onClick={(e: any) => {
+                  if (isPolicyLocked) {
+                    return;
+                  }
+                  toggleSchedule.mutate({
+                    scheduleUUID: schedule.scheduleUUID,
+                    frequency: schedule.frequency,
+                    cronExpression: schedule.cronExpression,
+                    status: e.target.checked
+                      ? IBackupScheduleStatus.ACTIVE
+                      : IBackupScheduleStatus.STOPPED,
+                    frequencyTimeUnit: schedule.frequencyTimeUnit
+                  });
+                }}
+              />
+            </span>
+          </YBTooltip>
         </Grid>
         <DropdownButton
           className="actions-btn"
@@ -250,13 +275,21 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
               display: 'unset'
             }}
           >
-            <MenuItem
-              onClick={() => {
-                setShowEditModal(true);
-              }}
-            >
-              <i className="fa fa-pencil"></i> {t('editPolicy')}
-            </MenuItem>
+            <YBTooltip title={isPolicyLocked ? t('operatorControlledPolicy') : ''}>
+              <span>
+                <MenuItem
+                  disabled={isPolicyLocked}
+                  onClick={() => {
+                    if (isPolicyLocked) {
+                      return;
+                    }
+                    setShowEditModal(true);
+                  }}
+                >
+                  <i className="fa fa-pencil"></i> {t('editPolicy')}
+                </MenuItem>
+              </span>
+            </YBTooltip>
           </RbacValidator>
           <RbacValidator
             accessRequiredOn={ApiPermissionMap.DELETE_SCHEDULE}
@@ -265,14 +298,22 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
               display: 'unset'
             }}
           >
-            <MenuItem
-              onClick={() => {
-                setShowDeleteModal(schedule.scheduleUUID);
-              }}
-              className="action-danger"
-            >
-              <i className="fa fa-trash"></i> {t('deletePolicy')}
-            </MenuItem>
+            <YBTooltip title={isPolicyLocked ? t('operatorControlledPolicy') : ''}>
+              <span>
+                <MenuItem
+                  disabled={isPolicyLocked}
+                  onClick={() => {
+                    if (isPolicyLocked) {
+                      return;
+                    }
+                    setShowDeleteModal(schedule.scheduleUUID);
+                  }}
+                  className="action-danger"
+                >
+                  <i className="fa fa-trash"></i> {t('deletePolicy')}
+                </MenuItem>
+              </span>
+            </YBTooltip>
           </RbacValidator>
         </DropdownButton>
       </div>
@@ -282,6 +323,9 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
             <span>{t('scope')}</span>
             <span>{t('keyspace')}</span>
             <span>{t('tables')}</span>
+            {schedule.backupInfo.backupType === TableType.PGSQL_TABLE_TYPE && (
+              <span>{t('rolesAndGrants')}</span>
+            )}
           </div>
           <div>
             <span>{schedule.backupInfo?.fullBackup ? t('fullBackup') : t('tableBackup')}</span>
@@ -292,17 +336,24 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
               )}
             </span>
             <span>{wrapTableName(schedule.backupInfo?.keyspaceList?.[0]?.tablesList)}</span>
+            {schedule.backupInfo.backupType === TableType.PGSQL_TABLE_TYPE && (
+              <span>{schedule.backupInfo.useRoles ? 'Included' : 'Not Included'}</span>
+            )}
           </div>
         </div>
         <div className={classes.nextScheduledDates}>
           <div>
-            <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('lastBackup')}</div>
+            <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+              {t('lastBackup')}
+            </div>
             <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
               {schedule.prevCompletedTask ? ybFormatDate(schedule.prevCompletedTask) : '-'}
             </div>
           </div>
           <div>
-            <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('nextBackup')}</div>
+            <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+              {t('nextBackup')}
+            </div>
             <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
               {schedule.nextExpectedTask ? ybFormatDate(schedule.nextExpectedTask) : '-'}
             </div>
@@ -311,7 +362,9 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
       </div>
       <div className={classes.footer}>
         <div>
-          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('backupIntervals')}</div>
+          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+            {t('backupIntervals')}
+          </div>
           <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
             {backupInterval} -{' '}
             <Trans
@@ -331,30 +384,38 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
           </div>
         </div>
         <div>
-          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('incrementalBackup')}</div>
+          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+            {t('incrementalBackup')}
+          </div>
           <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
             {schedule.incrementalBackupFrequency === 0 ? t('disabled') : t('enabled')}
           </div>
         </div>
         <div>
-          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('pitr')}</div>
+          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+            {t('pitr')}
+          </div>
           <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
             {schedule.backupInfo.pointInTimeRestoreEnabled ? t('enabled') : t('disabled')}
           </div>
         </div>
         <div>
-          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('retentionPeriod')}</div>
+          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+            {t('retentionPeriod')}
+          </div>
           <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
             {schedule.backupInfo?.timeBeforeDelete
               ? convertMsecToTimeFrame(
-                schedule.backupInfo.timeBeforeDelete,
-                schedule.backupInfo.expiryTimeUnit ?? 'DAYS'
-              )
+                  schedule.backupInfo.timeBeforeDelete,
+                  schedule.backupInfo.expiryTimeUnit ?? 'DAYS'
+                )
               : 'Indefinitely'}
           </div>
         </div>
         <div>
-          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>{t('storageConfig')}</div>
+          <div className={clsx(classes.attribute, !isScheduleEnabled && classes.inactive)}>
+            {t('storageConfig')}
+          </div>
           <div className={clsx(classes.value, !isScheduleEnabled && classes.inactive)}>
             {storageConfig ? (
               <a
@@ -383,18 +444,16 @@ export const ScheduledCard: FC<ScheduledCardProps> = ({
       >
         {t('deleteModal.deleteMsg')}
       </YBConfirmModal>
-      {
-        showEditModal && (
-          <EditScheduledPolicyModal
-            visible={showEditModal}
-            onHide={() => {
-              setShowEditModal(false);
-            }}
-            universeUUID={universeUUID}
-            schedule={schedule}
-          />
-        )
-      }
+      {showEditModal && (
+        <EditScheduledPolicyModal
+          visible={showEditModal}
+          onHide={() => {
+            setShowEditModal(false);
+          }}
+          universeUUID={universeUUID}
+          schedule={schedule}
+        />
+      )}
 
       <ScheduledBackupShowIntervalsModal
         schedule={schedule}

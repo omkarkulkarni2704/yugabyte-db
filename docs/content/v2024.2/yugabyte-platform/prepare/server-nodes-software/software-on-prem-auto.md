@@ -3,7 +3,7 @@ title: Legacy automatic on-premises node provisioning
 headerTitle: Legacy provisioning
 linkTitle: Legacy provisioning
 description: How to provision on-premises provider nodes using legacy automatic method.
-headContent: How to meet the software prerequisites for database nodes
+headContent: Prepare a VM for deploying universes on-premises
 menu:
   v2024.2_yugabyte-platform:
     identifier: software-on-prem-2-auto
@@ -12,7 +12,9 @@ menu:
 type: docs
 ---
 
-Legacy provisioning of on-premises nodes is deprecated. Provision your nodes using the [node agent script](../software-on-prem/).
+{{< warning title="Legacy provisioning deprecated" >}}
+Legacy automatic provisioning is deprecated. For new nodes, use the [node agent script](../software-on-prem/#run-the-provisioning-script). Existing universes provisioned this way continue to work, and you can upgrade YugabyteDB Anywhere to v2025.2 and later without moving them. For more information, refer to [Prepare to upgrade](../../../upgrade/prepare-to-upgrade/).
+{{< /warning >}}
 
 <ul class="nav nav-tabs-alt nav-tabs-yb">
   <li>
@@ -44,6 +46,8 @@ Legacy provisioning of on-premises nodes is deprecated. Provision your nodes usi
 </ul>
 
 When YugabyteDB Anywhere (YBA) has access to an SSH user with passwordless sudo privileges (for example, the `ec2-user` on AWS EC2 instances), then YBA can provision the VMs automatically.
+
+Note that the SSH user you provide must not be named `yugabyte`.
 
 ## With Internet or Yum connectivity
 

@@ -34,17 +34,21 @@
 
 #include <algorithm>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/walltime.h"
 
 #include "yb/util/errno.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/result.h"
+#include "yb/util/subprocess.h"
 
 DEFINE_UNKNOWN_bool(use_hybrid_clock, true,
             "Whether HybridClock should be used as the default clock"
@@ -82,7 +86,6 @@ DEFINE_UNKNOWN_uint64(clock_skew_force_crash_bound_usec, 60000000,
 
 DECLARE_uint64(max_clock_skew_usec);
 
-using strings::Substitute;
 
 namespace yb {
 namespace server {
@@ -111,6 +114,30 @@ PhysicalClockPtr GetClock(const std::string& options) {
     return WallClock();
   }
   return it->second(arg);
+}
+
+void TryRunClockboundStatus() {
+  if (FLAGS_time_source != "clockbound") {
+    LOG(INFO) << "Time source is not 'clockbound' (current value: "
+                          << FLAGS_time_source << "), skipping clockbound status check";
+    return;
+  }
+
+  LOG(INFO) << "$ systemctl status clockbound --no-pager";
+  std::vector<std::string> argv = { "systemctl", "status", "clockbound", "--no-pager" };
+  Status s = Subprocess::Call(argv, true);
+  if (!s.ok()) {
+    LOG(WARNING) << s.ToString();
+  }
+}
+
+void TryRunClockDiagnosticsOnce() {
+  static std::once_flag collected;
+  std::call_once(collected, [] {
+    TryRunChronycTracking();
+    TryRunChronycSourceInfo();
+    TryRunClockboundStatus();
+  });
 }
 
 } // namespace
@@ -154,7 +181,8 @@ void HybridClock::NowWithError(HybridTime *hybrid_time, uint64_t *max_error_usec
 
   auto now = clock_->Now();
   if (PREDICT_FALSE(!now.ok())) {
-    LOG(FATAL) << Substitute("Couldn't get the current time: Clock unsynchronized. "
+    TryRunClockDiagnosticsOnce();
+    LOG(FATAL) << Format("Couldn't get the current time: Clock unsynchronized. "
         "Status: $0", now.status().ToString());
   }
 
@@ -176,8 +204,7 @@ void HybridClock::NowWithError(HybridTime *hybrid_time, uint64_t *max_error_usec
            (ANNOTATE_UNPROTECTED_READ(FLAGS_clock_skew_force_crash_bound_usec) > 0 &&
             delta_us > ANNOTATE_UNPROTECTED_READ(FLAGS_clock_skew_force_crash_bound_usec))) &&
           clock_skew_control_enabled.load(std::memory_order_acquire)) {
-        TryRunChronycTracking();
-        TryRunChronycSourcestats();
+        TryRunClockDiagnosticsOnce();
         LOG(FATAL) << "Too big clock skew is detected: " << delta << ", while max allowed is: "
                    << max_allowed << "; clock_skew_force_crash_bound_usec="
                    << ANNOTATE_UNPROTECTED_READ(FLAGS_clock_skew_force_crash_bound_usec);
@@ -280,7 +307,7 @@ int64_t HybridClock::SkewForMetrics() {
   HybridClockComponents current_components = components_.load(boost::memory_order_acquire);
   auto now = clock_->Now();
   if (PREDICT_FALSE(!now.ok())) {
-    LOG(DFATAL) << Substitute("Couldn't get the current time: Clock unsynchronized. "
+    LOG(DFATAL) << Format("Couldn't get the current time: Clock unsynchronized. "
         "Status: $0", now.status().ToString());
     return 0;
   }

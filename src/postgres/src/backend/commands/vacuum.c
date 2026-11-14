@@ -63,6 +63,7 @@
 /* YB includes */
 #include "access/sysattr.h"
 #include "pg_yb_utils.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
 
 
 /*
@@ -276,6 +277,10 @@ ExecVacuum(ParseState *pstate, VacuumStmt *vacstmt, bool isTopLevel)
 	/* user-invoked vacuum uses VACOPT_VERBOSE instead of log_min_duration */
 	params.log_min_duration = -1;
 
+	/* YB: Auto Analyze uses SQL rather than an autovacuum worker. */
+	if (yb_use_internal_auto_analyze_service_conn)
+		params.log_min_duration = Log_autovacuum_min_duration;
+
 	/* Now go through the common routine */
 	vacuum(vacstmt->rels, &params, NULL, isTopLevel);
 }
@@ -434,6 +439,10 @@ vacuum(List *relations, VacuumParams *params,
 	 * only processing one relation.  For multiple relations when not within a
 	 * transaction block, and also in an autovacuum worker, use own
 	 * transactions so we can release locks sooner.
+	 *
+	 * YB: For concurrent DDL, it is better to commit transactions separately even
+	 * in a single relation case to release the AccessShareLock on the relation that
+	 * we hold now. When we support PG initiated unlock in #29945, we don't need this modification.
 	 */
 	if (params->options & VACOPT_VACUUM)
 		use_own_xacts = true;
@@ -444,7 +453,7 @@ vacuum(List *relations, VacuumParams *params,
 			use_own_xacts = true;
 		else if (in_outer_xact)
 			use_own_xacts = false;
-		else if (list_length(relations) > 1)
+		else if (!YBCIsLegacyModeForCatalogOps() || list_length(relations) > 1)
 			use_own_xacts = true;
 		else
 			use_own_xacts = false;

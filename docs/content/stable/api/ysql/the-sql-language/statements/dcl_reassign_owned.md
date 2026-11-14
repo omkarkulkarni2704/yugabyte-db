@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: dcl_reassign_owned
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/dcl_reassign_owned/
 type: docs
 ---
 
@@ -35,7 +37,7 @@ Use the `REASSIGN OWNED` statement to change the ownership of database objects o
 
 ## See also
 
-- [`DROP OWNED`](../dcl_drop_owned)
-- [`CREATE ROLE`](../dcl_create_role)
-- [`GRANT`](../dcl_grant)
-- [`REVOKE`](../dcl_revoke)
+- [DROP OWNED](../dcl_drop_owned)
+- [CREATE ROLE](../dcl_create_role)
+- [GRANT](../dcl_grant)
+- [REVOKE](../dcl_revoke)

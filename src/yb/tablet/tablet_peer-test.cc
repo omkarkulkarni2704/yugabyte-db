@@ -30,6 +30,8 @@
 // under the License.
 //
 
+#include <atomic>
+
 #include <gtest/gtest.h>
 
 #include "yb/common/hybrid_time.h"
@@ -63,12 +65,13 @@
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/write_query.h"
 
-#include "yb/tserver/tserver.pb.h"
+#include "yb/tserver/tserver.messages.h"
 
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/metrics.h"
 #include "yb/util/result.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/threadpool.h"
@@ -153,6 +156,7 @@ class TabletPeerTest : public YBTabletTest {
             tablet()->tablet_id()),
         &metric_registry_,
         /*tablet_splitter=*/nullptr,
+        /*persistence_gate=*/nullptr,
         std::shared_future<client::YBClient*>()
     ));
 
@@ -163,7 +167,7 @@ class TabletPeerTest : public YBTabletTest {
 
     consensus::RaftConfigPB config;
     config.add_peers()->CopyFrom(config_peer);
-    config.set_opid_index(consensus::kInvalidOpIdIndex);
+    config.set_committed_op_index(consensus::kInvalidOpIdIndex);
 
     std::unique_ptr<ConsensusMetadata> cmeta = ASSERT_RESULT(ConsensusMetadata::Create(
         tablet()->metadata()->fs_manager(), tablet()->tablet_id(),
@@ -216,21 +220,28 @@ class TabletPeerTest : public YBTabletTest {
         MemTracker::FindOrCreateTracker(tablet()->tablet_id()),
         "");
     retryable_requests.SetServerClock(clock());
-    retryable_requests.SetRequestTimeout(GetAtomicFlag(&FLAGS_retryable_request_timeout_secs));
+    retryable_requests.SetRequestTimeout(FLAGS_retryable_request_timeout_secs);
 
     ASSERT_OK(tablet_peer_->SetBootstrapping());
     raft_notifications_pool_ = std::make_unique<rpc::ThreadPool>(rpc::ThreadPoolOptions {
       .name = "raft_notifications",
       .max_workers = rpc::ThreadPoolOptions::kUnlimitedWorkers
     });
+    auto* sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack("RaftGroupMetadata::Flush", [this](void*) {
+      ++superblock_flushes_during_init_;
+    });
+    sync_point->EnableProcessing();
     ASSERT_OK(tablet_peer_->InitTabletPeer(tablet(),
                                            nullptr /* server_mem_tracker */,
                                            messenger_.get(),
+                                           messenger_->ThreadPoolPtr(),
                                            proxy_cache_.get(),
                                            log,
                                            table_metric_entity_,
                                            tablet_metric_entity_,
                                            raft_pool_.get(),
+                                           raft_pool_.get() /* snapshot_cleanup_pool */,
                                            raft_notifications_pool_.get(),
                                            tablet_prepare_pool_.get(),
                                            &retryable_requests,
@@ -238,6 +249,8 @@ class TabletPeerTest : public YBTabletTest {
                                            nullptr /* consensus_meta */,
                                            multi_raft_manager_.get(),
                                            flush_bootstrap_state_pool_.get()));
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
     tablet_peer_->EnableFlushBootstrapState();
   }
 
@@ -265,7 +278,7 @@ class TabletPeerTest : public YBTabletTest {
     multi_raft_manager_->StartShutdown();
     messenger_->Shutdown();
     WARN_NOT_OK(
-        tablet_peer_->Shutdown(
+        tablet_peer_->TEST_Shutdown(
             ShouldAbortActiveTransactions::kFalse, DisableFlushOnShutdown::kFalse),
         "Tablet peer shutdown failed");
     multi_raft_manager_->CompleteShutdown();
@@ -288,11 +301,13 @@ class TabletPeerTest : public YBTabletTest {
   }
 
   void ExecuteWrite(TabletPeer* tablet_peer, const WriteRequestPB& req) {
-    WriteResponsePB resp;
+    auto arena = SharedThreadSafeArena();
+    auto& resp = *arena->NewArenaObject<tserver::LWWriteResponsePB>();
+    auto& lw_req = *arena->NewArenaObject<tserver::LWWriteRequestPB>(req);
     auto query = std::make_unique<WriteQuery>(
         /* leader_term */ 1, CoarseTimePoint::max(), tablet_peer,
-        ASSERT_RESULT(tablet_peer->shared_tablet()), nullptr, &resp);
-    query->set_client_request(req);
+        ASSERT_RESULT(tablet_peer->shared_tablet()), /* rpc_context= */ nullptr, &resp);
+    query->set_client_request(lw_req);
 
     CountDownLatch rpc_latch(1);
     query->set_callback(MakeLatchOperationCompletionCallback(&rpc_latch, &resp));
@@ -300,17 +315,17 @@ class TabletPeerTest : public YBTabletTest {
     tablet_peer->WriteAsync(std::move(query));
     rpc_latch.Wait();
     CHECK(!resp.has_error())
-        << "\nResp:\n" << resp.DebugString() << "Req:\n" << req.DebugString();
+        << "\nResp:\n" << resp.ShortDebugString() << "Req:\n" << req.ShortDebugString();
   }
 
   template<class Callback>
   std::unique_ptr<WriteQuery> CreateQuery(TabletPeer* tablet_peer,
-                                          const WriteRequestPB& req,
-                                          WriteResponsePB* resp,
+                                          const tserver::WriteRequestMsg& req,
+                                          tserver::WriteResponseMsg* resp,
                                           const Callback& cb) {
     auto query = std::make_unique<WriteQuery>(
         /* leader_term */ 1, CoarseTimePoint::max(), tablet_peer,
-        CHECK_RESULT(tablet_peer->shared_tablet()), nullptr, resp);
+        CHECK_RESULT(tablet_peer->shared_tablet()), /* rpc_context= */ nullptr, resp);
     query->set_client_request(req);
     query->set_callback(cb);
     return query;
@@ -353,7 +368,8 @@ class TabletPeerTest : public YBTabletTest {
 
   // Assert that the Log GC() anchor is earlier than the latest OpId in the Log.
   void AssertLogAnchorEarlierThanLogLatest() {
-    int64_t earliest_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex());
+    int64_t earliest_index =
+        ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex()).earliest_needed_log_index;
     auto last_log_opid = tablet_peer_->log_->GetLatestEntryOpId();
     ASSERT_LE(earliest_index, last_log_opid.index)
       << "Expected valid log anchor, got earliest opid: " << earliest_index
@@ -375,9 +391,15 @@ class TabletPeerTest : public YBTabletTest {
   std::unique_ptr<ThreadPool> log_thread_pool_;
   std::unique_ptr<ThreadPool> flush_bootstrap_state_pool_;
   std::shared_ptr<TabletPeer> tablet_peer_;
+  std::atomic<int> superblock_flushes_during_init_{0};
   std::unique_ptr<consensus::MultiRaftManager> multi_raft_manager_;
   std::unique_ptr<rpc::ThreadPool> raft_notifications_pool_;
 };
+
+// Peer init reads the CDC barriers from the superblock and must not rewrite it.
+TEST_F(TabletPeerTest, InitDoesNotFlushSuperblock) {
+  ASSERT_EQ(superblock_flushes_during_init_.load(), 0);
+}
 
 // Ensure that Log::GC() doesn't delete logs with anchors.
 TEST_F(TabletPeerTest, TestLogAnchorsAndGC) {
@@ -389,34 +411,37 @@ TEST_F(TabletPeerTest, TestLogAnchorsAndGC) {
   int32_t num_gced;
 
   log::SegmentSequence segments;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   ASSERT_EQ(1, segments.size());
   ASSERT_OK(ExecuteInsertsAndRollLogs(3));
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(4, segments.size());
 
   ASSERT_NO_FATALS(AssertLogAnchorEarlierThanLogLatest());
 
   // Ensure nothing gets deleted.
   auto tablet = ASSERT_RESULT(tablet_peer_->shared_tablet());
-  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync));
-  int64_t min_log_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex());
-  ASSERT_OK(log->GC(min_log_index, &num_gced));
+  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
+  int64_t min_log_index =
+      ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex()).earliest_needed_log_index;
+  ASSERT_OK(log->TEST_GC(min_log_index, &num_gced));
   ASSERT_EQ(2, num_gced) << "Earliest needed: " << min_log_index;
 
   // Flush RocksDB to ensure that we don't have OpId in anchors.
-  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync));
+  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
 
   // The first two segments should be deleted.
   // The last is anchored due to the commit in the last segment being the last
   // OpId in the log.
   int32_t earliest_needed = 0;
-  auto total_segments = log->GetLogReader()->num_segments();
-  min_log_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex());
-  ASSERT_OK(log->GC(min_log_index, &num_gced));
+  auto total_segments = log_reader->num_segments();
+  min_log_index =
+      ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex()).earliest_needed_log_index;
+  ASSERT_OK(log->TEST_GC(min_log_index, &num_gced));
   ASSERT_EQ(earliest_needed, num_gced) << "earliest needed: " << min_log_index;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments - earliest_needed, segments.size());
 }
 
@@ -430,25 +455,27 @@ TEST_F(TabletPeerTest, TestDMSAnchorPreventsLogGC) {
   int32_t num_gced;
 
   log::SegmentSequence segments;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   ASSERT_EQ(1, segments.size());
   ASSERT_OK(ExecuteInsertsAndRollLogs(2));
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(3, segments.size());
 
   // Flush RocksDB so the next mutation goes into a DMS.
   auto tablet = ASSERT_RESULT(tablet_peer_->shared_tablet());
-  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync));
+  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
 
   int32_t earliest_needed = 1;
-  auto total_segments = log->GetLogReader()->num_segments();
-  int64_t min_log_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex());
-  ASSERT_OK(log->GC(min_log_index, &num_gced));
+  auto total_segments = log_reader->num_segments();
+  int64_t min_log_index =
+      ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex()).earliest_needed_log_index;
+  ASSERT_OK(log->TEST_GC(min_log_index, &num_gced));
   // We will only GC 1, and have 1 left because the earliest needed OpId falls
   // back to the latest OpId written to the Log if no anchors are set.
   ASSERT_EQ(earliest_needed, num_gced);
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments - earliest_needed, segments.size());
 
   auto id = log->GetLatestEntryOpId();
@@ -467,37 +494,39 @@ TEST_F(TabletPeerTest, TestDMSAnchorPreventsLogGC) {
   ASSERT_NO_FATALS(AssertLogAnchorEarlierThanLogLatest());
 
   total_segments += 1;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments, segments.size());
 
   // Execute another couple inserts, but Flush it so it doesn't anchor.
   ASSERT_OK(ExecuteInsertsAndRollLogs(2));
   total_segments += 2;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments, segments.size());
 
   // Ensure the delta and last insert remain in the logs, anchored by the delta.
   // Note that this will allow GC of the 2nd insert done above.
-  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync));
+  ASSERT_OK(tablet->Flush(tablet::FlushMode::kSync, rocksdb::FlushReason::kTestOnly));
   earliest_needed = 4;
   std::string details;
-  min_log_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex(&details));
+  min_log_index =
+      ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex(&details)).earliest_needed_log_index;
   LOG(INFO) << details;
-  ASSERT_OK(log->GC(min_log_index, &num_gced));
+  ASSERT_OK(log->TEST_GC(min_log_index, &num_gced));
   ASSERT_EQ(earliest_needed, num_gced);
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments - earliest_needed, segments.size());
 
   earliest_needed = 0;
-  total_segments = log->GetLogReader()->num_segments();
+  total_segments = log_reader->num_segments();
   // We should only hang onto one segment due to no anchors.
   // The last log OpId is the commit in the last segment, so it only anchors
   // that segment, not the previous, because it's not the first OpId in the
   // segment.
-  min_log_index = ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex());
-  ASSERT_OK(log->GC(min_log_index, &num_gced));
+  min_log_index =
+      ASSERT_RESULT(tablet_peer_->GetEarliestNeededLogIndex()).earliest_needed_log_index;
+  ASSERT_OK(log->TEST_GC(min_log_index, &num_gced));
   ASSERT_EQ(earliest_needed, num_gced);
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(total_segments - earliest_needed, segments.size());
 }
 
@@ -510,11 +539,12 @@ TEST_F(TabletPeerTest, TestActiveOperationPreventsLogGC) {
   Log* log = tablet_peer_->log_.get();
 
   log::SegmentSequence segments;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   ASSERT_EQ(1, segments.size());
   ASSERT_OK(ExecuteInsertsAndRollLogs(4));
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(5, segments.size());
 }
 
@@ -525,12 +555,17 @@ TEST_F(TabletPeerTest, TestGCEmptyLog) {
   ASSERT_OK(tablet_peer_->RunLogGC());
 }
 
-TEST_F(TabletPeerTest, TestAddTableUpdatesLastChangeMetadataOpId) {
+TEST_F(TabletPeerTest, TestAddTableUpdatesMetadataAndStoresNamespaceInfo) {
   auto tablet = ASSERT_RESULT(tablet_peer_->shared_tablet());
+  const std::string kTableId = "00004000000030008000000000004020";
+  const std::string kNamespaceId = "abcdef01abcdef01abcdef01abcdef01";
+  const std::string kNamespaceName = "test_ns";
   TableInfoPB table_info;
-  table_info.set_table_id("00004000000030008000000000004020");
+  table_info.set_table_id(kTableId);
   table_info.set_table_name("test");
   table_info.set_table_type(PGSQL_TABLE_TYPE);
+  table_info.set_namespace_id(kNamespaceId);
+  table_info.set_namespace_name(kNamespaceName);
   ColumnSchema col("a", DataType::UINT32, ColumnKind::RANGE_ASC_NULL_FIRST);
   ColumnId col_id(1);
   Schema schema({col}, {col_id});
@@ -538,10 +573,13 @@ TEST_F(TabletPeerTest, TestAddTableUpdatesLastChangeMetadataOpId) {
   OpId op_id(100, 5);
   ASSERT_OK(tablet->AddTable(table_info, op_id, HybridTime()));
   ASSERT_EQ(tablet->metadata()->TEST_LastAppliedChangeMetadataOperationOpId(), op_id);
+  auto result = ASSERT_RESULT(tablet->metadata()->GetTableInfo(kTableId));
+  ASSERT_EQ(result->namespace_id, kNamespaceId);
+  ASSERT_EQ(result->namespace_name, kNamespaceName);
 }
 
 TEST_F(TabletPeerTest, TestRollLogAfterTabletPeerShutdown) {
-  ASSERT_OK(tablet_peer_->Shutdown(
+  ASSERT_OK(tablet_peer_->TEST_Shutdown(
       ShouldAbortActiveTransactions::kFalse, DisableFlushOnShutdown::kFalse));
   auto s = tablet_peer_->log()->AsyncAllocateSegmentAndRollover();
   ASSERT_NOK_STR_CONTAINS(s, "Invalid log state");
@@ -581,11 +619,12 @@ TEST_F(TabletPeerTest, TestMinStartTimeRunningTxnsOnLogSegmentRollover) {
   Log* log = tablet_peer_->log();
 
   log::SegmentSequence segments;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   ASSERT_EQ(1, segments.size());
   ASSERT_OK(ExecuteInsertsAndRollLogs(3));
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
   ASSERT_EQ(4, segments.size());
   VerifyNonDecreasingTxnStartTimeInClosedSegments(segments);
 
@@ -593,11 +632,10 @@ TEST_F(TabletPeerTest, TestMinStartTimeRunningTxnsOnLogSegmentRollover) {
 
   auto metadata = tablet()->metadata();
 
-  std::unique_ptr<log::LogReader> reader;
-  ASSERT_OK(log::LogReader::Open(
+  auto reader = ASSERT_RESULT(log::LogReader::Open(
       metadata->fs_manager()->env(), /*index=*/nullptr, "Log reader: ", metadata->wal_dir(),
       /*table_metric_entity=*/nullptr,
-      /*tablet_metric_entity=*/nullptr, /*read_wal_mem_tracker=*/nullptr, &reader));
+      /*tablet_metric_entity=*/nullptr, /*read_wal_mem_tracker=*/nullptr));
 
   ASSERT_OK(reader->GetSegmentsSnapshot(&segments));
   VerifyNonDecreasingTxnStartTimeInClosedSegments(segments);
@@ -631,8 +669,8 @@ TEST_F_EX(TabletPeerTest, MaxRaftBatchProtobufLimit, TabletPeerProtofBufSizeLimi
 
   std::string value(kValueSize, 'X');
 
-  std::vector<WriteRequestPB> requests(kNumOps);
-  std::vector<WriteResponsePB> responses(kNumOps);
+  auto arena = SharedThreadSafeArena();
+  std::vector<tserver::LWWriteResponsePB*> responses(kNumOps);
   std::vector<std::unique_ptr<WriteQuery>> queries;
   queries.reserve(kNumOps);
   CountDownLatch latch(kNumOps);
@@ -640,10 +678,10 @@ TEST_F_EX(TabletPeerTest, MaxRaftBatchProtobufLimit, TabletPeerProtofBufSizeLimi
   auto* const tablet_peer = tablet_peer_.get();
 
   for (int i = 0; i < kNumOps; ++i) {
-    auto* req = &requests[i];
-    auto* resp = &responses[i];
+    auto* req = arena->NewArenaObject<tserver::LWWriteRequestPB>();
+    auto* resp = responses[i] = arena->NewArenaObject<tserver::LWWriteResponsePB>();
 
-    req->set_tablet_id(tablet()->tablet_id());
+    req->dup_tablet_id(tablet()->tablet_id());
     AddTestRowInsert(i, i, value, req);
     auto query = CreateQuery(
         tablet_peer, *req, resp, MakeLatchOperationCompletionCallback(&latch, resp));
@@ -656,8 +694,8 @@ TEST_F_EX(TabletPeerTest, MaxRaftBatchProtobufLimit, TabletPeerProtofBufSizeLimi
   latch.Wait();
 
   for (size_t i = 0; i < responses.size(); ++i) {
-    const auto& resp = responses[i];
-    ASSERT_FALSE(responses[i].has_error()) << "\n Response[" << i << "]:\n" << resp.DebugString();
+    const auto& resp = *responses[i];
+    ASSERT_FALSE(resp.has_error()) << "\n Response[" << i << "]:\n" << resp.ShortDebugString();
   }
 
   ASSERT_OK(RollLog(tablet_peer_.get()));
@@ -665,7 +703,8 @@ TEST_F_EX(TabletPeerTest, MaxRaftBatchProtobufLimit, TabletPeerProtofBufSizeLimi
   auto* log = tablet_peer_->log();
 
   log::SegmentSequence segments;
-  ASSERT_OK(log->GetLogReader()->GetSegmentsSnapshot(&segments));
+  auto log_reader = ASSERT_RESULT(log->GetLogReader());
+  ASSERT_OK(log_reader->GetSegmentsSnapshot(&segments));
 
   for (auto& segment : segments) {
     auto entries = segment->ReadEntries();
@@ -694,13 +733,14 @@ TEST_F_EX(TabletPeerTest, SingleOpExceedsRpcMsgLimit, TabletPeerProtofBufSizeLim
 
   std::string value(kValueSize, 'X');
 
-  WriteRequestPB req;
-  WriteResponsePB resp;
+  auto arena = SharedThreadSafeArena();
+  auto& req = *arena->NewArenaObject<tserver::LWWriteRequestPB>();
+  auto& resp = *arena->NewArenaObject<tserver::LWWriteResponsePB>();
   CountDownLatch latch(1);
 
   auto* const tablet_peer = tablet_peer_.get();
 
-  req.set_tablet_id(tablet()->tablet_id());
+  req.dup_tablet_id(tablet()->tablet_id());
   AddTestRowInsert(1, 1, value, &req);
   auto query = CreateQuery(
       tablet_peer, req, &resp, MakeLatchOperationCompletionCallback(&latch, &resp));
@@ -708,7 +748,7 @@ TEST_F_EX(TabletPeerTest, SingleOpExceedsRpcMsgLimit, TabletPeerProtofBufSizeLim
   tablet_peer->WriteAsync(std::move(query));
   latch.Wait();
 
-  ASSERT_TRUE(resp.has_error()) << "\n Response:\n" << resp.DebugString();
+  ASSERT_TRUE(resp.has_error()) << "\n Response:\n" << resp.ShortDebugString();
 }
 
 class TabletBootstrapStateFlusherTest : public TabletPeerTest {
@@ -868,7 +908,7 @@ TEST_F(TabletBootstrapStateFlusherTest, WaitFlushIdleBeforeShutdown) {
   ASSERT_OK(WaitForFlushState(TabletBootstrapFlushState::kFlushing));
   thread_holder.AddThreadFunctor([&] {
     WARN_NOT_OK(
-        tablet_peer_->Shutdown(
+        tablet_peer_->TEST_Shutdown(
             ShouldAbortActiveTransactions::kFalse, DisableFlushOnShutdown::kFalse),
             "Tablet peer shutdown failed");
     auto order = finish_order.fetch_add(1);
@@ -895,8 +935,7 @@ TEST_F_EX(TabletBootstrapStateFlusherTest,
   const int kNumOps = 100;
   std::string value(ANNOTATE_UNPROTECTED_READ(FLAGS_log_segment_size_bytes) + 1, 'X');
 
-  std::vector<WriteRequestPB> requests(kNumOps);
-  std::vector<WriteResponsePB> responses(kNumOps);
+  auto arena = SharedThreadSafeArena();
   std::vector<std::unique_ptr<WriteQuery>> queries;
   queries.reserve(kNumOps);
   CountDownLatch latch(kNumOps);
@@ -904,10 +943,10 @@ TEST_F_EX(TabletBootstrapStateFlusherTest,
   auto* const tablet_peer = tablet_peer_.get();
 
   for (int i = 0; i < kNumOps; ++i) {
-    auto* req = &requests[i];
-    auto* resp = &responses[i];
+    auto* req = arena->NewArenaObject<tserver::LWWriteRequestPB>();
+    auto* resp = arena->NewArenaObject<tserver::LWWriteResponsePB>();
 
-    req->set_tablet_id(tablet()->tablet_id());
+    req->dup_tablet_id(tablet()->tablet_id());
     AddTestRowInsert(i, i, value, req);
     auto query = CreateQuery(
         tablet_peer, *req, resp, MakeLatchOperationCompletionCallback(&latch, resp));

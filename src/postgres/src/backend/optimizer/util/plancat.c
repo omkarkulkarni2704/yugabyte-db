@@ -56,8 +56,9 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "access/yb_scan.h"
+#include "access/yb_cost.h"
 #include "pg_yb_utils.h"
+#include "utils/catcache.h"
 
 /* GUC parameter */
 int			constraint_exclusion = CONSTRAINT_EXCLUSION_PARTITION;
@@ -85,6 +86,7 @@ static void set_baserel_partition_key_exprs(Relation relation,
 											RelOptInfo *rel);
 static void set_baserel_partition_constraint(Relation relation,
 											 RelOptInfo *rel);
+static void yb_prefetch_column_stats(Relation relation);
 
 
 /*
@@ -166,6 +168,17 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 		palloc0((rel->max_attr - rel->min_attr + 1) * sizeof(int32));
 
 	/*
+	 * YB: When the cost model (CBO) is enabled, costing a scan reads one
+	 * pg_statistic row per column on a cold backend -- get_attavgwidth() is
+	 * called over the relation's full-row width -- so a wide table is a burst of
+	 * one catalog RPC per column.  Warm them all with a single batched list
+	 * lookup first so those per-column lookups hit cache.
+	 */
+	if (IsYugaByteEnabled() && yb_prefetch_column_statistics &&
+		yb_enable_base_scans_cost_model)
+		yb_prefetch_column_stats(relation);
+
+	/*
 	 * Estimate relation size --- unless it's an inheritance parent, in which
 	 * case the size we want is not the rel's own size but the size of its
 	 * inheritance tree.  That will be computed in set_append_rel_size().
@@ -186,6 +199,9 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 		hasindex = false;
 	else
 		hasindex = relation->rd_rel->relhasindex;
+
+	if (IsYugaByteEnabled())
+		rel->ybRelationName = pstrdup(RelationGetRelationName(relation));
 
 	if (hasindex)
 	{
@@ -228,9 +244,23 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			 * are constructing is only used by the planner --- the executor
 			 * still needs to insert into "invalid" indexes, if they're marked
 			 * indisready.
+			 *
+			 * YB note: Proceed to load the index's expressions and predicate
+			 * for YB-backed relations into the index's relcache entry even
+			 * if the index is invalid. This information will be used by the
+			 * planner to optimize UPDATE queries, much before the execution
+			 * layer has had a chance to load it. Skip populating the index's
+			 * optimizer info so that the planner recognizes that the index is
+			 * not ready for scans.
 			 */
 			if (!index->indisvalid)
 			{
+				if (IsYBRelation(relation))
+				{
+					(void) RelationGetIndexExpressions(indexRelation);
+					(void) RelationGetIndexPredicate(indexRelation);
+				}
+
 				index_close(indexRelation, NoLock);
 				continue;
 			}
@@ -422,6 +452,63 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			/* Build targetlist using the completed indexprs data */
 			info->indextlist = build_index_tlist(root, info, relation);
 
+			/*
+			 * YB: Check if this is an LSM secondary index. If it is, append the base
+			 * table's primary key columns as decodable from ybidxbasectid.
+			 */
+			if (IsYBRelation(relation) && !index->indisprimary &&
+				info->relam == LSM_AM_OID &&
+				yb_enable_primary_key_decode_from_index)
+			{
+				Bitmapset  *pk_bms = YBGetTablePrimaryKeyBms(relation);
+
+				if (pk_bms != NULL)
+				{
+					int			bms_idx = -1;
+					int			missing_pk_count = 0;
+					AttrNumber	missing_pk_attnums[INDEX_MAX_KEYS];
+					Bitmapset  *idx_keys_bms = NULL;
+
+					/* Only check through user columns (attnum > 0), skip system columns. */
+					for (int j = 0; j < ncolumns; j++)
+						if (info->indexkeys[j] > 0)
+							idx_keys_bms = bms_add_member(idx_keys_bms, info->indexkeys[j]);
+
+					/* Scan for primary keys not in the index. */
+					while ((bms_idx = bms_next_member(pk_bms, bms_idx)) >= 0)
+					{
+						AttrNumber	pk_attnum = bms_idx +
+							YBGetFirstLowInvalidAttributeNumber(relation);
+
+						if (!bms_is_member(pk_attnum, idx_keys_bms) &&
+							missing_pk_count < INDEX_MAX_KEYS - ncolumns)
+							missing_pk_attnums[missing_pk_count++] = pk_attnum;
+					}
+					bms_free(idx_keys_bms);
+
+					/* Rebuild indextlist with the extra columns. */
+					if (missing_pk_count > 0)
+					{
+						int			new_ncols = ncolumns + missing_pk_count;
+
+						info->indexkeys = (int *)
+							repalloc(info->indexkeys, sizeof(int) * new_ncols);
+						info->canreturn = (bool *)
+							repalloc(info->canreturn, sizeof(bool) * new_ncols);
+
+						for (int j = 0; j < missing_pk_count; j++)
+						{
+							info->indexkeys[ncolumns + j] = missing_pk_attnums[j];
+							info->canreturn[ncolumns + j] = true;
+						}
+
+						info->ncolumns = new_ncols;
+						info->yb_num_decoded_pk_cols = missing_pk_count;
+						info->indextlist = build_index_tlist(root, info, relation);
+					}
+				}
+			}
+
 			info->indrestrictinfo = NIL;	/* set later, in indxpath.c */
 			info->predOK = false;	/* set later, in indxpath.c */
 			info->unique = index->indisunique;
@@ -460,6 +547,9 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				/* For other index types, just set it to "unknown" for now */
 				info->tree_height = -1;
 			}
+
+			if (IsYugaByteEnabled())
+				info->ybIndexName = pstrdup(RelationGetRelationName(indexRelation));
 
 			index_close(indexRelation, NoLock);
 
@@ -1209,6 +1299,72 @@ get_relation_data_width(Oid relid, int32 *attr_widths)
 	table_close(relation, NoLock);
 
 	return result;
+}
+
+/*
+ * yb_prefetch_column_stats
+ *		Warm the catalog cache with all of a relation's pg_statistic rows in one
+ *		batched list lookup, so the planner's per-column pg_statistic lookups
+ *		hit warm cache instead of issuing a catalog RPC each.
+ *
+ * The list lookup only runs when some column's entry is missing.  Any
+ * pg_statistic invalidation drops every list in the cache, so relying on the
+ * list itself would re-read the stats of every relation after an ANALYZE of
+ * any one of them; the per-column entries of relations that were not
+ * analyzed survive it.
+ */
+static void
+yb_prefetch_column_stats(Relation relation)
+{
+	Oid			relid = RelationGetRelid(relation);
+	TupleDesc	tupdesc = RelationGetDescr(relation);
+	Datum	   *keys;
+	int			nkeys = 0;
+	bool		inh_values[2];
+	int			ninh_values = 0;
+	int			i;
+	int			j;
+
+	switch (relation->rd_rel->relkind)
+	{
+		case RELKIND_RELATION:
+		case RELKIND_MATVIEW:
+		case RELKIND_PARTITIONED_TABLE:
+		case RELKIND_FOREIGN_TABLE:
+			break;
+		default:
+			/* No column statistics to prefetch for this relation kind. */
+			return;
+	}
+
+	/*
+	 * Use the keys the planner looks up: get_attavgwidth() reads
+	 * stainherit = false rows, and examine_variable() reads
+	 * stainherit = true rows for a parent with children.  A partitioned
+	 * table only has stainherit = true rows, and so does an empty
+	 * inheritance parent.  The list lookup caches the rows of every column
+	 * with both stainherit values.
+	 */
+	if (relation->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+		inh_values[ninh_values++] = false;
+	if (relation->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ||
+		relation->rd_rel->relhassubclass)
+		inh_values[ninh_values++] = true;
+	keys = palloc(tupdesc->natts * ninh_values * 3 * sizeof(Datum));
+	for (j = 0; j < ninh_values; j++)
+	{
+		for (i = 1; i <= tupdesc->natts; i++)
+		{
+			if (TupleDescAttr(tupdesc, i - 1)->attisdropped)
+				continue;
+			keys[nkeys * 3] = ObjectIdGetDatum(relid);
+			keys[nkeys * 3 + 1] = Int16GetDatum(i);
+			keys[nkeys * 3 + 2] = BoolGetDatum(inh_values[j]);
+			nkeys++;
+		}
+	}
+	YbSysCachePrefetchList(STATRELATTINH, ObjectIdGetDatum(relid), nkeys, keys);
+	pfree(keys);
 }
 
 

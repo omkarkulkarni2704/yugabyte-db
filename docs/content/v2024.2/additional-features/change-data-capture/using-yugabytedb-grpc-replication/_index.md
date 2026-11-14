@@ -4,8 +4,9 @@ headerTitle: CDC using gRPC replication protocol
 linkTitle: gRPC protocol
 description: CDC using YugabyteDB gRPC replication protocol.
 headcontent: Capture changes made to data in the database
-tags:
-  feature: early-access
+cascade:
+  tags:
+    feature: early-access
 menu:
   v2024.2:
     identifier: explore-change-data-capture-grpc-replication
@@ -29,7 +30,7 @@ To know more about the internals of CDC, see [Overview](./cdc-overview).
 
 Get started with Yugabyte gRPC replication.
 
-For tutorials on streaming data to Kafka environments, including Amazon MSK, Azure Event Hubs, and Confluent Cloud, see [Kafka environments](/preview/develop/tutorials/cdc-tutorials/).
+For tutorials on streaming data to Kafka environments, including Amazon MSK, Azure Event Hubs, and Confluent Cloud, see [Kafka environments](/stable/develop/tutorials/cdc-tutorials/).
 
 {{<lead link="./cdc-get-started/">}}
 [Get started](./cdc-get-started) using the connector.
@@ -51,21 +52,21 @@ To capture and stream your changes in YugabyteDB to an external system, you need
 For reference documentation, see [YugabyteDB gRPC Connector](./debezium-connector-yugabytedb/).
 {{</lead>}}
 
-## Known limitations
+## Limitations
 
 * A single stream can only be used to stream data from one namespace only.
 * There should be a primary key on the table you want to stream the changes from.
 * CDC is not supported on tables that are also the target of xCluster replication (see issue {{<issue 15534>}}). However, both CDC and xCluster can work simultaneously on the same source tables.
 * Currently, CDC doesn't support schema evolution for changes that require table rewrites (for example, [ALTER TYPE](../../../api/ysql/the-sql-language/statements/ddl_alter_table/#alter-type-with-table-rewrite)), or DROP TABLE and TRUNCATE TABLE operations.
 * YCQL tables aren't currently supported. Issue {{<issue 11320>}}.
-* If a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event. If the replica identity is not CHANGE, then CDC will throw an error while processing such events.
+* If a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event unless the YB-TServer flag [cdc_enable_intra_transactional_before_image](../../../reference/configuration/yb-tserver/#cdc-enable-intra-transactional-before-image) is enabled (v2024.2.9.1+). If the replica identity is not CHANGE and a before image still cannot be found, CDC throws an error while processing the event.
 
     To handle updates/deletes with a non-CHANGE replica identity, set the YB-TServer flag `cdc_send_null_before_image_if_not_exists` to true. With this flag enabled, CDC will send a null before-image instead of failing with an error.
 
 In addition, CDC support for the following features will be added in upcoming releases:
 
 * Support for point-in-time recovery (PITR) is tracked in issue {{<issue 10938>}}.
-* Support for transaction savepoints is tracked in issue {{<issue 10936>}}.
+* Transaction savepoints are not supported in versions earlier than v2024.2.8.0. Issue {{<issue 10936>}}.
 * Support for enabling CDC on Read Replicas is tracked in issue {{<issue 11116>}}.
 * Support for schema evolution with before image is tracked in issue {{<issue 15197>}}.
 
@@ -73,7 +74,7 @@ In addition, CDC support for the following features will be added in upcoming re
 
 * [CDC architecture](../../../architecture/docdb-replication/change-data-capture/)
 * [Examples of CDC usage and patterns](https://github.com/yugabyte/cdc-examples/tree/main) {{<icon/github>}}
-* [Tutorials to deploy in different Kafka environments](/preview/develop/tutorials/cdc-tutorials/) {{<icon/tutorial>}}
+* [Tutorials to deploy in different Kafka environments](/stable/develop/tutorials/cdc-tutorials/) {{<icon/tutorial>}}
 * [Data Streaming Using YugabyteDB CDC, Kafka, and SnowflakeSinkConnector](https://www.yugabyte.com/blog/data-streaming-using-yugabytedb-cdc-kafka-and-snowflakesinkconnector/) {{<icon/blog>}}
 * [Unlock Azure Storage Options With YugabyteDB CDC](https://www.yugabyte.com/blog/unlocking-azure-storage-options-with-yugabytedb-cdc/) {{<icon/blog>}}
 * [Change Data Capture From YugabyteDB to Elasticsearch](https://www.yugabyte.com/blog/change-data-capture-cdc-yugabytedb-elasticsearch/) {{<icon/blog>}}

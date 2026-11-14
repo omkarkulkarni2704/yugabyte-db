@@ -43,6 +43,38 @@ Debezium supports databases with UTF-8 character encoding only. With a single-by
 
 {{< /tip >}}
 
+## Connector compatibility
+
+When installing the connector for the first time, always use the latest stable release, whatever version of YugabyteDB you have. After it's installed, you don't need to change it when you upgrade YugabyteDB, as long as you stay on the same major version (such as v2026.1).
+
+Connector versions follow one of these schemes.
+
+Before `dz.2.5.2.yb.2026.1.2.0.1`:
+
+```output
+dz.<debezium-base>.yb.<yugabytedb-series>[.<connector-patch>]
+```
+
+Starting with `dz.2.5.2.yb.2026.1.2.0.1`:
+
+```output
+dz.<debezium-base>.yb.<yugabytedb-version>.<connector-patch>
+```
+
+| Component | Example | Description |
+| :---- | :------ | :------ |
+| `dz.<debezium-base>` | `dz.2.5.2` | Upstream Debezium release the connector is built on. |
+| `yb.<yugabytedb-series>` | `yb.2025.2` | YugabyteDB release series. Used before `dz.2.5.2.yb.2026.1.2.0.1`. |
+| `yb.<yugabytedb-version>` | `yb.2026.1.2.0` | Full four-part YugabyteDB release. Used starting with `dz.2.5.2.yb.2026.1.2.0.1`. |
+| `<connector-patch>` | `.3` | Connector patch for that series or database version. Higher is more recent. |
+| `.SNAPSHOT.<n>` | `.SNAPSHOT.1` | Pre-release, appended to the release series in both schemes (for example, `dz.2.5.2.yb.2026.1.SNAPSHOT.3`). Don't use in production. |
+
+For example, `dz.2.5.2.yb.2025.2.3` is connector patch 3 for the v2025.2 series, and `dz.2.5.2.yb.2026.1.2.0.1` is connector patch 1 for YugabyteDB v2026.1.2.0. In the earlier scheme, the first release in a series has no connector patch; for example, `dz.2.5.2.yb.2025.2` was followed by `dz.2.5.2.yb.2025.2.2`.
+
+A connector release supports every YugabyteDB release in the release series it was built for, and all earlier releases, but *not later release series*. For example, connector release `dz.2.5.2.yb.2026.1.2.0.1` supports YugabyteDB v2025.2 and earlier, and every v2026.1 release (including those after v2026.1.2.0), but not v2026.2 or later.
+
+Because connectors are backward compatible with YugabyteDB releases, you don't need to match the connector to the database release; use the latest stable connector release regardless of the YugabyteDB version you are running. If a connector release for a particular YugabyteDB version is not available, use the latest released connector.
+
 ## How the connector works
 
 To optimally configure and run a Debezium connector, it is helpful to understand how the connector performs snapshots, streams change events, determines Kafka topic names, and uses metadata.
@@ -1310,7 +1342,7 @@ This behaviour may be unexpected, but it is still safe. Only the schema definiti
 
 Setting up a YugabyteDB server to run the connector requires a database user that can perform replications. Replication can be performed only by a database user that has appropriate permissions and only for a configured number of hosts.
 
-Although, by default, superusers have the necessary `REPLICATION` and `LOGIN` roles, as mentioned in [Security](#security), it is best not to provide the replication user with elevated privileges. Instead, create a Debezium user that has the minimum required privileges.
+Although, by default, superusers have the necessary `REPLICATION` and `LOGIN` attributes, as mentioned in [Security](#security), it is best not to provide the replication user with elevated privileges. Instead, create a Debezium user that has the minimum required privileges.
 
 **Prerequisites:**
 
@@ -1323,6 +1355,12 @@ To provide a user with replication permissions, define a YugabyteDB role that ha
 ```sql
 CREATE ROLE <name> REPLICATION LOGIN;
 ```
+
+{{< tip title="REPLICATION is non-inheritable" >}}
+
+Like other PostgreSQL role attributes, REPLICATION is not inheritable. Being a member of a role with REPLICATION will not allow the member to connect to the server in replication mode, even if the membership grant has the INHERIT attribute. You must actually [SET ROLE](../../../../api/ysql/the-sql-language/statements/dcl_set_role/) to a specific role having the REPLICATION attribute in order to make use of the attribute.
+
+{{< /tip >}}
 
 ### Setting privileges to enable the connector to create YugabyteDB publications when you use `pgoutput` or `yboutput`
 
@@ -1384,7 +1422,7 @@ Procedure
 
 ### Supported YugabyteDB topologies
 
-As mentioned in the beginning, YugabyteDB (for all versions > 2024.1.1) supports logical replication slots. The YugabyteDB connector can communicate with the server by connecting to any node using the [YugabyteDB Java driver](/preview/develop/drivers-orms/java/yugabyte-jdbc-reference/). Should any node fail, the connector receives an error and restarts. Upon restart, the connector connects to any available node and continues streaming from that node.
+As mentioned in the beginning, YugabyteDB (for all versions > 2024.1.1) supports logical replication slots. The YugabyteDB connector can communicate with the server by connecting to any node using the [YugabyteDB Java driver](/stable/develop/drivers-orms/java/yugabyte-jdbc-reference/). Should any node fail, the connector receives an error and restarts. Upon restart, the connector connects to any available node and continues streaming from that node.
 
 ### Setting up multiple connectors for same database server
 
@@ -1411,6 +1449,16 @@ To deploy the connector, you install the connector archive, configure the connec
 2. Extract the files into your Kafka Connect environment.
 3. Add the directory with the JAR files to the [Kafka Connect `plugin.path`](https://kafka.apache.org/documentation/#connectconfigs).
 4. Restart your Kafka Connect process to pick up the new JAR files.
+
+{{< note title="Note" >}}
+
+Using connector version `dz.2.5.2.yb.2025.2`, you may get the following error while deploying the connector:
+
+`ERROR: cannot export or import snapshot when ysql_enable_pg_export_snapshot is disabled.`
+
+Use connector version `dz.2.5.2.yb.2025.2.2`, or `dz.2.5.2.yb.2025.1.2` and earlier versions instead.
+
+{{< /note >}}
 
 ### Creating Kafka topics
 
@@ -1547,11 +1595,7 @@ The following table lists the streaming metrics that are available.
 
 {{<tags/feature/tp idea="1549">}}YugabyteDB also supports parallel streaming of a single table using logical replication. This means that you can start the replication for the table using parallel tasks, where each task polls on specific tablets.
 
-{{< note title="Important" >}}
-
-Parallel streaming is {{<tags/feature/tp idea="1549">}}. To enable the feature, set the `ysql_enable_pg_export_snapshot` and `ysql_yb_enable_consistent_replication_from_hash_range` flags to true.
-
-{{< /note >}}
+To enable the feature, set the `ysql_enable_pg_export_snapshot` and `ysql_yb_enable_consistent_replication_from_hash_range` flags to true.
 
 Use the following steps to configure parallel streaming using the YugabyteDB Connector.
 
@@ -1583,7 +1627,7 @@ Execute the following query in YSQL for a `table_name` and number of tasks to ge
 
 ```sql
 WITH params AS (
-  SELECT 
+  SELECT
     num_ranges::int AS num_ranges,
     'table_name'::text AS table_name
 ),
@@ -1596,14 +1640,14 @@ yb_local_tablets_cte AS (
 ),
 
 grouped AS (
-  SELECT 
+  SELECT
     yt.*,
     NTILE((SELECT num_ranges FROM params)) OVER (ORDER BY partition_key_start_int) AS bucket_num
   FROM yb_local_tablets_cte yt
 ),
 
 buckets AS (
-  SELECT 
+  SELECT
     bucket_num,
     MIN(partition_key_start_int) AS bucket_start,
     MAX(partition_key_end_int) AS bucket_end
@@ -1691,7 +1735,7 @@ In these cases, the error message has details about the problem and possibly a s
 
 ### YB-TServer becomes unavailable
 
-When the connector is running, the YB-TServer that it is connected to could become unavailable for any number of reasons. If this happens, the connector fails with an error and retries to connect to the YugabyteDB server. Because the connector uses the [YugabyteDB Java driver](/preview/develop/drivers-orms/java/), the connection is handled internally and the connector restores the connection to another running node.
+When the connector is running, the YB-TServer that it is connected to could become unavailable for any number of reasons. If this happens, the connector fails with an error and retries to connect to the YugabyteDB server. Because the connector uses the [YugabyteDB Java driver](/stable/develop/drivers-orms/java/), the connection is handled internally and the connector restores the connection to another running node.
 
 The YugabyteDB connector externally stores the last processed offset in the form of a YugabyteDB LSN. After a connector restarts and connects to a server instance, the connector communicates with the server to continue streaming from that particular offset. This offset is available as long as the Debezium replication slot remains intact.
 

@@ -27,8 +27,11 @@
 
 #include <boost/preprocessor/cat.hpp>
 
+#include "yb/ash/wait_state.h"
+
 #include "yb/tserver/tserver_admin.proxy.h"
 
+#include "yb/common/common_flags.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/docdb/doc_rowwise_iterator.h"
@@ -38,22 +41,25 @@
 #include "yb/gutil/casts.h"
 #include "yb/gutil/ref_counted.h"
 #include "yb/gutil/strings/escaping.h"
-#include "yb/gutil/strings/substitute.h"
 
-#include "yb/master/master_fwd.h"
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/catalog_manager.h"
 #include "yb/master/master.h"
 #include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_fwd.h"
+#include "yb/master/master_replication.pb.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/tablet_split_manager.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
+#include "yb/master/ysql/ysql_manager_if.h"
 
 #include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
 
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
+#include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/trace.h"
@@ -103,6 +109,10 @@ DEFINE_RUNTIME_bool(allow_batching_non_deferred_indexes, true,
     "backfill, even if they were not deferred.");
 TAG_FLAG(allow_batching_non_deferred_indexes, advanced);
 
+DEFINE_test_flag(bool, ysql_walk_removing_index_permissions, false,
+    "Let CatalogManager::BackfillIndex advance a YSQL index through the removing permissions, "
+    "the way the #28849 regression did, so tests can build the states it left behind.");
+
 DEFINE_test_flag(int32, slowdown_backfill_alter_table_rpcs_ms, 0,
     "Slows down the send alter table rpc's so that the master may be stopped between "
     "different phases.");
@@ -116,6 +126,13 @@ DEFINE_test_flag(bool, skip_index_backfill, false,
 DEFINE_test_flag(bool, block_do_backfill, false,
     "Block DoBackfill from proceeding.");
 
+DEFINE_test_flag(bool, pause_compute_safe_time_for_backfill_read, false,
+    "Pauses the compute safe time for backfill read.");
+
+DEFINE_test_flag(bool, skip_ddl_requester_liveness_check, false,
+    "Skip starting the requester liveness task. Used in tests to simulate the pre-fix behavior "
+    "where master continues sending BackfillIndex RPCs after the backend is killed.");
+
 DEFINE_test_flag(bool, simulate_empty_indexes_during_backfill, false,
     "Simulates BackfillTable::indexes_to_build() to return an empty set.");
 
@@ -126,64 +143,17 @@ DEFINE_test_flag(bool, simulate_cannot_enable_compactions, false,
 DEFINE_test_flag(int32, delay_clearing_fully_applied_ms, 0,
     "Amount of time to delay clearing the fully applied schema.");
 
+DECLARE_uint64(max_clock_skew_usec);
+
 namespace yb {
 namespace master {
 
 using namespace std::literals;
 using server::MonitoredTaskState;
 using strings::b2a_hex;
-using strings::Substitute;
 using tserver::TabletServerErrorPB;
 
 namespace {
-
-// Peek into pg_index table to get an index (boolean) status from YSQL perspective.
-Result<bool> GetPgIndexStatus(
-    CatalogManager* catalog_manager,
-    const TableId& idx_id,
-    const std::string& status_col_name) {
-  const auto pg_index_id =
-      GetPgsqlTableId(VERIFY_RESULT(GetPgsqlDatabaseOid(idx_id)), kPgIndexTableOid);
-
-  const auto catalog_tablet = VERIFY_RESULT(catalog_manager->tablet_peer()->shared_tablet());
-  const Schema& pg_index_schema =
-      VERIFY_RESULT(catalog_tablet->metadata()->GetTableInfo(pg_index_id))->schema();
-
-  const auto indexrelid_col_id = VERIFY_RESULT(pg_index_schema.ColumnIdByName("indexrelid")).rep();
-  const auto status_col_id = VERIFY_RESULT(pg_index_schema.ColumnIdByName(status_col_name)).rep();
-  dockv::ReaderProjection projection(pg_index_schema, {indexrelid_col_id, status_col_id});
-
-  const auto idx_oid = VERIFY_RESULT(GetPgsqlTableOid(idx_id));
-
-  auto iter = VERIFY_RESULT(catalog_tablet->NewUninitializedDocRowIterator(
-      projection, {} /* read_hybrid_time */, pg_index_id));
-
-  // Filtering by 'indexrelid' == idx_oid.
-  {
-    PgsqlConditionPB cond;
-    cond.add_operands()->set_column_id(indexrelid_col_id);
-    cond.set_op(QL_OP_EQUAL);
-    cond.add_operands()->mutable_value()->set_uint32_value(idx_oid);
-    const dockv::KeyEntryValues empty_key_components;
-    docdb::DocPgsqlScanSpec spec(pg_index_schema,
-                                 rocksdb::kDefaultQueryId,
-                                 empty_key_components,
-                                 empty_key_components,
-                                 &cond,
-                                 std::nullopt /* hash_code */,
-                                 std::nullopt /* max_hash_code */);
-    RETURN_NOT_OK(iter->Init(spec));
-  }
-
-  // Expecting one row at most.
-  qlexpr::QLTableRow row;
-  if (VERIFY_RESULT(iter->FetchNext(&row))) {
-    return row.GetColumn(status_col_id)->bool_value();
-  }
-
-  // For practical purposes, an absent index is the same as having false status column value.
-  return false;
-}
 
 // Before advancing index permissions, we need to make sure Postgres side has advanced sufficiently
 // - that the state tracked in pg_index haven't fallen behind from the desired permission
@@ -195,14 +165,20 @@ Result<bool> ShouldProceedWithPgsqlIndexPermissionUpdate(
   // TODO(alex, jason): Add the appropriate cases for dropping index path
   switch (new_perm) {
     case INDEX_PERM_WRITE_AND_DELETE: {
-      auto live = VERIFY_RESULT(GetPgIndexStatus(catalog_manager, idx_id, "indislive"));
+      const auto db_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(idx_id));
+      const auto index_oid = VERIFY_RESULT(GetPgsqlTableOid(idx_id));
+      auto live = VERIFY_RESULT(
+          catalog_manager->GetYsqlManager().GetPgIndexStatus(db_oid, index_oid, "indislive"));
       if (!live) {
         VLOG(1) << "Index " << idx_id << " is not yet live, skipping permission update";
       }
       return live;
     }
     case INDEX_PERM_DO_BACKFILL: {
-      auto ready = VERIFY_RESULT(GetPgIndexStatus(catalog_manager, idx_id, "indisready"));
+      const auto db_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(idx_id));
+      const auto index_oid = VERIFY_RESULT(GetPgsqlTableOid(idx_id));
+      auto ready = VERIFY_RESULT(
+          catalog_manager->GetYsqlManager().GetPgIndexStatus(db_oid, index_oid, "indisready"));
       if (!ready) {
         VLOG(1) << "Index " << idx_id << " is not yet ready, skipping permission update";
       }
@@ -239,7 +215,7 @@ Status MultiStageAlterTable::ClearFullyAppliedAndUpdateState(
     return STATUS(AlreadyPresent, "Table has already moved to a different version.");
   } else if (!l->is_running()) {
     LOG(WARNING) << __func__ << ": The table state is " << l->state_name() << " will stop backfill";
-    return STATUS_SUBSTITUTE(
+    return STATUS_FORMAT(
         IllegalState, "Table $0 is not in ALTERING or RUNNING state: $1",
         table->ToString(), l->state_name());
   }
@@ -289,13 +265,13 @@ Result<bool> MultiStageAlterTable::UpdateIndexPermission(
       LOG(INFO) << "The table schema version "
                 << "seems to have already been updated to " << indexed_table_pb.version()
                 << " We wanted to do this update at " << *current_version;
-      return STATUS_SUBSTITUTE(
+      return STATUS_FORMAT(
           AlreadyPresent, "Schema was already updated to $0 before we got to it (expected $1).",
           indexed_table_pb.version(), *current_version);
     } else if (!indexed_table_data.is_running()) {
       LOG(WARNING) << __func__ << ": The table state is " << indexed_table_data.state_name()
                    << " will stop backfill";
-      return STATUS_SUBSTITUTE(
+      return STATUS_FORMAT(
           IllegalState, "Table $0 is not in ALTERING or RUNNING state: $1",
           indexed_table->ToString(), indexed_table_data.state_name());
     }
@@ -322,6 +298,22 @@ Result<bool> MultiStageAlterTable::UpdateIndexPermission(
           continue;
         }
         idx_pb->set_index_permissions(new_perm);
+        if (new_perm == INDEX_PERM_DO_BACKFILL) {
+          // See IndexInfoPB.backfill_origination_ht.  DFATAL after finalization so tests catch a
+          // new path that backfills an index without recording an origination time.  An index
+          // created through a TServer not yet upgraded can legitimately lack one, and crash debug
+          // builds here: its CREATE INDEX straddled finalization, or it was left behind by a
+          // killed CREATE INDEX and is picked up by a later one's BackfillIndex request.  Such
+          // backfills run unstamped, which we accept.
+          if (is_pgsql && !idx_pb->has_backfill_origination_ht()) {
+            LOG_COND_SEVERITY(IsPersistenceGateEnforced(), DFATAL, WARNING)
+                << "YSQL index " << idx_table_id << " on " << indexed_table->ToString()
+                << " moves to DO_BACKFILL without an origination time, so its backfill is "
+                << "unstamped";
+          }
+        } else {
+          idx_pb->clear_backfill_origination_ht();
+        }
         permissions_updated = true;
       }
     }
@@ -363,8 +355,9 @@ Status MultiStageAlterTable::StartBackfillingData(
     CatalogManager* catalog_manager,
     const scoped_refptr<TableInfo>& indexed_table,
     const std::vector<IndexInfoPB>& idx_infos,
-    std::optional<uint32_t> current_version, const LeaderEpoch& epoch) {
-  // We leave the table state as ALTERING so that a master failover can resume the backfill.
+    std::optional<uint32_t> current_version, const LeaderEpoch& epoch,
+    std::optional<TransactionMetadata> requester_transaction) {
+  // Stay in ALTERING: IsAlterTableDone must not report done while the backfill is running.
   RETURN_NOT_OK(ClearFullyAppliedAndUpdateState(
       catalog_manager, indexed_table, current_version, /* change_state to RUNNING */ false, epoch));
 
@@ -376,6 +369,14 @@ Status MultiStageAlterTable::StartBackfillingData(
   VLOG(0) << __func__ << " starting backfill on " << indexed_table->ToString() << " for "
           << yb::ToString(idx_infos);
 
+  // Retrieve the requester transaction if it was stored during the permission-update phase.
+  // Pass current_version so TakePendingBackfillRequesterTransaction rejects stale
+  // transactions from earlier backfill attempts.
+  if (!requester_transaction && current_version) {
+    requester_transaction =
+        indexed_table->TakePendingBackfillRequesterTransaction(*current_version);
+  }
+
   if (FLAGS_TEST_skip_index_backfill) {
     TRACE("Skipping backfill of data on tservers");
     LOG(INFO) << "Skipping backfill of data on tservers";
@@ -384,7 +385,7 @@ Status MultiStageAlterTable::StartBackfillingData(
 
   auto backfill_table = std::make_shared<BackfillTable>(
       catalog_manager->master_, catalog_manager->AsyncTaskPool(), indexed_table, idx_infos,
-      *ns_info, epoch);
+      *ns_info, epoch, std::move(requester_transaction));
   Status s = backfill_table->Launch();
   if (!s.ok()) {
     indexed_table->ClearIsBackfilling();
@@ -424,26 +425,95 @@ IndexPermissions NextPermission(IndexPermissions perm) {
   return INDEX_PERM_DELETE_ONLY;
 }
 
-Status MultiStageAlterTable::LaunchNextTableInfoVersionIfNecessary(
+Status MultiStageAlterTable::AdvanceYsqlIndexToBackfill(
     CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
-    uint32_t current_version, const LeaderEpoch& epoch, bool respect_backfill_deferrals,
-    bool update_ysql_to_backfill) {
-  DVLOG_WITH_FUNC(3)
-      << Format("$0, version: $1, respect_deferrals: $2, update_ysql_to_backfill: $3",
-                *indexed_table, current_version, respect_backfill_deferrals,
-                update_ysql_to_backfill);
+    uint32_t current_version, const LeaderEpoch& epoch,
+    std::optional<TransactionMetadata> requester_transaction) {
+  DVLOG_WITH_FUNC(3) << Format("$0, version: $1", *indexed_table, current_version);
+  auto classification = ClassifyIndexes(indexed_table, current_version);
+  if (!classification) {
+    return Status::OK();
+  }
+  RSTATUS_DCHECK(
+      classification->is_ysql_table, IllegalState,
+      "CatalogManager::BackfillIndex only accepts YSQL indexes: $0", indexed_table->ToString());
+  // CatalogManager::BackfillIndex has verified the requested index is at WRITE_AND_DELETE at
+  // current_version, and every permission change bumps the version, so at this version it is
+  // still there and belongs in the YSQL update map.
+  RSTATUS_DCHECK(
+      !classification->ysql_permission_updates.empty(), IllegalState,
+      "No YSQL index awaiting DO_BACKFILL at version $0 on $1", current_version,
+      indexed_table->ToString());
+  // Bump to DO_BACKFILL.  The backfill launches from HandleSchemaVersionReported once every
+  // tablet has applied the new permission.
+  VLOG(1) << "Updating index permissions for "
+          << yb::ToString(classification->ysql_permission_updates) << " on "
+          << indexed_table->ToString();
+  const bool permissions_updated = VERIFY_RESULT(UpdateIndexPermission(
+      catalog_manager, indexed_table, classification->ysql_permission_updates, epoch,
+      current_version));
+  if (!permissions_updated) {
+    return Status::OK();
+  }
+  VLOG(1) << "Sending alter table request with updated permissions";
+  // Store the requester transaction so StartBackfillingData can retrieve it when the
+  // permission change reaches DO_BACKFILL and the second call launches backfill.
+  // Store current_version+1 (the new version after this permission update)
+  // so TakePendingBackfillRequesterTransaction can verify the transaction
+  // belongs to this exact backfill attempt and not a stale one.
+  if (requester_transaction) {
+    indexed_table->SetPendingBackfillRequesterTransaction(
+        std::move(requester_transaction), current_version + 1);
+  }
+  return catalog_manager->SendAlterTableRequest(indexed_table, epoch);
+}
 
-  const bool is_ysql_table = (indexed_table->GetTableType() == TableType::PGSQL_TABLE_TYPE);
+Status MultiStageAlterTable::AdvanceYcqlIndexPermissions(
+    CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+    uint32_t current_version, const LeaderEpoch& epoch) {
+  DVLOG_WITH_FUNC(3) << Format("$0, version: $1", *indexed_table, current_version);
+  auto classification = ClassifyIndexes(indexed_table, current_version);
+  if (!classification) {
+    return Status::OK();
+  }
+  BackfillChoice choice;
+  // The yb-admin trigger exists to launch deferred backfills, so deferrals are ignored.
+  for (const auto& ready : classification->ready_to_backfill) {
+    choice.indexes_to_backfill.push_back(ready.info);
+  }
+  return ApplyIndexStateMachineActions(
+      catalog_manager, indexed_table, *classification, std::move(choice), current_version, epoch);
+}
+
+Status MultiStageAlterTable::HandleSchemaVersionReported(
+    CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+    uint32_t current_version, const LeaderEpoch& epoch) {
+  DVLOG_WITH_FUNC(3) << Format("$0, version: $1", *indexed_table, current_version);
+  auto classification = ClassifyIndexes(indexed_table, current_version);
+  if (!classification) {
+    return Status::OK();
+  }
+  BackfillChoice choice;
+  for (const auto& ready : classification->ready_to_backfill) {
+    if (ready.deferrable) {
+      LOG(INFO) << "Deferring index-backfill for " << ready.info.table_id();
+      choice.deferred_indexes.push_back(ready.info);
+    } else {
+      choice.indexes_to_backfill.push_back(ready.info);
+    }
+  }
+  return ApplyIndexStateMachineActions(
+      catalog_manager, indexed_table, *classification, std::move(choice), current_version, epoch);
+}
+
+std::optional<MultiStageAlterTable::IndexClassification> MultiStageAlterTable::ClassifyIndexes(
+    const scoped_refptr<TableInfo>& indexed_table, uint32_t current_version) {
+  IndexClassification classification;
+  classification.is_ysql_table = (indexed_table->GetTableType() == TableType::PGSQL_TABLE_TYPE);
   // For YSQL, master won't automatically move the index permission to DO_BACKFILL unless
   // postgres calls CatalogManager::BackfillIndex() because postgres drives permission changes.
-  const bool update_to_backfill = (!is_ysql_table || update_ysql_to_backfill);
-  const bool defer_backfill = !is_ysql_table && GetAtomicFlag(&FLAGS_defer_index_backfill);
-  const bool is_backfilling = indexed_table->IsBackfilling();
-
-  std::unordered_map<TableId, IndexPermissions> indexes_to_update;
-  vector<IndexInfoPB> indexes_to_backfill;
-  vector<IndexInfoPB> deferred_indexes;
-  vector<IndexInfoPB> indexes_to_delete;
+  const bool defer_backfill = !classification.is_ysql_table && FLAGS_defer_index_backfill;
+  classification.is_backfilling = indexed_table->IsBackfilling();
   {
     TRACE("Locking indexed table");
     VLOG(1) << ("Locking indexed table");
@@ -451,7 +521,7 @@ Status MultiStageAlterTable::LaunchNextTableInfoVersionIfNecessary(
     VLOG(1) << ("Locked indexed table");
     if (current_version != l->pb.version()) {
       LOG(WARNING) << "Somebody launched the next version before we got to it.";
-      return Status::OK();
+      return std::nullopt;
     }
 
     // Attempt to find an index that requires us to just launch the next state (i.e. not backfill)
@@ -461,91 +531,137 @@ Status MultiStageAlterTable::LaunchNextTableInfoVersionIfNecessary(
         continue;
       }
       if (idx_pb.index_permissions() == INDEX_PERM_DO_BACKFILL) {
-        if (respect_backfill_deferrals && (defer_backfill || idx_pb.is_backfill_deferred())) {
-          LOG(INFO) << "Deferring index-backfill for " << idx_pb.table_id();
-          deferred_indexes.emplace_back(idx_pb);
-        } else {
-          indexes_to_backfill.emplace_back(idx_pb);
-        }
+        classification.ready_to_backfill.push_back(
+            {idx_pb, defer_backfill || idx_pb.is_backfill_deferred()});
       } else if (idx_pb.index_permissions() == INDEX_PERM_INDEX_UNUSED) {
-        indexes_to_delete.emplace_back(idx_pb);
-      } else if (
-          idx_pb.index_permissions() != INDEX_PERM_READ_WRITE_AND_DELETE && update_to_backfill) {
-        indexes_to_update.emplace(idx_pb.table_id(), NextPermission(idx_pb.index_permissions()));
+        if (classification.is_ysql_table) {
+          // Postgres owns a YSQL index's lifecycle: the master never moves one to INDEX_UNUSED,
+          // and one that got there was left by a build with the #28849 regression, before its
+          // fix in b6efa55e7247da85f50ab77ed4d1151e49fd9101.  Deleting its DocDB table here
+          // would break the postgres side that still references it.  Leave it to DROP INDEX.
+          LOG(WARNING) << "Ignoring YSQL index " << idx_pb.table_id() << " on "
+                       << indexed_table->ToString() << " at INDEX_PERM_INDEX_UNUSED";
+        } else {
+          classification.indexes_to_delete.emplace_back(idx_pb);
+        }
+      } else if (!classification.is_ysql_table &&
+                 idx_pb.index_permissions() != INDEX_PERM_READ_WRITE_AND_DELETE) {
+        classification.ycql_permission_updates.emplace(
+            idx_pb.table_id(), NextPermission(idx_pb.index_permissions()));
+      } else if (classification.is_ysql_table &&
+                 (FLAGS_TEST_ysql_walk_removing_index_permissions
+                      ? idx_pb.index_permissions() != INDEX_PERM_READ_WRITE_AND_DELETE
+                      : idx_pb.index_permissions() < INDEX_PERM_DO_BACKFILL)) {
+        // Postgres asks the master for one YSQL transition, WRITE_AND_DELETE to DO_BACKFILL.  A
+        // YSQL index at a removing permission stays where it is until DROP INDEX removes it.  The
+        // test flag selects the condition from before b6efa55e7247da85f50ab77ed4d1151e49fd9101
+        // instead, so tests can build the states that code left behind.
+        classification.ysql_permission_updates.emplace(
+            idx_pb.table_id(), NextPermission(idx_pb.index_permissions()));
       }
     }
 
-    if (!is_backfilling && l.data().pb.backfill_jobs_size() > 0) {
-      // If a backfill job was started for a set of indexes and then the leader
-      // fails over, we should be careful that we are restarting the backfill job
-      // with the same set of indexes.
-      // A new index could have been added since the time the last backfill job started on
-      // the old master. The safe time calculated for the earlier set of indexes may not be
-      // valid for the new index(es) to use.
+    if (!classification.is_backfilling && l.data().pb.backfill_jobs_size() > 0) {
       DCHECK(l.data().pb.backfill_jobs_size() == 1) << "For now we only expect to have up to 1 "
                                                         "outstanding backfill job.";
       const BackfillJobPB& backfill_job = l.data().pb.backfill_jobs(0);
       VLOG(3) << "Found an in-progress backfill-job " << AsString(backfill_job);
-      // Do not allow for any other indexes to piggy back with this backfill.
-      indexes_to_backfill.assign(backfill_job.indexes().begin(), backfill_job.indexes().end());
-      deferred_indexes.clear();
+      classification.lost_backfill.emplace(
+          backfill_job.indexes().begin(), backfill_job.indexes().end());
     }
   }
+  return classification;
+}
 
-  if (indexes_to_update.empty() &&
-      indexes_to_delete.empty() &&
-      (is_backfilling || indexes_to_backfill.empty())) {
+Status MultiStageAlterTable::ApplyIndexStateMachineActions(
+    CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+    const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+    const LeaderEpoch& epoch) {
+  if (classification.lost_backfill) {
+    // If a backfill job was started for a set of indexes and then the leader
+    // fails over, we should be careful that we are restarting the backfill job
+    // with the same set of indexes.
+    // A new index could have been added since the time the last backfill job started on
+    // the old master. The safe time calculated for the earlier set of indexes may not be
+    // valid for the new index(es) to use.
+    // Do not allow for any other indexes to piggy back with this backfill.
+    choice.indexes_to_backfill = *classification.lost_backfill;
+    choice.deferred_indexes.clear();
+  }
+
+  const bool batch_backfill_req =
+      FLAGS_allow_batching_non_deferred_indexes && !classification.is_ysql_table;
+  if (choice.indexes_to_backfill.size() > 1 && !batch_backfill_req) {
+    LOG(INFO) << "Batching of non-deferred index-backfill(s) is disabled. Will be only backfilling "
+                 "one index at a time.";
+    choice.indexes_to_backfill.resize(1);
+  }
+
+  if (classification.ycql_permission_updates.empty() &&
+      classification.indexes_to_delete.empty() &&
+      (classification.is_backfilling || choice.indexes_to_backfill.empty())) {
     TRACE("Not necessary to launch next version");
     VLOG(1) << "Not necessary to launch next version";
     return ClearFullyAppliedAndUpdateState(
         catalog_manager, indexed_table, current_version, /* change state to RUNNING */ true, epoch);
   }
 
-  if (!GetAtomicFlag(&FLAGS_allow_batching_non_deferred_indexes) &&
-      indexes_to_backfill.size() > 1) {
-    LOG(INFO) << "Batching of non-deferred index-backfill(s) is disabled. Will be only backfilling "
-                 "one index at a time.";
-    indexes_to_backfill.resize(1);
+  if (classification.is_ysql_table) {
+    return LaunchYsqlBackfill(
+        catalog_manager, indexed_table, classification, std::move(choice), current_version, epoch);
   }
+  return ApplyYcqlActions(
+      catalog_manager, indexed_table, classification, std::move(choice), current_version, epoch);
+}
 
-  // For YSQL online schema migration of indexes, instead of master driving the schema changes,
-  // postgres will drive it.  Postgres will use four of the DocDB index permissions:
-  //
-  // - INDEX_PERM_WRITE_AND_DELETE (set from the start)
-  // - INDEX_PERM_DO_BACKFILL (set by master, when postgres initiates BackfillIndex)
-  // - INDEX_PERM_READ_WRITE_AND_DELETE (set by master)
-  // - INDEX_PERM_WRITE_AND_DELETE_WHILE_REMOVING (set by master)
-  //
-  // This changes how we treat indexes_to_foo:
-  //
-  // - indexes_to_update: used for moving from WRITE_AND_DELETE to DO_BACKFILL.
-  // - indexes_to_delete is impossible to be nonempty, and, in the future, when we do use
-  //   INDEX_PERM_INDEX_UNUSED, we want to use some other delete trigger that makes sure no
-  //   transactions are left using the index.  Prepare for that by doing nothing when nonempty.
-  // - indexes_to_backfill: used to launch StartBackfillingData once the index ready to backfill.
+Status MultiStageAlterTable::LaunchYsqlBackfill(
+    CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+    const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+    const LeaderEpoch& epoch) {
+  // Only the schema version report gets here for a YSQL table, and postgres drives YSQL
+  // permissions, so the report never carries a permission update.  ClassifyIndexes never queues
+  // a YSQL index for deletion, and YSQL indexes are never deferred, since is_backfill_deferred is
+  // a YCQL CREATE INDEX option.
+  RSTATUS_DCHECK(
+      classification.ycql_permission_updates.empty(), IllegalState,
+      "YCQL permission update for YSQL table $0", indexed_table->ToString());
+  RSTATUS_DCHECK(
+      classification.indexes_to_delete.empty(), IllegalState,
+      "YSQL index at INDEX_UNUSED on $0", indexed_table->ToString());
+  RSTATUS_DCHECK(
+      choice.deferred_indexes.empty(), IllegalState,
+      "Deferred YSQL index on $0", indexed_table->ToString());
+  if (!choice.indexes_to_backfill.empty()) {
+    VLOG(3) << "Backfilling " << yb::ToString(choice.indexes_to_backfill);
+    WARN_NOT_OK(
+        StartBackfillingData(
+            catalog_manager, indexed_table.get(), choice.indexes_to_backfill, current_version,
+            epoch, /* requester_transaction */ std::nullopt),
+        yb::Format("Could not launch backfill for $0", indexed_table->ToString()));
+  }
+  return Status::OK();
+}
 
-  if (!indexes_to_update.empty()) {
-    VLOG(1) << "Updating index permissions for " << yb::ToString(indexes_to_update) << " on "
+Status MultiStageAlterTable::ApplyYcqlActions(
+    CatalogManager* catalog_manager, const scoped_refptr<TableInfo>& indexed_table,
+    const IndexClassification& classification, BackfillChoice choice, uint32_t current_version,
+    const LeaderEpoch& epoch) {
+  if (!classification.ycql_permission_updates.empty()) {
+    VLOG(1) << "Updating index permissions for "
+            << yb::ToString(classification.ycql_permission_updates) << " on "
             << indexed_table->ToString();
-    Result<bool> permissions_updated = VERIFY_RESULT(UpdateIndexPermission(
-        catalog_manager, indexed_table, indexes_to_update, epoch, current_version));
-
-    if (!permissions_updated.ok()) {
-      LOG(WARNING) << "Could not update index permissions."
-                   << " Possible that the master-leader has changed, or a race "
-                   << "with another thread trying to launch next version: "
-                   << permissions_updated.ToString();
-    }
-
-    if (permissions_updated.ok() && *permissions_updated) {
+    const bool permissions_updated = VERIFY_RESULT(UpdateIndexPermission(
+        catalog_manager, indexed_table, classification.ycql_permission_updates, epoch,
+        current_version));
+    if (permissions_updated) {
       VLOG(1) << "Sending alter table request with updated permissions";
       RETURN_NOT_OK(catalog_manager->SendAlterTableRequest(indexed_table, epoch));
       return Status::OK();
     }
   }
 
-  if (!indexes_to_delete.empty()) {
-    const auto& index_info_to_update = indexes_to_delete[0];
+  if (!classification.indexes_to_delete.empty()) {
+    const auto& index_info_to_update = classification.indexes_to_delete[0];
     VLOG(3) << "Deleting the index and the entry in the indexed table for "
             << yb::ToString(index_info_to_update);
     DeleteTableRequestPB req;
@@ -556,21 +672,21 @@ Status MultiStageAlterTable::LaunchNextTableInfoVersionIfNecessary(
     return Status::OK();
   }
 
-  if (!indexes_to_backfill.empty()) {
-    VLOG(3) << "Backfilling " << yb::ToString(indexes_to_backfill)
-            << (deferred_indexes.empty()
+  if (!choice.indexes_to_backfill.empty()) {
+    VLOG(3) << "Backfilling " << yb::ToString(choice.indexes_to_backfill)
+            << (choice.deferred_indexes.empty()
                  ? ""
                  : yb::Format(" along with deferred indexes $0",
-                              yb::ToString(deferred_indexes)));
-    for (auto& deferred_idx : deferred_indexes) {
-      indexes_to_backfill.emplace_back(deferred_idx);
+                              yb::ToString(choice.deferred_indexes)));
+    for (auto& deferred_idx : choice.deferred_indexes) {
+      choice.indexes_to_backfill.emplace_back(deferred_idx);
     }
     WARN_NOT_OK(
         StartBackfillingData(
-            catalog_manager, indexed_table.get(), indexes_to_backfill, current_version, epoch),
+            catalog_manager, indexed_table.get(), choice.indexes_to_backfill, current_version,
+            epoch, /* requester_transaction */ std::nullopt),
         yb::Format("Could not launch backfill for $0", indexed_table->ToString()));
   }
-
   return Status::OK();
 }
 
@@ -664,7 +780,7 @@ std::string RetrieveIndexNames(CatalogManager* mgr,
 BackfillTable::BackfillTable(
     Master* master, ThreadPool* callback_pool, const scoped_refptr<TableInfo>& indexed_table,
     std::vector<IndexInfoPB> indexes, const scoped_refptr<NamespaceInfo>& ns_info,
-    LeaderEpoch epoch)
+    LeaderEpoch epoch, std::optional<TransactionMetadata> requester_transaction)
     : master_(master),
       callback_pool_(callback_pool),
       indexed_table_(indexed_table),
@@ -673,14 +789,17 @@ BackfillTable::BackfillTable(
       requested_index_names_(
           RetrieveIndexNames(master->catalog_manager_impl(), requested_index_ids_)),
       ns_info_(ns_info),
-      epoch_(std::move(epoch)) {
+      epoch_(std::move(epoch)),
+      wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()),
+      requester_transaction_(std::move(requester_transaction)) {
+  if (wait_state_) {
+    if (const auto& current_state = ash::WaitStateInfo::CurrentWaitState()) {
+      wait_state_->UpdateMetadata(current_state->metadata());
+    }
+    wait_state_->UpdateAuxInfo({.method = "BackfillIndex"});
+  }
   auto l = indexed_table_->LockForRead();
   schema_version_ = indexed_table_->metadata().state().pb.version();
-  if (l.data().pb.backfill_jobs_size() > 0) {
-    number_rows_processed_.store(l.data().pb.backfill_jobs(0).num_rows_processed());
-  } else {
-    number_rows_processed_.store(0);
-  }
 
   const auto& pb = indexed_table_->metadata().state().pb;
   if (pb.backfill_jobs_size() > 0 && pb.backfill_jobs(0).has_backfilling_timestamp() &&
@@ -695,7 +814,7 @@ BackfillTable::BackfillTable(
     read_time_for_backfill_ = HybridTime::kInvalid;
     timestamp_chosen_.store(false, std::memory_order_release);
   }
-  done_.store(false, std::memory_order_release);
+  state_.store(State::kRunning, std::memory_order_release);
 }
 
 const std::unordered_set<TableId> BackfillTable::indexes_to_build() const {
@@ -727,7 +846,7 @@ const std::unordered_set<TableId> BackfillTable::indexes_to_build() const {
       std::transform(
           backfill_state.begin(), backfill_state.end(), std::back_inserter(details),
           [](const auto& kv_pair) {
-            return Substitute("$0: $1", kv_pair.first, BackfillJobPB::State_Name(kv_pair.second));
+            return Format("$0: $1", kv_pair.first, BackfillJobPB::State_Name(kv_pair.second));
           });
       LOG_WITH_PREFIX(WARNING) << "No indexes to build. backfill_state: " << yb::ToString(details);
     }
@@ -771,6 +890,7 @@ Status BackfillTable::Launch() {
 }
 
 void BackfillTable::LaunchBackfillOrAbort() {
+  ADOPT_WAIT_STATE(wait_state_);
   Status status = WaitForTabletSplitting();
   if (!status.ok()) {
     LOG(WARNING) << status;
@@ -787,27 +907,44 @@ void BackfillTable::LaunchBackfillOrAbort() {
 
 Status BackfillTable::LaunchComputeSafeTimeForRead() {
   RSTATUS_DCHECK(!timestamp_chosen(), IllegalState, "Backfill timestamp already set");
+  TEST_PAUSE_IF_FLAG(TEST_pause_compute_safe_time_for_backfill_read);
 
   std::vector<TableId> index_table_ids;
   std::transform(
       index_infos_.begin(), index_infos_.end(), std::back_inserter(index_table_ids),
       [](const IndexInfoPB& idx_info) { return idx_info.table_id(); });
 
-  auto opt_xcluster_backfill_time =
-      VERIFY_RESULT(master_->xcluster_manager()->TryGetXClusterSafeTimeForBackfill(
+  auto xcluster_decision =
+      VERIFY_RESULT(master_->xcluster_manager()->TryGetXClusterInfoForIndexBackfill(
           index_table_ids, indexed_table_, epoch()));
 
-  if (opt_xcluster_backfill_time) {
-    return SetSafeTimeAndStartBackfill(*opt_xcluster_backfill_time);
+  switch (xcluster_decision.kind) {
+    case XClusterBackfillDecision::Kind::kRunLocalAtHybridTime:
+      return SetSafeTimeAndStartBackfill(xcluster_decision.hybrid_time);
+    case XClusterBackfillDecision::Kind::kDeferToReplicatedBackfill:
+      return FinalizeReplicatedIndexBackfill(xcluster_decision.hybrid_time);
+    case XClusterBackfillDecision::Kind::kRunLocalWithTabletSafeTime:
+      break;
   }
 
+  {
+    auto l = indexed_table_->LockForRead();
+    if (l.data().pb.has_transaction() && l.data().pb.transaction().has_using_table_locks() &&
+        l.data().pb.transaction().using_table_locks()) {
+      using_table_locks_ = true;
+    }
+  }
   auto tablets = VERIFY_RESULT(indexed_table_->GetTablets());
   num_tablets_.store(tablets.size(), std::memory_order_release);
   tablets_pending_.store(tablets.size(), std::memory_order_release);
   auto min_cutoff = master()->clock()->Now();
   for (const auto& tablet : tablets) {
-    auto get_safetime =
-      std::make_shared<GetSafeTimeForTablet>(shared_from_this(), tablet, min_cutoff, epoch());
+    auto get_safetime = std::make_shared<GetSafeTimeForTablet>(
+        master(), threadpool(), tablet, min_cutoff, epoch(), wait_state(), using_table_locks(),
+        Format("Backfilling index tables $0", requested_index_names()),
+        [self = shared_from_this()](const Status& status, HybridTime safe_time) {
+          WARN_NOT_OK(self->UpdateSafeTime(status, safe_time), "Could not UpdateSafeTime");
+        });
     RETURN_NOT_OK(get_safetime->Launch());
   }
   return Status::OK();
@@ -820,13 +957,21 @@ std::string BackfillTable::LogPrefix() const {
 std::string BackfillTable::description() const {
   auto num_pending = tablets_pending_.load(std::memory_order_acquire);
   auto num_tablets = num_tablets_.load(std::memory_order_acquire);
+  auto l = indexed_table_->LockForRead();
+  const auto& indexed_table_pb = l.data().pb;
+  uint64_t num_rows_read_from_table_for_backfill = 0;
+  if (indexed_table_pb.backfill_jobs_size() > 0) {
+    num_rows_read_from_table_for_backfill =
+        indexed_table_pb.backfill_jobs(0).num_rows_read_from_table_for_backfill();
+  }
+
   return Format(
       "Backfill Index Table(s) $0 : $1", requested_index_names_,
       (timestamp_chosen()
            ? (done() ? Format("Backfill $0/$1 tablets done", num_pending, num_tablets)
                      : Format(
                            "Backfilling $0/$1 tablets with $2 rows done", num_pending, num_tablets,
-                           number_rows_processed_.load()))
+                           num_rows_read_from_table_for_backfill))
            : Format("Waiting to GetSafeTime from $0/$1 tablets", num_pending, num_tablets)));
 }
 
@@ -834,7 +979,9 @@ const std::string BackfillTable::GetNamespaceName() const {
   return ns_info_->name();
 }
 
-Status BackfillTable::UpdateRowsProcessedForIndexTable(const uint64_t number_rows_processed) {
+Status BackfillTable::UpdateRowsProcessedForIndexTable(
+    const uint64_t num_rows_read_from_table_for_backfill,
+    const std::unordered_map<TableId, double>& num_rows_backfilled_in_index) {
   auto l = indexed_table_->LockForWrite();
 
   if (l.data().pb.backfill_jobs_size() == 0) {
@@ -844,11 +991,24 @@ Status BackfillTable::UpdateRowsProcessedForIndexTable(const uint64_t number_row
 
   // This is consistent with logic assuming that we have only one backfill job in queue
   // We might in the future change this to a for loop to account for multiple backfill jobs
-  number_rows_processed_.fetch_add(number_rows_processed);
-  auto* indexed_table_pb = l.mutable_data()->pb.mutable_backfill_jobs(0);
-  indexed_table_pb->set_num_rows_processed(number_rows_processed_.load());
-  VLOG(2) << "Updated backfill task to having processed " << number_rows_processed
-          << " more rows. Total rows processed is: " << number_rows_processed_;
+  auto* backfill_job_pb = l.mutable_data()->pb.mutable_backfill_jobs(0);
+  uint64_t total_num_rows_read_from_table_for_backfill =
+      backfill_job_pb->num_rows_read_from_table_for_backfill() +
+      num_rows_read_from_table_for_backfill;
+  backfill_job_pb->set_num_rows_read_from_table_for_backfill(
+      total_num_rows_read_from_table_for_backfill);
+  for (const auto& [index_id, num_rows_backfilled] : num_rows_backfilled_in_index) {
+    auto* backfill_job_num_rows_backfilled_pb =
+        backfill_job_pb->mutable_num_rows_backfilled_in_index();
+    if (backfill_job_num_rows_backfilled_pb->find(index_id) ==
+        backfill_job_num_rows_backfilled_pb->end()) {
+      (*backfill_job_num_rows_backfilled_pb)[index_id] = 0.0;
+    }
+    (*backfill_job_num_rows_backfilled_pb)[index_id] += num_rows_backfilled;
+  }
+  VLOG(2) << "Updated backfill task to having processed " << num_rows_read_from_table_for_backfill
+          << " more rows. Total rows processed is: " <<
+          backfill_job_pb->num_rows_read_from_table_for_backfill();
 
   RETURN_NOT_OK(master_->catalog_manager_impl()->sys_catalog_->Upsert(
       epoch_, indexed_table_));
@@ -884,6 +1044,21 @@ Status BackfillTable::UpdateSafeTime(const Status& s, HybridTime ht) {
     LOG_WITH_PREFIX(INFO) << "Completed fetching SafeTime for the table "
                           << yb::ToString(indexed_table_) << " will be using "
                           << read_timestamp.ToString();
+    // The backfill writes into the past at this read time, carrying the origination time of the
+    // CREATE INDEX that created each index.  Except on an xCluster target, no write may commit
+    // before its origination time; this read time was chosen after that CREATE INDEX began, so
+    // beyond clock skew that holds.  An xCluster target instead reads at a time chosen from outside
+    // (SetSafeTimeAndStartBackfill), which may precede the origination time, and is not checked.
+    // A future path that writes into the past (e.g., online schema change) must obey the same
+    // rule, and should check it the same way.
+    for (const auto& index_info : index_infos_) {
+      const auto origination_ht = HybridTime::FromPB(index_info.backfill_origination_ht());
+      LOG_IF_WITH_PREFIX(
+          DFATAL, origination_ht &&
+                      read_timestamp.AddMicroseconds(FLAGS_max_clock_skew_usec) < origination_ht)
+          << "Backfill of " << index_info.table_id() << " writes at " << read_timestamp
+          << ", before its origination time " << origination_ht;
+    }
     return PersistSafeTimeAndStartBackfill();
   }
   return Status::OK();
@@ -926,6 +1101,51 @@ Status BackfillTable::SetSafeTimeAndStartBackfill(const HybridTime& read_time) {
   return PersistSafeTimeAndStartBackfill();
 }
 
+Status BackfillTable::FinalizeReplicatedIndexBackfill(HybridTime source_backfill_ht) {
+  RSTATUS_DCHECK(
+      source_backfill_ht.is_valid() && !source_backfill_ht.is_special(), InvalidArgument,
+      "Invalid source backfill hybrid time for replicated xCluster backfill");
+
+  // At this point, the source's backfill writes are already applied on the target:
+  // As part of create index, we already wait for AddTableToXClusterTargetTask to wait for
+  // safe time to reach beyond the source backfill commit time, so here we can just mark
+  // backfill as done.
+  num_tablets_.store(0, std::memory_order_release);
+  tablets_pending_.store(0, std::memory_order_release);
+
+  const auto namespace_id = indexed_table_->namespace_id();
+  auto& xcluster_manager = *master_->xcluster_manager();
+
+  auto safe_time_result = xcluster_manager.GetXClusterSafeTimeForNamespace(
+      namespace_id, XClusterSafeTimeFilter::DDL_QUEUE);
+  if (!safe_time_result.ok() && !safe_time_result.status().IsNotFound()) {
+    return safe_time_result.status();
+  }
+  SCHECK(
+      safe_time_result.ok() && safe_time_result->is_valid() && !safe_time_result->is_special(),
+      TryAgain, "xCluster safe time for namespace $0 is not available yet", namespace_id);
+  const auto& safe_time = *safe_time_result;
+  RSTATUS_DCHECK(
+      safe_time >= source_backfill_ht, IllegalState,
+      Format(
+          "xCluster safe time $0 has not reached source backfill ht $1 for replicated "
+          "index backfill. AddTableToXClusterTargetTask should have ensured this before the index "
+          "started backfilling",
+          safe_time, source_backfill_ht));
+
+  LOG_WITH_PREFIX(INFO) << "Completed backfilling the index table, "
+                        << "finalizing replicated index backfill without local backfill.";
+
+  RETURN_NOT_OK_PREPEND(
+      MarkAllIndexesAsSuccess(),
+      "Failed to mark indexes as successfully backfilled (replicated backfill path)");
+  RETURN_NOT_OK_PREPEND(
+      UpdateIndexPermissionsForIndexes(),
+      "Failed to update index permissions (replicated backfill path)");
+  state_.store(State::kSuccess, std::memory_order_release);
+  return Status::OK();
+}
+
 Status BackfillTable::WaitForTabletSplitting() {
   auto& tablet_split_manager = master_->tablet_split_manager();
   tablet_split_manager.DisableSplittingForBackfillingTable(indexed_table_->id());
@@ -955,15 +1175,16 @@ Status BackfillTable::DoLaunchBackfill() {
 }
 
 Status BackfillTable::DoBackfill() {
+  StartRequesterLivenessMonitor();
   while (FLAGS_TEST_block_do_backfill) {
     constexpr auto kSpinWait = 100ms;
     LOG(INFO) << Format("Blocking $0 for $1", __func__, kSpinWait);
     SleepFor(kSpinWait);
   }
   if (VLOG_IS_ON(1)) {
-    std::lock_guard l(mutex_);
-    VLOG_WITH_PREFIX(1) << "starting backfill with timestamp: " << read_time_for_backfill_;
+    VLOG_WITH_PREFIX(1) << "starting backfill with timestamp: " << read_time_for_backfill();
   }
+
   auto tablets = VERIFY_RESULT(indexed_table_->GetTablets());
   num_tablets_.store(tablets.size(), std::memory_order_release);
   tablets_pending_.store(tablets.size(), std::memory_order_release);
@@ -979,15 +1200,19 @@ Status BackfillTable::Done(const Status& s, const std::unordered_set<TableId>& f
     LOG_WITH_PREFIX(WARNING) << "failed to backfill the index: " << AsString(failed_indexes)
                             << " due to " << s;
     RETURN_NOT_OK_PREPEND(
-        MarkIndexesAsFailed(failed_indexes, s.message().ToBuffer()),
-        "Couldn't mark indexes as failed");
+        MarkIndexesAsFailed(failed_indexes, s), "Couldn't mark indexes as failed");
     return CheckIfDone();
   }
 
   // If OK then move on to READ permissions.
   if (!done() && --tablets_pending_ == 0) {
+    State expected = State::kRunning;
+    if (!state_.compare_exchange_strong(
+            expected, State::kSuccess, std::memory_order_acq_rel)) {
+      return Status::OK();
+    }
     LOG_WITH_PREFIX(INFO) << "Completed backfilling the index table.";
-    done_.store(true, std::memory_order_release);
+    StopLivenessMonitor();
     RETURN_NOT_OK_PREPEND(
         MarkAllIndexesAsSuccess(), "Failed to mark indexes as successfully backfilled.");
     RETURN_NOT_OK_PREPEND(UpdateIndexPermissionsForIndexes(), "Failed to complete backfill.");
@@ -998,30 +1223,31 @@ Status BackfillTable::Done(const Status& s, const std::unordered_set<TableId>& f
 }
 
 Status BackfillTable::MarkIndexesAsFailed(
-    const std::unordered_set<TableId>& failed_indexes, const string& message) {
+    const std::unordered_set<TableId>& failed_indexes, const Status& backfill_status) {
   if (indexes_to_build() == failed_indexes) {
-    done_.store(true, std::memory_order_release);
+    state_.store(State::kFailed, std::memory_order_release);
+    StopLivenessMonitor();
     backfill_job_->SetState(MonitoredTaskState::kFailed);
   }
-  return MarkIndexesAsDesired(failed_indexes, BackfillJobPB::FAILED, message);
+  return MarkIndexesAsDesired(failed_indexes, BackfillJobPB::FAILED, backfill_status);
 }
 
 Status BackfillTable::MarkAllIndexesAsFailed() {
-  return MarkIndexesAsFailed(indexes_to_build(), "failed");
+  return MarkIndexesAsFailed(indexes_to_build(), STATUS(Aborted, "failed"));
 }
 
 Status BackfillTable::MarkAllIndexesAsSuccess() {
   const auto index_ids = indexes_to_build();
   RETURN_NOT_OK(master_->xcluster_manager()->MarkIndexBackfillCompleted(index_ids, epoch_));
-  return MarkIndexesAsDesired(index_ids, BackfillJobPB::SUCCESS, "");
+  return MarkIndexesAsDesired(index_ids, BackfillJobPB::SUCCESS, Status::OK());
 }
 
 Status BackfillTable::MarkIndexesAsDesired(
     const std::unordered_set<TableId>& index_ids_set, BackfillJobPB_State state,
-    const string message) {
+    const Status& backfill_status) {
   VLOG_WITH_PREFIX(3) << "Marking " << yb::ToString(index_ids_set)
                       << " as " << BackfillJobPB_State_Name(state)
-                      << " due to " << message;
+                      << " due to " << backfill_status;
   if (!index_ids_set.empty()) {
     auto l = indexed_table_->LockForWrite();
     auto& indexed_table_pb = l.mutable_data()->pb;
@@ -1042,21 +1268,38 @@ Status BackfillTable::MarkIndexesAsDesired(
       backfill_state_pb->at(idx_id) = state;
       VLOG(2) << "Marking index " << idx_id << " as " << BackfillJobPB_State_Name(state);
     }
+
     for (int i = 0; i < indexed_table_pb.indexes_size(); i++) {
       IndexInfoPB* idx_pb = indexed_table_pb.mutable_indexes(i);
       if (index_ids_set.find(idx_pb->table_id()) != index_ids_set.end()) {
         // Should this also move to the BackfillJob instead?
-        if (!message.empty()) {
-          idx_pb->set_backfill_error_message(message);
+        if (!backfill_status.ok()) {
+          idx_pb->set_backfill_error_message(backfill_status.message().ToBuffer());
+          StatusToPB(backfill_status, idx_pb->mutable_backfill_status());
         } else {
           idx_pb->clear_backfill_error_message();
+          idx_pb->clear_backfill_status();
         }
         idx_pb->clear_is_backfill_deferred();
+
         // We clear the backfill job upon completion - however, we want to persist the number
         // of indexed table rows completed, so we record the information in the index info PB.
         // For partial indexes, the number of rows processed includes non-matching rows of
         // the indexed table.
-        idx_pb->set_num_rows_processed_by_backfill_job(number_rows_processed_);
+        auto& num_rows_backfilled_map_pb =
+            indexed_table_pb.backfill_jobs(0).num_rows_backfilled_in_index();
+        auto num_rows_backfilled_iter = num_rows_backfilled_map_pb.find(idx_pb->table_id());
+        if (num_rows_backfilled_iter != num_rows_backfilled_map_pb.end()) {
+          idx_pb->set_num_rows_backfilled_in_index(num_rows_backfilled_iter->second);
+        } else {
+          // If all other tservers are older than the master, they may not include
+          // num_rows_backfilled_in_index in the BackfillIndexResponsePB. In this case, the
+          // backfill_job's num_rows_backfilled_in_index map would not contain this index. We set
+          // the value to 0 in this case.
+          idx_pb->set_num_rows_backfilled_in_index(0);
+        }
+        idx_pb->set_num_rows_read_from_table_for_backfill(
+            indexed_table_pb.backfill_jobs(0).num_rows_read_from_table_for_backfill());
       }
     }
     RETURN_NOT_OK(master_->catalog_manager_impl()->sys_catalog_->Upsert(
@@ -1066,15 +1309,72 @@ Status BackfillTable::MarkIndexesAsDesired(
   return Status::OK();
 }
 
-Status BackfillTable::Abort() {
+void BackfillTable::StartRequesterLivenessMonitor() {
+  if (!requester_transaction_) {
+      return;
+  }
+  if (PREDICT_FALSE(FLAGS_TEST_skip_ddl_requester_liveness_check)) {
+    LOG_WITH_PREFIX(INFO) << "Skipping requester liveness monitor (TEST flag set)";
+    return;
+  }
+  VLOG_WITH_PREFIX(1) << "Starting requester liveness monitor for transaction "
+                      << requester_transaction_->transaction_id;
+
+  auto self = shared_from_this();
+  BackgroundDdlCallbacks callbacks{
+      .done_ = [self] { return self->done(); },
+      .abort_ = [self]() { return self->Abort(true); },
+  };
+  auto task = DdlRequesterLivenessTask::CreateAndStartTask(
+      *master_->catalog_manager_impl(),
+      indexed_table_,
+      *requester_transaction_,
+      std::move(callbacks),
+      master_->client_future(),
+      *master_->messenger(),
+      epoch_);
+
+  std::lock_guard l(mutex_);
+  DCHECK(!liveness_task_.lock()) << "Liveness task already exists";
+  liveness_task_ = task;
+}
+
+void BackfillTable::StopLivenessMonitor() {
+  std::shared_ptr<DdlRequesterLivenessTask> task;
+  {
+    std::lock_guard l(mutex_);
+    task = liveness_task_.lock();
+    liveness_task_.reset();
+  }
+  if (task) {
+    task->AbortAndReturnPrevState(STATUS(Aborted, "BackfillTable is done"));
+  }
+}
+
+Status BackfillTable::Abort(bool from_liveness) {
+  State expected = State::kRunning;
+  if (!state_.compare_exchange_strong(
+          expected, State::kFailed, std::memory_order_acq_rel)) {
+    return Status::OK();
+  }
+  if (from_liveness) {
+    // clear liveness_task_ the subsequent StopLivenessMonitor()
+    // call inside MarkIndexesAsFailed will then be a no-op.
+    std::lock_guard l(mutex_);
+    liveness_task_.reset();
+  } else {
+    StopLivenessMonitor();
+  }
   LOG(WARNING) << "Backfill failed/aborted.";
   RETURN_NOT_OK(MarkAllIndexesAsFailed());
+  master_->catalog_manager_impl()->IncrementBackfillAborted();
   return CheckIfDone();
 }
 
 Status BackfillTable::CheckIfDone() {
   if (indexes_to_build().empty()) {
-    done_.store(true, std::memory_order_release);
+    DCHECK(state() != State::kRunning)
+        << "CheckIfDone expects callers to transition state out of kRunning before invocation";
     RETURN_NOT_OK_PREPEND(
         UpdateIndexPermissionsForIndexes(),
         "Could not update index permissions after backfill");
@@ -1223,11 +1523,20 @@ Status BackfillTable::AllowCompactionsToGCDeleteMarkers(
     VLOG_WITH_FUNC(2) << "Unlocked index table for Read";
   } while (!is_ready);
   {
+    const auto idx_birth_time = read_time_for_backfill();
     TRACE("Locking index table");
     VLOG_WITH_FUNC(2) << "Trying to lock index table for Write";
     auto index_table_wlock = index_table_info->LockForWrite();
     VLOG_WITH_FUNC(2) << "Locked index table for Write";
     UnsetIndexTableRetainsDeleteMarkers(index_table_wlock.mutable_data());
+
+    // Persist the index birth time in the index table's index_info.
+    // TODO(#33155): read_time_for_backfill isn't set for xCluster automatic-mode target (where
+    // backfill is replicated from the source).
+    if (index_table_wlock.mutable_data()->pb.has_index_info() && !idx_birth_time.is_special()) {
+      index_table_wlock.mutable_data()->pb.mutable_index_info()->set_birth_time(
+          idx_birth_time.ToUint64());
+    }
 
     // Update sys-catalog with the new indexed table info.
     TRACE("Updating index table metadata on disk");
@@ -1260,8 +1569,14 @@ Status BackfillTable::SendRpcToAllowCompactionsToGCDeleteMarkers(
 
 Status BackfillTable::SendRpcToAllowCompactionsToGCDeleteMarkers(
     const TabletInfoPtr& tablet, const std::string& table_id) {
-  auto call =
-      std::make_shared<AsyncBackfillDone>(master_, callback_pool_, tablet, table_id, epoch_);
+  ADOPT_WAIT_STATE(wait_state_);
+  // TODO(#33155): read_time_for_backfill isn't set for xCluster automatic-mode target (where
+  // backfill is replicated from the source).
+  auto idx_birth_time = read_time_for_backfill().is_special()
+      ? 0 : read_time_for_backfill().ToUint64();
+  auto call = std::make_shared<AsyncBackfillDone>(
+      master_, callback_pool_, tablet, table_id, epoch_,
+      idx_birth_time);
   tablet->table()->AddTask(call);
   RETURN_NOT_OK_PREPEND(
       master_->catalog_manager()->ScheduleTask(call),
@@ -1324,7 +1639,9 @@ Status BackfillTablet::LaunchNextChunkOrDone() {
 
 Status BackfillTablet::Done(
     const Status& status, const std::optional<string>& backfilled_until,
-    const uint64_t number_rows_processed, const std::unordered_set<TableId>& failed_indexes) {
+    const uint64_t num_rows_read_from_table_for_backfill,
+    const std::unordered_map<TableId, double>& num_rows_backfilled_in_index,
+    const std::unordered_set<TableId>& failed_indexes) {
   if (!status.ok()) {
     LOG(INFO) << "Failed to backfill the tablet " << yb::ToString(tablet_) << ": " << status
               << "\nFailed_indexes are " << yb::ToString(failed_indexes);
@@ -1333,7 +1650,8 @@ Status BackfillTablet::Done(
 
   if (backfilled_until) {
     RETURN_NOT_OK_PREPEND(
-        UpdateBackfilledUntil(*backfilled_until, number_rows_processed),
+        UpdateBackfilledUntil(*backfilled_until, num_rows_read_from_table_for_backfill,
+                              num_rows_backfilled_in_index),
         "Could not persist how far the tablet is done backfilling.");
   }
 
@@ -1341,7 +1659,8 @@ Status BackfillTablet::Done(
 }
 
 Status BackfillTablet::UpdateBackfilledUntil(
-    const string& backfilled_until, const uint64_t number_rows_processed) {
+    const string& backfilled_until, const uint64_t num_rows_read_from_table_for_backfill,
+    const std::unordered_map<TableId, double>& num_rows_backfilled_in_index) {
   backfilled_until_ = backfilled_until;
   VLOG_WITH_PREFIX(2) << "Done backfilling the tablet " << yb::ToString(tablet_) << " until "
                       << b2a_hex(backfilled_until_);
@@ -1361,7 +1680,8 @@ Status BackfillTablet::UpdateBackfilledUntil(
     LOG(INFO) << "Done backfilling the tablet " << yb::ToString(tablet_);
     done_.store(true, std::memory_order_release);
   }
-  return backfill_table_->UpdateRowsProcessedForIndexTable(number_rows_processed);
+  return backfill_table_->UpdateRowsProcessedForIndexTable(num_rows_read_from_table_for_backfill,
+                                                           num_rows_backfilled_in_index);
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1370,8 +1690,8 @@ Status BackfillTablet::UpdateBackfilledUntil(
 
 Status GetSafeTimeForTablet::Launch() {
   tablet_->table()->AddTask(shared_from_this());
-  RETURN_NOT_OK_PREPEND(Run(), Substitute("Failed to send GetSafeTime request for $0. ",
-                                            tablet_->ToString()));
+  RETURN_NOT_OK_PREPEND(Run(), Format("Failed to send GetSafeTime request for $0. ",
+                                        tablet_->ToString()));
   // Need to print this after Run() because that's where it picks the TS which description()
   // needs.
   VLOG(3) << "Started GetSafeTimeForTablet : " << this->description();
@@ -1379,13 +1699,15 @@ Status GetSafeTimeForTablet::Launch() {
 }
 
 bool GetSafeTimeForTablet::SendRequest(int attempt) {
+  ADOPT_WAIT_STATE(wait_state_);
   VLOG(1) << __PRETTY_FUNCTION__;
   tserver::GetSafeTimeRequestPB req;
   req.set_dest_uuid(permanent_uuid());
   req.set_tablet_id(tablet_->tablet_id());
-  auto now = backfill_table_->master()->clock()->Now().ToUint64();
+  auto now = master_->clock()->Now().ToUint64();
   req.set_min_hybrid_time_for_backfill(min_cutoff_.ToUint64());
   req.set_propagated_hybrid_time(now);
+  req.set_only_abort_txns_not_using_table_locks(only_abort_txns_not_using_table_locks_);
 
   ts_admin_proxy_->GetSafeTimeAsync(req, &resp_, &rpc_, BindRpcCallback());
   VLOG(1) << "Send " << description() << " to " << permanent_uuid()
@@ -1395,6 +1717,7 @@ bool GetSafeTimeForTablet::SendRequest(int attempt) {
 }
 
 void GetSafeTimeForTablet::HandleResponse(int attempt) {
+  ADOPT_WAIT_STATE(wait_state_);
   VLOG(1) << __PRETTY_FUNCTION__;
   Status status = Status::OK();
   if (resp_.has_error()) {
@@ -1425,6 +1748,7 @@ void GetSafeTimeForTablet::HandleResponse(int attempt) {
 }
 
 void GetSafeTimeForTablet::UnregisterAsyncTaskCallback() {
+  ADOPT_WAIT_STATE(wait_state_);
   if (state() == MonitoredTaskState::kAborted) {
     VLOG(1) << " was aborted";
     return;
@@ -1448,8 +1772,7 @@ void GetSafeTimeForTablet::UnregisterAsyncTaskCallback() {
       VLOG(3) << "GetSafeTime for " << tablet_->ToString() << " got " << safe_time;
     }
   }
-  WARN_NOT_OK(backfill_table_->UpdateSafeTime(status, safe_time),
-    "Could not UpdateSafeTime");
+  callback_(status, safe_time);
 }
 
 BackfillChunk::BackfillChunk(std::shared_ptr<BackfillTablet> backfill_tablet,
@@ -1477,7 +1800,7 @@ Status BackfillChunk::Launch() {
   backfill_tablet_->tablet()->table()->AddTask(shared_from_this());
   Status status = Run();
   RETURN_NOT_OK_PREPEND(
-      status, Substitute(
+      status, Format(
                   "Failed to send backfill Chunk request for $0",
                   backfill_tablet_->tablet()->ToString()));
 
@@ -1516,6 +1839,7 @@ std::string BackfillChunk::description() const {
 }
 
 bool BackfillChunk::SendRequest(int attempt) {
+  ADOPT_WAIT_STATE(backfill_tablet_->wait_state());
   VLOG(1) << __PRETTY_FUNCTION__;
   if (indexes_being_backfilled_.empty()) {
     TransitionToFailedState(
@@ -1627,14 +1951,31 @@ void BackfillChunk::UnregisterAsyncTaskCallback() {
     status = STATUS_FORMAT(InternalError, "$0 in state $1", description(), state());
   }
 
+  // The BackfillIndexResponsePB from the tserver may not contain num_rows_backfilled_in_index
+  // during a rolling upgrade where the tserver is older than the master. Protobuf does not
+  // allow marking map fields as optional. Instead, if the sender does not include this field,
+  // we receive an empty map. In this case, we will forward an empty map. Number of rows inserted
+  // will not be updated for this chunk and no other special handling is needed.
+  for (const auto& [index_id, num_rows_backfilled] : resp_.num_rows_backfilled_in_index()) {
+    if (num_rows_backfilled_in_index_.find(index_id) ==
+        num_rows_backfilled_in_index_.end()) {
+      num_rows_backfilled_in_index_.emplace(index_id, 0);
+    }
+    num_rows_backfilled_in_index_[index_id] += num_rows_backfilled;
+  }
+
   if (resp_.has_backfilled_until()) {
     WARN_NOT_OK(
         backfill_tablet_->Done(
-            status, resp_.backfilled_until(), resp_.number_rows_processed(), failed_indexes),
+            status, resp_.backfilled_until(), resp_.num_rows_read_from_table_for_backfill(),
+            num_rows_backfilled_in_index_,
+            failed_indexes),
         "Failed marking BackfillTablet as done.");
   } else {
     WARN_NOT_OK(
-        backfill_tablet_->Done(status, std::nullopt, resp_.number_rows_processed(), failed_indexes),
+        backfill_tablet_->Done(status, std::nullopt, resp_.num_rows_read_from_table_for_backfill(),
+                               num_rows_backfilled_in_index_,
+        failed_indexes),
         "Failed marking BackfillTablet as done.");
   }
 }

@@ -253,6 +253,7 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 	Oid			oldRelId = InvalidOid;
 	bool		retry = false;
 	bool		missing_ok = (flags & RVR_MISSING_OK) != 0;
+	uint64		yb_inval_count;
 
 	/* verify that flags do no conflict */
 	Assert(!((flags & RVR_NOWAIT) && (flags & RVR_SKIP_LOCKED)));
@@ -294,6 +295,7 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		 * have been processed that might require a do-over.
 		 */
 		inval_count = SharedInvalidMessageCounter;
+		yb_inval_count = YbGetCatCacheDeltaRefreshes();
 
 		/*
 		 * Some non-default relpersistence value may have been specified.  The
@@ -417,7 +419,8 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		/*
 		 * If no invalidation message were processed, we're done!
 		 */
-		if (inval_count == SharedInvalidMessageCounter)
+		if (inval_count == SharedInvalidMessageCounter &&
+			yb_inval_count == YbGetCatCacheDeltaRefreshes())
 			break;
 
 		/*
@@ -552,6 +555,7 @@ RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 	Oid			nspid;
 	Oid			oldnspid = InvalidOid;
 	bool		retry = false;
+	uint64		yb_inval_count;
 
 	/*
 	 * We check the catalog name and then ignore it.
@@ -577,6 +581,7 @@ RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 		AclResult	aclresult;
 
 		inval_count = SharedInvalidMessageCounter;
+		yb_inval_count = YbGetCatCacheDeltaRefreshes();
 
 		/* Look up creation namespace and check for existing relation. */
 		nspid = RangeVarGetCreationNamespace(relation);
@@ -629,7 +634,8 @@ RangeVarGetAndCheckCreationNamespace(RangeVar *relation,
 		}
 
 		/* If no invalidation message were processed, we're done! */
-		if (inval_count == SharedInvalidMessageCounter)
+		if (inval_count == SharedInvalidMessageCounter &&
+			yb_inval_count == YbGetCatCacheDeltaRefreshes())
 			break;
 
 		/* Something may have changed, so recheck our work. */
@@ -1364,7 +1370,7 @@ MatchNamedCall(HeapTuple proctup, int nargs, List *argnames,
 	Oid		   *p_argtypes;
 	char	  **p_argnames;
 	char	   *p_argmodes;
-	bool		arggiven[FUNC_MAX_ARGS];
+	bool	   *arggiven;
 	bool		isnull;
 	int			ap;				/* call args position */
 	int			pp;				/* proargs position */
@@ -1388,8 +1394,8 @@ MatchNamedCall(HeapTuple proctup, int nargs, List *argnames,
 	Assert(include_out_arguments ? (pronargs == pronallargs) : (pronargs <= pronallargs));
 
 	/* initialize state for matching */
-	*argnumbers = (int *) palloc(pronargs * sizeof(int));
-	memset(arggiven, false, pronargs * sizeof(bool));
+	*argnumbers = palloc_array(int, pronargs);
+	arggiven = palloc0_array(bool, pronallargs);
 
 	/* there are numposargs positional args before the named args */
 	for (ap = 0; ap < numposargs; ap++)
@@ -4341,6 +4347,12 @@ RemoveTempRelationsCallback(int code, Datum arg)
 	{
 		/* Need to ensure we have a usable transaction. */
 		AbortOutOfAnyTransaction();
+		/*
+		 * YB: Take a fresh origination time.  The one from the backend's
+		 * last message may predate a StartPersisting, which would reject
+		 * this cleanup and leave the temporary relations behind.
+		 */
+		YbRefreshOriginationTime();
 		StartTransactionCommand();
 		PushActiveSnapshot(GetTransactionSnapshot());
 
@@ -4738,7 +4750,7 @@ YbConvertToHex(const unsigned char *src, size_t len, char *dest)
 static char *
 YbBuildTempNameSuffix(YbTempNamespaceSuffixBuffer *buf)
 {
-	char	   *tail = YbConvertToHex(YBCGetLocalTserverUuid(), UUID_LEN, buf->data);
+	char	   *tail = YbConvertToHex(YbGetLocalTServerUuid(), UUID_LEN, buf->data);
 
 	*(tail++) = '_';
 	*tail = 0;

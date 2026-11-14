@@ -10,15 +10,20 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <optional>
+#include <string>
+
 #include "yb/cdc/cdc_state_table.h"
 #include "yb/cdc/cdcsdk_virtual_wal.h"
 #include "yb/cdc/xrepl_stream_metadata.h"
 
+#include "yb/client/client.h"
 #include "yb/common/entity_ids.h"
 
 #include "yb/master/sys_catalog_constants.h"
 
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/status_format.h"
 
 // TODO(22655): Remove the below macro once YB_LOG_EVERY_N_SECS_OR_VLOG() is fixed.
 #define YB_CDC_LOG_WITH_PREFIX_EVERY_N_SECS_OR_VLOG(oss, n_secs, verbose_level) \
@@ -46,39 +51,38 @@
     } \
   } while (0)
 
-#define GET_RELKIND_FROM_PG_CLASS_RECORD(record) \
-  record->row_message().new_tuple().Get(16).pg_catalog_value().int8_value()
-
-#define GET_PUBOID_FROM_PG_PUBLICATION_REL_RECORD(record) \
-  record->row_message().new_tuple().Get(1).pg_catalog_value().uint32_value()
+DEFINE_RUNTIME_uint32(cdcsdk_vwal_tablets_to_poll_batch_size, 200,
+    "The maximum number of tablets to poll in a single GetConsistentChanges call. If there are "
+    "more tablets to be polled, then an empty response is sent in current call.");
 
 DEFINE_RUNTIME_uint32(cdcsdk_max_consistent_records, 500,
     "Controls the maximum number of records sent in GetConsistentChanges response. Only used when "
     "cdc_vwal_use_byte_threshold_for_consistent_changes flag is set to false.");
 
-DEFINE_RUNTIME_uint64(
-    cdcsdk_publication_list_refresh_interval_secs, 900 /* 15 mins */,
+DEFINE_RUNTIME_uint64(cdcsdk_publication_list_refresh_interval_secs, 900 /* 15 mins */,
     "Interval in seconds at which the table list in the publication will be refreshed");
 
-DEFINE_RUNTIME_uint64(
-    cdcsdk_vwal_getchanges_resp_max_size_bytes, 4_MB,
+DEFINE_RUNTIME_uint64(cdcsdk_vwal_getchanges_resp_max_size_bytes, 4_MB,
     "Max size (in bytes) of GetChanges response for all GetChanges requests sent "
     "from Virtual WAL.");
 
-DEFINE_test_flag(
-    bool, cdcsdk_use_microseconds_refresh_interval, false,
+DEFINE_test_flag(bool, cdcsdk_use_microseconds_refresh_interval, false,
     "Used in tests to simulate commit time ties of publication refresh record with transactions. "
     "When this flag is set to true the value of FLAGS_cdcsdk_publication_list_refresh_interval_secs"
     " will be ignored and publication refresh interval will be set to "
     "cdcsdk_publication_list_refresh_interval_micros.");
 
-DEFINE_test_flag(
-    uint64, cdcsdk_publication_list_refresh_interval_micros, 300000000 /* 5 minutes */,
+DEFINE_test_flag(uint64, cdcsdk_publication_list_refresh_interval_micros, 300000000 /* 5 minutes */,
     "Interval in micro seconds at which the table list in the publication will be refreshed. This "
     "will be used only when cdcsdk_use_microseconds_refresh_interval is set to true");
 
-DEFINE_RUNTIME_bool(
-    cdcsdk_enable_dynamic_table_support, true,
+DEFINE_test_flag(uint64, cdcsdk_publication_list_refresh_interval_ht_delta, 0,
+    "When non-zero, the publication refresh interval is this raw HybridTime delta and the interval "
+    "flags above are ignored. Unlike a microseconds based interval, this lets tests place the "
+    "publication refresh record exactly at a transaction's commit time, including its logical "
+    "component.");
+
+DEFINE_RUNTIME_bool(cdcsdk_enable_dynamic_table_support, true,
     "This flag can be used to switch the dynamic addition of tables ON or OFF.");
 
 DEFINE_RUNTIME_bool(cdc_use_byte_threshold_for_vwal_changes, true,
@@ -98,15 +102,44 @@ DEFINE_RUNTIME_bool(cdcsdk_update_restart_time_when_nothing_to_stream, true,
     "equal to the last shipped lsn");
 TAG_FLAG(cdcsdk_update_restart_time_when_nothing_to_stream, advanced);
 
-DEFINE_test_flag(bool, cdcsdk_fail_before_updating_cdc_state, false,
-    "Used in tests to simulate a failure where we end up truncating the local commit map "
-    "but fail to update the same entries in the cdc_state table.");
+DEFINE_test_flag(uint32, cdcsdk_vwal_getchanges_rpc_delay_ms, 0,
+    "Delay in milliseconds to simulate a slow GetChanges RPC call.");
+
+DEFINE_RUNTIME_bool(cdc_skip_unqualified_tables_for_polling, false,
+    "When enabled, VWAL will skip adding expired / not-of-interest tables to the polling list.");
 
 DECLARE_uint64(cdc_stream_records_threshold_size_bytes);
 DECLARE_bool(ysql_yb_enable_consistent_replication_from_hash_range);
 DECLARE_bool(ysql_yb_enable_implicit_dynamic_tables_logical_replication);
+DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
+DECLARE_bool(cdc_enable_local_rpc_in_virtual_wal);
+DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
 
 namespace yb::cdc {
+
+namespace {
+
+// Look up a pg_catalog column by name.
+#define DEFINE_GET_PG_CATALOG_COLUMN(Type, type_name, capitalize_type_name) \
+  std::optional<Type> GetPgCatalog##capitalize_type_name##Column( \
+      const RowMessage& row_message, const std::string& col_name, bool use_new_tuple) { \
+    const auto& tuple = use_new_tuple ? row_message.new_tuple() : row_message.old_tuple(); \
+    for (const auto& col : tuple) { \
+      if (col.has_column_name() && col.column_name() == col_name && col.has_pg_catalog_value() && \
+          col.pg_catalog_value().has_##type_name##_value()) { \
+        return col.pg_catalog_value().type_name##_value(); \
+      } \
+    } \
+    return std::nullopt; \
+  }
+
+DEFINE_GET_PG_CATALOG_COLUMN(uint32_t, uint32, Uint32)
+// Protobuf represents int8 as int32.
+DEFINE_GET_PG_CATALOG_COLUMN(int32_t, int8, Int8)
+
+#undef DEFINE_GET_PG_CATALOG_COLUMN
+
+}  // namespace
 
 using RecordInfo = CDCSDKVirtualWAL::RecordInfo;
 using TabletRecordInfoPair = CDCSDKVirtualWAL::TabletRecordInfoPair;
@@ -131,6 +164,7 @@ std::string CDCSDKVirtualWAL::GetChangesRequestInfo::ToString() const {
   result += Format(", write_id: $0", write_id);
   result += Format(", safe_hybrid_time: $0", safe_hybrid_time);
   result += Format(", wal_segment_index: $0", wal_segment_index);
+  result += Format(", max_index_in_sort_window: $0", max_index_in_sort_window);
 
   return result;
 }
@@ -146,8 +180,7 @@ bool CDCSDKVirtualWAL::IsTabletEligibleForVWAL(
     const std::string& tablet_id, const PartitionPB& tablet_partition_pb) {
   dockv::Partition tablet_partition;
   dockv::Partition::FromPB(tablet_partition_pb, &tablet_partition);
-  const auto& [tablet_start_hash_range, _] =
-      dockv::PartitionSchema::GetHashPartitionBounds(tablet_partition);
+  const auto tablet_start_hash_range = tablet_partition.GetKeyStartAsHashCode();
   VLOG_WITH_PREFIX(1) << "tablet " << tablet_id << " has start range: " << tablet_start_hash_range;
   return (tablet_start_hash_range >= slot_hash_range_->start_range) &&
          (tablet_start_hash_range < slot_hash_range_->end_range);
@@ -198,8 +231,9 @@ Status CDCSDKVirtualWAL::CheckHashRangeConstraints(const CDCStateTableEntry& slo
 }
 
 Status CDCSDKVirtualWAL::InitVirtualWALInternal(
-    std::unordered_set<TableId> table_list, const HostPort hostport, const CoarseTimePoint deadline,
-    std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
+    std::unordered_set<TableId> table_list,
+    const std::unordered_map<uint32_t, uint32_t>& oid_to_relfilenode, const HostPort hostport,
+    const CoarseTimePoint deadline, std::unique_ptr<ReplicationSlotHashRange> slot_hash_range,
     const std::unordered_set<uint32_t>& publications_list, bool pub_all_tables) {
   DCHECK_EQ(publication_table_list_.size(), 0);
   LOG_WITH_PREFIX(INFO) << "Publication table list: " << AsString(table_list);
@@ -216,21 +250,65 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
                           << ", end_hash_range: " << slot_hash_range_->end_range;
     RETURN_NOT_OK(CheckHashRangeConstraints(*slot_entry_opt));
   }
+  auto stream = VERIFY_RESULT(cdc_service_->GetStream(stream_id_));
 
-  if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
+  detect_publication_changes_implicitly_ =
+      stream->GetDetectPublicationChangesImplicitly().value_or(false);
+  if (detect_publication_changes_implicitly_ &&
+      !FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
+    return STATUS_FORMAT(
+        IllegalState,
+        "Cannot stream using a slot which has detect_publication_changes_implicitly set to true "
+        "while the flag ysql_yb_enable_implicit_dynamic_tables_logical_replication is disabled.");
+  }
+
+  if (detect_publication_changes_implicitly_ && !stream->IsNotificationSlot() &&
+      FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+    const auto database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(stream->GetNamespaceId()));
+    const auto stream_table_ids = stream->GetTableIds();
+    for (const auto table_oid : {kPgAttributeTableOid, kPgPublicationRelPrpubidIndexOid}) {
+      SCHECK_FORMAT(
+          std::ranges::find(stream_table_ids, GetPgsqlTableId(database_oid, table_oid)) !=
+              stream_table_ids.end(),
+          IllegalState,
+          "Replication slot $0 lacks the catalog tables used to decode transactional DDL. Stop "
+          "its consumer and run 'yb-admin prepare_replication_slots_for_transactional_ddl $0'",
+          stream->GetReplicationSlotName().value_or(stream_id_.ToString()));
+    }
+  }
+
+  if (detect_publication_changes_implicitly_) {
     pub_all_tables_ = pub_all_tables;
     publications_list_ = std::move(publications_list);
 
     // Add the PG catalog tables to the table_list.
-    auto stream = VERIFY_RESULT(cdc_service_->GetStream(stream_id_));
     auto namespace_id = stream->GetNamespaceId();
-    auto pg_database_oid = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
-    pg_class_table_id_ = GetPgsqlTableId(pg_database_oid, kPgClassTableOid);
-    pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid, kPgPublicationRelOid);
+    pg_database_oid_ = VERIFY_RESULT(GetPgsqlDatabaseOid(namespace_id));
+    pg_class_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgClassTableOid);
+    pg_publication_rel_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationRelOid);
+    pg_replication_origin_table_id_ = GetPgsqlTableId(kTemplate1Oid, kPgReplicationOriginOid);
+    pg_publication_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgPublicationOid);
     table_list.emplace(pg_class_table_id_);
     table_list.emplace(pg_publication_rel_table_id_);
-    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class and pg_publication_rel "
-                           "to the polling list.";
+    table_list.emplace(pg_replication_origin_table_id_);
+    table_list.emplace(pg_publication_table_id_);
+    if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+      pg_attribute_table_id_ = GetPgsqlTableId(pg_database_oid_, kPgAttributeTableOid);
+      table_list.emplace(pg_attribute_table_id_);
+      pg_publication_rel_prpubid_index_table_id_ =
+          GetPgsqlTableId(pg_database_oid_, kPgPublicationRelPrpubidIndexOid);
+      table_list.emplace(pg_publication_rel_prpubid_index_table_id_);
+    }
+    VLOG_WITH_PREFIX(1) << "Successfully added the catalog tables pg_class"
+                        << (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl
+                                ? ", pg_attribute, pg_publication_rel_prpubid_index"
+                                : "")
+                        << ", pg_publication_rel, pg_replication_origin and pg_publication to the "
+                           "polling list.";
+  }
+
+  if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+    oid_to_relfilenode_ = std::move(oid_to_relfilenode);
   }
 
   for (const auto& table_id : table_list) {
@@ -240,7 +318,7 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
     if (!s.ok()) {
       s = s.CloneAndPrepend(Format(
           "Error fetching tablet list & checkpoints for table_id $0: $1", table_id));
-      LOG_WITH_PREFIX(DFATAL) << s;
+      LOG_WITH_PREFIX(WARNING) << s;
       return s;
     }
     publication_table_list_.insert(table_id);
@@ -281,6 +359,51 @@ Status CDCSDKVirtualWAL::InitVirtualWALInternal(
   return Status::OK();
 }
 
+Status CDCSDKVirtualWAL::ValidateTabletListCoverage(
+    const TableId& table_id, const GetTabletListToPollForCDCResponsePB& resp) const {
+  // Uncovered key range is [gap_start_key, gap_end_key) where an empty key denotes the start / end
+  // of the hash range. Error unless it lies entirely outside the slot's hash range.
+  auto check_gap = [&](const std::string& gap_start_key, const std::string& gap_end_key) -> Status {
+    if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range && slot_hash_range_) {
+      constexpr uint32_t kHashRangeEnd = std::numeric_limits<uint16_t>::max() + 1;
+      const uint32_t gap_start_hash =
+          gap_start_key.empty() ? 0
+                                : dockv::PartitionSchema::DecodeMultiColumnHashValue(gap_start_key);
+      const uint32_t gap_end_hash =
+          gap_end_key.empty() ? kHashRangeEnd
+                              : dockv::PartitionSchema::DecodeMultiColumnHashValue(gap_end_key);
+      if (gap_start_hash >= slot_hash_range_->end_range ||
+          gap_end_hash <= slot_hash_range_->start_range) {
+        return Status::OK();
+      }
+    }
+    return STATUS_FORMAT(
+        TryAgain, "Tablets of table $0 covering the key range [0x$1, 0x$2) are not pollable yet",
+        table_id, Slice(gap_start_key).ToDebugHexString(), Slice(gap_end_key).ToDebugHexString());
+  };
+
+  std::vector<std::pair<std::string, std::string>> ranges;
+  ranges.reserve(resp.tablet_checkpoint_pairs_size());
+  for (const auto& tablet_checkpoint_pair : resp.tablet_checkpoint_pairs()) {
+    const auto& partition = tablet_checkpoint_pair.tablet_locations().partition();
+    ranges.emplace_back(partition.partition_key_start(), partition.partition_key_end());
+  }
+  std::sort(ranges.begin(), ranges.end());
+
+  std::string uncovered_key_start = "";
+  // Each range is [start_key, end_key).
+  for (const auto& [start_key, end_key] : ranges) {
+    if (start_key > uncovered_key_start) {
+      RETURN_NOT_OK(check_gap(uncovered_key_start, start_key));
+    }
+    if (end_key.empty()) {
+      return Status::OK();
+    }
+    uncovered_key_start = std::max(uncovered_key_start, end_key);
+  }
+  return check_gap(uncovered_key_start, "");
+}
+
 Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
     const TableId table_id, const HostPort hostport, const CoarseTimePoint deadline,
     const TabletId& parent_tablet_id) {
@@ -293,8 +416,8 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
   if (!parent_tablet_id.empty()) {
     req.set_tablet_id(parent_tablet_id);
   }
-  // TODO(20946): Change this RPC call to a local call.
-  auto cdc_proxy = cdc_service_->GetCDCServiceProxy(hostport);
+
+  auto cdc_proxy = GetCDCServiceProxy(hostport);
   rpc::RpcController rpc;
   rpc.set_deadline(deadline);
   auto s = cdc_proxy->GetTabletListToPollForCDC(req, &resp, &rpc);
@@ -321,10 +444,17 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
   // parent_tablet_id will be non-empty in case of tablet split. Hence, add children tablet entries
   // in all relevant maps & then remove parent tablet's entry from all relevant maps.
   if (!parent_tablet_id.empty()) {
-    std::vector<TabletId> children_tablets;
+    std::vector<std::pair<TabletId, GetChangesRequestInfo>> children_tablet_to_next_req_info;
     for (const auto& tablet_checkpoint_pair : resp.tablet_checkpoint_pairs()) {
       auto tablet_id = tablet_checkpoint_pair.tablet_locations().tablet_id();
-      children_tablets.push_back(tablet_id);
+      auto checkpoint = tablet_checkpoint_pair.cdc_sdk_checkpoint();
+      GetChangesRequestInfo info;
+      info.from_op_id = OpId::FromPB(checkpoint);
+      info.write_id = checkpoint.write_id();
+      info.safe_hybrid_time = checkpoint.snapshot_time();
+      info.wal_segment_index = 0;
+      info.max_index_in_sort_window = 0;
+      children_tablet_to_next_req_info.emplace_back(tablet_id, info);
     }
 
     RSTATUS_DCHECK(
@@ -342,24 +472,52 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
     // happen that on the 1st GetChanges call on the parent tablet, we might get the split error and
     // so, we might not even add an entry for the parent tablet in the last_sent_req_map.
 
-    RETURN_NOT_OK(UpdateTabletMapsOnSplit(parent_tablet_id, children_tablets));
+    RETURN_NOT_OK(UpdateTabletMapsOnSplit(parent_tablet_id, children_tablet_to_next_req_info));
     return Status::OK();
   }
 
+  RETURN_NOT_OK(ValidateTabletListCoverage(table_id, resp));
+
   for (const auto& tablet_checkpoint_pair : resp.tablet_checkpoint_pairs()) {
     auto tablet_id = tablet_checkpoint_pair.tablet_locations().tablet_id();
+    TabletStreamInfo tablet_info = {.stream_id = stream_id_, .tablet_id = tablet_id};
+    auto entry_opt = VERIFY_RESULT(cdc_service_->cdc_state_table_->TryFetchEntry(
+        {tablet_id, stream_id_}, CDCStateTableEntrySelector().IncludeActiveTime()));
+    RSTATUS_DCHECK(
+        entry_opt && entry_opt->active_time.has_value(), NotFound,
+        Format(
+            "Unexpectedly could not find active time in the state table entry for tablet: $0, "
+            "stream: $1",
+            tablet_id, stream_id_));
+
     if (FLAGS_ysql_yb_enable_consistent_replication_from_hash_range && slot_hash_range_) {
       DCHECK(tablet_checkpoint_pair.has_tablet_locations());
       DCHECK(tablet_checkpoint_pair.tablet_locations().has_partition());
       if (!IsTabletEligibleForVWAL(
-              tablet_id, tablet_checkpoint_pair.tablet_locations().partition())) {
+        tablet_id, tablet_checkpoint_pair.tablet_locations().partition())) {
+          continue;
+        }
+    }
+
+    // Skip adding the tablet to the polling list if it is expired / not-of-interest, as this will
+    // render the slot useless.
+    if (cdc_service_->CheckTabletExpiredOrNotOfInterest(tablet_info, *entry_opt->active_time)) {
+      if (FLAGS_cdc_skip_unqualified_tables_for_polling) {
+        LOG(WARNING) << "Tablet: " << tablet_id
+                     << " is expired / not of interest for stream: " << stream_id_
+                     << ". Will not add it to the VWAL's polling list.";
         continue;
+      } else {
+        return STATUS_FORMAT(
+            IllegalState, Format(
+                              "Cannot add tablet: $0 to the polling list as it has been "
+                              "unqualified for stream: $1. To skip adding this tablet and proceed "
+                              "enable the flag cdc_skip_unqualified_tables_for_polling.",
+                              tablet_id, stream_id_));
       }
     }
 
-    if (!tablet_id_to_table_id_map_.contains(tablet_id)) {
-      tablet_id_to_table_id_map_[tablet_id].insert(table_id);
-    }
+    tablet_id_to_table_id_map_[tablet_id].insert(table_id);
     auto checkpoint = tablet_checkpoint_pair.cdc_sdk_checkpoint();
     if (!tablet_next_req_map_.contains(tablet_id)) {
       GetChangesRequestInfo info;
@@ -367,6 +525,7 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
       info.write_id = checkpoint.write_id();
       info.safe_hybrid_time = checkpoint.snapshot_time();
       info.wal_segment_index = 0;
+      info.max_index_in_sort_window = 0;
       tablet_next_req_map_[tablet_id] = info;
       VLOG_WITH_PREFIX(1) << "Adding entry in tablet_next_req map for tablet_id: " << tablet_id
                           << " table_id: " << table_id
@@ -383,7 +542,9 @@ Status CDCSDKVirtualWAL::GetTabletListAndCheckpoint(
 }
 
 Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
-    const TabletId& parent_tablet_id, const std::vector<TabletId> children_tablets) {
+    const TabletId& parent_tablet_id,
+    const std::vector<std::pair<TabletId, GetChangesRequestInfo>>
+        children_tablet_to_next_req_info) {
   // First add children tablet entries in all relevant maps and initialise them with the values of
   // the parent tablet, then erase parent tablet's entry from these maps.
   const auto parent_tablet_table_id = tablet_id_to_table_id_map_.at(parent_tablet_id);
@@ -403,7 +564,7 @@ Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
     parent_last_sent_req_info.safe_hybrid_time = parent_next_req_info.safe_hybrid_time;
   }
 
-  for (const auto& child_tablet_id : children_tablets) {
+  for (const auto& [child_tablet_id, next_req_info] : children_tablet_to_next_req_info) {
     DCHECK(!tablet_id_to_table_id_map_.contains(child_tablet_id));
     tablet_id_to_table_id_map_[child_tablet_id] = parent_tablet_table_id;
     tablet_id_to_table_id_map_.erase(parent_tablet_id);
@@ -416,11 +577,6 @@ Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
       VLOG_WITH_PREFIX(4) << "Removed tablet queue for parent tablet_id: " << parent_tablet_id;
     }
 
-    DCHECK(!tablet_last_sent_req_map_.contains(child_tablet_id));
-    tablet_last_sent_req_map_[child_tablet_id] = parent_last_sent_req_info;
-    VLOG_WITH_PREFIX(4) << "Added entry in tablet_last_sent_req_map_ for child tablet_id: "
-                        << child_tablet_id
-                        << " with last_sent_request_info: " << parent_last_sent_req_info.ToString();
     if (tablet_last_sent_req_map_.contains(parent_tablet_id)) {
       tablet_last_sent_req_map_.erase(parent_tablet_id);
       VLOG_WITH_PREFIX(4) << "Removed entry in tablet_last_sent_req_map_ for parent tablet_id: "
@@ -429,9 +585,15 @@ Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
 
     DCHECK(!tablet_next_req_map_.contains(child_tablet_id));
     tablet_next_req_map_[child_tablet_id] = parent_next_req_info;
+    if (next_req_info.from_op_id > parent_next_req_info.from_op_id) {
+      tablet_next_req_map_[child_tablet_id].from_op_id = next_req_info.from_op_id;
+    }
+    if (next_req_info.safe_hybrid_time > parent_next_req_info.safe_hybrid_time) {
+      tablet_next_req_map_[child_tablet_id].safe_hybrid_time = next_req_info.safe_hybrid_time;
+    }
     VLOG_WITH_PREFIX(4) << "Added entry in tablet_next_req_map_ for child tablet_id: "
                         << child_tablet_id << " with next getchanges_request_info: "
-                        << parent_next_req_info.ToString();
+                        << tablet_next_req_map_[child_tablet_id].ToString();
     if (tablet_next_req_map_.contains(parent_tablet_id)) {
       tablet_next_req_map_.erase(parent_tablet_id);
       VLOG_WITH_PREFIX(4) << "Removed entry in tablet_next_req_map_ for parent tablet_id: "
@@ -442,27 +604,20 @@ Status CDCSDKVirtualWAL::UpdateTabletMapsOnSplit(
   for (auto& entry : commit_meta_and_last_req_map_) {
     auto& last_req_map = entry.second.last_sent_req_for_begin_map;
     if (last_req_map.contains(parent_tablet_id)) {
-      auto parent_tablet_req_info = last_req_map.at(parent_tablet_id);
-      for (const auto& child_tablet_id : children_tablets) {
-        DCHECK(!last_req_map.contains(child_tablet_id));
-        last_req_map[child_tablet_id] = parent_tablet_req_info;
-      }
       // Delete parent's tablet entry
       last_req_map.erase(parent_tablet_id);
-      VLOG_WITH_PREFIX(4)
-          << "Succesfully added entries in last_sent_req_for_begin_map corresponding to "
-             "commit_lsn: "
-          << entry.first << " for child tablets: " << children_tablets[0] << " &  "
-          << children_tablets[1] << " and removed entry for parent tablet_id: " << parent_tablet_id;
+      VLOG_WITH_PREFIX(4) << "Succesfully removed entry for parent tablet_id: " << parent_tablet_id
+                          << "from last_sent_req_for_begin_map corresponding to commit_lsn: "
+                          << entry.first;
     }
   }
 
-  LOG_WITH_PREFIX(INFO) << "Succesfully replaced parent tablet " << parent_tablet_id
-                        << "with children tablets " << AsString(children_tablets)
-                        << "with last sent GetChanges req "
-                        << tablet_last_sent_req_map_[children_tablets[0]].ToString()
-                        << "and next Getchanges req "
-                        << tablet_next_req_map_[children_tablets[0]].ToString();
+  LOG_WITH_PREFIX(INFO)
+      << "Succesfully replaced parent tablet " << parent_tablet_id << " with children tablets "
+      << children_tablet_to_next_req_info[0].first << " [next Getchanges req: "
+      << tablet_next_req_map_[children_tablet_to_next_req_info[0].first].ToString() << "] & "
+      << children_tablet_to_next_req_info[1].first << " [next Getchanges req: "
+      << tablet_next_req_map_[children_tablet_to_next_req_info[1].first].ToString() << "]";
 
   return Status::OK();
 }
@@ -510,7 +665,7 @@ Status CDCSDKVirtualWAL::InitLSNAndTxnIDGenerators(
   last_decided_pub_refresh_time =
       ParseLastDecidedPubRefreshTime(*entry_opt.last_decided_pub_refresh_time);
 
-  last_persisted_record_id_commit_time_ = *entry_opt.record_id_commit_time;
+  last_persisted_record_id_commit_time_ = HybridTime(*entry_opt.record_id_commit_time);
   // Values from the slot's entry will be used to form a unique record ID corresponding to a COMMIT
   // record with commit_time set to the record_id_commit_time field of the state table.
   std::string commit_record_docdb_txn_id = "";
@@ -518,7 +673,7 @@ Status CDCSDKVirtualWAL::InitLSNAndTxnIDGenerators(
   std::string commit_record_primary_key = "";
   last_seen_unique_record_id_ = std::make_shared<CDCSDKUniqueRecordID>(CDCSDKUniqueRecordID(
       false /* publication_refresh_record*/, RowMessage::COMMIT,
-      last_persisted_record_id_commit_time_, commit_record_docdb_txn_id,
+      last_persisted_record_id_commit_time_.ToUint64(), commit_record_docdb_txn_id,
       std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint32_t>::max(),
       commit_record_table_id, commit_record_primary_key));
 
@@ -527,7 +682,7 @@ Status CDCSDKVirtualWAL::InitLSNAndTxnIDGenerators(
   last_shipped_commit.commit_record_unique_id = last_seen_unique_record_id_;
   last_shipped_commit.last_pub_refresh_time = last_pub_refresh_time;
 
-  virtual_wal_safe_time_ = HybridTime(last_persisted_record_id_commit_time_);
+  virtual_wal_safe_time_ = last_persisted_record_id_commit_time_;
 
   return Status::OK();
 }
@@ -546,14 +701,19 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
   MicrosecondsInt64 time_in_get_changes_micros = 0;
 
   std::unordered_set<TabletId> tablet_to_poll_list;
+  // We will poll only a maximum of 'FLAGS_cdcsdk_vwal_tablets_to_poll_batch_size' empty tablet
+  // queues. If there are more than that, then their ids will be stored in 'empty_tablet_queues'.
+  std::vector<TabletId> empty_tablet_queues;
   for (const auto& tablet_queue : tablet_queues_) {
     auto tablet_id = tablet_queue.first;
     auto records_queue = tablet_queue.second;
 
     if (records_queue.empty()) {
       if (tablet_id == kPublicationRefreshTabletID) {
-        if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
-          // Delete the empty pub refresh tablet queue, since it will be no longer used.
+        if (detect_publication_changes_implicitly_) {
+          // Delete the empty pub refresh tablet queue, since it will be no longer used. Ideally we
+          // will never reach here, since pub refresh queue is not created when
+          // detect_publication_changes_implicitly_ is true.
           tablet_queues_.erase(kPublicationRefreshTabletID);
         } else {
           // Before shipping any LSN with commit time greater than the last_pub_refresh_time, we
@@ -561,7 +721,11 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
           RETURN_NOT_OK(PushNextPublicationRefreshRecord());
         }
       } else {
-        tablet_to_poll_list.insert(tablet_id);
+        if (tablet_to_poll_list.size() < FLAGS_cdcsdk_vwal_tablets_to_poll_batch_size) {
+          tablet_to_poll_list.insert(tablet_id);
+        } else {
+          empty_tablet_queues.push_back(tablet_id);
+        }
       }
     }
   }
@@ -572,47 +736,86 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
   }
 
   TabletRecordPriorityQueue sorted_records;
-  std::vector<TabletId> empty_tablet_queues;
-  for (const auto& entry : tablet_queues_) {
-    auto s = AddRecordToVirtualWalPriorityQueue(entry.first, &sorted_records);
-    if (!s.ok()) {
-      VLOG_WITH_PREFIX(1)
-          << "Couldnt add entries to the VirtualWAL Queue for stream_id: " << stream_id_
-          << " and tablet_id: " << entry.first;
-      RETURN_NOT_OK(s.CloneAndReplaceCode(Status::Code::kTryAgain));
+  // We will hold off on adding the records to the virtual WAL priority queue until we have polled
+  // all the empty tablet queues. So once there is no tablet in 'empty_tablet_queues', we can add
+  // the records from tablet_queues_ to the priority queue.
+  if (empty_tablet_queues.empty()) {
+    for (const auto& entry : tablet_queues_) {
+      auto s = AddRecordToVirtualWalPriorityQueue(entry.first, &sorted_records);
+      if (!s.ok()) {
+        VLOG_WITH_PREFIX(1) << "Couldnt add entries to the VirtualWAL Queue for stream_id: "
+                            << stream_id_ << " and tablet_id: " << entry.first;
+        RETURN_NOT_OK(s.CloneAndReplaceCode(Status::Code::kTryAgain));
+      }
     }
   }
 
   GetConsistentChangesRespMetadata metadata;
   uint64_t resp_records_size = 0;
+  // We won't send any record in the response until we have polled all the empty tablet queues. So
+  // once there is no tablet in 'empty_tablet_queues', we can start populating the records in the
+  // response.
   while (CanAddMoreRecords(resp_records_size, resp->cdc_sdk_proto_records_size()) &&
-         !sorted_records.empty() && empty_tablet_queues.size() == 0) {
+         !sorted_records.empty() && empty_tablet_queues.empty()) {
     auto tablet_record_info_pair = VERIFY_RESULT(
         GetNextRecordToBeShipped(&sorted_records, &empty_tablet_queues, hostport, deadline));
     const auto tablet_id = tablet_record_info_pair.first;
     const auto unique_id = tablet_record_info_pair.second.first;
     auto record = tablet_record_info_pair.second.second;
 
-    // TODO(#27686): We should only send a publication refresh signal to the walsender based on
-    // catalog tablet records when the pub refresh tablet queue is deleted. In case of streams that
-    // are upgraded from a version which did not have this mechanism we need to keep the existing
-    // pub refresh mechanism until we have reached the point in time at which retention barriers
-    // were set on the sys catalog tablet.
     if (tablet_id == master::kSysCatalogTabletId) {
-      auto pub_refresh_required =
+      const auto pub_refresh_trigger =
           DeterminePubRefreshFromMasterRecord(tablet_record_info_pair.second);
-      if (pub_refresh_required) {
+      if (pub_refresh_trigger != PubRefreshTrigger::kNone) {
+        const bool explicit_alter_pub_detected =
+            pub_refresh_trigger == PubRefreshTrigger::kPublicationTableChanged ||
+            pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated;
+        bool needs_table_list_refresh = true;
         last_pub_refresh_time = unique_id->GetCommitTime();
-        resp->set_needs_publication_table_list_refresh(true);
+        if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+          DCHECK(record->row_message().has_record_time());
+          DCHECK(record->row_message().has_transaction_id());
+          // We don't advance last_seen_unique_record_id_ for a table rewrite, since the rewritten
+          // rows into the new DocDB table are written before the pg_class entry.
+          if (pub_refresh_trigger != PubRefreshTrigger::kTableRewritten) {
+            last_seen_unique_record_id_ = unique_id;
+          }
+
+          if (pub_refresh_trigger == PubRefreshTrigger::kPublicationUpdated) {
+            // If the publication properties are updated, we don't need to refresh the table list.
+            // For example: ALTER PUBLICATION SET (publish = 'insert');
+            needs_table_list_refresh = false;
+          } else if (pub_refresh_trigger != PubRefreshTrigger::kTableCreated) {
+            resp->set_publication_refresh_record_time(record->row_message().record_time());
+            resp->set_publication_refresh_txn_id(record->row_message().transaction_id());
+          }
+        }
+        resp->set_needs_publication_table_list_refresh(needs_table_list_refresh);
         resp->set_publication_refresh_time(last_pub_refresh_time);
+        resp->set_explicit_alter_publication_detected(explicit_alter_pub_detected);
         metadata.contains_publication_refresh_record = true;
         VLOG_WITH_PREFIX(1)
             << "Notifying walsender to refresh publication list in the GetConsistentChanges "
                "response at commit_time: "
-            << last_pub_refresh_time;
+            << last_pub_refresh_time
+            << ", record_time: " << record->row_message().record_time()
+            << ", needs_publication_table_list_refresh: " << needs_table_list_refresh
+            << ", explicit_alter_publication_detected: " << explicit_alter_pub_detected;
         break;
       }
-      continue;
+      // When detecting DDL from catalog DML, eligible pg_class/pg_attribute records fall through
+      // so they can be converted into synthetic DDL records below. We also allow BEGIN/COMMIT
+      // from sys-catalog tables to fall through too otherwise in some cases, the synthetic DDL
+      // record won't have a BEGIN/COMMIT if the txn didn't involve any user tablets.
+      // For example: auto commit ALTER TABLE ADD COLUMN needs an enclosing BEGIN/COMMIT to be
+      // sent to the walsender.
+      if (!FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl ||
+          !(record->row_message().op() == RowMessage_Op_BEGIN ||
+            record->row_message().op() == RowMessage_Op_COMMIT ||
+            (IsDmlOnPgCatalogTableForDetectingDDL(record) &&
+             VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record))))) {
+        continue;
+      }
     }
 
     // We never ship safepoint record to the walsender.
@@ -623,8 +826,16 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
 
     // Skip generating LSN & txnID for a DDL record and directly add it to the response.
     if (record->row_message().op() == RowMessage_Op_DDL) {
+      // When detecting DDL from catalog DML, discard the legacy CHANGE_METADATA_OP DDL records.
+      // TODO(#30813): Skip sending the legacy DDL records from GetChanges.
+      if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+        VLOG_WITH_PREFIX(4) << "Discarding legacy DDL record: " << record->ShortDebugString();
+        continue;
+      }
+
       auto records = resp->add_cdc_sdk_proto_records();
       VLOG_WITH_PREFIX(1) << "Shipping DDL record: " << record->ShortDebugString();
+      last_seen_ddl_commit_time_ = HybridTime(record->row_message().commit_time());
       records->CopyFrom(*record);
       metadata.ddl_records++;
       continue;
@@ -660,8 +871,9 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
     // When a publication refresh record is popped from the priority queue, stop populating further
     // records in the response. Set the fields 'needs_publication_table_list_refresh' and
     // 'publication_refresh_time' and return the response.
-    if (unique_id->IsPublicationRefreshRecord() &&
-        !FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
+    // This is done only for the slots which have detect_publication_changes_implicitly_ set to
+    // false. These are the slots that use pub refresh mechanism.
+    if (unique_id->IsPublicationRefreshRecord() && !detect_publication_changes_implicitly_) {
       // The dummy transaction id is set in the publication refresh message only when the value of
       // the flag 'cdcsdk_enable_dynamic_table_support' is true. In other words, the VWAL notifies
       // the walsender to refresh publication when the pub refresh message has a dummy transaction
@@ -707,22 +919,23 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
       metadata.min_lsn = std::min(metadata.min_lsn, row_message->pg_lsn());
       metadata.max_lsn = std::max(metadata.max_lsn, row_message->pg_lsn());
 
+      bool is_dml_on_pg_catalog_table = IsDmlOnPgCatalogTableForDetectingDDL(record);
       auto& record_entry = metadata.txn_id_to_ct_records_map_[*txn_id_result];
       switch (record->row_message().op()) {
         case RowMessage_Op_INSERT: {
-          metadata.insert_records++;
+          metadata.insert_records += is_dml_on_pg_catalog_table ? 0 : 1;
           record_entry.second += 1;
           record_entry.first = *lsn_result;
           break;
         }
         case RowMessage_Op_UPDATE: {
-          metadata.update_records++;
+          metadata.update_records += is_dml_on_pg_catalog_table ? 0 : 1;
           record_entry.second += 1;
           record_entry.first = *lsn_result;
           break;
         }
         case RowMessage_Op_DELETE: {
-          metadata.delete_records++;
+          metadata.delete_records += is_dml_on_pg_catalog_table ? 0 : 1;
           record_entry.second += 1;
           record_entry.first = *lsn_result;
           break;
@@ -759,6 +972,12 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
           break;
       }
 
+      if (is_dml_on_pg_catalog_table) {
+        RETURN_NOT_OK(AddSyntheticDDLRecordFromCatalogDML(
+            record, resp, &metadata, &resp_records_size));
+        continue;
+      }
+
       VLOG_WITH_PREFIX(4) << "shipping record: " << record->ShortDebugString();
 
       auto records = resp->add_cdc_sdk_proto_records();
@@ -775,8 +994,10 @@ Status CDCSDKVirtualWAL::GetConsistentChangesInternal(
   std::ostringstream oss;
   if (resp->cdc_sdk_proto_records_size() == 0) {
     oss.clear();
-    oss << "Sending empty GetConsistentChanges response from total tablet queues: "
-        << tablet_queues_.size();
+    oss << "Sending empty GetConsistentChanges response"
+        << (empty_tablet_queues.empty()
+                ? Format(" from total tablet queues: $0", tablet_queues_.size())
+                : Format(" because $0 tablets are not polled yet", empty_tablet_queues.size()));
     YB_CDC_LOG_WITH_PREFIX_EVERY_N_SECS_OR_VLOG(oss, 300, 1);
   } else {
     MonoDelta vwal_lag;
@@ -865,8 +1086,7 @@ Status CDCSDKVirtualWAL::GetChangesInternal(
 
     RETURN_NOT_OK(PopulateGetChangesRequest(tablet_id, &req));
 
-    // TODO(20946): Change this RPC call to a local call.
-    auto cdc_proxy = cdc_service_->GetCDCServiceProxy(hostport);
+    auto cdc_proxy = GetCDCServiceProxy(hostport);
     rpc::RpcController rpc;
     rpc.set_deadline(deadline);
     auto s = cdc_proxy->GetChanges(req, &resp, &rpc);
@@ -890,6 +1110,9 @@ Status CDCSDKVirtualWAL::GetChangesInternal(
           // It is safe to get the table_id at the begin position since there will be only one
           // single entry in the set unless it's a colocated table case, in which case, the tablet
           // is not expected to split.
+          RSTATUS_DCHECK(
+              tablet_id_to_table_id_map_[tablet_id].size() == 1, InternalError,
+              "More than one table found to be residing on a split tablet");
           s = GetTabletListAndCheckpoint(
               *tablet_id_to_table_id_map_[tablet_id].begin(), hostport, deadline, tablet_id);
           if (!s.ok()) {
@@ -913,31 +1136,13 @@ Status CDCSDKVirtualWAL::GetChangesInternal(
 
     RETURN_NOT_OK(AddRecordsToTabletQueue(tablet_id, &resp));
     RETURN_NOT_OK(UpdateTabletCheckpointForNextRequest(tablet_id, &resp));
+
+    if (PREDICT_FALSE(FLAGS_TEST_cdcsdk_vwal_getchanges_rpc_delay_ms > 0)) {
+      SleepFor(MonoDelta::FromMilliseconds(FLAGS_TEST_cdcsdk_vwal_getchanges_rpc_delay_ms));
+    }
   }
 
   return Status::OK();
-}
-
-// We should not send explicit checkpoint to a tablet if its safe_hybrid_time is greater than
-// restart time. This can happen if write to cdc_state table fails during UpdateAndPersistLSN.
-bool CDCSDKVirtualWAL::ShouldPopulateExplicitCheckpoint(const TabletId& tablet_id) {
-  // When commit meta map is empty, the explicit checkpoint is sent from the tablet_next_req_map_
-  // and hence we compare the values from the same with persisted restart time.
-  if (commit_meta_and_last_req_map_.empty()) {
-    const GetChangesRequestInfo& next_req_info = tablet_next_req_map_[tablet_id];
-    return next_req_info.safe_hybrid_time <= last_persisted_record_id_commit_time_;
-  }
-
-  const auto& last_sent_req_for_begin_map =
-      commit_meta_and_last_req_map_.begin()->second.last_sent_req_for_begin_map;
-  if (last_sent_req_for_begin_map.contains(tablet_id)) {
-    const LastSentGetChangesRequestInfo& last_sent_req_info =
-        last_sent_req_for_begin_map.at(tablet_id);
-    return last_sent_req_info.safe_hybrid_time <= last_persisted_record_id_commit_time_;
-  } else {
-    VLOG_WITH_PREFIX(1) << "Couldnt find last_sent_from_op_id for tablet_id: " << tablet_id;
-    return false;
-  }
 }
 
 Status CDCSDKVirtualWAL::PopulateGetChangesRequest(
@@ -951,8 +1156,14 @@ Status CDCSDKVirtualWAL::PopulateGetChangesRequest(
   req->set_cdcsdk_request_source(CDCSDKRequestSource::WALSENDER);
   req->set_tablet_id(tablet_id);
   req->set_getchanges_resp_max_size_bytes(FLAGS_cdcsdk_vwal_getchanges_resp_max_size_bytes);
-  req->set_safe_hybrid_time(next_req_info.safe_hybrid_time);
+  // It is safe to set the safe_hybrid_time as the max of the next_req_info's safe_hybrid_time
+  // and last_persisted_record_id_commit_time_ because upon restart VWAL will always send records
+  // with commit time greater than restart time. When we have successive GetChanges calls (i.e VWAL
+  // running in steady state), next_req_info.safe_hybrid_time will always be >= restart_time.
+  req->set_safe_hybrid_time(
+      std::max(next_req_info.safe_hybrid_time, last_persisted_record_id_commit_time_.ToUint64()));
   req->set_wal_segment_index(next_req_info.wal_segment_index);
+  req->set_max_index_in_sort_window(next_req_info.max_index_in_sort_window);
 
   // We dont set the snapshot_time in from_cdc_sdk_checkpoint object of GetChanges request since it
   // is not used by the GetChanges RPC.
@@ -962,19 +1173,20 @@ Status CDCSDKVirtualWAL::PopulateGetChangesRequest(
   req_checkpoint->set_key(next_req_info.key);
   req_checkpoint->set_write_id(next_req_info.write_id);
 
-  if (!ShouldPopulateExplicitCheckpoint(tablet_id)) {
+  if (!ShouldPopulateExplicitCheckpoint()) {
     VLOG_WITH_PREFIX(1) << "Will not be populating the explicit checkpoint with GetChanges "
-                        << "request. Sending request as " << req->ShortDebugString();
+                        << "request since we have unacknowledged DDL(s). Sending request as "
+                        << req->ShortDebugString();
     return Status::OK();
   }
 
-  auto explicit_checkpoint = req->mutable_explicit_cdc_sdk_checkpoint();
   if (!commit_meta_and_last_req_map_.empty()) {
     const auto& last_sent_req_for_begin_map =
         commit_meta_and_last_req_map_.begin()->second.last_sent_req_for_begin_map;
     if (last_sent_req_for_begin_map.contains(tablet_id)) {
       const LastSentGetChangesRequestInfo& last_sent_req_info =
           last_sent_req_for_begin_map.at(tablet_id);
+      auto explicit_checkpoint = req->mutable_explicit_cdc_sdk_checkpoint();
       explicit_checkpoint->set_term(last_sent_req_info.from_op_id.term);
       explicit_checkpoint->set_index(last_sent_req_info.from_op_id.index);
       explicit_checkpoint->set_snapshot_time(last_sent_req_info.safe_hybrid_time);
@@ -995,6 +1207,7 @@ Status CDCSDKVirtualWAL::PopulateGetChangesRequest(
     }
   } else {
     // Send the from_checkpoint as the explicit checkpoint.
+    auto explicit_checkpoint = req->mutable_explicit_cdc_sdk_checkpoint();
     explicit_checkpoint->set_term(next_req_info.from_op_id.term);
     explicit_checkpoint->set_index(next_req_info.from_op_id.index);
     explicit_checkpoint->set_snapshot_time(next_req_info.safe_hybrid_time);
@@ -1030,6 +1243,15 @@ Status CDCSDKVirtualWAL::AddRecordsToTabletQueue(
   return Status::OK();
 }
 
+// We do not assign LSNs to DDL records. As a result we can only infer the acknowledgement of the
+// RELATION messages based on the acknowledgement of subsequent DMLs. Upon encountering DDLs, we
+// stop sending explicit checkpoint in the GetChanges requests until the restart time crosses the
+// last seen DDL's commit time, hence signifying its acknowledgement.
+bool CDCSDKVirtualWAL::ShouldPopulateExplicitCheckpoint() {
+  return !last_seen_ddl_commit_time_.is_valid() ||
+         (last_persisted_record_id_commit_time_ > last_seen_ddl_commit_time_);
+}
+
 Status CDCSDKVirtualWAL::UpdateTabletCheckpointForNextRequest(
     const TabletId& tablet_id, const GetChangesResponsePB* resp) {
   RSTATUS_DCHECK(
@@ -1051,6 +1273,7 @@ Status CDCSDKVirtualWAL::UpdateTabletCheckpointForNextRequest(
   tablet_checkpoint_info.write_id = resp->cdc_sdk_checkpoint().write_id();
   tablet_checkpoint_info.safe_hybrid_time = resp->safe_hybrid_time();
   tablet_checkpoint_info.wal_segment_index = resp->wal_segment_index();
+  tablet_checkpoint_info.max_index_in_sort_window = resp->max_index_in_sort_window();
 
   return Status::OK();
 }
@@ -1065,14 +1288,16 @@ Status CDCSDKVirtualWAL::AddRecordToVirtualWalPriorityQueue(
     }
     auto record = tablet_queue->front();
     bool is_publication_refresh_record =
-        (tablet_id == kPublicationRefreshTabletID || tablet_id == master::kSysCatalogTabletId);
+        tablet_id == kPublicationRefreshTabletID ||
+        (!FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+         tablet_id == master::kSysCatalogTabletId);
     bool result =
         CDCSDKUniqueRecordID::CanFormUniqueRecordId(is_publication_refresh_record, record);
     if (result) {
       auto unique_id = std::make_shared<CDCSDKUniqueRecordID>(
           CDCSDKUniqueRecordID(is_publication_refresh_record, record));
 
-      if (GetAtomicFlag(&FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream) &&
+      if (FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream &&
           virtual_wal_safe_time_.is_valid() &&
           unique_id->GetCommitTime() < virtual_wal_safe_time_.ToUint64()) {
         VLOG_WITH_PREFIX(3) << "Received a record with commit time lesser than virtual wal "
@@ -1149,7 +1374,7 @@ Result<TabletRecordInfoPair> CDCSDKVirtualWAL::FindConsistentRecord(
 }
 
 Status CDCSDKVirtualWAL::ValidateAndUpdateVWALSafeTime(const CDCSDKUniqueRecordID& popped_record) {
-  if (!GetAtomicFlag(&FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream)) {
+  if (!FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream) {
     return Status::OK();
   }
 
@@ -1165,8 +1390,8 @@ Status CDCSDKVirtualWAL::ValidateAndUpdateVWALSafeTime(const CDCSDKUniqueRecordI
   // fails this check since we filter while inserting to the priority queue.
   RSTATUS_DCHECK(
       popped_record.GetCommitTime() >= virtual_wal_safe_time_.ToUint64(), IllegalState,
-      "Received a record with commit time: {} lesser than the Virtual WAL safe "
-      "time: {}. This record will not be shipped, filtered record: {}",
+      "Received a record with commit time: $0 lesser than the Virtual WAL safe "
+      "time: $1. This record will not be shipped, filtered record: $2",
       popped_record.GetCommitTime(), virtual_wal_safe_time_.ToUint64(), popped_record.ToString());
 
   virtual_wal_safe_time_ = HybridTime(popped_record.GetCommitTime());
@@ -1174,20 +1399,20 @@ Status CDCSDKVirtualWAL::ValidateAndUpdateVWALSafeTime(const CDCSDKUniqueRecordI
 }
 
 Status CDCSDKVirtualWAL::UpdateRestartTimeIfRequired() {
-  if (!GetAtomicFlag(&FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream)) {
+  if (!FLAGS_cdcsdk_update_restart_time_when_nothing_to_stream) {
     return Status::OK();
   }
 
   auto current_time = HybridTime::FromMicros(GetCurrentTimeMicros());
   if (last_restart_lsn_read_time_.is_valid() &&
       current_time.PhysicalDiff(last_restart_lsn_read_time_) <
-          MonoDelta::FromSeconds(GetAtomicFlag(&FLAGS_cdcsdk_update_restart_time_interval_secs))) {
+          MonoDelta::FromSeconds(FLAGS_cdcsdk_update_restart_time_interval_secs)) {
     return Status::OK();
   }
 
   last_restart_lsn_read_time_ = current_time;
 
-  if (last_received_restart_lsn == last_seen_lsn_) {
+  if (last_received_restart_lsn >= last_seen_lsn_) {
     RETURN_NOT_OK(UpdateAndPersistLSNInternal(
         last_received_confirmed_flush_lsn_, last_received_restart_lsn,
         true /* use_vwal_safe_time */));
@@ -1301,10 +1526,6 @@ Result<uint64_t> CDCSDKVirtualWAL::UpdateAndPersistLSNInternal(
   pub_refresh_times.erase(
       pub_refresh_times.begin(), pub_refresh_times.upper_bound(pub_refresh_trim_time));
 
-  if (PREDICT_FALSE(FLAGS_TEST_cdcsdk_fail_before_updating_cdc_state)) {
-    return STATUS(InternalError, "Returning artificial status for testing purposes.");
-  }
-
   RETURN_NOT_OK(UpdateSlotEntryInCDCState(
       confirmed_flush_lsn, record_metadata, use_vwal_safe_time, last_trimmed_pub_refresh_time));
   last_received_restart_lsn = restart_lsn_hint;
@@ -1376,8 +1597,8 @@ Status CDCSDKVirtualWAL::UpdateSlotEntryInCDCState(
 
   RETURN_NOT_OK(cdc_service_->cdc_state_table_->UpdateEntries({entry}));
 
-  // Update the local copy of slot restart time upon successfully updating the cdc_state entry.
-  last_persisted_record_id_commit_time_ = *entry.record_id_commit_time;
+  // Update the local copy of slot restart time after successfully updating the cdc_state entry.
+  last_persisted_record_id_commit_time_ = HybridTime(*entry.record_id_commit_time);
 
   return Status::OK();
 }
@@ -1412,9 +1633,10 @@ bool CDCSDKVirtualWAL::CompareCDCSDKProtoRecords::operator()(
 }
 
 Status CDCSDKVirtualWAL::CreatePublicationRefreshTabletQueue() {
-  if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
-    LOG(INFO) << "Will not create a pub refresh tablet queue as "
-                 "FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication is enabled.";
+  if (detect_publication_changes_implicitly_) {
+    LOG_WITH_PREFIX(INFO)
+        << "Will not create a pub refresh tablet queue as detect_publication_changes_implicitly is "
+           "set to true in stream metadata.";
     return Status::OK();
   }
 
@@ -1453,24 +1675,29 @@ Status CDCSDKVirtualWAL::CreatePublicationRefreshTabletQueue() {
 }
 
 Status CDCSDKVirtualWAL::PushNextPublicationRefreshRecord() {
-  if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
-    LOG(INFO) << "Will not push any records to the pub refresh tablet queue since "
-                 "FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication is enabled.";
+  if (detect_publication_changes_implicitly_) {
+    LOG_WITH_PREFIX(INFO)
+        << "Will not push any records to the pub refresh tablet queue since "
+           "detect_publication_changes_implicitly_ is set to true in stream metadata.";
     return Status::OK();
   }
 
   auto last_decided_pub_refresh_time_hybrid = HybridTime(last_decided_pub_refresh_time.first);
   HybridTime hybrid_sum;
-  if (FLAGS_TEST_cdcsdk_use_microseconds_refresh_interval) {
+  if (FLAGS_TEST_cdcsdk_publication_list_refresh_interval_ht_delta > 0) {
+    hybrid_sum = HybridTime(
+        last_decided_pub_refresh_time.first +
+        FLAGS_TEST_cdcsdk_publication_list_refresh_interval_ht_delta);
+  } else if (FLAGS_TEST_cdcsdk_use_microseconds_refresh_interval) {
     hybrid_sum = last_decided_pub_refresh_time_hybrid.AddMicroseconds(
-        GetAtomicFlag(&FLAGS_TEST_cdcsdk_publication_list_refresh_interval_micros));
+        FLAGS_TEST_cdcsdk_publication_list_refresh_interval_micros);
   } else {
     hybrid_sum = last_decided_pub_refresh_time_hybrid.AddSeconds(
-        GetAtomicFlag(&FLAGS_cdcsdk_publication_list_refresh_interval_secs));
+        FLAGS_cdcsdk_publication_list_refresh_interval_secs);
   }
   DCHECK(hybrid_sum.ToUint64() > last_decided_pub_refresh_time.first);
 
-  bool should_apply = GetAtomicFlag(&FLAGS_cdcsdk_enable_dynamic_table_support);
+  bool should_apply = FLAGS_cdcsdk_enable_dynamic_table_support;
   if (should_apply) {
     pub_refresh_times.insert(hybrid_sum.ToUint64());
   }
@@ -1493,9 +1720,10 @@ Status CDCSDKVirtualWAL::PushNextPublicationRefreshRecord() {
 
 Status CDCSDKVirtualWAL::PushPublicationRefreshRecord(
     uint64_t pub_refresh_time, bool should_apply) {
-  if (FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication) {
-    LOG(INFO) << "Will not push any records to the pub refresh tablet queue as "
-                 "FLAGS_ysql_yb_enable_implicit_dynamic_tables_logical_replication is enabled.";
+  if (detect_publication_changes_implicitly_) {
+    LOG_WITH_PREFIX(INFO)
+        << "Will not push any records to the pub refresh tablet queue as "
+           "detect_publication_changes_implicitly_ is set to true in stream metadata.";
     return Status::OK();
   }
   auto publication_refresh_record = std::make_shared<CDCSDKProtoRecordPB>();
@@ -1521,8 +1749,43 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletsForTable(const TableId& table_
   return tablet_ids;
 }
 
+void CDCSDKVirtualWAL::UpdateOidToRelfilenodeMap(
+    const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode) {
+  std::unordered_set<uint32_t> oids_to_be_added;
+  std::unordered_set<uint32_t> oids_to_be_removed;
+
+  for (const auto& [oid, _] : new_oid_to_relfilenode) {
+    // Either a new table is added to the publication or the relfilenode for an existing table has
+    // changed.
+    if (!oid_to_relfilenode_.contains(oid) ||
+        oid_to_relfilenode_[oid] != new_oid_to_relfilenode.at(oid)) {
+      oids_to_be_added.insert(oid);
+    }
+  }
+
+  for (const auto& [oid, _] : oid_to_relfilenode_) {
+    // The table has been removed from the publication.
+    if (!new_oid_to_relfilenode.contains(oid)) {
+      oids_to_be_removed.insert(oid);
+    }
+  }
+
+  for (const auto& oid_to_be_removed : oids_to_be_removed) {
+    VLOG_WITH_PREFIX(1) << "Removing entry [" << oid_to_be_removed << " , "
+                        << oid_to_relfilenode_[oid_to_be_removed] << "] from oid_to_relfilenode_";
+    oid_to_relfilenode_.erase(oid_to_be_removed);
+  }
+
+  for (const auto& oid_to_be_added : oids_to_be_added) {
+    VLOG_WITH_PREFIX(1) << "Adding / updating entry [" << oid_to_be_added << " , "
+                        << new_oid_to_relfilenode.at(oid_to_be_added) << "] to oid_to_relfilenode_";
+    oid_to_relfilenode_[oid_to_be_added] = new_oid_to_relfilenode.at(oid_to_be_added);
+  }
+}
+
 Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
-    const std::unordered_set<TableId>& new_tables, const HostPort hostport,
+    const std::unordered_set<TableId>& new_tables,
+    const std::unordered_map<uint32_t, uint32_t>& new_oid_to_relfilenode, const HostPort hostport,
     const CoarseTimePoint deadline) {
   std::unordered_set<TableId> tables_to_be_added;
   std::unordered_set<TableId> tables_to_be_removed;
@@ -1535,8 +1798,7 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
   }
 
   for (auto table_id : publication_table_list_) {
-    if (!new_tables.contains(table_id) && table_id != pg_class_table_id_ &&
-        table_id != pg_publication_rel_table_id_) {
+    if (!new_tables.contains(table_id) && !IsCatalogTableEligibleForCDC(table_id)) {
       tables_to_be_removed.insert(table_id);
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " to be removed from polling list";
     }
@@ -1566,10 +1828,19 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
       publication_table_list_.erase(table_id);
       auto tablet_list = GetTabletsForTable(table_id);
       for (auto tablet : tablet_list) {
+        bool all_tables_deleted_for_tablet = false;
         if (tablet_id_to_table_id_map_.contains(tablet)) {
-          tablet_id_to_table_id_map_.erase(tablet);
+          tablet_id_to_table_id_map_[tablet].erase(table_id);
+          if (tablet_id_to_table_id_map_[tablet].empty()) {
+            all_tables_deleted_for_tablet = true;
+          }
         }
 
+        if (!all_tables_deleted_for_tablet) {
+          break;
+        }
+
+        tablet_id_to_table_id_map_.erase(tablet);
         if (tablet_next_req_map_.contains(tablet)) {
           tablet_next_req_map_.erase(tablet);
         }
@@ -1591,6 +1862,9 @@ Status CDCSDKVirtualWAL::UpdatePublicationTableListInternal(
       VLOG_WITH_PREFIX(1) << "Table: " << table_id << " removed from the polling list";
     }
   }
+
+  // Update the oid_to_relfilenode_ map according to the newly added / removed table_ids.
+  UpdateOidToRelfilenodeMap(new_oid_to_relfilenode);
 
   return Status::OK();
 }
@@ -1702,48 +1976,265 @@ std::vector<TabletId> CDCSDKVirtualWAL::GetTabletIdsFromVirtualWAL() {
   return tablet_ids;
 }
 
-bool CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(const RecordInfo& record_info) {
+bool CDCSDKVirtualWAL::IsCatalogTableEligibleForCDC(const TableId& table_id) const {
+  return table_id == pg_class_table_id_ || table_id == pg_publication_rel_table_id_ ||
+         table_id == pg_replication_origin_table_id_ || table_id == pg_publication_table_id_ ||
+         (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+          (table_id == pg_attribute_table_id_ ||
+           table_id == pg_publication_rel_prpubid_index_table_id_));
+}
+
+bool CDCSDKVirtualWAL::IsDmlOnPgCatalogTableForDetectingDDL(
+    const std::shared_ptr<CDCSDKProtoRecordPB>& record) const {
+  if (!FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl) {
+    return false;
+  }
+
+  const auto& row_message = record->row_message();
+  const auto& table_id = row_message.table_id();
+  if (table_id == pg_class_table_id_) {
+    if (row_message.op() == RowMessage_Op_UPDATE) {
+      return true;
+    }
+
+    // With packed-row, an UPDATE is reported as an INSERT.
+    if (row_message.op() == RowMessage_Op_INSERT) {
+      auto oid = GetPgCatalogUint32Column(row_message, "oid", /* use_new_tuple */ true);
+      return oid && GetPublishedTableIdForOid(*oid).has_value();
+    }
+    return false;
+  }
+  return table_id == pg_attribute_table_id_;
+}
+
+CDCSDKVirtualWAL::PubRefreshTrigger CDCSDKVirtualWAL::DeterminePubRefreshFromMasterRecord(
+    const RecordInfo& record_info) {
   auto const& record = record_info.second;
   auto table_id = record->row_message().table_id();
 
   // The record is a BEGIN / COMMIT.
   if (table_id.empty()) {
-    return false;
+    return PubRefreshTrigger::kNone;
   } else if (table_id == pg_class_table_id_) {
+    if (FLAGS_enable_table_rewrite_for_cdcsdk_table && CheckForTableRewriteOrDrop(record)) {
+      LOG_WITH_PREFIX(INFO) << "Table rewrite detected, will trigger a publication refresh";
+      // CheckForTableRewriteOrDrop() reports a drop as a DELETE, a rewrite as an INSERT / UPDATE.
+      return record->row_message().op() == RowMessage_Op_DELETE
+                 ? PubRefreshTrigger::kTableDropped
+                 : PubRefreshTrigger::kTableRewritten;
+    }
+
     // We are only interested in INSERTS to pg_class when pub_all_tables is true. Also we are only
     // interested in tables (relations) but pg_class can get entries for indexes, views etc. We only
     // signal for a pub refresh when an entry is INSERTED into pg_class table for a relation.
-    if (!pub_all_tables_ || record->row_message().op() != RowMessage_Op_INSERT ||
-        GET_RELKIND_FROM_PG_CLASS_RECORD(record) != 'r') {
-      return false;
+    auto relkind = GetPgCatalogInt8Column(
+        record->row_message(), "relkind", true /* use_new_tuple */);
+    if (!pub_all_tables_ || record->row_message().op() != RowMessage_Op_INSERT || !relkind ||
+        *relkind != 'r') {
+      return PubRefreshTrigger::kNone;
     }
 
-    return true;
-  } else if (table_id == pg_publication_rel_table_id_) {
+    return PubRefreshTrigger::kTableCreated;
+  } else if (table_id == pg_publication_rel_table_id_ ||
+             (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+              table_id == pg_publication_rel_prpubid_index_table_id_)) {
+    // With transactional DDL only the prpubid index entry triggers the refresh. It is written after
+    // its pg_publication_rel row (for both insert and delete), so a read at its record_time sees
+    // the row and the index entry together..
+    if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+        table_id == pg_publication_rel_table_id_) {
+      return PubRefreshTrigger::kNone;
+    }
+
     if (record->row_message().op() != RowMessage_Op_INSERT &&
         record->row_message().op() != RowMessage_Op_DELETE) {
-      return false;
+      return PubRefreshTrigger::kNone;
     }
 
     if (record->row_message().op() == RowMessage_Op_DELETE) {
-      return true;
+      return PubRefreshTrigger::kPublicationTableChanged;
     }
 
-    // If we reach here it means that this is an INSERT record in pg_publication_rel.
-    auto pub_oid = GET_PUBOID_FROM_PG_PUBLICATION_REL_RECORD(record);
-    if (!publications_list_.contains(pub_oid)) {
-      return false;
+    auto pub_oid = GetPgCatalogUint32Column(
+        record->row_message(), "prpubid", true /* use_new_tuple */);
+    if (!pub_oid || !publications_list_.contains(*pub_oid)) {
+      return PubRefreshTrigger::kNone;
     }
 
+    return PubRefreshTrigger::kPublicationTableChanged;
+  } else if (table_id == pg_replication_origin_table_id_) {
+    if (record->row_message().op() != RowMessage_Op_INSERT &&
+        record->row_message().op() != RowMessage_Op_DELETE) {
+      return PubRefreshTrigger::kNone;
+    }
+    return PubRefreshTrigger::kReplicationOriginChanged;
+  } else if (table_id == pg_publication_table_id_) {
+    if (record->row_message().op() != RowMessage_Op_UPDATE) {
+      return PubRefreshTrigger::kNone;
+    }
+
+    auto pub_oid =
+        GetPgCatalogUint32Column(record->row_message(), "oid", true /* use_new_tuple */);
+    if (!pub_oid || !publications_list_.contains(*pub_oid)) {
+      return PubRefreshTrigger::kNone;
+    }
+
+    return PubRefreshTrigger::kPublicationUpdated;
+  }
+
+  if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+    table_id == pg_attribute_table_id_) {
+    return PubRefreshTrigger::kNone;
+  }
+
+  // We should only receive records corresponding to pg_class, pg_attribute (when detecting DDL
+  // from catalog DML), pg_publication_rel, pg_replication_origin and pg_publication tables. Only
+  // possibility of reaching here is when a DDL record is sent from sys catalog tablet, for ex:
+  // when a new slot is created, the existing slot sees the CHANGE_METADATA_OP used for setting
+  // retention barriers and sends a DDL record.
+  LOG_IF(DFATAL, record->row_message().op() != RowMessage_Op_DDL)
+      << "Records from an unexpected table: " << table_id
+      << " received from sys catalog tablet in virtual WAL."
+      << " pg_class_table_id_ = " << pg_class_table_id_
+      << " pg_attribute_table_id_ = " << pg_attribute_table_id_
+      << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_
+      << " pg_publication_rel_prpubid_index_table_id_ = "
+      << pg_publication_rel_prpubid_index_table_id_
+      << " pg_replication_origin_table_id_ = " << pg_replication_origin_table_id_
+      << " pg_publication_table_id_ = " << pg_publication_table_id_;
+  return PubRefreshTrigger::kNone;
+}
+
+Status CDCSDKVirtualWAL::AddSyntheticDDLRecordFromCatalogDML(
+    const std::shared_ptr<CDCSDKProtoRecordPB>& record, GetConsistentChangesResponsePB* resp,
+    GetConsistentChangesRespMetadata* metadata, uint64_t* resp_records_size) {
+  auto affected_table_id = VERIFY_RESULT(GetPublishedTableIdFromPgCatalogRecord(record));
+
+  // Caller must ensure that the code never reaches here if this is not a catalog DML record.
+  // The check is performed earlier in GetConsistentChangesInternal.
+  RSTATUS_DCHECK(
+      affected_table_id, InternalError, "Table id is not found for catalog DML record");
+
+  const auto& row_message = record->row_message();
+  auto* ddl_record = resp->add_cdc_sdk_proto_records();
+  auto* ddl_row_message = ddl_record->mutable_row_message();
+  ddl_row_message->set_op(RowMessage_Op_DDL);
+  ddl_row_message->set_table_id(*affected_table_id);
+  ddl_row_message->set_commit_time(row_message.commit_time());
+  if (row_message.has_record_time()) {
+    ddl_row_message->set_record_time(row_message.record_time());
+  }
+  if (row_message.has_transaction_id()) {
+    ddl_row_message->set_transaction_id(row_message.transaction_id());
+  }
+  ddl_row_message->set_pg_lsn(row_message.pg_lsn());
+  ddl_row_message->set_pg_transaction_id(row_message.pg_transaction_id());
+  last_seen_ddl_commit_time_ = HybridTime(row_message.commit_time());
+  metadata->ddl_records++;
+  *resp_records_size += ddl_record->ByteSizeLong();
+
+  VLOG_WITH_PREFIX(1) << "Shipping synthetic DDL record from catalog DML: "
+                      << ddl_record->ShortDebugString();
+  return Status::OK();
+}
+
+std::optional<TableId> CDCSDKVirtualWAL::GetPublishedTableIdForOid(uint32_t oid) const {
+  auto it = oid_to_relfilenode_.find(oid);
+  const auto relfilenode = it != oid_to_relfilenode_.end() ? it->second : oid;
+  auto table_id = GetPgsqlTableId(pg_database_oid_, relfilenode);
+  if (!publication_table_list_.contains(table_id)) {
+    return std::nullopt;
+  }
+  return table_id;
+}
+
+Result<std::optional<TableId>> CDCSDKVirtualWAL::GetPublishedTableIdFromPgCatalogRecord(
+    const std::shared_ptr<CDCSDKProtoRecordPB>& record) const {
+  const auto& row_message = record->row_message();
+  const auto& table_id = row_message.table_id();
+
+  if (table_id == pg_attribute_table_id_) {
+    if (row_message.op() != RowMessage_Op_INSERT && row_message.op() != RowMessage_Op_UPDATE &&
+        row_message.op() != RowMessage_Op_DELETE) {
+      return std::nullopt;
+    }
+
+    const bool use_new_tuple = row_message.op() != RowMessage_Op_DELETE;
+    auto attrelid = GetPgCatalogUint32Column(row_message, "attrelid", use_new_tuple);
+    RSTATUS_DCHECK(attrelid, IllegalState, "attrelid not found in pg_attribute record");
+
+    auto affected_table_id = GetPublishedTableIdForOid(*attrelid);
+    if (!affected_table_id) {
+      VLOG_WITH_PREFIX(2) << "Ignoring pg_attribute change for unpublished table oid " << *attrelid;
+    }
+    return affected_table_id;
+  }
+
+  if (table_id == pg_class_table_id_) {
+    if (row_message.op() != RowMessage_Op_INSERT && row_message.op() != RowMessage_Op_UPDATE) {
+      return std::nullopt;
+    }
+
+    auto oid = GetPgCatalogUint32Column(row_message, "oid", /* use_new_tuple */ true);
+    if (!oid) {
+      VLOG_WITH_PREFIX(2) << "oid not found in pg_class entry";
+      return std::nullopt;
+    }
+
+    auto affected_table_id = GetPublishedTableIdForOid(*oid);
+    if (!affected_table_id) {
+      VLOG_WITH_PREFIX(2) << "Ignoring pg_class change for unpublished table oid " << *oid;
+    }
+    return affected_table_id;
+  }
+
+  return std::nullopt;
+}
+
+bool CDCSDKVirtualWAL::CheckForTableRewriteOrDrop(std::shared_ptr<CDCSDKProtoRecordPB> record) {
+  auto row_message = record->row_message();
+  auto oid = GetPgCatalogUint32Column(row_message, "oid", true /* use_new_tuple */);
+  if (!oid || !oid_to_relfilenode_.contains(*oid)) {
+    return false;
+  }
+
+  // Drop table case.
+  if (row_message.op() == RowMessage_Op_DELETE) {
+    VLOG_WITH_PREFIX(1) << "Dropping of table with OID: " << *oid << " has been detected";
     return true;
   }
 
-  // We should only receive records corresponding to pg_class and pg_publication_rel tables.
-  DLOG(FATAL) << "Records from an unexpected table: " << table_id
-             << " received from sys catalog tablet in virtual WAL."
-             << " pg_class_table_id_ = " << pg_class_table_id_
-             << " pg_publication_rel_table_id_ = " << pg_publication_rel_table_id_;
+  if (row_message.op() == RowMessage_Op_INSERT || row_message.op() == RowMessage_Op_UPDATE) {
+    auto new_rel_file_node =
+        GetPgCatalogUint32Column(row_message, "relfilenode", true /* use_new_tuple */);
+    if (!new_rel_file_node) {
+      LOG_WITH_PREFIX(DFATAL) << "relfilenode column not found in pg_class record for OID: "
+                              << *oid;
+      return false;
+    }
+
+    // Table re-write case.
+    if (*new_rel_file_node != oid_to_relfilenode_[*oid]) {
+      VLOG_WITH_PREFIX(1) << "Rewrite of table with OID " << *oid
+                          << " has been detected. Old relfilenode: " << oid_to_relfilenode_[*oid]
+                          << " new relfilenode: " << *new_rel_file_node;
+      return true;
+    }
+  }
+
   return false;
+}
+
+std::shared_ptr<CDCServiceProxy> CDCSDKVirtualWAL::GetCDCServiceProxy(HostPort hostport) {
+  if (FLAGS_cdc_enable_local_rpc_in_virtual_wal) {
+    if (local_cdc_service_proxy_ == nullptr) {
+      local_cdc_service_proxy_ =
+          std::make_shared<CDCServiceProxy>(&cdc_service_->client()->proxy_cache(), HostPort());
+    }
+    return local_cdc_service_proxy_;
+  }
+
+  return cdc_service_->GetCDCServiceProxy(hostport);
 }
 
 } // namespace yb::cdc

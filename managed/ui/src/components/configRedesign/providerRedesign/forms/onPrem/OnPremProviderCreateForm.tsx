@@ -33,6 +33,7 @@ import { RegionOperation } from '../configureRegion/constants';
 import { YBButton } from '../../../../common/forms/fields';
 import { YBInputField, YBToggleField } from '../../../../../redesign/components';
 import {
+  useIsProviderValidationEnabled,
   addItem,
   constructAccessKeysCreatePayload,
   deleteItem,
@@ -41,10 +42,16 @@ import {
   readFileAsText
 } from '../utils';
 import { SshPrivateKeyFormField } from '../../components/SshPrivateKeyField';
+import {
+  buildFederationPayload,
+  CrossCloudFederatedIamFields,
+  FEDERATED_IAM_VALIDATION
+} from '../components/CrossCloudFederatedIamFields';
 
 import { OnPremRegionMutation, YBProviderMutation } from '../../types';
 import { RbacValidator } from '../../../../../redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../../../redesign/features/rbac/ApiAndUserPermMapping';
+import { CloudType } from '../../../../../redesign/helpers/dtos';
 
 interface OnPremProviderCreateFormProps {
   createInfraProvider: CreateInfraProvider;
@@ -69,9 +76,21 @@ interface OnPremProviderCreateFormFieldValues {
   nodeExporterPort?: number;
   nodeExporterUser?: string;
   ybHomeDir?: string;
+
+  // Cross-cloud federated IAM. Modelled as one opt-in per storage cloud rather than as a
+  // "direction", because that is the decision the operator actually makes: which bucket must my
+  // nodes reach. Which way any given node federates follows from the cloud it runs on, which YBA
+  // detects - the operator never states it.
+  federationGcsCredentialFile?: File;
+  federationGcsEnabled?: boolean;
+  federationGcsAudience?: string;
+  federationS3Enabled?: boolean;
+  federationS3RoleArn?: string;
+  federationS3Audience?: string;
 }
 
 const VALIDATION_SCHEMA = object().shape({
+  ...FEDERATED_IAM_VALIDATION,
   providerName: string()
     .required('Provider Name is required.')
     .matches(
@@ -128,14 +147,27 @@ export const OnPremProviderCreateForm = ({
     skipProvisioning: false,
     sshPrivateKeyInputType: SshPrivateKeyInputType.UPLOAD_KEY,
     sshPort: DEFAULT_SSH_PORT,
-    ybHomeDir: ''
+    ybHomeDir: '',
+    federationGcsEnabled: false,
+    federationGcsAudience: '',
+    federationS3Enabled: false,
+    federationS3RoleArn: '',
+    federationS3Audience: ''
   };
   const formMethods = useForm<OnPremProviderCreateFormFieldValues>({
     defaultValues: defaultValues,
     resolver: yupResolver(VALIDATION_SCHEMA)
   });
 
-  const onFormSubmit: SubmitHandler<OnPremProviderCreateFormFieldValues> = async (formValues) => {
+  const { isRuntimeConfigLoading, isValidationEnabled } = useIsProviderValidationEnabled(
+    CloudType.onprem
+  );
+
+  const onFormSubmit = async (
+    formValues: OnPremProviderCreateFormFieldValues,
+    shouldValidate: boolean,
+    ignoreValidationErrors = false
+  ) => {
     if (formValues.ntpSetupType === NTPSetupType.SPECIFIED && !formValues.ntpServers.length) {
       formMethods.setError('ntpServers', {
         type: 'min',
@@ -146,7 +178,10 @@ export const OnPremProviderCreateForm = ({
     try {
       const providerPayload = await constructProviderPayload(formValues);
       try {
-        await createInfraProvider(providerPayload);
+        await createInfraProvider(providerPayload, {
+          shouldValidate: shouldValidate,
+          ignoreValidationErrors: ignoreValidationErrors
+        });
       } catch (_) {
         // Handled with `mutateOptions.onError`
       }
@@ -154,6 +189,10 @@ export const OnPremProviderCreateForm = ({
       toast.error(error.message ?? error);
     }
   };
+
+  const onFormValidateAndSubmit: SubmitHandler<OnPremProviderCreateFormFieldValues> = async (
+    formValues
+  ) => await onFormSubmit(formValues, isValidationEnabled);
 
   const showAddRegionFormModal = () => {
     setRegionSelection(undefined);
@@ -194,7 +233,10 @@ export const OnPremProviderCreateForm = ({
   return (
     <Box display="flex" justifyContent="center">
       <FormProvider {...formMethods}>
-        <FormContainer name={FORM_NAME} onSubmit={formMethods.handleSubmit(onFormSubmit)}>
+        <FormContainer
+          name={FORM_NAME}
+          onSubmit={formMethods.handleSubmit(onFormValidateAndSubmit)}
+        >
           <Typography variant="h3">OnPrem Provider Configuration</Typography>
           <FormField providerNameField={true}>
             <FieldLabel>Provider Name</FieldLabel>
@@ -346,6 +388,10 @@ export const OnPremProviderCreateForm = ({
                 <NTPConfigField isDisabled={isFormDisabled} providerCode={ProviderCode.ON_PREM} />
               </FormField>
             </FieldGroup>
+            <CrossCloudFederatedIamFields
+              control={formMethods.control}
+              isFormDisabled={isFormDisabled}
+            />
             {(formMethods.formState.isValidating || formMethods.formState.isSubmitting) && (
               <Box display="flex" gridGap="5px" marginLeft="auto">
                 <CircularProgress size={16} color="primary" thickness={5} />
@@ -354,10 +400,16 @@ export const OnPremProviderCreateForm = ({
           </Box>
           <Box marginTop="16px">
             <YBButton
-              btnText="Create Provider Configuration"
+              btnText={
+                isValidationEnabled
+                  ? 'Validate and Create Provider Configuration'
+                  : 'Create Provider Configuration'
+              }
               btnClass="btn btn-default save-btn"
               btnType="submit"
-              disabled={isFormDisabled || formMethods.formState.isValidating}
+              disabled={
+                isFormDisabled || formMethods.formState.isValidating || isRuntimeConfigLoading
+              }
               data-testid={`${FORM_NAME}-SubmitButton`}
             />
             <YBButton
@@ -422,7 +474,8 @@ const constructProviderPayload = async (
       airGapInstall: !formValues.dbNodePublicInternetAccess,
       cloudInfo: {
         [ProviderCode.ON_PREM]: {
-          ...(formValues.ybHomeDir && { ybHomeDir: formValues.ybHomeDir })
+          ...(formValues.ybHomeDir && { ybHomeDir: formValues.ybHomeDir }),
+          ...buildFederationPayload(formValues)
         }
       },
       installNodeExporter: formValues.installNodeExporter,

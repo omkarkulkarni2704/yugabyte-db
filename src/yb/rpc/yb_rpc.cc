@@ -20,22 +20,20 @@
 #include "yb/common/common.pb.h"
 
 #include "yb/gutil/casts.h"
-#include "yb/gutil/endian.h"
 
 #include "yb/rpc/connection.h"
 #include "yb/rpc/messenger.h"
 #include "yb/rpc/reactor.h"
+#include "yb/rpc/retry_after.h"
 #include "yb/rpc/rpc_context.h"
 #include "yb/rpc/rpc_introspection.pb.h"
 #include "yb/rpc/serialization.h"
 
-#include "yb/util/crc.h"
 #include "yb/util/debug/trace_event.h"
-#include "yb/util/flags.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/format.h"
-#include "yb/util/memory/memory.h"
+#include "yb/util/logging.h"
 #include "yb/util/result.h"
-#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 
 using std::string;
@@ -58,8 +56,7 @@ DECLARE_int64(rpc_throttle_threshold_bytes);
 DECLARE_uint64(rpc_connection_timeout_ms);
 DECLARE_uint64(rpc_max_message_size);
 
-namespace yb {
-namespace rpc {
+namespace yb::rpc {
 
 constexpr const auto kHeartbeatsPerTimeoutPeriod = 3;
 
@@ -137,7 +134,7 @@ Result<ProcessCallsResult> YBInboundConnectionContext::ProcessCalls(
   if (state_ == RpcConnectionPB::NEGOTIATING) {
     // We assume that header is fully contained in the first block.
     if (data[0].iov_len < kConnectionHeaderSize) {
-      return ProcessCallsResult{ 0, Slice() };
+      return ProcessCallsResult{.consumed = 0, .buffer = Slice()};
     }
 
     Slice slice(static_cast<const char*>(data[0].iov_base), data[0].iov_len);
@@ -163,6 +160,7 @@ namespace {
 
 Status ThrottleRpcStatus(const MemTrackerPtr& throttle_tracker, const YBInboundCall& call) {
   if (ShouldThrottleRpc(throttle_tracker, call.request_data().size(), "Rejecting RPC call: ")) {
+    call.RecordCallRejectedDueToMemoryPressure();
     return STATUS_FORMAT(ServiceUnavailable, "Call rejected due to memory pressure: $0", call);
   } else {
     return Status::OK();
@@ -264,7 +262,7 @@ YBInboundCall::YBInboundCall(
     CallStateListenerFactory* call_state_listener_factory)
     : InboundCall(
           std::move(conn),
-          nullptr /* rpc_metrics */,
+          /*rpc_metrics=*/nullptr,
           call_processed_listener,
           call_state_listener_factory),
       sidecars_(&consumption_) {}
@@ -276,7 +274,7 @@ YBInboundCall::YBInboundCall(
     : InboundCall(
           nullptr /* conn */,
           rpc_metrics,
-          nullptr /* call_processed_listener */,
+          /*call_processed_listener=*/nullptr,
           call_state_listener_factory),
       sidecars_(&consumption_) {
   header_.remote_method = remote_method.serialized_body();
@@ -310,6 +308,18 @@ Status YBInboundCall::ParseFrom(const MemTrackerPtr& mem_tracker, CallData* call
   DVLOG(4) << "Parsed YBInboundCall header: " << header_.call_id;
   UpdateWaitStateInfo();
 
+  // Extract the propagated distributed-trace parent from the header, if present. The span itself is
+  // created later, when the RpcContext is constructed (CreateServerSpan). Tracing is best-effort: a
+  // malformed context is logged and dropped, never fails the RPC.
+  if (dist_trace::IsDistTraceEnabled() && !header_.trace_context.empty()) {
+    auto parsed = ParseTraceContext(header_.trace_context);
+    if (parsed.ok()) {
+      parent_span_context_ = std::move(*parsed);
+    } else {
+      YB_LOG_EVERY_N_SECS(WARNING, 5) << "Failed to parse RPC trace context: " << parsed.status();
+    }
+  }
+
   consumption_ = ScopedTrackedConsumption(mem_tracker, call_data->size());
   request_data_ = std::move(*call_data);
 
@@ -319,6 +329,28 @@ Status YBInboundCall::ParseFrom(const MemTrackerPtr& mem_tracker, CallData* call
   }
 
   return Status::OK();
+}
+
+void YBInboundCall::CreateServerSpan(std::optional<opentelemetry::trace::SpanContext> traceparent) {
+  // Remote calls supply no `traceparent` and fall back to the context parsed from the wire header;
+  // local calls pass the originating outbound span's context explicitly (there is no wire header).
+  if (!dist_trace::IsDistTraceEnabled()) {
+    return;
+  }
+  const auto& parent_context = traceparent ? traceparent : parent_span_context_;
+  if (!parent_context) {
+    return;
+  }
+  auto parsed_method = ParseRemoteMethod(header_.remote_method);
+  if (!parsed_method.ok()) {
+    return;
+  }
+  auto span_name = Format("rpc $0.$1", parsed_method->service, parsed_method->method);
+  span_ = dist_trace::StartServerSpan(span_name, *parent_context);
+  if (span_) {
+    span_->SetAttribute("rpc.system", "yb_rpc");
+    span_->SetAttribute("rpc.call_id", header_.call_id);
+  }
 }
 
 Status YBInboundCall::SerializeResponseBuffer(AnyMessageConstPtr response, bool is_success) {
@@ -358,7 +390,23 @@ string YBInboundCall::ToString() const {
 
 bool YBInboundCall::DumpPB(const DumpRunningRpcsRequestPB& req,
                            RpcCallInProgressPB* resp) {
-  header_.ToPB(resp->mutable_header());
+  // header_.remote_method references request data, which Clear() may free concurrently.
+  ParsedRequestHeader header;
+  std::string remote_method;
+  bool cleared;
+  {
+    std::lock_guard lock(mutex_);
+    header = header_;
+    cleared = cleared_;
+    if (!cleared) {
+      remote_method = header_.remote_method.ToBuffer();
+    }
+  }
+  header.remote_method = Slice(remote_method);
+  header.ToPB(resp->mutable_header());
+  if (cleared) {
+    resp->mutable_header()->clear_remote_method();
+  }
   auto my_trace = trace();
   if (req.include_traces() && my_trace) {
     resp->set_trace_buffer(my_trace->DumpToString(true));
@@ -430,12 +478,21 @@ Status YBInboundCall::ParseParam(RpcCallParams* params) {
 
 void YBInboundCall::RespondSuccess(AnyMessageConstPtr response) {
   TRACE_EVENT0("rpc", "InboundCall::RespondSuccess");
-  Respond(response, true);
+  if (span_) {
+    span_->SetStatus(opentelemetry::trace::StatusCode::kOk);
+    span_->End();
+  }
+  Respond(response, /*is_success=*/true);
 }
 
 void YBInboundCall::RespondFailure(ErrorStatusPB::RpcErrorCodePB error_code,
                                    const Status& status) {
   TRACE_EVENT0("rpc", "InboundCall::RespondFailure");
+
+  if (span_) {
+    span_->SetStatus(opentelemetry::trace::StatusCode::kError, status.ToUserMessage());
+    span_->End();
+  }
 
   // Release memory early and prevent building an oversized error response.
   sidecars_.Reset();
@@ -443,15 +500,18 @@ void YBInboundCall::RespondFailure(ErrorStatusPB::RpcErrorCodePB error_code,
   ErrorStatusPB err;
   err.set_message(status.ToString());
   err.set_code(error_code);
+  if (auto retry_after = RetryAfter(status); retry_after.value().Initialized()) {
+    err.set_retry_after_ms(narrow_cast<uint32_t>(retry_after.value().ToMilliseconds()));
+  }
 
-  Respond(AnyMessageConstPtr(&err), false);
+  Respond(AnyMessageConstPtr(&err), /*is_success=*/false);
 }
 
 void YBInboundCall::RespondApplicationError(int error_ext_id, const std::string& message,
                                             const MessageLite& app_error_pb) {
   ErrorStatusPB err;
   ApplicationErrorToPB(error_ext_id, message, app_error_pb, &err);
-  Respond(AnyMessageConstPtr(&err), false);
+  Respond(AnyMessageConstPtr(&err), /*is_success=*/false);
 }
 
 void YBInboundCall::ApplicationErrorToPB(int error_ext_id, const std::string& message,
@@ -518,7 +578,7 @@ Status YBOutboundConnectionContext::AssignConnection(const ConnectionPtr& connec
 
 Result<ProcessCallsResult> YBOutboundConnectionContext::ProcessCalls(
     const ConnectionPtr& connection, const IoVecs& data, ReadBufferFull read_buffer_full) {
-  return parser().Parse(connection, data, read_buffer_full, nullptr /* tracker_for_throttle */);
+  return parser().Parse(connection, data, read_buffer_full, /*tracker_for_throttle=*/nullptr);
 }
 
 void YBOutboundConnectionContext::UpdateLastRead(const ConnectionPtr& connection) {
@@ -558,5 +618,4 @@ void YBOutboundConnectionContext::HandleTimeout(ev::timer& watcher, int revents)
   timer_.Start(deadline - now);
 }
 
-} // namespace rpc
-} // namespace yb
+} // namespace yb::rpc

@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: cmd_set
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/cmd_set/
 type: docs
 ---
 
@@ -128,5 +130,5 @@ following the `rollback`. This shows that the user-defined run-time parameter ha
 
 ## See also
 
-- [`SHOW`](../cmd_show)
-- [`RESET`](../cmd_reset)
+- [SHOW](../cmd_show)
+- [RESET](../cmd_reset)

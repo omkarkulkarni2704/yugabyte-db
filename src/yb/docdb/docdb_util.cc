@@ -13,6 +13,8 @@
 
 #include "yb/docdb/docdb_util.h"
 
+#include <boost/algorithm/string.hpp>
+
 #include "yb/common/entity_ids.h"
 
 #include "yb/docdb/consensus_frontier.h"
@@ -35,6 +37,7 @@
 #include "yb/tablet/tablet_options.h"
 
 #include "yb/util/env.h"
+#include "yb/util/format.h"
 #include "yb/util/path_util.h"
 #include "yb/util/status_format.h"
 #include "yb/util/std_util.h"
@@ -42,7 +45,6 @@
 #include "yb/docdb/docdb_pgapi.h"
 
 using std::string;
-using strings::Substitute;
 using std::vector;
 
 namespace yb::docdb {
@@ -50,14 +52,26 @@ namespace yb::docdb {
 using dockv::DocPath;
 
 const std::string kIntentsDirName = "intents";
+const std::string kSnapshotsDirName = "snapshots";
+const std::string kVectorIndexDirPrefix = "vi-";
 
 Status SetValueFromQLBinaryWrapper(
-    QLValuePB ql_value, const int pg_data_type,
+    const QLValuePB& ql_value, int pg_data_type,
     const std::unordered_map<uint32_t, string>& enum_oid_label_map,
     const std::unordered_map<uint32_t, std::vector<master::PgAttributePB>>& composite_atts_map,
-    DatumMessagePB* cdc_datum_message) {
+    DatumMessagePB& datum_message) {
   return yb::docdb::SetValueFromQLBinary(
-      ql_value, pg_data_type, enum_oid_label_map, composite_atts_map, cdc_datum_message);
+      ql_value, pg_data_type, enum_oid_label_map, composite_atts_map, datum_message);
+}
+
+Result<std::string> QLBinaryWrapperToString(
+  const QLValuePB& ql_value, int pg_data_type,
+  const std::unordered_map<uint32_t, std::string>& enum_oid_label_map,
+  const std::unordered_map<uint32_t, std::vector<master::PgAttributePB>>& composite_atts_map) {
+  DatumMessagePB datum_message;
+  RETURN_NOT_OK(yb::docdb::SetValueFromQLBinary(
+      ql_value, pg_data_type, enum_oid_label_map, composite_atts_map, datum_message));
+  return yb::docdb::DatumMessageValueToString(datum_message);
 }
 
 void DeleteMemoryContextForCDCWrapper() { yb::docdb::DeleteMemoryContextIfSet(); }
@@ -85,7 +99,7 @@ rocksdb::DB* DocDBRocksDBUtil::intents_db() {
 }
 
 std::string DocDBRocksDBUtil::IntentsDBDir() {
-  return GetStorageDir(rocksdb_dir_, "intents");
+  return GetStorageDir(rocksdb_dir_, kIntentsDirName);
 }
 
 Status DocDBRocksDBUtil::OpenRocksDB() {
@@ -168,7 +182,7 @@ Status DocDBRocksDBUtil::PopulateRocksDBWriteBatch(
       // don't contain the HybridTime.
       RETURN_NOT_OK_PREPEND(
           subdoc_key.FullyDecodeFromKeyWithOptionalHybridTime(entry.key),
-          Substitute("when decoding key: $0", FormatBytesAsStr(entry.key)));
+          Format("when decoding key: $0", FormatBytesAsStr(entry.key)));
     }
   }
 
@@ -183,7 +197,7 @@ Status DocDBRocksDBUtil::PopulateRocksDBWriteBatch(
     TransactionalWriter writer(
         kv_write_batch, hybrid_time, *current_txn_id_, txn_isolation_level_,
         partial_range_key_intents, /* replicated_batches_state= */ Slice(), intra_txn_write_id_,
-        /* applier= */ nullptr);
+        /* applier= */ nullptr, skip_prefix_locks_);
     DirectWriteToWriteBatchHandler handler(rocksdb_write_batch);
     RETURN_NOT_OK(writer.Apply(handler));
     intra_txn_write_id_ = writer.intra_txn_write_id();
@@ -222,8 +236,8 @@ Status DocDBRocksDBUtil::WriteToRocksDB(
     return Status::OK();
   }
   if (!hybrid_time.is_valid()) {
-    return STATUS_SUBSTITUTE(InvalidArgument, "Hybrid time is not valid: $0",
-                             hybrid_time.ToString());
+    return STATUS_FORMAT(InvalidArgument, "Hybrid time is not valid: $0",
+                         hybrid_time.ToString());
   }
 
   ConsensusFrontiers frontiers;
@@ -302,7 +316,7 @@ Result<Uuid> DocDBRocksDBUtil::WriteSimpleWithCotablePrefix(
   op_id_.term = index / 2;
   op_id_.index = index;
   auto& dwb = DefaultDocWriteBatch();
-  QLValuePB value;
+  LWQLValuePB value(nullptr);
   value.set_int32_value(index);
   RETURN_NOT_OK(dwb.SetPrimitive(
       DocPath(encoded_doc_key, dockv::KeyEntryValue::MakeColumnId(ColumnId(10))), ValueRef(value)));
@@ -315,7 +329,7 @@ Status DocDBRocksDBUtil::WriteSimple(int index) {
   op_id_.term = index / 2;
   op_id_.index = index;
   auto& dwb = DefaultDocWriteBatch();
-  QLValuePB value;
+  LWQLValuePB value(nullptr);
   value.set_int32_value(index);
   RETURN_NOT_OK(dwb.SetPrimitive(
       DocPath(encoded_doc_key, dockv::KeyEntryValue::MakeColumnId(ColumnId(10))), ValueRef(value)));
@@ -337,11 +351,11 @@ string DocDBRocksDBUtil::DocDBDebugDumpToStr() {
              intents_db(), this /*schema_packing_provider*/, StorageDbType::kIntents);
 }
 
-void DocDBRocksDBUtil::DocDBDebugDumpToContainer(std::unordered_set<std::string>* out) {
+void DocDBRocksDBUtil::DocDBDebugDumpToContainer(std::unordered_set<std::string>& out) {
   DocDB db;
   db.regular = rocksdb();
   db.intents = intents_db();
-  docdb::DocDBDebugDumpToContainer(db, this /*schema_packing_provider*/, out);
+  docdb::DocDBDebugDumpToContainer(out, db, this /*schema_packing_provider*/);
 }
 
 Status DocDBRocksDBUtil::SetPrimitive(
@@ -357,8 +371,29 @@ Status DocDBRocksDBUtil::SetPrimitive(
 }
 
 Status DocDBRocksDBUtil::SetPrimitive(
+    const dockv::DocPath& doc_path,
+    const dockv::ValueControlFields& control_fields,
+    const QLValuePB& value,
+    HybridTime hybrid_time,
+    const ReadHybridTime& read_ht) {
+  return SetPrimitive(
+      doc_path, control_fields,
+      ValueRef(*MakeLWValue(value)),
+      hybrid_time, read_ht);
+}
+
+Status DocDBRocksDBUtil::SetPrimitive(
     const DocPath& doc_path,
     const QLValuePB& value,
+    const HybridTime hybrid_time,
+    const ReadHybridTime& read_ht) {
+  return SetPrimitive(
+      doc_path, *MakeLWValue(value), hybrid_time, read_ht);
+}
+
+Status DocDBRocksDBUtil::SetPrimitive(
+    const DocPath& doc_path,
+    const LWQLValuePB& value,
     const HybridTime hybrid_time,
     const ReadHybridTime& read_ht) {
   return SetPrimitive(doc_path, ValueRef(value), hybrid_time, read_ht);
@@ -491,6 +526,21 @@ Status DocDBRocksDBUtil::ReplaceInList(
   return WriteToRocksDB(dwb, hybrid_time);
 }
 
+Status DocDBRocksDBUtil::ReplaceInList(
+    const DocPath &doc_path,
+    const int target_cql_index,
+    const QLValuePB& value,
+    const ReadHybridTime& read_ht,
+    const HybridTime& hybrid_time,
+    const rocksdb::QueryId query_id,
+    MonoDelta default_ttl,
+    MonoDelta ttl,
+    UserTimeMicros user_timestamp) {
+  return ReplaceInList(
+      doc_path, target_cql_index, ValueRef(*MakeLWValue(value)), read_ht, hybrid_time, query_id,
+      default_ttl, ttl, user_timestamp);
+}
+
 Status DocDBRocksDBUtil::DeleteSubDoc(
     const DocPath& doc_path,
     HybridTime hybrid_time,
@@ -505,8 +555,8 @@ void DocDBRocksDBUtil::DocDBDebugDumpToConsole() {
       regular_db_.get(), std::cerr, this /*schema_packing_provider*/, StorageDbType::kRegular);
 }
 
-Status DocDBRocksDBUtil::FlushRocksDbAndWait() {
-  rocksdb::FlushOptions flush_options;
+Status DocDBRocksDBUtil::FlushRocksDbAndWait(rocksdb::FlushReason flush_reason) {
+  rocksdb::FlushOptions flush_options(flush_reason);
   flush_options.wait = true;
   return rocksdb()->Flush(flush_options);
 }
@@ -516,16 +566,18 @@ Status DocDBRocksDBUtil::ReinitDBOptions(const TabletId& tablet_id) {
   tablet_options.block_cache = block_cache_;
   docdb::InitRocksDBOptions(
       &regular_db_options_, yb::Format("[R] $0", tablet_id), tablet_id,
-      regular_db_options_.statistics, tablet_options);
+      regular_db_options_.statistics, tablet_options, StorageDbType::kRegular);
   docdb::InitRocksDBOptions(
       &intents_db_options_, yb::Format("[I] $0", tablet_id), tablet_id,
-      intents_db_options_.statistics, tablet_options);
+      intents_db_options_.statistics, tablet_options, StorageDbType::kIntents);
   regular_db_options_.compaction_context_factory = CreateCompactionContextFactory(
       retention_policy_, &KeyBounds::kNoBounds,
       [this](const std::vector<rocksdb::FileMetaData*>&) {
-        return delete_marker_retention_time_;
+        return CompactionHybridTimeConstraints {
+          .other_min = delete_marker_retention_time_,
+        };
       } ,
-      this);
+      this, /* vector_metadata_iterator_provider= */ nullptr, CompactionMetrics{});
   regular_db_options_.compaction_file_filter_factory = compaction_file_filter_factory_;
   regular_db_options_.exclude_from_compaction = exclude_from_compaction_;
   if (!regular_db_) {
@@ -591,6 +643,38 @@ std::string GetStorageCheckpointDir(const std::string& data_dir, const std::stri
   return JoinPathSegments(data_dir, storage);
 }
 
+std::string GetVectorIndexStorageName(const PgVectorIdxOptionsPB& options) {
+  return kVectorIndexDirPrefix + options.id();
+}
+
+std::string HnswBackendExtension(HnswBackend backend) {
+  switch (backend) {
+    case YB_HNSW_USEARCH: [[fallthrough]];
+    case YB_HNSW_HNSWLIB:
+      // Block based representation does not depend on source index, so could use the same
+      // extension because on disk format is compatible.
+      return "yb_hnsw"s;
+    // Deprecated backends can still be present in persisted metadata, so keep their extensions.
+    case DEPRECATED_USEARCH:
+      return "usearch"s;
+    case DEPRECATED_HNSWLIB:
+      return "hnswlib"s;
+  }
+  FATAL_INVALID_ENUM_VALUE(HnswBackend, backend);
+}
+
+std::string GetVectorIndexChunkFileExtension(const PgVectorIdxOptionsPB& options) {
+  switch (options.idx_type()) {
+    case PgVectorIndexType::HNSW:
+      return "." + HnswBackendExtension(options.hnsw().backend());
+    case PgVectorIndexType::DEPRECATED_DUMMY: [[fallthrough]];
+    case PgVectorIndexType::IVFFLAT: [[fallthrough]];
+    case PgVectorIndexType::UNKNOWN_IDX:
+      break;
+  }
+  FATAL_INVALID_PB_ENUM_VALUE(PgVectorIndexType, options.idx_type());
+}
+
 Status MoveChild(Env& env, const std::string& data_dir, const std::string& child) {
   auto source_dir = JoinPathSegments(data_dir, child);
   if (!env.DirExists(source_dir)) {
@@ -613,6 +697,12 @@ Status MoveChildren(Env& env, const std::string& db_dir, IncludeIntents include_
     }
   }
   return Status::OK();
+}
+
+std::shared_ptr<LWQLValuePB> DocDBRocksDBUtil::MakeLWValue(const QLValuePB& value) {
+  auto arena = SharedThreadSafeArena();
+  auto lw = arena->NewArenaObject<LWQLValuePB>(value);
+  return SharedField(std::move(arena), lw);
 }
 
 }  // namespace yb::docdb

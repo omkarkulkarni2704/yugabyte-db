@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: dcl_revoke
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/dcl_revoke/
 type: docs
 ---
 
@@ -57,5 +59,5 @@ yugabyte=# REVOKE SysAdmins FROM John;
 
 ## See also
 
-- [`CREATE ROLE`](../dcl_create_role)
-- [`GRANT`](../dcl_grant)
+- [CREATE ROLE](../dcl_create_role)
+- [GRANT](../dcl_grant)

@@ -1,10 +1,12 @@
-/* global jQuery */
+/* global jQuery, browserCookieUtils */
 
 /**
  * Compile the code in ES5 and minify it and then add the minify code at the
  * end in the sidebar-tree.html file under `/layouts/partials/`.
  */
 (() => {
+  let activeGroups = window.OnetrustActiveGroups || '';
+
   /**
    * Check anchor multilines.
    */
@@ -20,55 +22,6 @@
         jQuery(event).removeAttr('data-lines');
       }
     });
-  }
-
-  /**
-   * Decode the cookie and return the appropriate cookie value if found
-   * Otherwise empty string is returned.
-   *
-   * return string
-   */
-  function ybGetCookie(cname) {
-    const cookieName = `${cname}=`;
-    const decodedCookie = decodeURIComponent(document.cookie);
-    const splittedCookie = decodedCookie.split(';');
-    const splittedLength = splittedCookie.length;
-
-    let checkCookie = '';
-    let fetchCookie = 0;
-    let matchedCookie = '';
-
-    while (fetchCookie < splittedLength) {
-      checkCookie = splittedCookie[fetchCookie];
-      while (checkCookie.charAt(0)) {
-        if (checkCookie.charAt(0) === ' ') {
-          checkCookie = checkCookie.substring(1);
-        } else {
-          break;
-        }
-      }
-
-      if (checkCookie.indexOf(cookieName) === 0) {
-        matchedCookie = checkCookie.substring(cookieName.length, checkCookie.length);
-        break;
-      }
-
-      fetchCookie += 1;
-    }
-
-    return matchedCookie;
-  }
-
-  /**
-   * Create Cookie.
-   */
-  function ybSetCookie(name, value, monthToLive = 3) {
-    let cookie = `${name}=${encodeURIComponent(value)}; max-age=${(monthToLive * 30 * (24 * 60 * 60))}; path=/`;
-    if (location.hostname !== 'localhost') {
-      cookie += '; secure=true';
-    }
-
-    document.cookie = cookie;
   }
 
   /**
@@ -96,8 +49,8 @@
         maxWidth: '60px',
       });
     } else {
-      if (ybGetCookie('leftMenuWidth')) {
-        preWidth = ybGetCookie('leftMenuWidth');
+      if (browserCookieUtils.getCookie('leftMenuWidth')) {
+        preWidth = browserCookieUtils.getCookie('leftMenuWidth');
       }
 
       if (navSidebar.getAttribute('data-pwidth')) {
@@ -141,8 +94,8 @@
   }
 
   const currentLink = document.querySelector('.left-sidebar-wrap nav:not(.fixed-nav) > ul a.current');
-  const leftNavVisible = ybGetCookie('leftMenuShowHide');
-  const leftNavWidth = ybGetCookie('leftMenuWidth');
+  const leftNavVisible = browserCookieUtils.getCookie('leftMenuShowHide');
+  const leftNavWidth = browserCookieUtils.getCookie('leftMenuWidth');
   const navSidebar = document.querySelector('aside.td-sidebar');
   const sidenavCollapse = document.querySelector('.side-nav-collapse-toggle-2');
   const sidenavExpand = document.querySelector('.left-sidebar-wrap');
@@ -178,16 +131,34 @@
     ybScrollSidebar(currentLink);
   }
 
+  window.addEventListener('OneTrustGroupsUpdated', () => {
+    activeGroups = window.OnetrustActiveGroups;
+  });
+
   // Expand / collapse left navigation on click.
   sidenavCollapse.addEventListener('click', () => {
     navSidebar.classList.toggle('stick-bar');
     navSidebar.classList.add('toggled-sidebar');
     if (navSidebar.classList.contains('stick-bar')) {
-      ybSetCookie('leftMenuShowHide', 'hide', 3);
+      if (activeGroups.indexOf('C0003') > -1) {
+        browserCookieUtils.setCookie('leftMenuShowHide', 'hide', {
+          timeToLive: 3,
+          unit: 'month',
+          sameSite: 'Strict',
+          secure: true,
+        });
+      }
       ybSideNavVisibility('hide');
       sidenavExpand.classList.add('click-to-expand');
     } else {
-      ybSetCookie('leftMenuShowHide', 'show', 3);
+      if (activeGroups.indexOf('C0003') > -1) {
+        browserCookieUtils.setCookie('leftMenuShowHide', 'show', {
+          timeToLive: 3,
+          unit: 'month',
+          sameSite: 'Strict',
+          secure: true,
+        });
+      }
       ybSideNavVisibility('show');
       sidenavExpand.classList.remove('click-to-expand');
     }

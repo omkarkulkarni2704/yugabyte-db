@@ -45,13 +45,18 @@
 
 /* YB includes */
 #include "access/htup_details.h"
-#include "access/yb_scan.h"
+#include "access/yb_scan_plan.h"
+#include "access/yb_target.h"
+#include "catalog/partition.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_yb_catalog_version.h"
+#include "executor/ybExpr.h"
 #include "optimizer/ybplan.h"
+#include "parser/parse_coerce.h"
 #include "pg_yb_utils.h"
 #include "utils/fmgroids.h"
 #include "utils/rel.h"
@@ -131,6 +136,7 @@ static SetOp *create_setop_plan(PlannerInfo *root, SetOpPath *best_path,
 static RecursiveUnion *create_recursiveunion_plan(PlannerInfo *root, RecursiveUnionPath *best_path);
 static LockRows *create_lockrows_plan(PlannerInfo *root, LockRowsPath *best_path,
 									  int flags);
+static bool yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs);
 static bool yb_single_row_update_or_delete_path(PlannerInfo *root,
 												ModifyTablePath *path,
 												List **modify_tlist,
@@ -289,7 +295,7 @@ static YbBatchedNestLoop *make_YbBatchedNestLoop(List *tlist,
 												 List *joinclauses, List *otherclauses, List *nestParams,
 												 Plan *lefttree, Plan *righttree,
 												 JoinType jointype, bool inner_unique,
-												 double first_batch_factor, size_t num_hashClauseInfos,
+												 int first_batch_size, size_t num_hashClauseInfos,
 												 YbBNLHashClauseInfo *hashClauseInfos);
 static HashJoin *make_hashjoin(List *tlist,
 							   List *joinclauses, List *otherclauses,
@@ -354,7 +360,8 @@ static Group *make_group(List *tlist, List *qual, int numGroupCols,
 						 Plan *lefttree);
 static Unique *make_unique_from_sortclauses(Plan *lefttree, List *distinctList);
 static Unique *make_unique_from_pathkeys(Plan *lefttree,
-										 List *pathkeys, int numCols);
+										 List *pathkeys, int numCols,
+										 Relids yb_relids);
 static Gather *make_gather(List *qptlist, List *qpqual,
 						   int nworkers, int rescan_param, bool single_copy, Plan *subplan);
 static SetOp *make_setop(SetOpCmd cmd, SetOpStrategy strategy, Plan *lefttree,
@@ -629,6 +636,9 @@ create_scan_plan(PlannerInfo *root, Path *best_path, int flags)
 	List	   *tlist;
 	Plan	   *plan;
 
+	/* YB */
+	char	   *ybScannedObjectName = NULL;
+
 	/*
 	 * Extract the relevant restriction clauses from the parent relation. The
 	 * executor must apply all these restrictions during the scan, except for
@@ -646,8 +656,14 @@ create_scan_plan(PlannerInfo *root, Path *best_path, int flags)
 		case T_IndexScan:
 		case T_IndexOnlyScan:
 			scan_clauses = castNode(IndexPath, best_path)->indexinfo->indrestrictinfo;
+
+			if (IsYugaByteEnabled())
+				ybScannedObjectName = castNode(IndexPath, best_path)->indexinfo->ybIndexName;
 			break;
 		default:
+			if (IsYugaByteEnabled())
+				if (rel != NULL && rel->ybRelationName != NULL)
+					ybScannedObjectName = rel->ybRelationName;
 			scan_clauses = rel->baserestrictinfo;
 			break;
 	}
@@ -857,6 +873,15 @@ create_scan_plan(PlannerInfo *root, Path *best_path, int flags)
 				 (int) best_path->pathtype);
 			plan = NULL;		/* keep compiler quiet */
 			break;
+	}
+
+	if (IsYugaByteEnabled())
+	{
+		if (ybScannedObjectName != NULL)
+		{
+			Scan *scan = (Scan *) plan;
+			scan->ybScannedObjectName = pstrdup(ybScannedObjectName);
+		}
 	}
 
 	/*
@@ -1082,6 +1107,167 @@ yb_get_actual_batched_clauses(PlannerInfo *root,
 	List	   *zipped_batched = yb_zip_batched_exprs(root, batched_quals, false);
 
 	return list_concat(zipped_batched, non_batched_quals);
+}
+
+/*
+ * Check whether a clause is already represented in a qual list.  BNL planning
+ * may see the original scalar clause with operands switched relative to the
+ * join qual, while the executor will treat either orientation as the same
+ * recheck condition.
+ */
+static bool
+yb_clause_list_contains_equivalent(List *clauses, Node *clause)
+{
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		Node	   *candidate = (Node *) lfirst(lc);
+
+		if (equal(candidate, clause))
+			return true;
+
+		if (is_opclause(candidate) && is_opclause(clause))
+		{
+			OpExpr	   *candidate_op = (OpExpr *) candidate;
+			OpExpr	   *clause_op = (OpExpr *) clause;
+
+			if (list_length(candidate_op->args) == 2 &&
+				list_length(clause_op->args) == 2 &&
+				get_commutator(clause_op->opno) == candidate_op->opno &&
+				equal(linitial(clause_op->args), lsecond(candidate_op->args)) &&
+				equal(lsecond(clause_op->args), linitial(candidate_op->args)))
+				return true;
+		}
+	}
+
+	return false;
+}
+
+#ifdef USE_ASSERT_CHECKING
+/*
+ * Returns true iff at least one bare clause in joinclauses corresponds
+ * to a RestrictInfo that is both a batched join clause and mergejoinable.
+ */
+static bool
+yb_bnl_joinclauses_have_batched_mergejoinable(List *joinclauses,
+											  List *joinrestrictclauses,
+											  List *ppi_clauses,
+											  Relids batched_outerrelids,
+											  Relids inner_relids)
+{
+	ListCell   *lc;
+
+	foreach(lc, joinrestrictclauses)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+		if (!list_member_ptr(joinclauses, rinfo->clause))
+			continue;
+		if (rinfo->mergeopfamilies == NIL)
+			continue;
+		if (!yb_can_batch_rinfo(rinfo, batched_outerrelids, inner_relids))
+			continue;
+		return true;
+	}
+
+	foreach(lc, ppi_clauses)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+		if (!list_member_ptr(joinclauses, rinfo->clause))
+			continue;
+		if (rinfo->mergeopfamilies == NIL)
+			continue;
+		if (!yb_can_batch_rinfo(rinfo, batched_outerrelids, inner_relids))
+			continue;
+		return true;
+	}
+
+	return false;
+}
+#endif
+
+/*
+ * Returns true iff some clause in joinrestrictclauses (whose bare clause
+ * is in joinclauses) was generated from the same EquivalenceClass as
+ * candidate_ec.  Used to skip BNL recheck clauses that are EC-redundant
+ * with what the planner already kept in joinclauses: per the standard PG
+ * comment on RestrictInfo.parent_ec, "Multiple clauses with the same
+ * parent_ec in the same join are redundant."  This avoids re-adding e.g.
+ * `b.x = c.x` when joinclauses already has `a.x = b.x` and an outer-side
+ * join enforces `a.x = c.x` via the shared EC {a.x, b.x, c.x}.
+ */
+static bool
+yb_bnl_joinclauses_share_parent_ec(List *joinclauses,
+								   List *joinrestrictclauses,
+								   EquivalenceClass *candidate_ec)
+{
+	ListCell   *lc;
+
+	if (candidate_ec == NULL)
+		return false;
+
+	foreach(lc, joinrestrictclauses)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+
+		if (rinfo->parent_ec != candidate_ec)
+			continue;
+		if (!list_member_ptr(joinclauses, rinfo->clause))
+			continue;
+		return true;
+	}
+
+	return false;
+}
+
+/*
+ * Compute the hashOp to use for a single bare join-qual clause when filling
+ * a YbBNLHashClauseInfo entry, or InvalidOid if the clause cannot be served
+ * by BNL's hash strategy.
+ */
+static Oid
+yb_bnl_compute_hash_op(Node *clause,
+					   List *rinfo_search_list,
+					   Relids batched_outerrelids,
+					   Relids inner_relids)
+{
+	ListCell   *lc;
+
+	foreach(lc, rinfo_search_list)
+	{
+		RestrictInfo *rinfo = (RestrictInfo *) lfirst(lc);
+		RestrictInfo *batched_rinfo;
+		Oid			hashOpno;
+
+		if ((Node *) rinfo->clause != clause)
+			continue;
+
+		if (!rinfo->can_join || !OidIsValid(rinfo->hashjoinoperator))
+			return InvalidOid;
+
+		if (!yb_can_batch_rinfo(rinfo, batched_outerrelids, inner_relids))
+			return InvalidOid;
+
+		Assert(is_opclause(rinfo->clause));
+		batched_rinfo = yb_get_batched_restrictinfo(rinfo,
+													batched_outerrelids,
+													inner_relids);
+
+		if (!yb_can_hash_batched_rinfo(batched_rinfo,
+									   batched_outerrelids,
+									   inner_relids))
+			return InvalidOid;
+
+		hashOpno = ((OpExpr *) rinfo->clause)->opno;
+		if (!bms_equal(batched_rinfo->left_relids, rinfo->left_relids))
+			hashOpno = get_commutator(hashOpno);
+
+		return hashOpno;
+	}
+
+	return InvalidOid;
 }
 
 /*
@@ -2550,6 +2736,9 @@ create_upper_unique_plan(PlannerInfo *root, UpperUniquePath *best_path, int flag
 	Unique	   *plan;
 	Plan	   *subplan;
 
+	/* YB declarations */
+	Relids		yb_relids = best_path->subpath->parent->relids;
+
 	/*
 	 * Unique doesn't project, so tlist requirements pass through; moreover we
 	 * need grouping columns to be labeled.
@@ -2559,7 +2748,8 @@ create_upper_unique_plan(PlannerInfo *root, UpperUniquePath *best_path, int flag
 
 	plan = make_unique_from_pathkeys(subplan,
 									 best_path->path.pathkeys,
-									 best_path->numkeys);
+									 best_path->numkeys,
+									 yb_relids);
 
 	copy_generic_path_info(&plan->plan, (Path *) best_path);
 
@@ -3215,6 +3405,73 @@ has_applicable_triggers(Relation rel, CmdType operation, Bitmapset *updated_attr
 }
 
 /*
+ * Returns true if the given relation captures transition tables for the given
+ * operation.  For a partitioned target, the transition-table triggers live
+ * only on the relation named in the query, not on the leaf that
+ * has_applicable_triggers() examines.
+ */
+static bool
+yb_target_has_transition_tables(Oid relid, CmdType operation)
+{
+	Relation	target_rel;
+	TriggerDesc *trigdesc;
+	bool		result = false;
+
+	target_rel = RelationIdGetRelation(relid);
+	trigdesc = target_rel->trigdesc;
+	if (trigdesc)
+	{
+		if (operation == CMD_DELETE)
+			result = trigdesc->trig_delete_old_table;
+		else if (operation == CMD_UPDATE)
+			result = (trigdesc->trig_update_old_table ||
+					  trigdesc->trig_update_new_table);
+	}
+	RelationClose(target_rel);
+	return result;
+}
+
+/*
+ * yb_leaf_update_modifies_partition_key
+ *
+ * Returns true if any column in the input bitmapset is a partition key column
+ * of any ancestor partitioned table.
+ * Note that ancestor partitioned tables may have non-overlapping partition keys
+ * as well as different column orderings. An update that modifies the partition
+ * key at any level counts as a cross-partition update and must be handled as a
+ * distributed transaction.
+ * For example:
+ * Root table: (k1 INT, k2 INT, v INT) PARTITION BY RANGE (k1)
+ * Mid-level table: (k2 INT, k1 INT, v INT) PARTITION BY RANGE (k2)
+ * Leaf table: (v INT, k1 INT, k2 INT)
+ * UPDATE leaf SET k1 = 10 WHERE k2 = 1;
+ */
+static bool
+yb_update_modifies_partition_key(Relation leaf_rel, Bitmapset *update_attrs)
+{
+	List	   *ancestors = get_partition_ancestors(RelationGetRelid(leaf_rel));
+	ListCell   *lc;
+	bool		result = false;
+
+	foreach(lc, ancestors)
+	{
+		Oid			ancestor_relid = lfirst_oid(lc);
+		Relation	ancestor_rel = RelationIdGetRelation(ancestor_relid);
+
+		result = yb_has_ancestor_partition_attrs(leaf_rel, ancestor_rel,
+												 update_attrs);
+
+		RelationClose(ancestor_rel);
+
+		if (result)
+			break;
+	}
+
+	list_free(ancestors);
+	return result;
+}
+
+/*
  * yb_fetch_subpaths
  *
  * Helper function for yb_single_row_update_or_delete_path to fetch the
@@ -3258,6 +3515,47 @@ yb_fetch_subpaths(ModifyTablePath *path, IndexPath **index_path,
 	else
 		*index_path = (IndexPath *) subpath;
 	return;
+}
+
+/*
+ * yb_single_row_key_value
+ *
+ * Helper function for yb_single_row_update_or_delete_path.  Return the
+ * expression for the one primary key value that "column = expr" can match, or
+ * NULL to use the scan path instead.  expr can be of another type than the
+ * column, as in int4_col = int8_value.
+ */
+static Expr *
+yb_single_row_key_value(Expr *expr, Oid coltype)
+{
+	Oid			valtype = exprType((Node *) expr);
+	Oid			basetype = getBaseType(coltype);
+
+	if (valtype == coltype)
+		return expr;
+
+	/*
+	 * True if the value's bytes mean the same value in the column's type: then
+	 * only the type label changes.
+	 */
+	if (IsBinaryCoercible(valtype, basetype))
+		return (Expr *) makeRelabelType(expr, coltype, -1,
+										get_typcollation(coltype),
+										COERCE_IMPLICIT_CAST);
+
+	/*
+	 * Otherwise:
+	 * (1) A value that scan keys bind with the column's type
+	 *     (YbIsScanCompatible): an integer of another width, a text, varchar
+	 *     or bpchar value for a column of another of these types, or an OID
+	 *     type value for a column of another OID type.  Keep it, and let
+	 *     YBCComputeYBTupleIdFromSlot bind it with the column's type.
+	 * (2) Any other type, such as a double for a real column: use the scan.
+	 */
+	if (!YbIsScanCompatible(basetype, valtype, false /* is_value_scalar */ ,
+							(Datum) 0))
+		return NULL;
+	return expr;
 }
 
 /*
@@ -3314,6 +3612,7 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 {
 	RelOptInfo *relInfo = NULL;
 	Oid			relid;
+	Oid			query_target_relid;
 	Relation	relation;
 	TupleDesc	tupDesc;
 	IndexPath  *index_path;
@@ -3433,7 +3732,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 		foreach(values, build_path_tlist(root, (Path *) projection_path))
 		{
 			TargetEntry *tle = lfirst_node(TargetEntry, values);
-			AttrNumber	varattno = InvalidAttrNumber;
 
 			/* Ignore junk columns. */
 			if (IsA(tle->expr, Var))
@@ -3447,8 +3745,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 				{
 					continue;
 				}
-
-				varattno = var->varattno;
 			}
 
 			/*
@@ -3500,13 +3796,6 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 				RelationClose(relation);
 				return false;
 			}
-
-			/*
-			 * If the column is set to itself (SET col = col), it will not
-			 * get updated. So it has no impact on single row computation.
-			 */
-			if (varattno == tle->resno)
-				continue;
 
 			subpath_tlist = lappend(subpath_tlist, tle);
 			update_attrs = bms_add_member(update_attrs, resno - attr_offset);
@@ -3606,10 +3895,37 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 	bms_free(affected_generated_attrs);
 
 	/*
+	 * In most cases, the primary key of a leaf partition is a superset of the
+	 * partition key. However, it is possible that the two are non-overlapping
+	 * and in such cases, the primary key functions purely as a clustering key.
+	 * An example of this is when the root partition has no primary key while
+	 * leaf partition declare a partition level primary key:
+	 * CREATE TABLE root (part_key INT, cluster_key INT, v INT) PARTITION BY RANGE (part_key);
+	 * CREATE TABLE leaf PARTITION OF root (PRIMARY KEY (cluster_key)) FOR VALUES ...;
+	 *
+	 * In such cases, an update that modifies a partitioning key column could
+	 * result in the row being moved to a different partition. Disallow single
+	 * shard updates in such scenarios.
+	 */
+	if (path->operation == CMD_UPDATE && relation->rd_rel->relispartition &&
+		yb_update_modifies_partition_key(relation, update_attrs))
+	{
+		RelationClose(relation);
+		return false;
+	}
+
+	/*
 	 * Cannot support before row triggers for single-row update/delete, as the
 	 * old row will need to be passed to the trigger, requiring the scan.
+	 * Transition tables likewise need the old row.
 	 */
-	*no_row_trigger = !has_applicable_triggers(relation, path->operation, update_attrs);
+	query_target_relid = planner_rt_fetch(root->parse->resultRelation,
+										  root)->relid;
+	*no_row_trigger = (!has_applicable_triggers(relation, path->operation,
+												update_attrs) &&
+					   (relid == query_target_relid ||
+						!yb_target_has_transition_tables(query_target_relid,
+														 path->operation)));
 	if (!*no_row_trigger)
 	{
 		RelationClose(relation);
@@ -3752,17 +4068,12 @@ yb_single_row_update_or_delete_path(PlannerInfo *root,
 		}
 		var = castNode(Var, leftop);
 
-		/*
-		 * If const expression has a different type than the column (var), wrap in a relabel
-		 * expression with the proper type so it is coerced at execution time.
-		 */
-		if (IsA(expr, Const) && castNode(Const, expr)->consttype != var->vartype)
+		/* The value may be of another type than the column. */
+		expr = yb_single_row_key_value(expr, var->vartype);
+		if (expr == NULL)
 		{
-			expr = (Expr *) makeRelabelType(expr,
-											var->vartype,
-											-1,
-											get_typcollation(var->vartype),
-											COERCE_IMPLICIT_CAST);
+			RelationClose(relation);
+			return false;
 		}
 
 		tle = makeNode(TargetEntry);
@@ -4009,6 +4320,7 @@ create_modifytable_plan(PlannerInfo *root, ModifyTablePath *best_path)
 	plan->ybColumnRefs = column_refs;
 	plan->no_row_trigger = no_row_trigger;
 	plan->yb_skip_entities = YbInitSkippableEntities(no_update_index_list);
+	plan->ybInsertOnConflictPushdownPossible = YbIocPushdownPossible(root, plan);
 
 	copy_generic_path_info(&plan->plan, &best_path->path);
 
@@ -4181,7 +4493,8 @@ create_seqscan_plan(PlannerInfo *root, Path *best_path,
 									false,	/* is_bitmap_index_scan */
 									&local_quals, &remote_quals, &colrefs, NULL,
 									NULL,
-									planner_rt_fetch(scan_relid, root)->relid);
+									planner_rt_fetch(scan_relid, root)->relid,
+									NULL);
 	else
 		local_quals = extract_actual_clauses(scan_clauses, false);
 
@@ -4385,6 +4698,7 @@ create_indexscan_plan(PlannerInfo *root,
 		 * should still push down index clauses.
 		 */
 		bool		need_idx_remote;
+		Bitmapset  *decoded_pk_attnums = NULL;
 
 		if (bitmapindex)
 			need_idx_remote = true;
@@ -4404,6 +4718,18 @@ create_indexscan_plan(PlannerInfo *root,
 			need_idx_remote = !indexonly;
 
 		/*
+		 * YB: For index-only scans with decoded PK columns, build a set of
+		 * base-table attnums that DocDB cannot evaluate.
+		 */
+		if (indexonly && best_path->indexinfo->yb_num_decoded_pk_cols > 0)
+		{
+			IndexOptInfo *idxinfo = best_path->indexinfo;
+			int			phys_natts = idxinfo->ncolumns - idxinfo->yb_num_decoded_pk_cols;
+			for (int i = phys_natts; i < idxinfo->ncolumns; i++)
+				decoded_pk_attnums = bms_add_member(decoded_pk_attnums, idxinfo->indexkeys[i]);
+		}
+
+		/*
 		 * First, include other clauses from the bitmap branch (if any) as index
 		 * pushdowns. See the comment in build_paths_for_OR for more details.
 		 */
@@ -4414,7 +4740,8 @@ create_indexscan_plan(PlannerInfo *root,
 										NULL,	/* rel_remote_quals */
 										NULL,	/* rel_colrefs */
 										&idx_remote_quals, &idx_colrefs,
-										planner_rt_fetch(baserelid, root)->relid);
+										planner_rt_fetch(baserelid, root)->relid,
+										NULL);
 
 		/* Then, look at all remaining clauses for pushdown-able filters */
 		yb_extract_pushdown_clauses(qpqual,
@@ -4425,7 +4752,11 @@ create_indexscan_plan(PlannerInfo *root,
 									&rel_colrefs,
 									&idx_remote_quals,
 									&idx_colrefs,
-									planner_rt_fetch(baserelid, root)->relid);
+									planner_rt_fetch(baserelid, root)->relid,
+									decoded_pk_attnums);
+
+		if (decoded_pk_attnums)
+			bms_free(decoded_pk_attnums);
 	}
 	else
 		local_quals = extract_actual_clauses(qpqual, false);
@@ -4482,6 +4813,28 @@ create_indexscan_plan(PlannerInfo *root,
 		}
 	}
 
+	YbMergeScanInfo *yb_merge_scan_info = NULL;
+
+	if (best_path->yb_index_path_info.merge_scan_info)
+	{
+		ListCell   *yb_lc;
+
+		yb_merge_scan_info = makeNode(YbMergeScanInfo);
+		/* setrefs.c repoints each entry's clause, so copy the entries. */
+		foreach(yb_lc,
+				best_path->yb_index_path_info.merge_scan_info->stream_cols)
+		{
+			YbMergeScanStreamColInfo *yb_info =
+				makeNode(YbMergeScanStreamColInfo);
+
+			*yb_info = *lfirst_node(YbMergeScanStreamColInfo, yb_lc);
+			yb_merge_scan_info->stream_cols =
+				lappend(yb_merge_scan_info->stream_cols, yb_info);
+		}
+		yb_merge_scan_info->sort_cols =
+			best_path->yb_index_path_info.merge_scan_info->sort_cols;
+	}
+
 	/* Finally ready to build the plan node */
 	if (indexonly)
 	{
@@ -4500,6 +4853,10 @@ create_indexscan_plan(PlannerInfo *root,
 
 		index_only_scan_plan->yb_distinct_prefixlen =
 			best_path->yb_index_path_info.yb_distinct_prefixlen;
+		index_only_scan_plan->yb_num_decoded_pk_cols =
+			best_path->indexinfo->yb_num_decoded_pk_cols;
+		if (yb_merge_scan_info)
+			index_only_scan_plan->yb_merge_scan_info = yb_merge_scan_info;
 
 		scan_plan = (Scan *) index_only_scan_plan;
 	}
@@ -4526,10 +4883,24 @@ create_indexscan_plan(PlannerInfo *root,
 										 best_path->yb_index_path_info);
 		index_scan_plan->yb_distinct_prefixlen =
 			best_path->yb_index_path_info.yb_distinct_prefixlen;
+		if (yb_merge_scan_info)
+			index_scan_plan->yb_merge_scan_info = yb_merge_scan_info;
+
 		scan_plan = (Scan *) index_scan_plan;
 	}
 
 	copy_generic_path_info(&scan_plan->plan, &best_path->path);
+
+	if (IsYugaByteEnabled())
+	{
+		Assert(indexinfo->ybIndexName != NULL);
+		scan_plan->ybScannedObjectName = pstrdup(indexinfo->ybIndexName);
+
+		if (indexinfo->yb_options != NIL)
+		{
+			scan_plan->ybOptions = copyObject(indexinfo->yb_options);
+		}
+	}
 
 	return scan_plan;
 }
@@ -4645,6 +5016,11 @@ create_bitmap_scan_plan(PlannerInfo *root,
 									 baserelid);
 
 	copy_generic_path_info(&scan_plan->scan.plan, &best_path->path);
+	if (IsYugaByteEnabled())
+	{
+		Assert(best_path->path.parent->ybRelationName != NULL);
+		scan_plan->scan.ybScannedObjectName = pstrdup(best_path->path.parent->ybRelationName);
+	}
 
 	return scan_plan;
 }
@@ -4674,13 +5050,25 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 	Assert(baserelid > 0);
 	Assert(best_path->path.parent->rtekind == RTE_RELATION);
 
-	/* Process the bitmapqual tree into a Plan tree and qual lists */
+	/* Process the bitmapqual tree into a Plan tree and qual lists. */
+
 	bitmapqualplan = create_bitmap_subplan(root, best_path->bitmapqual,
 										   &indexqual, &indexquals,
 										   &indexECs, tlist, &scan_clauses);
 
+	/*
+	 * YB: The indexquals output of create_bitmap_subplan() only captures index
+	 * conditions and partial-index predicates. The clauses pushed down to the
+	 * index as storage filters (yb_idx_pushdown) are not captured, so using it
+	 * for recheck would produce a weaker condition which can lead to wrong
+	 * results when recheck is necessary.
+	 *
+	 * Instead we use yb_get_bitmap_index_quals() which accounts for the
+	 * pushed-down filters and is the same function used during costing.
+	 */
 	allindexquals = yb_get_bitmap_index_quals(root, best_path->bitmapqual,
 											  scan_clauses);
+	indexquals = allindexquals;
 
 	/*
 	 * The qpqual list must contain all restrictions not automatically handled
@@ -4704,8 +5092,8 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 	 * Unlike create_indexscan_plan(), the predicate_implied_by() test here is
 	 * useful for getting rid of qpquals that are implied by index predicates,
 	 * because the predicate conditions are included in the "indexquals"
-	 * returned by create_bitmap_subplan().  Bitmap scans have to do it that
-	 * way because predicate conditions need to be rechecked if the scan
+	 * returned by yb_get_bitmap_index_quals().  Bitmap scans have to do it
+	 * that way because predicate conditions need to be rechecked if the scan
 	 * becomes lossy, so they have to be included in indexqual.
 	 */
 	qpqual = NIL;
@@ -4755,7 +5143,8 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 								&rel_remote_quals, &rel_colrefs,
 								NULL,	/* idx_remote_quals */
 								NULL,	/* idx_colrefs */
-								planner_rt_fetch(baserelid, root)->relid);
+								planner_rt_fetch(baserelid, root)->relid,
+								NULL);
 
 	YbPushdownExprs rel_pushdown = {rel_remote_quals, rel_colrefs};
 
@@ -4808,7 +5197,8 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 								&fallback_remote_quals, &fallback_colrefs,
 								NULL,	/* idx_remote_quals */
 								NULL,	/* idx_colrefs */
-								planner_rt_fetch(baserelid, root)->relid);
+								planner_rt_fetch(baserelid, root)->relid,
+								NULL);
 
 	YbPushdownExprs fallback_pushdown = {fallback_remote_quals, fallback_colrefs};
 
@@ -4825,6 +5215,11 @@ create_yb_bitmap_scan_plan(PlannerInfo *root,
 										 ((Path *) best_path)->yb_plan_info);
 
 	copy_generic_path_info(&scan_plan->scan.plan, &best_path->path);
+	if (IsYugaByteEnabled())
+	{
+		Assert(best_path->path.parent->ybRelationName != NULL);
+		scan_plan->scan.ybScannedObjectName = pstrdup(best_path->path.parent->ybRelationName);
+	}
 
 	return scan_plan;
 }
@@ -5000,9 +5395,9 @@ create_bitmap_subplan(PlannerInfo *root, Path *bitmapqual,
 		/* then convert to a bitmap indexscan */
 		if (ipath->indexinfo->rel->is_yb_relation)
 		{
-			YbPlanInfo	bitmap_idx_info = iscan->yb_plan_info;
-
-			bitmap_idx_info.estimated_docdb_result_width = ipath->ybctid_width;
+			Assert(!iscan->yb_merge_scan_info);
+			iscan->yb_plan_info.estimated_docdb_result_width =
+				ipath->ybctid_width;
 
 			plan = (Plan *) make_yb_bitmap_indexscan(iscan->scan.scanrelid,
 													 iscan->indexid,
@@ -5010,7 +5405,7 @@ create_bitmap_subplan(PlannerInfo *root, Path *bitmapqual,
 													 iscan->indexqualorig,
 													 iscan->indextlist,
 													 iscan->yb_idx_pushdown,
-													 bitmap_idx_info);
+													 iscan->yb_plan_info);
 		}
 		else
 			plan = (Plan *) make_bitmap_indexscan(iscan->scan.scanrelid,
@@ -5062,6 +5457,13 @@ create_bitmap_subplan(PlannerInfo *root, Path *bitmapqual,
 		*qual = subquals;
 		*indexqual = subindexquals;
 		*indexECs = subindexECs;
+
+		if (IsYugaByteEnabled())
+		{
+			Assert(ipath->indexinfo->ybIndexName != NULL);
+			Scan *scan = (Scan *) plan;
+			scan->ybScannedObjectName = pstrdup(ipath->indexinfo->ybIndexName);
+		}
 	}
 	else
 	{
@@ -5141,7 +5543,8 @@ create_tidscan_plan(PlannerInfo *root, TidPath *best_path,
 									false,	/* is_bitmap_index_scan */
 									&yb_local_quals, &yb_remote_quals,
 									&yb_colrefs, NULL, NULL,
-									planner_rt_fetch(scan_relid, root)->relid);
+									planner_rt_fetch(scan_relid, root)->relid,
+									NULL);
 	else
 		yb_local_quals = extract_actual_clauses(scan_clauses, false);
 
@@ -5896,7 +6299,7 @@ create_nestloop_plan(PlannerInfo *root,
 	Relids		saveOuterRels = root->curOuterRels;
 
 	bool		yb_is_batched;
-	double		yb_first_batch_factor = 1.0;
+	int			yb_first_batch_size = 0;
 	size_t		yb_num_hashClauseInfos;
 	YbBNLHashClauseInfo *yb_hashClauseInfos;
 
@@ -5955,57 +6358,192 @@ create_nestloop_plan(PlannerInfo *root,
 		 */
 		ListCell   *l;
 
-		yb_hashClauseInfos =
-			palloc0(joinrestrictclauses->length * sizeof(YbBNLHashClauseInfo));
-
-		/* YB: This length is later adjusted in setrefs.c. */
-		yb_num_hashClauseInfos = joinrestrictclauses->length;
-
 		Relids		batched_outerrelids = bms_difference(outerrelids,
 														 yb_get_unbatched_relids(best_path));
 
 		Relids		inner_relids = best_path->jpath.innerjoinpath->parent->relids;
 
-		YbBNLHashClauseInfo *current_hinfo = yb_hashClauseInfos;
+		Relids		available_rels = bms_copy(best_path->jpath.path.parent->relids);
+		List	   *recheck_joinclauses = NIL;
+		List	   *recheck_otherclauses = NIL;
 
-		foreach(l, joinrestrictclauses)
+		/*
+		 * Batched index quals only prove that an inner tuple matches
+		 * some outer tuple in the batch.  Whenever the inner side absorbed
+		 * batched join equalities via parameterization (so the original
+		 * scalar form does not appear in joinclauses), re-add a scalar copy
+		 * to the BNL's Join Filter so the executor can authoritatively
+		 * recheck per (outer, inner) tuple pair.  This guards two distinct
+		 * failure modes:
+		 *
+		 *   - When a SubPlan-bearing join qual sits next to a batched
+		 *     equality, the SubPlan must not pass for the wrong outer
+		 *     tuple from the batch (the scalar recheck short-circuits
+		 *     before the SubPlan is evaluated since it is prepended).
+		 *
+		 *   - When all join quals were absorbed into the inner path (e.g.
+		 *     #31724's plan with no SubPlan), joinclauses is empty and
+		 *     BNL would rely entirely on the inner-side ANY() to enforce
+		 *     the join condition.  That is unsafe whenever the batched
+		 *     form over-approximates the scalar predicate.
+		 *
+		 * The collected clauses must be batchable (so they came in through
+		 * batched parameterization in the first place) and mergejoinable
+		 * (so the recheck is an authoritative equality, satisfying the
+		 * Join Filter invariants asserted below).  The condition is
+		 * independent of yb_bnl_enable_hashing, which is PGC_USERSET and
+		 * only flips the executor's strategy choice.
+		 */
+		if (best_path->jpath.path.param_info)
 		{
-			Oid			hashOpno = InvalidOid;
-			RestrictInfo *rinfo = (RestrictInfo *) lfirst(l);
+			available_rels =
+				bms_add_members(available_rels,
+								best_path->jpath.path.param_info->ppi_req_outer);
+		}
 
-			if (!list_member_ptr(joinclauses, rinfo->clause))
+		if (best_path->jpath.innerjoinpath->param_info)
+		{
+			foreach(l, best_path->jpath.innerjoinpath->param_info->ppi_clauses)
 			{
-				yb_num_hashClauseInfos--;
-				continue;
-			}
+				RestrictInfo *rinfo = lfirst_node(RestrictInfo, l);
+				RestrictInfo *batched_rinfo;
 
-			if (rinfo->can_join &&
-				OidIsValid(rinfo->hashjoinoperator) &&
-				yb_can_batch_rinfo(rinfo, batched_outerrelids, inner_relids))
-			{
-				/* if nlhash can process this */
-				Assert(is_opclause(rinfo->clause));
-				RestrictInfo *batched_rinfo = yb_get_batched_restrictinfo(rinfo,
-																		  batched_outerrelids,
-																		  inner_relids);
-
-				/* Can't use this clause for hashing during the BNL. */
-				if (!yb_can_hash_batched_rinfo(batched_rinfo, batched_outerrelids, inner_relids))
+				if (rinfo->pseudoconstant ||
+					!bms_is_subset(rinfo->required_relids, available_rels))
 					continue;
 
-				hashOpno = ((OpExpr *) rinfo->clause)->opno;
-				if (!bms_equal(batched_rinfo->left_relids, rinfo->left_relids))
-					hashOpno = get_commutator(hashOpno);
+				if (rinfo->mergeopfamilies == NIL)
+					continue;
+
+				batched_rinfo = yb_get_batched_restrictinfo(rinfo,
+															batched_outerrelids,
+															inner_relids);
+				if (!batched_rinfo)
+					continue;
+
+				/*
+				 * Skip clauses whose generating EquivalenceClass is
+				 * already represented in joinclauses by a peer derived from
+				 * the same EC; transitive closure makes the recheck
+				 * redundant.  Plain expression equalities (no parent_ec)
+				 * are never EC-redundant and always fall through.
+				 */
+				if (yb_bnl_joinclauses_share_parent_ec(joinclauses,
+													   joinrestrictclauses,
+													   rinfo->parent_ec))
+					continue;
+
+				if (IS_OUTER_JOIN(best_path->jpath.jointype) &&
+					RINFO_IS_PUSHED_DOWN(rinfo,
+										 best_path->jpath.path.parent->relids))
+				{
+					if (!yb_clause_list_contains_equivalent(otherclauses,
+															(Node *) rinfo->clause) &&
+						!yb_clause_list_contains_equivalent(recheck_otherclauses,
+															(Node *) rinfo->clause))
+						recheck_otherclauses =
+							lappend(recheck_otherclauses, rinfo->clause);
+				}
+				else if (!yb_clause_list_contains_equivalent(joinclauses,
+															 (Node *) rinfo->clause) &&
+						 !yb_clause_list_contains_equivalent(recheck_joinclauses,
+															 (Node *) rinfo->clause))
+				{
+					recheck_joinclauses =
+						lappend(recheck_joinclauses, rinfo->clause);
+				}
 			}
+		}
+		joinclauses = list_concat(recheck_joinclauses, joinclauses);
+		otherclauses = list_concat(recheck_otherclauses, otherclauses);
+		bms_free(available_rels);
+
+		yb_hashClauseInfos =
+			palloc0(list_length(joinclauses) * sizeof(YbBNLHashClauseInfo));
+
+		/* This length is later adjusted in setrefs.c. */
+		yb_num_hashClauseInfos = list_length(joinclauses);
+
+		YbBNLHashClauseInfo *current_hinfo = yb_hashClauseInfos;
+		List	   *inner_ppi_clauses =
+			best_path->jpath.innerjoinpath->param_info ?
+			best_path->jpath.innerjoinpath->param_info->ppi_clauses :
+			NIL;
+
+		foreach(l, joinclauses)
+		{
+			Node	   *clause = (Node *) lfirst(l);
+			Oid			hashOpno;
+
+			/*
+			 * Look up the originating RestrictInfo by pointer equality.
+			 * For original clauses the rinfo is in joinrestrictclauses; for
+			 * recheck-prepended clauses (added above from the inner path's
+			 * absorbed batched equalities) the rinfo is in ppi_clauses.
+			 * Searching both keeps slot/clause alignment without tracking
+			 * origin per clause.
+			 */
+			hashOpno = yb_bnl_compute_hash_op(clause,
+											  joinrestrictclauses,
+											  batched_outerrelids,
+											  inner_relids);
+
+			if (!OidIsValid(hashOpno))
+				hashOpno = yb_bnl_compute_hash_op(clause,
+												  inner_ppi_clauses,
+												  batched_outerrelids,
+												  inner_relids);
 
 			current_hinfo->hashOp = hashOpno;
 			current_hinfo++;
 		}
 
-		/* If there is a limit and yb_bnl_optimize_first_batch is on. */
-		if (yb_bnl_optimize_first_batch && root->limit_tuples)
+		/*
+		 * BNL correctness invariants.  Verified here while the
+		 * RestrictInfos behind joinclauses are still reachable via pointer
+		 * equality (replace_nestloop_params, below, rewrites the bare
+		 * clauses by substituting outer-rel Vars with Params and would
+		 * break list_member_ptr lookups).
+		 *
+		 *   1. joinclauses must be non-empty.  An empty Join Filter means
+		 *      the BNL relies entirely on the inner-side batched ANY() to
+		 *      enforce the join condition, which is unsafe whenever the
+		 *      batched form over-approximates the original predicate
+		 *      (e.g. see #31724).
+		 *   2. At least one Join Filter clause must be a mergejoinable
+		 *      batched equality so the recheck can authoritatively reject
+		 *      tuples that matched the batched index qual but not the
+		 *      scalar predicate.
+		 *
+		 * Both invariants must hold regardless of yb_bnl_enable_hashing,
+		 * which is PGC_USERSET and only affects executor strategy choice.
+		 */
+		Assert(joinclauses != NIL);
+		Assert(yb_bnl_joinclauses_have_batched_mergejoinable(joinclauses,
+			   joinrestrictclauses,
+			   best_path->jpath.innerjoinpath->param_info ?
+			   best_path->jpath.innerjoinpath->param_info->ppi_clauses :
+			   NIL,
+			   batched_outerrelids,
+			   inner_relids));
+
+		if (yb_enable_base_scans_cost_model)
 		{
+			if (best_path->yb_first_batch_size > 0 &&
+				best_path->yb_first_batch_size < yb_bnl_batch_size &&
+				root->limit_tuples > 0)
+				yb_first_batch_size = best_path->yb_first_batch_size;
+		}
+		else if (yb_bnl_optimize_first_batch && root->limit_tuples > 0)
+		{
+			/*
+			 * Legacy mode keeps its own sizing.  The path's yb_first_batch_size
+			 * is rounded and clamped to [1, yb_bnl_batch_size]; the legacy
+			 * ratio is not, and deriving it from the path would change
+			 * legacy-mode plans.
+			 */
 			SemiAntiJoinFactors semifactors;
+			double		output_tuple_per_outer_tuple;
 
 			compute_semi_anti_join_factors(root, best_path->jpath.path.parent,
 										   best_path->jpath.outerjoinpath->parent,
@@ -6014,10 +6552,16 @@ create_nestloop_plan(PlannerInfo *root,
 										   NULL,
 										   best_path->jpath.joinrestrictinfo,
 										   &semifactors);
-			double		output_tuple_per_outer_tuple = (semifactors.outer_match_frac *
-														semifactors.match_count);
+			output_tuple_per_outer_tuple = (semifactors.outer_match_frac *
+											semifactors.match_count);
+			if (output_tuple_per_outer_tuple > 0)
+			{
+				double		fbs = ceil(root->limit_tuples /
+									   output_tuple_per_outer_tuple);
 
-			yb_first_batch_factor = 1.0 / output_tuple_per_outer_tuple;
+				if (fbs >= 1.0 && fbs < yb_bnl_batch_size)
+					yb_first_batch_size = (int) fbs;
+			}
 		}
 	}
 
@@ -6065,7 +6609,7 @@ create_nestloop_plan(PlannerInfo *root,
 															 inner_plan,
 															 best_path->jpath.jointype,
 															 best_path->jpath.inner_unique,
-															 yb_first_batch_factor,
+															 yb_first_batch_size,
 															 yb_num_hashClauseInfos,
 															 yb_hashClauseInfos);
 
@@ -6488,6 +7032,9 @@ create_hashjoin_plan(PlannerInfo *root,
 	hashclauses = get_switched_clauses(best_path->path_hashclauses,
 									   best_path->jpath.outerjoinpath->parent->relids);
 
+	/* YB */
+	char *ybSkewTableName = NULL;
+
 	/*
 	 * If there is a single join clause and we can identify the outer variable
 	 * as a simple column reference, supply its identity for possible use in
@@ -6516,6 +7063,9 @@ create_hashjoin_plan(PlannerInfo *root,
 				skewTable = rte->relid;
 				skewColumn = var->varattno;
 				skewInherit = rte->inh;
+
+				if (IsYugaByteEnabled())
+					ybSkewTableName = rte->ybScannedObjectName;
 			}
 		}
 	}
@@ -6546,6 +7096,12 @@ create_hashjoin_plan(PlannerInfo *root,
 						  skewTable,
 						  skewColumn,
 						  skewInherit);
+
+	if (IsYugaByteEnabled())
+	{
+		if (ybSkewTableName != NULL)
+			hash_plan->ybSkewTableName = pstrdup(ybSkewTableName);
+	}
 
 	yb_assign_unique_plan_node_id(root, (Plan *) hash_plan);
 
@@ -6629,6 +7185,38 @@ replace_nestloop_params_mutator(Node *node, PlannerInfo *root)
 	{
 		YbBatchedExpr *bexpr = (YbBatchedExpr *) node;
 		List	   *batched_elems = NIL;
+
+#ifdef USE_ASSERT_CHECKING
+
+		/*
+		 * Every batched Var below shares root->yb_cur_batch_no, so one
+		 * batched nested loop join has to fill all of them (see
+		 * yb_ppi_batched_groups); yb_availBatchedRelids holds one entry per
+		 * enclosing such join.  yb_batched_clause_final_check keeps paths
+		 * that would span two of them out, and a violation here has no
+		 * symptom other than lost rows, so fail loudly instead.
+		 */
+		Relids		batched_vars =
+			bms_intersect(pull_varnos(root, (Node *) bexpr->orig_expr),
+						  root->yb_cur_batched_relids);
+
+		if (!bms_is_empty(batched_vars))
+		{
+			bool		one_join = false;
+			ListCell   *lc;
+
+			foreach(lc, root->yb_availBatchedRelids)
+			{
+				if (bms_is_subset(batched_vars, (Relids) lfirst(lc)))
+				{
+					one_join = true;
+					break;
+				}
+			}
+
+			Assert(one_join);
+		}
+#endif
 
 		/*
 		 * Populate batched_elems with each batched instance of
@@ -6860,6 +7448,9 @@ fix_indexqual_references(PlannerInfo *root, IndexPath *index_path,
 	List	   *fixed_indexquals;
 	ListCell   *lc;
 
+	YbMergeScanInfo *yb_merge_scan_info =
+		index_path->yb_index_path_info.merge_scan_info;
+
 	stripped_indexquals = fixed_indexquals = NIL;
 
 	yb_get_batched_indexquals(root, index_path, &stripped_indexquals,
@@ -6889,6 +7480,29 @@ fix_indexqual_references(PlannerInfo *root, IndexPath *index_path,
 			stripped_indexquals = lappend(stripped_indexquals, clause);
 			clause = fix_indexqual_clause(root, index, iclause->indexcol,
 										  clause, iclause->indexcols);
+			fixed_indexquals = lappend(fixed_indexquals, clause);
+		}
+	}
+
+	/*
+	 * YB: Besides indexclauses, there could be derived clauses in
+	 * yb_index_path_info.merge_scan_info.  Add these to ..._indexquals
+	 * as well.
+	 */
+	foreach(lc, yb_merge_scan_info ? yb_merge_scan_info->stream_cols : NIL)
+	{
+		YbMergeScanStreamColInfo *info =
+			lfirst_node(YbMergeScanStreamColInfo, lc);
+
+		if (info->derived)
+		{
+			Node	   *clause;
+
+			stripped_indexquals = lappend(stripped_indexquals, info->clause);
+			/* For now, row-array-compare merge scan is not supported. */
+			clause = fix_indexqual_clause(root, index, info->indexcol,
+										  (Node *) info->clause,
+										  list_make1_int(info->indexcol));
 			fixed_indexquals = lappend(fixed_indexquals, clause);
 		}
 	}
@@ -7951,7 +8565,7 @@ make_YbBatchedNestLoop(List *tlist,
 					   Plan *righttree,
 					   JoinType jointype,
 					   bool inner_unique,
-					   double first_batch_factor,
+					   int first_batch_size,
 					   size_t num_hashClauseInfos,
 					   YbBNLHashClauseInfo *hashClauseInfos)
 {
@@ -7966,7 +8580,7 @@ make_YbBatchedNestLoop(List *tlist,
 	node->nl.join.inner_unique = inner_unique;
 	node->nl.join.joinqual = joinclauses;
 	node->nl.nestParams = nestParams;
-	node->first_batch_factor = first_batch_factor;
+	node->first_batch_size = first_batch_size;
 	node->num_hashClauseInfos = num_hashClauseInfos;
 	node->hashClauseInfos = hashClauseInfos;
 
@@ -8743,9 +9357,20 @@ make_unique_from_sortclauses(Plan *lefttree, List *distinctList)
 
 /*
  * as above, but use pathkeys to identify the sort columns and semantics
+ *
+ * YB: 'yb_relids' is the set of rels scanned by 'lefttree', passed on so that
+ * find_ec_member_matching_expr() also considers child equivalence members of
+ * those rels. YB puts a Unique node directly above a baserel's distinct index
+ * scan (see yb_create_distinct_index_path); when that baserel is an appendrel
+ * child, its pathkeys are canonicalized against the parent appendrel's
+ * equivalence classes, in which the member matching the child's targetlist is a
+ * child member. PG's own callers build this node over a whole scan/join or
+ * upper relation, never over a single appendrel child, so a non-child member
+ * always matches there and the relids make no difference.
  */
 static Unique *
-make_unique_from_pathkeys(Plan *lefttree, List *pathkeys, int numCols)
+make_unique_from_pathkeys(Plan *lefttree, List *pathkeys, int numCols,
+						  Relids yb_relids)
 {
 	Unique	   *node = makeNode(Unique);
 	Plan	   *plan = &node->plan;
@@ -8808,7 +9433,7 @@ make_unique_from_pathkeys(Plan *lefttree, List *pathkeys, int numCols)
 			foreach(j, plan->targetlist)
 			{
 				tle = (TargetEntry *) lfirst(j);
-				em = find_ec_member_matching_expr(ec, tle->expr, NULL);
+				em = find_ec_member_matching_expr(ec, tle->expr, yb_relids);
 				if (em)
 				{
 					/* found expr already in tlist */
@@ -9214,6 +9839,7 @@ make_modifytable(PlannerInfo *root, Plan *subplan,
 	node->yb_skip_entities = NULL;
 	node->yb_update_affected_entities = NULL;
 	node->no_row_trigger = false;
+	node->ybInsertOnConflictPushdownPossible = false;
 	return node;
 }
 

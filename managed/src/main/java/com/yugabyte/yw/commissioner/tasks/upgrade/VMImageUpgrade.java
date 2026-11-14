@@ -2,6 +2,8 @@
 
 package com.yugabyte.yw.commissioner.tasks.upgrade;
 
+import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
+
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableMap;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
@@ -11,16 +13,19 @@ import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UpgradeTaskBase;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
-import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.commissioner.tasks.UpdateOOMServiceState;
 import com.yugabyte.yw.commissioner.tasks.subtasks.CreateRootVolumes;
 import com.yugabyte.yw.commissioner.tasks.subtasks.ReplaceRootVolume;
-import com.yugabyte.yw.commissioner.tasks.subtasks.SetNodeState;
-import com.yugabyte.yw.common.ImageBundleUtil;
+import com.yugabyte.yw.commissioner.tasks.subtasks.RunNodeCommand;
+import com.yugabyte.yw.commissioner.tasks.subtasks.check.CheckOCIImageEligibility;
+import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.XClusterUniverseService;
-import com.yugabyte.yw.common.config.CustomerConfKeys;
-import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
-import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
+import com.yugabyte.yw.common.utils.CapacityReservationUtil;
+import com.yugabyte.yw.common.utils.Pair;
+import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
@@ -29,13 +34,16 @@ import com.yugabyte.yw.forms.VMImageUpgradeParams.VmUpgradeTaskType;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.HookScope.TriggerType;
 import com.yugabyte.yw.models.ImageBundle;
+import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.NodeStatus;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -43,9 +51,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
@@ -60,22 +70,21 @@ public class VMImageUpgrade extends UpgradeTaskBase {
   // deterministic on retry after a partial failure.
   private final Map<UUID, Map<String, String>> replacementRootVolumes = new ConcurrentHashMap<>();
   private final Map<UUID, String> replacementRootDevices = new ConcurrentHashMap<>();
+  // Node UUID -> (mount path -> disk UUID). Shared with YNPProvisioning params so CaptureFstab
+  // can populate it before provisioning runs in the same task execution.
+  private final Map<UUID, Map<String, String>> deviceMappingByNode = new ConcurrentHashMap<>();
 
-  private final RuntimeConfGetter confGetter;
-  private final ImageBundleUtil imageBundleUtil;
   private final XClusterUniverseService xClusterUniverseService;
 
   private volatile RuntimeInfo runtimeInfo;
 
+  private volatile boolean enableEarlyoom;
+  private volatile UpdateOOMServiceState.EarlyoomEnablementState enablementState;
+
   @Inject
   protected VMImageUpgrade(
-      BaseTaskDependencies baseTaskDependencies,
-      RuntimeConfGetter confGetter,
-      ImageBundleUtil imageBundleUtil,
-      XClusterUniverseService xClusterUniverseService) {
+      BaseTaskDependencies baseTaskDependencies, XClusterUniverseService xClusterUniverseService) {
     super(baseTaskDependencies);
-    this.confGetter = confGetter;
-    this.imageBundleUtil = imageBundleUtil;
     this.xClusterUniverseService = xClusterUniverseService;
   }
 
@@ -96,6 +105,11 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
     @JsonProperty("replacementCompletedNodes")
     Set<UUID> replacementCompletedNodes = ConcurrentHashMap.newKeySet();
+
+    // Node UUID to mount-path -> disk-UUID mapping captured from /etc/fstab before root volume
+    // replacement.
+    @JsonProperty("deviceMappingByNode")
+    Map<UUID, Map<String, String>> deviceMappingByNode = new ConcurrentHashMap<>();
   }
 
   @Override
@@ -133,7 +147,77 @@ public class VMImageUpgrade extends UpgradeTaskBase {
       }
     }
     addBasicPrecheckTasks();
+    createCheckOCIImageEligibilityTask(universe);
     runtimeInfo = getRuntimeInfo(RuntimeInfo.class);
+    Customer customer = Customer.get(universe.getCustomerId());
+
+    enablementState =
+        UpdateOOMServiceState.getEarlyoomEnablementState(
+            confGetter, universe.getUniverseDetails(), customer);
+    log.debug("Earlyoom enablement state {}", enablementState);
+
+    enableEarlyoom =
+        enablementState.isInstallationPossible()
+            && (universe.getUniverseDetails().additionalServicesStateData == null
+                || !universe.getUniverseDetails().additionalServicesStateData.isEarlyoomEnabled())
+            && enablementState.isEnableOnUpgrade();
+
+    if (enableEarlyoom) {
+      Set<String> nodesWithoutNA =
+          universe.getUniverseDetails().nodeDetailsSet.stream()
+              .map(n -> new Pair<>(n, nodeUniverseManager.maybeUpgradeAndGetNodeAgent(universe, n)))
+              .filter(p -> p.getSecond().isEmpty())
+              .map(p -> p.getFirst().nodeName)
+              .collect(Collectors.toSet());
+      if (!nodesWithoutNA.isEmpty()) {
+        log.warn("Cannot install earlyoom: found nodes without node agent: {}", nodesWithoutNA);
+        enableEarlyoom = false;
+      }
+    }
+  }
+
+  private void createCheckOCIImageEligibilityTask(Universe universe) {
+    Set<NodeDetails> ociNodes =
+        toOrderedSet(getNodesToBeRestarted().asPair()).stream()
+            .filter(n -> isOciNode(universe, n))
+            .collect(Collectors.toCollection(LinkedHashSet::new));
+    Map<String, ImageSettings> imageSettingsMap = getImageSettingsForNodes(ociNodes);
+    Set<CheckOCIImageEligibility.BundleImage> targetImages = new LinkedHashSet<>();
+    Set<CheckOCIImageEligibility.BundleImage> currentImages = new LinkedHashSet<>();
+    for (NodeDetails node : ociNodes) {
+      ImageSettings imageSettings = imageSettingsMap.get(node.nodeName);
+      if (imageSettings == null) {
+        continue;
+      }
+      targetImages.add(
+          new CheckOCIImageEligibility.BundleImage(
+              imageSettings.imageBundleUUID, node.cloudInfo.region));
+      UniverseDefinitionTaskParams.Cluster cluster = universe.getCluster(node.placementUuid);
+      UUID currentBundleUuid =
+          cluster.userIntent.getImageBundleUUIDForProvider(cluster.getProviderUUIDForNode(node));
+      if (currentBundleUuid != null) {
+        currentImages.add(
+            new CheckOCIImageEligibility.BundleImage(currentBundleUuid, node.cloudInfo.region));
+      }
+    }
+    if (targetImages.isEmpty()) {
+      return;
+    }
+    doInPrecheckSubTaskGroup(
+        "CheckOCIImageEligibility",
+        subTaskGroup -> {
+          CheckOCIImageEligibility.Params params = new CheckOCIImageEligibility.Params();
+          params.setUniverseUUID(taskParams().getUniverseUUID());
+          params.targetImages = new ArrayList<>(targetImages);
+          params.currentImages = new ArrayList<>(currentImages);
+          CheckOCIImageEligibility task = createTask(CheckOCIImageEligibility.class);
+          task.initialize(params);
+          subTaskGroup.addSubTask(task);
+        });
+  }
+
+  private static boolean isOciNode(Universe universe, NodeDetails node) {
+    return universe.getCluster(node.placementUuid).getProviderCloudType(node) == CloudType.oci;
   }
 
   @Override
@@ -145,13 +229,110 @@ public class VMImageUpgrade extends UpgradeTaskBase {
   public void run() {
     runUpgrade(
         () -> {
-          MastersAndTservers nodes = getNodesToBeRestarted();
-          Set<NodeDetails> nodeSet = toOrderedSet(nodes.asPair());
+          MastersAndTservers allNodes = getNodesToBeRestarted();
+          LinkedHashSet<NodeDetails> allNodesSet = toOrderedSet(allNodes.asPair());
+          Map<String, ImageSettings> imageSettingsMap = getImageSettingsForNodes(allNodesSet);
+          LinkedHashSet<NodeDetails> nodeSet =
+              allNodesSet.stream()
+                  .filter(n -> imageSettingsMap.containsKey(n.nodeName))
+                  .filter(n -> !runtimeInfo.replacementCompletedNodes.contains(n.getNodeUuid()))
+                  .collect(Collectors.toCollection(LinkedHashSet::new));
+
+          Universe universe = getUniverse();
+
+          boolean deleteCapacityReservation =
+              createCapacityReservationsIfNeeded(
+                  nodeSet,
+                  CapacityReservationUtil.OperationType.OS_UPGRADE,
+                  node ->
+                      imageSettingsMap.containsKey(node.nodeName)
+                          && !runtimeInfo.replacementCompletedNodes.contains(node.getNodeUuid()));
 
           String newVersion = taskParams().ybSoftwareVersion;
+          restoreRuntimeInfoAndPrepareVolumes(nodeSet, imageSettingsMap);
 
-          // Create task sequence for VM Image upgrade
-          createVMImageUpgradeTasks(nodeSet);
+          Map<String, UUID> nodeToImageBundleMap = new HashMap<>();
+          boolean reconfigureMaster =
+              universe.getUniverseDetails().getPrimaryCluster().userIntent.replicationFactor > 1;
+
+          UpgradeContext context =
+              UpgradeContext.builder()
+                  .runBeforeStopping(false)
+                  .processInactiveMaster(false)
+                  // Since the update is supposed to be quite long-running.
+                  .reconfigureMaster(reconfigureMaster)
+                  .nodesAreStopped(true)
+                  .preAction(
+                      node -> {
+                        if (!runtimeInfo.volumeReplacedNodes.contains(node.getNodeUuid())) {
+                          // Capture /etc/fstab before the root volume is replaced (old root is
+                          // detached after).
+                          if (!runtimeInfo.deviceMappingByNode.containsKey(node.getNodeUuid())) {
+                            createCaptureFstabTask(universe, node)
+                                .setSubTaskGroupType(getTaskSubGroupType());
+                          }
+                        }
+                      })
+                  .postAction(
+                      node -> {
+                        createUpdateUniverseFieldsTask(
+                                u -> {
+                                  NodeDetails nodeDetails = u.getNode(node.nodeName);
+                                  if (nodeDetails != null) {
+                                    nodeDetails.machineImage = node.machineImage;
+                                    nodeDetails.sshUserOverride = node.sshUserOverride;
+                                    nodeDetails.sshPortOverride = node.sshPortOverride;
+                                    nodeDetails.ybPrebuiltAmi = node.ybPrebuiltAmi;
+                                    if (!taskParams().isSoftwareUpdateViaVm) {
+                                      u.updateConfig(
+                                          ImmutableMap.of(
+                                              Universe.USE_CUSTOM_IMAGE,
+                                              Boolean.toString(
+                                                  u.getUniverseDetails().nodeDetailsSet.stream()
+                                                      .allMatch(n -> n.ybPrebuiltAmi))));
+                                    }
+                                  }
+                                })
+                            .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse)
+                            .setAfterGroupRunListener(
+                                g ->
+                                    updateRuntimeInfo(
+                                        RuntimeInfo.class,
+                                        info ->
+                                            info.replacementCompletedNodes.add(
+                                                node.getNodeUuid())));
+                      })
+                  .build();
+
+          createRollingNodesUpgradeTaskFlow(
+              (nodes, processTypes) ->
+                  createVMImageUpgradeTasks(
+                      imageSettingsMap, nodes, processTypes, nodeToImageBundleMap),
+              nodeSet,
+              context,
+              taskParams().isYbcInstalled());
+          // Having re-provisioned every node, the upgrade may decide the universe's node_exporter
+          // scheme.
+          Set<String> upgraded =
+              allNodesSet.stream().map(n -> n.nodeName).collect(Collectors.toSet());
+          if (universe.getNodes().stream().allMatch(n -> upgraded.contains(n.nodeName))) {
+            createUpdateNodeExporterTlsTask(universe);
+          }
+
+          createPersistCpuCgroupConfiguredTask(universe);
+
+          // Update the imageBundleUUID in the cluster -> userIntent
+          if (!nodeToImageBundleMap.isEmpty()) {
+            createClusterUserIntentUpdateTask(nodeToImageBundleMap)
+                .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+          }
+          // Delete after all the disks are replaced.
+          createDeleteRootVolumesTasks(universe, allNodesSet, null /* volume Ids */)
+              .setSubTaskGroupType(getTaskSubGroupType());
+
+          if (deleteCapacityReservation) {
+            createDeleteCapacityReservationTask();
+          }
 
           if (taskParams().isSoftwareUpdateViaVm) {
             // Promote Auto flags on compatible versions.
@@ -169,6 +350,21 @@ public class VMImageUpgrade extends UpgradeTaskBase {
             // Update software version in the universe metadata.
             createUpdateSoftwareVersionTask(newVersion, true /*isSoftwareUpdateViaVm*/)
                 .setSubTaskGroupType(getTaskSubGroupType());
+          }
+
+          if (enableEarlyoom) {
+            AdditionalServicesStateData servicesStateData =
+                universe.getUniverseDetails().additionalServicesStateData;
+            if (servicesStateData == null) {
+              servicesStateData = new AdditionalServicesStateData();
+              servicesStateData.setEarlyoomConfig(enablementState.getConfig());
+            }
+            servicesStateData.setEarlyoomEnabled(true);
+
+            createConfigureOOMServiceSubtasks(servicesStateData, universe.getNodes());
+            AdditionalServicesStateData finalServicesStateData = servicesStateData;
+            createUpdateUniverseFieldsTask(
+                u -> u.getUniverseDetails().additionalServicesStateData = finalServicesStateData);
           }
 
           createMarkUniverseForHealthScriptReUploadTask();
@@ -193,8 +389,42 @@ public class VMImageUpgrade extends UpgradeTaskBase {
     }
   }
 
-  private Map<NodeDetails, ImageSettings> getImageSettingsForNodes(Set<NodeDetails> nodes) {
-    Map<NodeDetails, ImageSettings> result = new LinkedHashMap<>();
+  private void restoreRuntimeInfoAndPrepareVolumes(
+      Collection<NodeDetails> nodes, Map<String, ImageSettings> imageSettingsMap) {
+    // Restore mount-path -> UUID mappings from a prior attempt so YNPProvisioning can remount.
+    runtimeInfo.deviceMappingByNode.forEach(
+        (nodeUuid, mapping) ->
+            deviceMappingByNode
+                .computeIfAbsent(nodeUuid, k -> new ConcurrentHashMap<>())
+                .putAll(mapping));
+    if (runtimeInfo.volumesCreated) {
+      replacementRootDevices.putAll(runtimeInfo.replacementRootDevices);
+      replacementRootVolumes.putAll(runtimeInfo.replacementRootVolumes);
+    } else {
+      // OCI creates the new boot volume from the image during ReplaceRootVolume.
+      Universe universe = getUniverse();
+      List<NodeDetails> nodesNeedingVolumes =
+          nodes.stream().filter(n -> !isOciNode(universe, n)).collect(Collectors.toList());
+      if (nodesNeedingVolumes.isEmpty()) {
+        return;
+      }
+      createRootVolumeCreationTasks(nodesNeedingVolumes, imageSettingsMap)
+          .setSubTaskGroupType(getTaskSubGroupType())
+          .setAfterGroupRunListener(
+              g ->
+                  updateRuntimeInfo(
+                      RuntimeInfo.class,
+                      info -> {
+                        info.replacementRootDevices = replacementRootDevices;
+                        info.replacementRootVolumes = replacementRootVolumes;
+                        info.volumesCreated = true;
+                      }));
+    }
+  }
+
+  private Map<String, ImageSettings> getImageSettingsForNodes(Set<NodeDetails> nodes) {
+    Universe universe = getUniverse();
+    Map<String, ImageSettings> result = new LinkedHashMap<>();
     UUID imageBundleUUID;
     for (NodeDetails node : nodes) {
       UUID region = taskParams().nodeToRegion.get(node.nodeUuid);
@@ -203,7 +433,12 @@ public class VMImageUpgrade extends UpgradeTaskBase {
       Integer sshPortOverride = null;
       imageBundleUUID = null;
       if (taskParams().imageBundles != null && taskParams().imageBundles.size() > 0) {
-        imageBundleUUID = retrieveImageBundleUUID(taskParams().imageBundles, node);
+        Optional<VMImageUpgradeParams.ImageBundleUpgradeInfo> imageBundleUpgradeInfo =
+            VMImageUpgradeParams.findForNode(taskParams().imageBundles, universe, node);
+        if (!imageBundleUpgradeInfo.isPresent()) {
+          continue;
+        }
+        imageBundleUUID = imageBundleUpgradeInfo.get().getImageBundleUuid();
         ImageBundle.NodeProperties toOverwriteNodeProperties =
             imageBundleUtil.getNodePropertiesOrFail(
                 imageBundleUUID, node.cloudInfo.region, node.cloudInfo.cloud);
@@ -216,7 +451,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
         sshUserOverride = taskParams().sshUserOverrideMap.get(region);
       }
       log.info(
-          "Upgrading universe nodes to use vm image {}, having ssh user {} & port {}",
+          "Upgrading node {} to use vm image {}, having ssh user {} & port {}",
+          node.nodeName,
           machineImage,
           sshUserOverride,
           sshPortOverride);
@@ -226,7 +462,8 @@ public class VMImageUpgrade extends UpgradeTaskBase {
         existingMachineImage = retreiveMachineImageForNode(node);
       }
 
-      if (!taskParams().forceVMImageUpgrade && machineImage.equals(existingMachineImage)) {
+      if (!taskParams().forceVMImageUpgrade
+          && StringUtils.equals(machineImage, existingMachineImage)) {
         log.info(
             "Skipping node {} as it's already running on {} and force flag is not set",
             node.nodeName,
@@ -234,74 +471,62 @@ public class VMImageUpgrade extends UpgradeTaskBase {
         continue;
       }
       result.put(
-          node, new ImageSettings(machineImage, sshUserOverride, sshPortOverride, imageBundleUUID));
+          node.nodeName,
+          new ImageSettings(machineImage, sshUserOverride, sshPortOverride, imageBundleUUID));
     }
     return result;
   }
 
-  private void createVMImageUpgradeTasks(Set<NodeDetails> nodes) {
-    Map<NodeDetails, ImageSettings> imageSettingsMap = getImageSettingsForNodes(nodes);
-    if (runtimeInfo.volumesCreated) {
-      replacementRootDevices.putAll(runtimeInfo.replacementRootDevices);
-      replacementRootVolumes.putAll(runtimeInfo.replacementRootVolumes);
-    } else {
-      createRootVolumeCreationTasks(imageSettingsMap)
-          .setSubTaskGroupType(getTaskSubGroupType())
-          .setAfterGroupRunListener(
-              g ->
-                  updateRuntimeInfo(
-                      RuntimeInfo.class,
-                      info -> {
-                        info.replacementRootDevices = replacementRootDevices;
-                        info.replacementRootVolumes = replacementRootVolumes;
-                        info.volumesCreated = true;
-                      }));
+  private void createVMImageUpgradeTasks(
+      Map<String, ImageSettings> imageSettingsMap,
+      Collection<NodeDetails> nodes,
+      Set<ServerType> processTypes,
+      Map<String, UUID> nodeToImageBundleMap) {
+    if (nodes.isEmpty()) {
+      return;
     }
-
-    Map<UUID, UUID> clusterToImageBundleMap = new HashMap<>();
     Universe universe = getUniverse();
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    for (NodeDetails node : imageSettingsMap.keySet()) {
-      if (runtimeInfo.replacementCompletedNodes.contains(node.getNodeUuid())) {
-        continue;
-      }
-      ImageSettings imageSettings = imageSettingsMap.get(node);
+    NodeDetails anyNode = nodes.iterator().next();
+    Cluster cluster = universe.getCluster(anyNode.placementUuid);
+    boolean isLocal = cluster.getProviderCloudType(anyNode) == CloudType.local;
+
+    Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
+    Function<NodeDetails, Provider> providerGetter = Util.getProviderGetter(universe);
+
+    Set<NodeDetails> nodesToReplaceRootVolume =
+        nodes.stream()
+            .filter(node -> !runtimeInfo.volumeReplacedNodes.contains(node.getNodeUuid()))
+            .collect(Collectors.toSet());
+    addParallelTasks(
+            nodesToReplaceRootVolume,
+            node -> {
+              return createRootVolumeReplacementTask(
+                  universe, node, imageSettingsMap.get(node.nodeName));
+            },
+            "ReplaceRootVolume",
+            getTaskSubGroupType())
+        .setAfterTaskRunHandler(
+            (t, e) -> {
+              String nodeName = t.getTaskParams().get("nodeName").textValue();
+              NodeDetails node = Util.findByName(nodes, nodeName);
+              if (node == null) {
+                throw new IllegalStateException("Failed to find node by name " + nodeName);
+              }
+              if (e == null) {
+                updateRuntimeInfo(
+                    RuntimeInfo.class, info -> info.volumeReplacedNodes.add(node.getNodeUuid()));
+              }
+              return e;
+            });
+
+    // Updating image settings on nodes.
+    for (NodeDetails node : nodes) {
+      ImageSettings imageSettings = imageSettingsMap.get(node.nodeName);
       final UUID imageBundleUUID = imageSettings.imageBundleUUID;
       final String sshUserOverride = imageSettings.sshUserOverride;
       final Integer sshPortOverride = imageSettings.sshPortOverride;
       final String machineImage = imageSettings.machineImage;
-      Set<UniverseTaskBase.ServerType> processTypes = new LinkedHashSet<>();
-      if (node.isMaster) {
-        processTypes.add(ServerType.MASTER);
-      }
-      if (node.isTserver) {
-        processTypes.add(ServerType.TSERVER);
-      }
-      if (universe.isYbcEnabled()) processTypes.add(ServerType.CONTROLLER);
 
-      createSetNodeStateTask(node, getNodeState());
-
-      createCheckNodesAreSafeToTakeDownTask(
-          Collections.singletonList(MastersAndTservers.from(node, processTypes)),
-          getTargetSoftwareVersion(),
-          false);
-
-      // The node is going to be stopped. Ignore error because of previous error due to
-      // possibly detached root volume.
-      if (!runtimeInfo.volumeReplacedNodes.contains(node.getNodeUuid())) {
-        processTypes.forEach(
-            processType ->
-                createServerControlTask(
-                        node, processType, "stop", params -> params.isIgnoreError = true)
-                    .setSubTaskGroupType(SubTaskGroupType.StoppingNodeProcesses));
-        createRootVolumeReplacementTask(node)
-            .setSubTaskGroupType(getTaskSubGroupType())
-            .setAfterGroupRunListener(
-                g ->
-                    updateRuntimeInfo(
-                        RuntimeInfo.class,
-                        info -> info.volumeReplacedNodes.add(node.getNodeUuid())));
-      }
       node.machineImage = machineImage;
       if (StringUtils.isNotBlank(sshUserOverride)) {
         node.sshUserOverride = sshUserOverride;
@@ -312,150 +537,118 @@ public class VMImageUpgrade extends UpgradeTaskBase {
 
       node.ybPrebuiltAmi =
           taskParams().vmUpgradeTaskType == VmUpgradeTaskType.VmUpgradeWithCustomImages;
-      List<NodeDetails> nodeList = Collections.singletonList(node);
-      // Must use ansible provisioning for non-systemd universes
-      Customer customer = Customer.get(universe.getCustomerId());
-      boolean useAnsibleProvisioning =
-          confGetter.getConfForScope(customer, CustomerConfKeys.useAnsibleProvisioning)
-              || !userIntent.useSystemd;
-      // TODO This can be improved to skip already provisioned nodes as there are long running
-      // subtasks.
-      createHookProvisionTask(nodeList, TriggerType.PreNodeProvision);
-      if (userIntent.providerType != CloudType.local) {
-        createSetupYNPTask(universe, nodeList).setSubTaskGroupType(SubTaskGroupType.Provisioning);
-        if (!useAnsibleProvisioning) {
-          boolean isYbPrebuiltImage =
-              !shouldInstallDbSoftware(
-                  universe, false /*ignoreUseCustomImageConfig*/, taskParams().vmUpgradeTaskType);
-          createYNPProvisioningTask(universe, nodeList, isYbPrebuiltImage)
-              .setSubTaskGroupType(SubTaskGroupType.Provisioning);
-        }
-      }
-      createInstallNodeAgentTasks(universe, nodeList)
-          .setSubTaskGroupType(SubTaskGroupType.Provisioning);
-      createWaitForNodeAgentTasks(nodeList).setSubTaskGroupType(SubTaskGroupType.Provisioning);
-      if (useAnsibleProvisioning || userIntent.providerType == CloudType.local) {
-        createSetupServerTasks(
-                nodeList,
-                p -> {
-                  p.vmUpgradeTaskType = taskParams().vmUpgradeTaskType;
-                  p.rebootNodeAllowed = true;
-                })
-            .setSubTaskGroupType(SubTaskGroupType.InstallingSoftware);
-      } else {
-        createSetNodeStatusTasks(
-                nodeList, NodeStatus.builder().nodeState(NodeState.ServerSetup).build())
-            .setSubTaskGroupType(SubTaskGroupType.Provisioning);
-      }
-      createHookProvisionTask(nodeList, TriggerType.PostNodeProvision);
-      createLocaleCheckTask(nodeList).setSubTaskGroupType(SubTaskGroupType.Provisioning);
-      createCheckGlibcTask(
-              new ArrayList<>(universe.getNodes()),
-              universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion)
-          .setSubTaskGroupType(SubTaskGroupType.Provisioning);
-      createConfigureServerTasks(
-              nodeList, params -> params.vmUpgradeTaskType = taskParams().vmUpgradeTaskType)
-          .setSubTaskGroupType(SubTaskGroupType.InstallingSoftware);
 
-      // Copy the source root certificate to the node.
-      createTransferXClusterCertsCopyTasks(
-          Collections.singleton(node), universe, SubTaskGroupType.InstallingSoftware);
-
-      processTypes.forEach(
-          processType -> {
-            if (processType.equals(ServerType.CONTROLLER)) {
-              createStartYbcTasks(Arrays.asList(node))
-                  .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
-
-              // Wait for yb-controller to be responsive on each node.
-              createWaitForYbcServerTask(new HashSet<>(Arrays.asList(node)))
-                  .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
-            } else {
-              // Todo: remove the following subtask.
-              // We have an issue where the tserver gets running once the VM with the new image is
-              // up.
-              createServerControlTask(
-                  node, processType, "stop", params -> params.isIgnoreError = true);
-
-              createGFlagsOverrideTasks(
-                  nodeList,
-                  processType,
-                  false /*isMasterInShellMode*/,
-                  taskParams().vmUpgradeTaskType,
-                  false /*ignoreUseCustomImageConfig*/);
-              createServerControlTask(node, processType, "start")
-                  .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
-              createWaitForServersTasks(new HashSet<>(nodeList), processType);
-              createWaitForServerReady(node, processType)
-                  .setSubTaskGroupType(SubTaskGroupType.StartingNodeProcesses);
-              // If there are no universe keys on the universe, it will have no effect.
-              if (processType == ServerType.MASTER
-                  && EncryptionAtRestUtil.getNumUniverseKeys(taskParams().getUniverseUUID()) > 0) {
-                createSetActiveUniverseKeysTask()
-                    .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
-              }
-              createSleepAfterStartupTask(
-                  universe.getUniverseUUID(),
-                  Collections.singletonList(processType),
-                  SetNodeState.getStartKey(node.getNodeName(), getNodeState()));
-            }
-          });
-
-      createWaitForKeyInMemoryTask(node);
       if (imageBundleUUID != null) {
-        if (!clusterToImageBundleMap.containsKey(node.placementUuid)) {
-          clusterToImageBundleMap.put(node.placementUuid, imageBundleUUID);
-        }
+        nodeToImageBundleMap.put(node.nodeName, imageBundleUUID);
       }
-      createSetNodeStateTask(node, NodeState.Live);
+
+      // Persist updated node SSH fields to DB before provisioning subtasks, as subtasks
+      // like SetupYNP and YNPProvisioning reload the node from DB and need the target
+      // image bundle's SSH port/user to connect to the node after root volume replacement.
+      // Note: machineImage is intentionally NOT persisted here -- doing so would cause
+      // getImageSettingsForNodes to skip this node on retry (image already matches target).
       createUpdateUniverseFieldsTask(
               u -> {
                 NodeDetails nodeDetails = u.getNode(node.nodeName);
                 if (nodeDetails != null) {
-                  nodeDetails.machineImage = node.machineImage;
                   nodeDetails.sshUserOverride = node.sshUserOverride;
                   nodeDetails.sshPortOverride = node.sshPortOverride;
                   nodeDetails.ybPrebuiltAmi = node.ybPrebuiltAmi;
-                  if (!taskParams().isSoftwareUpdateViaVm) {
-                    u.updateConfig(
-                        ImmutableMap.of(
-                            Universe.USE_CUSTOM_IMAGE,
-                            Boolean.toString(
-                                u.getUniverseDetails().nodeDetailsSet.stream()
-                                    .allMatch(n -> n.ybPrebuiltAmi))));
-                  }
                 }
               })
-          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse)
-          .setAfterGroupRunListener(
-              g ->
-                  updateRuntimeInfo(
-                      RuntimeInfo.class,
-                      info -> info.replacementCompletedNodes.add(node.getNodeUuid())));
+          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
     }
 
-    // Update the imageBundleUUID in the cluster -> userIntent
-    if (!clusterToImageBundleMap.isEmpty()) {
-      clusterToImageBundleMap.forEach(
-          (clusterUUID, bundleUUID) -> {
-            createClusterUserIntentUpdateTask(clusterUUID, bundleUUID)
-                .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
-          });
+    createHookProvisionTask(nodes, TriggerType.PreNodeProvision);
+    if (!isLocal) {
+      createSetupYNPTask(universe, nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+      boolean isYbPrebuiltImage =
+          !shouldInstallDbSoftware(
+              universe, false /*ignoreUseCustomImageConfig*/, taskParams().vmUpgradeTaskType);
+      createYNPProvisioningTask(
+              universe,
+              nodes,
+              (n, p) -> {
+                p.isYbPrebuiltImage = isYbPrebuiltImage;
+                p.isDataPresent = true;
+                p.pathToUUIDMapping =
+                    deviceMappingByNode.computeIfAbsent(
+                        n.getNodeUuid(), k -> new ConcurrentHashMap<>());
+              })
+          .setSubTaskGroupType(SubTaskGroupType.Provisioning);
+
+      if (universe.getUniverseDetails().fipsEnabled) {
+        // The root volume was replaced, so this is a fresh OS that provisioning has just put
+        // into FIPS mode - which only takes effect on reboot.
+        createRebootTasks(nodes, false /* isHardReboot */)
+            .setSubTaskGroupType(SubTaskGroupType.Provisioning);
+      }
     }
-    // Delete after all the disks are replaced.
-    createDeleteRootVolumesTasks(universe, nodes, null /* volume Ids */)
-        .setSubTaskGroupType(getTaskSubGroupType());
+    createInstallNodeAgentTasks(universe, nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    createWaitForNodeAgentTasks(nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    if (isLocal) {
+      createSetupServerTasks(
+              nodes,
+              p -> {
+                p.vmUpgradeTaskType = taskParams().vmUpgradeTaskType;
+                p.rebootNodeAllowed = true;
+              })
+          .setSubTaskGroupType(SubTaskGroupType.InstallingSoftware);
+    } else {
+      createSetNodeStatusTasks(nodes, NodeStatus.builder().nodeState(NodeState.ServerSetup).build())
+          .setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    }
+    createHookProvisionTask(nodes, TriggerType.PostNodeProvision);
+    createLocaleCheckTask(nodes).setSubTaskGroupType(SubTaskGroupType.Provisioning);
+    createCheckGlibcTask(
+            new ArrayList<>(universe.getNodes()), primaryCluster.userIntent.ybSoftwareVersion)
+        .setSubTaskGroupType(SubTaskGroupType.Provisioning);
+
+    createConfigureServerTasks(
+            nodes,
+            params -> {
+              NodeDetails node = Util.findByName(nodes, params.nodeName);
+              Provider provider = providerGetter.apply(node);
+              params.vmUpgradeTaskType = taskParams().vmUpgradeTaskType;
+              params.configureCgroupOverride =
+                  Util.configureCgroup(cluster.userIntent, provider, true, confGetter);
+            })
+        .setSubTaskGroupType(SubTaskGroupType.InstallingSoftware);
+
+    // Copy the source root certificate to the node.
+    createTransferXClusterCertsCopyTasks(nodes, universe, SubTaskGroupType.InstallingSoftware);
+
+    processTypes.forEach(
+        processType -> {
+          if (!processType.equals(ServerType.CONTROLLER)) {
+            // Todo: remove the following subtask.
+            // We have an issue where the tserver gets running once the VM with the new image is
+            // up.
+            nodes.forEach(
+                node ->
+                    createServerControlTask(
+                        node, processType, "stop", params -> params.isIgnoreError = true));
+
+            createGFlagsOverrideTasks(
+                nodes,
+                processType,
+                false /*isMasterInShellMode*/,
+                taskParams().vmUpgradeTaskType,
+                false /*ignoreUseCustomImageConfig*/);
+          }
+        });
   }
 
-  private SubTaskGroup createRootVolumeCreationTasks(Map<NodeDetails, ImageSettings> settingsMap) {
+  private SubTaskGroup createRootVolumeCreationTasks(
+      Collection<NodeDetails> nodes, Map<String, ImageSettings> settingsMap) {
     Map<UUID, List<NodeDetails>> rootVolumesPerAZ =
-        settingsMap.keySet().stream().collect(Collectors.groupingBy(n -> n.azUuid));
+        nodes.stream().collect(Collectors.groupingBy(n -> n.azUuid));
     SubTaskGroup subTaskGroup = createSubTaskGroup("CreateRootVolumes", getTaskSubGroupType());
 
     rootVolumesPerAZ.forEach(
         (key, value) -> {
           NodeDetails node = value.get(0);
-          ImageSettings imageSettings = settingsMap.get(node);
+          ImageSettings imageSettings = settingsMap.get(node.nodeName);
 
           final String machineImage = imageSettings.machineImage;
           int numVolumes = value.size();
@@ -491,39 +684,83 @@ public class VMImageUpgrade extends UpgradeTaskBase {
     return subTaskGroup;
   }
 
-  private SubTaskGroup createRootVolumeReplacementTask(NodeDetails node) {
-    SubTaskGroup subTaskGroup = createSubTaskGroup("ReplaceRootVolume", getTaskSubGroupType());
+  private ReplaceRootVolume createRootVolumeReplacementTask(
+      Universe universe, NodeDetails node, ImageSettings imageSettings) {
     ReplaceRootVolume.Params replaceParams = new ReplaceRootVolume.Params();
     replaceParams.nodeName = node.nodeName;
     replaceParams.azUuid = node.azUuid;
     replaceParams.setUniverseUUID(taskParams().getUniverseUUID());
     replaceParams.bootDisksPerNodePerZone = this.replacementRootVolumes;
     replaceParams.rootDevicePerZone = this.replacementRootDevices;
+    replaceParams.sshPortOverride = imageSettings.sshPortOverride;
+    if (isOciNode(universe, node)) {
+      replaceParams.replacementDisk = imageSettings.machineImage;
+      replaceParams.forceReplacement = taskParams().forceVMImageUpgrade;
+    }
 
     ReplaceRootVolume replaceDiskTask = createTask(ReplaceRootVolume.class);
     replaceDiskTask.initialize(replaceParams);
-    subTaskGroup.addSubTask(replaceDiskTask);
+    return replaceDiskTask;
+  }
+
+  private SubTaskGroup createCaptureFstabTask(Universe universe, NodeDetails node) {
+    DeviceInfo deviceInfo =
+        universe
+            .getUniverseDetails()
+            .getClusterByUuid(node.placementUuid)
+            .userIntent
+            .evaluateDeviceInfoForNode(node);
+    SubTaskGroup subTaskGroup = createSubTaskGroup("CaptureFstab", getTaskSubGroupType());
+    List<String> command = Arrays.asList("cat", "/etc/fstab");
+    RunNodeCommand.Params params = new RunNodeCommand.Params();
+    params.nodeName = node.nodeName;
+    params.setUniverseUUID(taskParams().getUniverseUUID());
+    params.command = command;
+    params.shellContext = ShellProcessContext.builder().logCmdOutput(true).build();
+    params.responseConsumer =
+        response -> {
+          String output =
+              response
+                  .processErrors("Failed to read /etc/fstab on node " + node.nodeName)
+                  .extractRunCommandOutput();
+          Set<String> mountPoints = new HashSet<>(Util.getMountPoints(deviceInfo));
+          Map<String, String> parsed = Util.parseFstabPathToUUID(output);
+          parsed.keySet().retainAll(mountPoints);
+          if (!parsed.keySet().equals(mountPoints)) {
+            throw new PlatformServiceException(
+                INTERNAL_SERVER_ERROR,
+                "Expected to see mount points "
+                    + mountPoints
+                    + " on the node, whereas only found in fstab "
+                    + parsed.keySet());
+          }
+          Map<String, String> mapping =
+              deviceMappingByNode.computeIfAbsent(
+                  node.getNodeUuid(), k -> new ConcurrentHashMap<>());
+          mapping.clear();
+          mapping.putAll(parsed);
+          updateRuntimeInfo(
+              RuntimeInfo.class,
+              info -> info.deviceMappingByNode.put(node.getNodeUuid(), new HashMap<>(mapping)));
+        };
+
+    RunNodeCommand task = createTask(RunNodeCommand.class);
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
 
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
   }
 
-  private UUID retrieveImageBundleUUID(
-      List<VMImageUpgradeParams.ImageBundleUpgradeInfo> imageBundles, NodeDetails node) {
-    return imageBundles.stream()
-        .filter(info -> info.getClusterUuid().equals(node.placementUuid))
-        .findFirst()
-        .map(VMImageUpgradeParams.ImageBundleUpgradeInfo::getImageBundleUuid)
-        .orElse(null);
-  }
-
   private String retreiveMachineImageForNode(NodeDetails node) {
     UUID clusterUuid = node.placementUuid;
     UniverseDefinitionTaskParams.Cluster cluster = getUniverse().getCluster(clusterUuid);
-    if (cluster.userIntent.imageBundleUUID != null) {
+    UUID providerUUID = cluster.getProviderUUIDForNode(node);
+    UUID imageBundleUUID = cluster.userIntent.getImageBundleUUIDForProvider(providerUUID);
+    if (imageBundleUUID != null) {
       ImageBundle.NodeProperties imageBundleProperties =
           imageBundleUtil.getNodePropertiesOrFail(
-              cluster.userIntent.imageBundleUUID, node.getRegion(), node.cloudInfo.cloud);
+              imageBundleUUID, node.getRegion(), node.cloudInfo.cloud);
       return imageBundleProperties.getMachineImage();
     }
     return null;

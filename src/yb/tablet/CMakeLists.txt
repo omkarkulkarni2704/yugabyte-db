@@ -37,6 +37,22 @@ set(TABLET_SRCS
   apply_intents_task.cc
   cleanup_aborts_task.cc
   cleanup_intents_task.cc
+  maintenance_manager.cc
+  mvcc.cc
+  operations/change_auto_flags_config_operation.cc
+  operations/change_metadata_operation.cc
+  operations/clone_operation.cc
+  operations/history_cutoff_operation.cc
+  operations/operation.cc
+  operations/operation_driver.cc
+  operations/operation_tracker.cc
+  operations/snapshot_operation.cc
+  operations/split_operation.cc
+  operations/truncate_operation.cc
+  operations/update_txn_operation.cc
+  operations/write_operation.cc
+  persistence_gate.cc
+  preparer.cc
   remove_intents_task.cc
   restore_util.cc
   running_transaction.cc
@@ -46,32 +62,19 @@ set(TABLET_SRCS
   tablet_bootstrap_state_flusher.cc
   tablet_bootstrap_state_manager.cc
   tablet_component.cc
+  tablet_dump_helper.cc
   tablet_metrics.cc
-  tablet_peer_mm_ops.cc
   tablet_peer.cc
+  tablet_peer_mm_ops.cc
+  tablet_retention_policy.cc
   tablet_snapshots.cc
   tablet_vector_indexes.cc
   transaction_coordinator.cc
   transaction_loader.cc
   transaction_participant.cc
   transaction_status_resolver.cc
+  vector_index_checker.cc
   write_post_apply_metadata_task.cc
-  operations/operation.cc
-  operations/change_auto_flags_config_operation.cc
-  operations/change_metadata_operation.cc
-  operations/clone_operation.cc
-  operations/history_cutoff_operation.cc
-  operations/operation_driver.cc
-  operations/operation_tracker.cc
-  operations/snapshot_operation.cc
-  operations/split_operation.cc
-  operations/truncate_operation.cc
-  operations/update_txn_operation.cc
-  operations/write_operation.cc
-  maintenance_manager.cc
-  mvcc.cc
-  tablet_retention_policy.cc
-  preparer.cc
   write_query.cc
   )
 
@@ -130,11 +133,6 @@ ADD_YB_LIBRARY(
 # tablet code, so tserver proto generation has to happen before compiling this library.
 add_dependencies(tablet gen_src_yb_tserver_tserver_proto)
 
-ADD_YB_LIBRARY(
-  tablet_error
-  SRCS tablet_error.cc
-  DEPS tablet_proto yb_util)
-
 target_link_libraries(tablet
   tablet_proto
   yb_common
@@ -149,8 +147,7 @@ target_link_libraries(tablet
   tablet_metadata
   yb_docdb
   yb_client
-  yb_pggate_util
-  tablet_error)
+  yb_pggate_util)
 
 add_library(tablet_test_util
             local_tablet_writer.cc
@@ -163,6 +160,9 @@ set(YB_TEST_LINK_LIBS tablet tablet_test_util yb_common_test_util ${YB_MIN_TEST_
 ADD_YB_TEST(tablet-test)
 ADD_YB_TEST(tablet-split-test)
 ADD_YB_TEST(tablet-metadata-test)
+ADD_YB_TEST(tablet_dump_helper-test)
+ADD_YB_TEST(tablet_snapshots-test)
+ADD_YB_TEST(tablet-tier-migration-test)
 ADD_YB_TEST(verifyrows-tablet-test)
 ADD_YB_TEST(tablet-pushdown-test)
 ADD_YB_TEST(tablet-schema-test)
@@ -174,3 +174,4 @@ ADD_YB_TEST(tablet_peer-test)
 ADD_YB_TEST(tablet_random_access-test)
 ADD_YB_TEST(tablet_data_integrity-test)
 ADD_YB_TEST(operations/operation_tracker-test)
+ADD_YB_TEST(persistence_gate-test)

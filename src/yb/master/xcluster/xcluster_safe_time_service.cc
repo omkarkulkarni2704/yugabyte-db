@@ -14,6 +14,8 @@
 
 #include <chrono>
 
+#include <boost/asio/dispatch.hpp>
+#include <boost/asio/post.hpp>
 
 #include "yb/client/client.h"
 #include "yb/client/schema.h"
@@ -22,13 +24,15 @@
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
+#include "yb/common/ql_protocol.messages.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/xcluster_util.h"
 
 #include "yb/master/catalog_manager.h"
-#include "yb/master/master.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_replication.pb.h"
+#include "yb/master/master.h"
+#include "yb/master/scoped_leader_shared_lock.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
 
 #include "yb/rpc/messenger.h"
@@ -38,6 +42,8 @@
 #include "yb/util/atomic.h"
 #include "yb/util/monotime.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/thread.h"
 
 using std::min;
@@ -72,18 +78,15 @@ XClusterSafeTimeService::XClusterSafeTimeService(
     : master_(master),
       catalog_manager_(catalog_manager),
       poller_("XClusterSafeTimeService: ", [this] {
-        WARN_NOT_OK(
-          master_->messenger()->ThreadPool().Submit(
-              poll_strand_->wrap([this] { ProcessTaskPeriodically(); })),
-          "Failed to submit periodic task");
+        boost::asio::post(*poll_strand_, [this] { ProcessTaskPeriodically(); });
       }),
       metric_registry_(metric_registry) {
   poller_.Pause();
   if (master_) {
-    poll_strand_.emplace(master->messenger()->io_service());
+    poll_strand_.emplace(boost::asio::make_strand(master->messenger()->io_service()));
     poller_.Start(
         master->messenger()->scheduler(),
-        GetAtomicFlag(&FLAGS_xcluster_safe_time_update_interval_secs) * 1s);
+        FLAGS_xcluster_safe_time_update_interval_secs * 1s);
   }
 }
 
@@ -96,9 +99,7 @@ void XClusterSafeTimeService::Shutdown() {
 }
 
 void XClusterSafeTimeService::ScheduleTaskIfNeeded() {
-  poll_strand_->dispatch([this] {
-    poller_.Resume();
-  });
+  boost::asio::dispatch(*poll_strand_, [this] { poller_.Resume(); });
 }
 
 void XClusterSafeTimeService::ProcessTaskPeriodically() {
@@ -133,10 +134,11 @@ void XClusterSafeTimeService::ProcessTaskPeriodically() {
   }
 }
 
-Status XClusterSafeTimeService::GetXClusterSafeTimeInfoFromMap(
-    const LeaderEpoch& epoch, GetXClusterSafeTimeResponsePB* resp) {
+Status XClusterSafeTimeService::ComputeAndGetXClusterSafeTimeInfo(
+    const LeaderEpoch& epoch, GetXClusterSafeTimeResponsePB& resp) {
   // Recompute safe times again before fetching maps.
   RETURN_NOT_OK(ComputeSafeTime(epoch.leader_term));
+
   const auto& current_safe_time_map = GetXClusterNamespaceToSafeTimeMap();
   XClusterNamespaceToSafeTimeMap max_safe_time_map;
   {
@@ -147,7 +149,7 @@ Status XClusterSafeTimeService::GetXClusterSafeTimeInfoFromMap(
 
   for (const auto& [namespace_id, safe_time] : current_safe_time_map) {
     // First set all the current safe time values.
-    auto entry = resp->add_namespace_safe_times();
+    auto entry = resp.add_namespace_safe_times();
     entry->set_namespace_id(namespace_id);
     entry->set_safe_time_ht(safe_time.ToUint64());
     // Safe time lag is calculated as (current time - current safe time).
@@ -177,7 +179,7 @@ Status XClusterSafeTimeService::GetXClusterSafeTimeInfoFromMap(
 }
 
 Result<XClusterNamespaceToSafeTimeMap> XClusterSafeTimeService::GetFilteredXClusterSafeTimeMap(
-    const XClusterSafeTimeFilter& filter) {
+    const XClusterSafeTimeFilter& filter) const {
   switch (filter) {
     case XClusterSafeTimeFilter::NONE:
       return GetXClusterNamespaceToSafeTimeMap();
@@ -189,8 +191,7 @@ Result<XClusterNamespaceToSafeTimeMap> XClusterSafeTimeService::GetFilteredXClus
 
 // If the filter removes all tables, then this returns master leader's safe time.
 Result<HybridTime> XClusterSafeTimeService::GetXClusterSafeTimeForNamespace(
-    const int64_t leader_term, const NamespaceId& namespace_id,
-    const XClusterSafeTimeFilter& filter) {
+    const NamespaceId& namespace_id, const XClusterSafeTimeFilter& filter) const {
   SharedLock lock(mutex_);
   SCHECK(safe_time_table_ready_, IllegalState, "Safe time table is not ready yet.");
 
@@ -324,6 +325,21 @@ class LogThrottle {
  private:
   MicrosecondsInt64 last_timestamp_;
 };
+
+// Joins tablet ids for the outlier logs below, tagging the ddl_queue ones. A lagging ddl_queue
+// tablet is expected whenever a DDL is pending, so it should not be read the same way as a lagging
+// data tablet.
+std::string TabletIdsForLog(
+    const std::vector<TabletId>& tablet_ids,
+    const std::unordered_set<TabletId>& ddl_queue_tablet_ids) {
+  std::vector<std::string> tagged_tablet_ids;
+  tagged_tablet_ids.reserve(tablet_ids.size());
+  for (const auto& tablet_id : tablet_ids) {
+    tagged_tablet_ids.emplace_back(
+        ddl_queue_tablet_ids.contains(tablet_id) ? Format("$0 (ddl_queue)", tablet_id) : tablet_id);
+  }
+  return JoinStringsLimitCount(tagged_tablet_ids, ",", 20);
+}
 }  // namespace
 
 Result<bool> XClusterSafeTimeService::ComputeSafeTime(
@@ -349,7 +365,20 @@ Result<bool> XClusterSafeTimeService::ComputeSafeTime(
   std::unordered_map<NamespaceId, std::vector<TabletId>> tablets_missing_safe_time_map;
   std::unordered_map<NamespaceId, std::vector<TabletId>> slow_tablets_map;
   std::unordered_map<NamespaceId, HybridTime> namespace_max_safe_time;
-  std::unordered_map<NamespaceId, HybridTime> namespace_min_safe_time;
+  // The non-ddl_queue values are tracked separately since the ddl_queue tablet is often the slowest
+  // tablet (it lags whenever a DDL is pending), which hides how far behind the safe time computed
+  // without the ddl_queue table (used by CREATE TABLE/INDEX waits) is.
+  struct NamespaceMinSafeTime {
+    // Min safe time across the slow tablets.
+    HybridTime min_safe_time;
+    // Min safe time across all non-ddl_queue tablets, and the tablet it came from.
+    HybridTime min_non_ddl_queue_safe_time;
+    TabletId min_non_ddl_queue_tablet_id;
+    // Min safe time across the ddl_queue tablet(s). Invalid if the namespace has none, in which
+    // case there is nothing to exclude and the non-ddl_queue values are not worth reporting.
+    HybridTime min_ddl_queue_safe_time;
+  };
+  std::unordered_map<NamespaceId, NamespaceMinSafeTime> namespace_min_safe_time;
 
   for (const auto& [tablet_info, namespace_id] : producer_tablet_namespace_map_) {
     SCHECK_NE(namespace_id, kSystemNamespaceId, IllegalState, "System tables cannot be replicated");
@@ -371,7 +400,7 @@ Result<bool> XClusterSafeTimeService::ComputeSafeTime(
   if (should_log_outlier_tablets) {
     for (const auto& [namespace_id, tablet_ids] : tablets_missing_safe_time_map) {
       LOG(WARNING) << "Missing xcluster safe time for producer tablet(s) "
-                   << JoinStringsLimitCount(tablet_ids, ",", 20) << " in namespace "
+                   << TabletIdsForLog(tablet_ids, ddl_queue_tablet_ids_) << " in namespace "
                    << namespace_id;
     }
   }
@@ -394,10 +423,19 @@ Result<bool> XClusterSafeTimeService::ComputeSafeTime(
     }
 
     if (should_log_outlier_tablets) {
+      auto& min_safe_time_info = namespace_min_safe_time[*namespace_id];
       if (tablet_safe_time.AddDelta(1s * FLAGS_xcluster_safe_time_slow_tablet_delta_secs) <
           namespace_max_safe_time[*namespace_id]) {
-        namespace_min_safe_time[*namespace_id].MakeAtMost(tablet_safe_time);
+        min_safe_time_info.min_safe_time.MakeAtMost(tablet_safe_time);
         slow_tablets_map[*namespace_id].emplace_back(tablet_info.tablet_id());
+      }
+      if (ddl_queue_tablet_ids_.contains(tablet_info.tablet_id())) {
+        min_safe_time_info.min_ddl_queue_safe_time.MakeAtMost(tablet_safe_time);
+      } else if (
+          !min_safe_time_info.min_non_ddl_queue_safe_time.is_valid() ||
+          tablet_safe_time < min_safe_time_info.min_non_ddl_queue_safe_time) {
+        min_safe_time_info.min_non_ddl_queue_safe_time = tablet_safe_time;
+        min_safe_time_info.min_non_ddl_queue_tablet_id = tablet_info.tablet_id();
       }
     }
 
@@ -416,10 +454,21 @@ Result<bool> XClusterSafeTimeService::ComputeSafeTime(
 
   if (should_log_outlier_tablets) {
     for (const auto& [namespace_id, tablet_ids] : slow_tablets_map) {
+      const auto& min_safe_time_info = namespace_min_safe_time[namespace_id];
+      const auto& namespace_max = namespace_max_safe_time[namespace_id];
+      std::string non_ddl_queue_info;
+      if (min_safe_time_info.min_ddl_queue_safe_time.is_valid() &&
+          min_safe_time_info.min_non_ddl_queue_safe_time.is_valid()) {
+        non_ddl_queue_info = Format(
+            "; Excluding ddl_queue tablet, safe time is held up by $0 due to $1",
+            namespace_max.PhysicalDiff(min_safe_time_info.min_non_ddl_queue_safe_time)
+                .ToPrettyString(),
+            min_safe_time_info.min_non_ddl_queue_tablet_id);
+      }
       LOG(WARNING) << "xcluster safe time for namespace " << namespace_id << " is held up by "
-                   << namespace_max_safe_time[namespace_id].PhysicalDiff(
-                          namespace_min_safe_time[namespace_id]).ToPrettyString()
-                   << " due to producer tablet(s) " << JoinStringsLimitCount(tablet_ids, ",", 20);
+                   << namespace_max.PhysicalDiff(min_safe_time_info.min_safe_time).ToPrettyString()
+                   << " due to producer tablet(s) "
+                   << TabletIdsForLog(tablet_ids, ddl_queue_tablet_ids_) << non_ddl_queue_info;
     }
   }
 
@@ -603,7 +652,7 @@ Result<bool> XClusterSafeTimeService::CreateTableRequired() {
   return !producer_tablet_namespace_map_.empty();
 }
 
-XClusterNamespaceToSafeTimeMap XClusterSafeTimeService::GetXClusterNamespaceToSafeTimeMap() {
+XClusterNamespaceToSafeTimeMap XClusterSafeTimeService::GetXClusterNamespaceToSafeTimeMap() const {
   return master_->xcluster_manager()->GetXClusterNamespaceToSafeTimeMap();
 }
 
@@ -638,7 +687,8 @@ Status XClusterSafeTimeService::CleanupEntriesFromTable(
   auto session = ybclient->NewSession(ybclient->default_rpc_timeout());
 
   for (auto& tablet_info : entries_to_delete) {
-    const auto op = safe_time_table_->NewWriteOp(QLWriteRequestPB::QL_STMT_DELETE);
+    const auto op = safe_time_table_->NewWriteOp(
+        session->arena(), QLWriteRequestPB::QL_STMT_DELETE);
     auto* const req = op->mutable_request();
     QLAddStringHashValue(req, tablet_info.replication_group_id_column_value().ToString());
     QLAddStringHashValue(req, tablet_info.tablet_id_column_value());

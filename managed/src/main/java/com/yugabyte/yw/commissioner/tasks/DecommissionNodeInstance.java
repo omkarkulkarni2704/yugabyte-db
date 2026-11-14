@@ -26,15 +26,13 @@ public class DecommissionNodeInstance extends AbstractTaskBase {
   @Override
   public void run() {
     NodeInstance nodeInstance = NodeInstance.getOrBadRequest(taskParams().getNodeUuid());
-
     if (nodeInstance.getState() != NodeInstance.State.FREE) {
       throw new RuntimeException(
           String.format(
               "Node instance %s in %s state cannot be manually decommissioned. Node instance must"
-                  + " be in %s state to be recommissioned.",
+                  + " be in %s state to be decommissioned.",
               nodeInstance.getNodeUuid(), nodeInstance.getState(), NodeInstance.State.FREE));
     }
-
     nodeInstance.setState(State.DECOMMISSIONED);
     nodeInstance.setManuallyDecommissioned(true);
     nodeInstance.update();

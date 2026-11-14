@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_alter_schema
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_alter_schema/
 type: docs
 ---
 
@@ -122,5 +124,5 @@ yugabyte=# \dn
 
 ## See also
 
-- [`CREATE SCHEMA`](../ddl_create_schema)
-- [`DROP SCHEMA`](../ddl_drop_schema)
+- [CREATE SCHEMA](../ddl_create_schema)
+- [DROP SCHEMA](../ddl_drop_schema)

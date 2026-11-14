@@ -18,6 +18,8 @@
 #include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
+#include "yb/util/status_log.h"
+
 namespace yb {
 namespace master {
 
@@ -62,16 +64,15 @@ bool AsyncCloneTablet::SendRequest(int attempt) {
 AsyncClonePgSchema::AsyncClonePgSchema(
     Master* master, ThreadPool* callback_pool, const std::string& permanent_uuid,
     const std::string& source_db_name, const std::string& target_db_name, HybridTime restore_ht,
-    const std::string& source_owner, const std::string& target_owner,
+    const std::string& target_owner,
     ClonePgSchemaCallbackType callback, MonoTime deadline)
     : RetrySpecificTSRpcTask(
           master, callback_pool, std::move(permanent_uuid), /* async_task_throttler */ nullptr),
       source_db_name_(source_db_name),
       target_db_name_(target_db_name),
-      source_owner_(source_owner),
       target_owner_(target_owner),
       restore_ht_(restore_ht),
-      callback_(callback) {
+      callback_(std::move(callback)) {
   // May not honor unresponsive deadline, refer to UnresponsiveDeadline().
   deadline_ = deadline;  // Time out according to earliest(deadline_,
                          // time of sending request + ysql_clone_pg_schema_rpc_timeout_ms).
@@ -100,7 +101,6 @@ bool AsyncClonePgSchema::SendRequest(int attempt) {
   tserver::ClonePgSchemaRequestPB req;
   req.set_source_db_name(source_db_name_);
   req.set_target_db_name(target_db_name_);
-  req.set_source_owner(source_owner_);
   req.set_target_owner(target_owner_);
   req.set_restore_ht(restore_ht_.ToUint64());
   ts_admin_proxy_->ClonePgSchemaAsync(req, &resp_, &rpc_, BindRpcCallback());
@@ -124,16 +124,22 @@ AsyncClearMetacache::AsyncClearMetacache(
 std::string AsyncClearMetacache::description() const { return "Async ClearMetacache RPC"; }
 
 void AsyncClearMetacache::HandleResponse(int attempt) {
-  Status resp_status = Status::OK();
   if (resp_.has_error()) {
-    resp_status = StatusFromPB(resp_.error().status());
+    auto resp_status = StatusFromPB(resp_.error().status());
     LOG(WARNING) << "Clear Metacache entries for namespace " << namespace_id
                  << " failed: " << resp_status;
     TransitionToFailedState(state(), resp_status);
   } else {
     TransitionToCompleteState();
   }
-  WARN_NOT_OK(callback_(), "Failed to execute the callback of AsyncClearMetacache");
+}
+
+// The callback runs from Finished rather than from HandleResponse so that it runs exactly once per
+// task, on every terminal path. A task that never gets a response (an unreachable tserver, or
+// retries exhausted against the deadline) reaches a terminal state without HandleResponse, and the
+// clone would otherwise sit in RESTORED forever waiting for a tserver that will never report.
+void AsyncClearMetacache::Finished(const Status& status) {
+  WARN_NOT_OK(callback_(status), "Failed to execute the callback of AsyncClearMetacache");
 }
 
 bool AsyncClearMetacache::SendRequest(int attempt) {
@@ -161,16 +167,20 @@ std::string AsyncEnableDbConns::description() const {
 }
 
 void AsyncEnableDbConns::HandleResponse(int attempt) {
-  Status resp_status;
   if (resp_.has_error()) {
-    resp_status = StatusFromPB(resp_.error().status());
+    auto resp_status = StatusFromPB(resp_.error().status());
     LOG(WARNING) << "Failed to enable connections on cloned database " << target_db_name_
                  << ". Status: " << resp_status;
     TransitionToFailedState(state(), resp_status);
   } else {
     TransitionToCompleteState();
   }
-  WARN_NOT_OK(callback_(resp_status), "Failed to execute callback of AsyncEnableDbConns");
+}
+
+// Runs from Finished for the same reason as AsyncClearMetacache above: exactly once, on every
+// terminal path, including the ones that never reach HandleResponse.
+void AsyncEnableDbConns::Finished(const Status& status) {
+  WARN_NOT_OK(callback_(status), "Failed to execute callback of AsyncEnableDbConns");
 }
 
 bool AsyncEnableDbConns::SendRequest(int attempt) {

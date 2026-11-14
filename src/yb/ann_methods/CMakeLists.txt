@@ -27,11 +27,12 @@ ADD_YB_LIBRARY(ann_methods_test_proto
 
 set(ANN_METHODS_SRCS
     hnswlib_wrapper.cc
+    index_memory_consumption.cc
     usearch_wrapper.cc
     yb_hnsw_wrapper.cc
 )
 
-set(ANN_METHODS_DEPS hnsw vector_index)
+set(ANN_METHODS_DEPS hnsw vector_index rocksdb)
 
 ADD_YB_LIBRARY(ann_methods
         SRCS ${ANN_METHODS_SRCS}
@@ -39,6 +40,7 @@ ADD_YB_LIBRARY(ann_methods
 
 set(YB_TEST_LINK_LIBS ann_methods ann_methods_test_proto yrpc hnsw_test_util ${YB_MIN_TEST_LIBS})
 
+ADD_YB_TEST(hnswlib_tenant-test)
 ADD_YB_TEST(index_merge-test)
 ADD_YB_TEST(vector_index_perf-test)
 ADD_YB_TEST(vector_lsm-test)

@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1290
+aliases:
+  - /stable/api/cassandra/ddl_use
+  - /stable/api/ycql/ddl_use
 type: docs
 ---
 
@@ -81,6 +84,6 @@ ycqlsh:example> SELECT * FROM other_keyspace.test;
 
 ## See also
 
-- [`ALTER KEYSPACE`](../ddl_alter_keyspace)
-- [`CREATE KEYSPACE`](../ddl_create_keyspace)
-- [`DROP KEYSPACE`](../ddl_drop_keyspace)
+- [ALTER KEYSPACE](../ddl_alter_keyspace)
+- [CREATE KEYSPACE](../ddl_create_keyspace)
+- [DROP KEYSPACE](../ddl_drop_keyspace)

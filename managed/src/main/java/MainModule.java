@@ -6,8 +6,8 @@ import static play.mvc.Http.Status.INTERNAL_SERVER_ERROR;
 import com.google.inject.AbstractModule;
 import com.google.inject.Provides;
 import com.google.inject.name.Names;
+import com.nimbusds.jose.util.DefaultResourceRetriever;
 import com.nimbusds.oauth2.sdk.ParseException;
-import com.nimbusds.oauth2.sdk.auth.ClientAuthenticationMethod;
 import com.nimbusds.oauth2.sdk.http.HTTPRequest;
 import com.nimbusds.openid.connect.sdk.op.OIDCProviderMetadata;
 import com.typesafe.config.Config;
@@ -18,12 +18,14 @@ import com.yugabyte.yw.commissioner.BackupGarbageCollector;
 import com.yugabyte.yw.commissioner.CallHome;
 import com.yugabyte.yw.commissioner.DefaultExecutorServiceProvider;
 import com.yugabyte.yw.commissioner.ExecutorServiceProvider;
+import com.yugabyte.yw.commissioner.GcpCapacityReservationGC;
 import com.yugabyte.yw.commissioner.HealthChecker;
 import com.yugabyte.yw.commissioner.NodeAgentEnabler.NodeAgentInstaller;
 import com.yugabyte.yw.commissioner.NodeAgentInstallerImpl;
 import com.yugabyte.yw.commissioner.PerfAdvisorNodeManager;
 import com.yugabyte.yw.commissioner.PerfAdvisorScheduler;
 import com.yugabyte.yw.commissioner.PitrConfigPoller;
+import com.yugabyte.yw.commissioner.RedactSecretsFromAudit;
 import com.yugabyte.yw.commissioner.RefreshKmsService;
 import com.yugabyte.yw.commissioner.SetUniverseKey;
 import com.yugabyte.yw.commissioner.SupportBundleCleanup;
@@ -58,16 +60,20 @@ import com.yugabyte.yw.common.TemplateManager;
 import com.yugabyte.yw.common.XClusterUniverseService;
 import com.yugabyte.yw.common.YBALifeCycle;
 import com.yugabyte.yw.common.YamlWrapper;
+import com.yugabyte.yw.common.YbaOidcCallbackUrlResolver;
+import com.yugabyte.yw.common.YbaOidcOpMetadataResolver;
 import com.yugabyte.yw.common.YcqlQueryExecutor;
 import com.yugabyte.yw.common.YsqlQueryExecutor;
 import com.yugabyte.yw.common.alerts.AlertConfigurationWriter;
 import com.yugabyte.yw.common.alerts.AlertsGarbageCollector;
 import com.yugabyte.yw.common.alerts.QueryAlerts;
+import com.yugabyte.yw.common.certmgmt.HostPreservingSSLSocketFactory;
 import com.yugabyte.yw.common.certmgmt.castore.CustomCAStoreManager;
 import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.ProviderConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfigCache;
+import com.yugabyte.yw.common.config.RuntimeConfigCacheInvalidator;
 import com.yugabyte.yw.common.config.RuntimeConfigFactory;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.config.impl.SettableRuntimeConfigFactory;
@@ -81,20 +87,24 @@ import com.yugabyte.yw.common.kms.util.EncryptionAtRestUniverseKeyCache;
 import com.yugabyte.yw.common.kms.util.GcpEARServiceUtil;
 import com.yugabyte.yw.common.metrics.PlatformMetricsProcessor;
 import com.yugabyte.yw.common.metrics.SwamperTargetsFileUpdater;
+import com.yugabyte.yw.common.operator.OperatorResourceRestorer;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
 import com.yugabyte.yw.common.operator.YBInformerFactory;
 import com.yugabyte.yw.common.operator.YBReconcilerFactory;
+import com.yugabyte.yw.common.operator.utils.KubernetesClientFactory;
 import com.yugabyte.yw.common.operator.utils.OperatorUtils;
+import com.yugabyte.yw.common.operator.utils.TelemetryProviderCrConverter;
+import com.yugabyte.yw.common.operator.utils.UniverseImporter;
 import com.yugabyte.yw.common.rbac.PermissionUtil;
 import com.yugabyte.yw.common.rbac.RoleBindingUtil;
 import com.yugabyte.yw.common.rbac.RoleUtil;
+import com.yugabyte.yw.common.rollback.TaskRollbackModule;
 import com.yugabyte.yw.common.services.LocalYBClientService;
 import com.yugabyte.yw.common.services.YBClientService;
 import com.yugabyte.yw.common.services.config.YbClientConfigFactory;
 import com.yugabyte.yw.common.ybflyway.YBFlywayInit;
 import com.yugabyte.yw.controllers.MetricGrafanaController;
 import com.yugabyte.yw.controllers.PlatformHttpActionAdapter;
-import com.yugabyte.yw.controllers.handlers.OperatorResourceMigrateHandler;
 import com.yugabyte.yw.metrics.MetricQueryHelper;
 import com.yugabyte.yw.models.CertificateInfo;
 import com.yugabyte.yw.models.HealthCheck;
@@ -103,7 +113,7 @@ import com.yugabyte.yw.models.helpers.TaskTypesModule;
 import com.yugabyte.yw.queries.QueryHelper;
 import com.yugabyte.yw.scheduler.Scheduler;
 import de.dentrassi.crypto.pem.PemKeyStoreProvider;
-import io.prometheus.client.CollectorRegistry;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.KeyStore;
@@ -112,6 +122,7 @@ import java.security.SecureRandom;
 import java.security.Security;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import lombok.extern.slf4j.Slf4j;
@@ -139,12 +150,14 @@ import play.Environment;
 @Slf4j
 public class MainModule extends AbstractModule {
   private final Config config;
+  private final Environment environment;
   private static final String[] TLD_OVERRIDE = {"local"};
   private static final String DEFAULT_OIDC_SCOPE = "openid profile email";
   private static final String TMPDIR_PROPERTY = "java.io.tmpdir";
 
   public MainModule(Environment environment, Config config) {
     this.config = config;
+    this.environment = environment;
   }
 
   @Override
@@ -180,6 +193,11 @@ public class MainModule extends AbstractModule {
         }
       }
     }
+    // Netty prefers its bundled BoringSSL over JSSE (BCJSSE) whenever it can load it. This
+    // includes the copy shaded into grpc-netty-shaded, used by the node agent and YBC clients.
+    // Must be set before Netty's OpenSsl class initializes.
+    System.setProperty("io.netty.handler.ssl.noOpenSsl", "true");
+    System.setProperty("io.grpc.netty.shaded.io.netty.handler.ssl.noOpenSsl", "true");
     log.info("Adding BC-FIPS providers");
     Security.setProperty("ssl.KeyManagerFactory.algorithm", "PKIX");
     Security.setProperty("ssl.TrustManagerFactory.algorithm", "PKIX");
@@ -214,8 +232,24 @@ public class MainModule extends AbstractModule {
       System.clearProperty(TMPDIR_PROPERTY);
     }
 
+    // snappy-java extracts libsnappyjava.so into java.io.tmpdir on first use and
+    // dlopen()s it. When /tmp is mounted with noexec that load fails with
+    // UnsatisfiedLinkError, breaking Prometheus Remote Read (see RemoteReadClient).
+    // Point snappy-java at the same storage-path region we already use for BC FIPS
+    // natives (guaranteed exec-safe).
+    Path snappyTempPath = storagePath.resolve("snappy");
+    if (!snappyTempPath.toFile().exists() && !snappyTempPath.toFile().mkdirs()) {
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR, "Failed to create snappy temp dir " + snappyTempPath);
+    }
+    System.setProperty("org.xerial.snappy.tempdir", snappyTempPath.toAbsolutePath().toString());
+
     TLSConfig.modifyTLSDisabledAlgorithms(config);
+    // After the BC providers and TLS properties are in place, so the default context is BCJSSE's.
+    HttpsURLConnection.setDefaultSSLSocketFactory(
+        HostPreservingSSLSocketFactory.wrap(HttpsURLConnection.getDefaultSSLSocketFactory()));
     bind(RuntimeConfigFactory.class).to(SettableRuntimeConfigFactory.class).asEagerSingleton();
+    bind(RuntimeConfigCacheInvalidator.class).asEagerSingleton();
     install(new CustomerConfKeys());
     install(new ProviderConfKeys());
     install(new GlobalConfKeys());
@@ -223,15 +257,29 @@ public class MainModule extends AbstractModule {
     bind(RuntimeConfigCache.class).asEagerSingleton();
 
     install(new CloudModules());
-    CollectorRegistry.defaultRegistry.clear();
+    install(new TaskRollbackModule());
+    PrometheusRegistry.defaultRegistry.clear();
     try {
       DomainValidator.updateTLDOverride(DomainValidator.ArrayType.LOCAL_PLUS, TLD_OVERRIDE);
     } catch (Exception domainValidatorException) {
       log.info("Skipping Initialization of domain validator for dev env's");
     }
 
-    // Bind Application Initializer
-    bind(AppInit.class).asEagerSingleton();
+    // Bind Application Initializer. AppInit eagerly constructs a very large dependency graph (all
+    // the
+    // background schedulers/pollers/GCs and their transitive deps) purely to start them, but its
+    // body is a no-op under test (guarded by !environment.isTest()). Binding it eagerly under test
+    // therefore builds that whole graph for every test application - the dominant unit-test cost -
+    // for nothing. Under test we bind it lazily instead: nothing injects AppInit there, so that
+    // graph
+    // is never constructed, while any service a test actually needs is still built on demand. The
+    // one thing AppInit does before the isTest guard (publishing the YBA version) is handled by
+    // YBALifeCycle, which stays eager. In production AppInit remains eager (startup unchanged).
+    if (environment.isTest()) {
+      bind(AppInit.class).in(com.google.inject.Singleton.class);
+    } else {
+      bind(AppInit.class).asEagerSingleton();
+    }
     bind(ConfigHelper.class).asEagerSingleton();
     // Set LocalClientService as the implementation for YBClientService
     bind(YBClientService.class).to(LocalYBClientService.class);
@@ -261,10 +309,12 @@ public class MainModule extends AbstractModule {
     bind(PitrConfigPoller.class).asEagerSingleton();
     bind(AutoMasterFailover.class).asEagerSingleton();
     bind(BackupGarbageCollector.class).asEagerSingleton();
+    bind(GcpCapacityReservationGC.class).asEagerSingleton();
     bind(SupportBundleCleanup.class).asEagerSingleton();
     bind(EncryptionAtRestManager.class).asEagerSingleton();
     bind(EncryptionAtRestUniverseKeyCache.class).asEagerSingleton();
     bind(SetUniverseKey.class).asEagerSingleton();
+    bind(RedactSecretsFromAudit.class).asEagerSingleton();
     bind(RefreshKmsService.class).asEagerSingleton();
     bind(CustomerTaskManager.class).asEagerSingleton();
     bind(YamlWrapper.class).asEagerSingleton();
@@ -303,7 +353,10 @@ public class MainModule extends AbstractModule {
     bind(ReleasesUtils.class).asEagerSingleton();
     bind(ReleaseContainerFactory.class).asEagerSingleton();
     bind(SoftwareUpgradeHelper.class).asEagerSingleton();
-    bind(OperatorResourceMigrateHandler.class).asEagerSingleton();
+    bind(KubernetesClientFactory.class).asEagerSingleton();
+    bind(UniverseImporter.class).asEagerSingleton();
+    bind(OperatorResourceRestorer.class).asEagerSingleton();
+    bind(TelemetryProviderCrConverter.class).asEagerSingleton();
 
     // Destroy current session on SSO logout.
     final LogoutController logoutController = new LogoutController();
@@ -331,8 +384,10 @@ public class MainModule extends AbstractModule {
           SecureRandom secureRandom = new SecureRandom();
           SSLContext sslContext = SSLContext.getInstance("TLS");
           sslContext.init(null, ybaJavaTrustManagers, secureRandom);
-          HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.getSocketFactory());
-          HTTPRequest.setDefaultSSLSocketFactory(sslContext.getSocketFactory());
+          SSLSocketFactory socketFactory =
+              HostPreservingSSLSocketFactory.wrap(sslContext.getSocketFactory());
+          HttpsURLConnection.setDefaultSSLSocketFactory(socketFactory);
+          HTTPRequest.setDefaultSSLSocketFactory(socketFactory);
         } catch (Exception e) {
           throw new PlatformServiceException(
               INTERNAL_SERVER_ERROR, "Error occurred when building SSL context" + e.getMessage());
@@ -351,22 +406,17 @@ public class MainModule extends AbstractModule {
               DEFAULT_OIDC_SCOPE);
         }
         oidcConfiguration.setScope(scope);
-        setProviderMetadata(config, oidcConfiguration);
         oidcConfiguration.setMaxClockSkew(3600);
         oidcConfiguration.setResponseType("code");
-        OIDCProviderMetadata metadata = oidcConfiguration.findProviderMetadata();
-        // Retain existing behaviour.
-        if (metadata
-            .getTokenEndpointAuthMethods()
-            .contains(ClientAuthenticationMethod.CLIENT_SECRET_POST)) {
-          oidcConfiguration.setClientAuthenticationMethod(
-              ClientAuthenticationMethod.CLIENT_SECRET_POST);
-        } else if (metadata
-            .getTokenEndpointAuthMethods()
-            .contains(ClientAuthenticationMethod.CLIENT_SECRET_BASIC)) {
-          oidcConfiguration.setClientAuthenticationMethod(
-              ClientAuthenticationMethod.CLIENT_SECRET_BASIC);
-        }
+        YbaOidcOpMetadataResolver metadataResolver =
+            createOpMetadataResolver(config, oidcConfiguration);
+        // init() builds the ID token validator, so its JWKS retriever must exist first.
+        oidcConfiguration.setResourceRetriever(
+            new DefaultResourceRetriever(
+                oidcConfiguration.getConnectTimeout(), oidcConfiguration.getReadTimeout()));
+        // Fetches the metadata now, so a bad OIDC config fails here as before.
+        metadataResolver.init();
+        oidcConfiguration.setOpMetadataResolver(metadataResolver);
         return new OidcClient(oidcConfiguration);
       } catch (Exception e) {
         log.error(
@@ -380,30 +430,35 @@ public class MainModule extends AbstractModule {
     }
   }
 
-  private void setProviderMetadata(Config config, OidcConfiguration oidcConfiguration) {
+  private YbaOidcOpMetadataResolver createOpMetadataResolver(
+      Config config, OidcConfiguration oidcConfiguration) throws ParseException {
     String providerMetadata = config.getString("yb.security.oidcProviderMetadata");
     if (providerMetadata.isEmpty()) {
       String discoveryURI = config.getString("yb.security.discoveryURI");
       if (discoveryURI.isEmpty()) {
         throw new PlatformServiceException(
             BAD_REQUEST, "OIDC setup error: Both discoveryURL and provider metadata are empty!");
-      } else {
-        oidcConfiguration.setDiscoveryURI(discoveryURI);
       }
-    } else {
-      try {
-        oidcConfiguration.setProviderMetadata(OIDCProviderMetadata.parse(providerMetadata));
-      } catch (ParseException e) {
-        log.error("Provider metadata invalid", e);
-      }
+      oidcConfiguration.setDiscoveryURI(discoveryURI);
+      return new YbaOidcOpMetadataResolver(oidcConfiguration, null);
+    }
+    try {
+      return new YbaOidcOpMetadataResolver(
+          oidcConfiguration, OIDCProviderMetadata.parse(providerMetadata));
+    } catch (ParseException e) {
+      log.error("Provider metadata invalid", e);
+      throw e;
     }
   }
 
   @Provides
   protected org.pac4j.core.config.Config providePac4jConfig(
-      OidcClient oidcClient, SessionStore sessionStore) {
+      OidcClient oidcClient,
+      SessionStore sessionStore,
+      YbaOidcCallbackUrlResolver callbackUrlResolver) {
     final Clients clients = new Clients("/api/v1/callback", oidcClient);
     clients.setUrlResolver(new DefaultUrlResolver(true));
+    clients.setCallbackUrlResolver(callbackUrlResolver);
     final org.pac4j.core.config.Config config = new org.pac4j.core.config.Config(clients);
     config.setHttpActionAdapter(new PlatformHttpActionAdapter());
     config.setSessionStoreFactory(p -> sessionStore);

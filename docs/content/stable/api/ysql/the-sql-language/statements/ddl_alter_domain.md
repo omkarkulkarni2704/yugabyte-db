@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_alter_domain
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_alter_domain/
 type: docs
 ---
 
@@ -55,5 +57,5 @@ yugabyte=# DROP DOMAIN idx_new;
 
 ## See also
 
-- [`CREATE DOMAIN`](../ddl_create_domain)
-- [`DROP DOMAIN`](../ddl_drop_domain)
+- [CREATE DOMAIN](../ddl_create_domain)
+- [DROP DOMAIN](../ddl_drop_domain)

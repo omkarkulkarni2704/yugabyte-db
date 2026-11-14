@@ -15,11 +15,13 @@ import static play.mvc.Http.Status.BAD_REQUEST;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
 import com.yugabyte.yw.common.AppConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper;
 import com.yugabyte.yw.common.ConfigHelper.ConfigType;
+import com.yugabyte.yw.common.PlatformExecutorFactory;
 import com.yugabyte.yw.common.PlatformScheduler;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.PrometheusConfigHelper;
@@ -27,20 +29,28 @@ import com.yugabyte.yw.common.ShellResponse;
 import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.operator.OperatorResourceRestorer;
 import com.yugabyte.yw.common.services.FileDataService;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.models.HighAvailabilityConfig;
 import com.yugabyte.yw.models.PlatformInstance;
+import com.yugabyte.yw.models.PlatformInstance.State;
+import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.zaxxer.hikari.HikariDataSource;
 import io.ebean.DB;
 import io.ebean.annotation.Transactional;
-import io.prometheus.client.CollectorRegistry;
-import io.prometheus.client.Gauge;
+import io.prometheus.metrics.core.metrics.Gauge;
+import io.prometheus.metrics.model.registry.PrometheusRegistry;
 import java.io.File;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
@@ -49,9 +59,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import javax.sql.DataSource;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pekko.actor.Cancellable;
@@ -66,7 +80,26 @@ public class PlatformReplicationManager {
   @VisibleForTesting
   public static final String NO_LOCAL_INSTANCE_MSG = "NO LOCAL INSTANCE! Won't sync";
 
+  private static final String INSTANCE_ADDRESS_LABEL = "instance_address";
+
+  // Postgres raises "cached plan must not change result type" as feature_not_supported.
+  private static final String STALE_PLAN_SQL_STATE = "0A000";
+
+  private static final int MAX_CAUSE_DEPTH = 20;
+
+  // Format is backup_26-02-05-20-42.tgz.
+  private static final Pattern BACKUP_FILE_PATTERN =
+      Pattern.compile("([a-zA-Z]+_)(\\d{2}-\\d{2}-\\d{2}-\\d{2}-\\d{2})(\\..*)");
+
+  // The date time format is always in UTC.
+  private static final DateTimeFormatter DATE_TIME_FORMATTER =
+      DateTimeFormatter.ofPattern("yy-MM-dd-HH-mm").withZone(ZoneId.of("UTC"));
+
+  private static final String REPLICATION_SYNC_POOL_NAME = "ha.replication_sync";
+
   private final AtomicReference<Cancellable> schedule;
+
+  private final PlatformExecutorFactory platformExecutorFactory;
 
   private final PlatformScheduler platformScheduler;
 
@@ -80,31 +113,41 @@ public class PlatformReplicationManager {
 
   private final RuntimeConfGetter confGetter;
 
-  private static final String INSTANCE_ADDRESS_LABEL = "instance_address";
+  private final OperatorResourceRestorer operatorResourceRestorer;
+
+  private ExecutorService replicationCoalesceSyncExecutor;
 
   public static final Gauge HA_LAST_BACKUP_TIME =
-      Gauge.build("yba_ha_last_backup_seconds", "Last backup time for remote instances")
+      Gauge.builder()
+          .name("yba_ha_last_backup_seconds")
+          .help("Last backup time for remote instances")
           .labelNames(INSTANCE_ADDRESS_LABEL)
-          .register(CollectorRegistry.defaultRegistry);
+          .register(PrometheusRegistry.defaultRegistry);
 
   public static final Gauge HA_LAST_BACKUP_SIZE =
-      Gauge.build("yba_ha_last_backup_size_mb", "Last backup size for remote instances")
-          .register(CollectorRegistry.defaultRegistry);
+      Gauge.builder()
+          .name("yba_ha_last_backup_size_mb")
+          .help("Last backup size for remote instances")
+          .register(PrometheusRegistry.defaultRegistry);
 
   @Inject
   public PlatformReplicationManager(
+      PlatformExecutorFactory platformExecutorFactory,
       PlatformScheduler platformScheduler,
       PlatformReplicationHelper replicationHelper,
       FileDataService fileDataService,
       PrometheusConfigHelper prometheusConfigHelper,
       ConfigHelper configHelper,
-      RuntimeConfGetter confGetter) {
+      RuntimeConfGetter confGetter,
+      OperatorResourceRestorer operatorResourceRestorer) {
+    this.platformExecutorFactory = platformExecutorFactory;
     this.platformScheduler = platformScheduler;
     this.replicationHelper = replicationHelper;
     this.fileDataService = fileDataService;
     this.prometheusConfigHelper = prometheusConfigHelper;
     this.configHelper = configHelper;
     this.confGetter = confGetter;
+    this.operatorResourceRestorer = operatorResourceRestorer;
     this.schedule = new AtomicReference<>();
   }
 
@@ -142,8 +185,13 @@ public class PlatformReplicationManager {
   }
 
   public void init() {
+    // Instantiate the replication sync executor.
+    replicationCoalesceSyncExecutor =
+        platformExecutorFactory.createCoalescingDelayExecutor(
+            REPLICATION_SYNC_POOL_NAME,
+            new ThreadFactoryBuilder().setNameFormat("ReplicationSyncExecutor-%d").build());
     // Start periodic platform sync schedule if enabled.
-    this.start();
+    start();
     // Switch prometheus to federated if this platform is a follower for HA.
     replicationHelper.ensurePrometheusConfig();
   }
@@ -239,7 +287,7 @@ public class PlatformReplicationManager {
         "Demoting local instance {} in favor of leader {}",
         localInstance.getAddress(),
         requestLeaderAddr);
-    if (!localInstance.getIsLocal()) {
+    if (!localInstance.isLocal()) {
       throw new RuntimeException("Cannot perform this action on a remote instance");
     }
     validateSwitchLeaderRequestForStaleness(config, requestLeaderAddr, requestLastFailover);
@@ -260,16 +308,27 @@ public class PlatformReplicationManager {
     // Stop the old backup schedule.
     stopAndDisable();
 
-    boolean wasLeader = localInstance.getIsLeader();
+    boolean wasLeader = localInstance.isLeader();
     // Demote the local instance to follower.
     localInstance.demote();
 
-    // Set the leader locally.
-    PlatformInstance.getByAddress(requestLeaderAddr)
-        .ifPresent(
+    // Set the existing leader to follower to avoid uniqueness violation.
+    config.getInstances().stream()
+        .sorted(Comparator.comparing(PlatformInstance::isLeader).reversed())
+        .forEach(
             i -> {
-              i.setIsLeader(true);
-              i.update();
+              boolean isNewLeader = i.getAddress().equals(requestLeaderAddr);
+              if (i.isLeader() != isNewLeader) {
+                // Update only when there is a difference.
+                log.debug(
+                    "Updating instance {}(uuid={},  isLeader={}) to isLeader={}",
+                    i.getAddress(),
+                    i.getUuid(),
+                    i.isLeader(),
+                    isNewLeader);
+                i.setState(isNewLeader ? State.LEADER : State.STAND_BY);
+                i.update();
+              }
             });
     // Any failure inside the condition rollbacks the DB updates.
     // This conditional check is just for optimization the prometheus mode switch.
@@ -296,17 +355,17 @@ public class PlatformReplicationManager {
         localConfig.isPresent() ? localConfig.get().getLocal().orElse(null) : null;
     if (localInstance != null) {
       config.getInstances().stream()
-          .sorted(Comparator.comparing(PlatformInstance::getIsLocal).reversed())
+          .sorted(Comparator.comparing(PlatformInstance::isLocal).reversed())
           .forEach(
               i -> {
                 log.debug(
                     "Updating instance {}(uuid={}, isLocal={}, isLeader={})",
                     i.getAddress(),
                     i.getUuid(),
-                    i.getIsLocal(),
-                    i.getIsLeader());
+                    i.isLocal(),
+                    i.isLeader());
                 boolean isLocal = i.getAddress().equals(localInstance.getAddress());
-                i.updateIsLocal(isLocal);
+                i.updateLocal(isLocal);
                 if (isLocal) {
                   updated.set(isLocal);
                 }
@@ -320,13 +379,15 @@ public class PlatformReplicationManager {
     HighAvailabilityConfig config = newLeader.getConfig();
     config.refresh();
     // Update is_local after the backup is restored.
-    if (!config.getLocal().isPresent() || !updateLocalInstanceAfterRestore(config)) {
+    if (!config.getLocal().isPresent()) {
       // It must update a local instance.
       throw new RuntimeException("No local instance associated with backup being restored");
     }
     // Promote the new local leader first because the remote demotion response is ignored for
     // eventual consistency. Otherwise, all of them be in standby if local promotion is done later.
-    persistLocalInstancePromotion(config, newLeader);
+    retryOnStalePlan(
+        "promotion of " + newLeader.getAddress(),
+        () -> persistLocalInstancePromotion(config, newLeader));
     // Attempt to ensure all remote instances are in follower state.
     // Remotely demote any instance reporting to be a leader.
     config
@@ -348,8 +409,52 @@ public class PlatformReplicationManager {
                 log.info("Cleaning up received backups from {}", instance.getAddress());
                 replicationHelper.cleanupReceivedBackups(Util.toURL(instance.getAddress()), 0);
               } catch (Exception ignored) {
+                log.warn(
+                    "Error cleaning up received backups from {} - {}",
+                    instance.getAddress(),
+                    ignored.getMessage());
               }
             });
+  }
+
+  /**
+   * Runs an operation again if it failed only because its session predated the restore.
+   *
+   * <p>Postgres discards the offending plan when it raises "cached plan must not change result
+   * type", so the retry succeeds. Worth retrying here in particular: this transaction carries the
+   * leader flag, and losing it leaves a follower with the rest of the promotion applied.
+   */
+  @VisibleForTesting
+  void retryOnStalePlan(String description, Runnable operation) {
+    try {
+      operation.run();
+    } catch (RuntimeException e) {
+      if (!isStalePlanError(e)) {
+        throw e;
+      }
+      log.warn("Retrying {} after a stale prepared plan error: {}", description, e.getMessage());
+      operation.run();
+    }
+  }
+
+  @VisibleForTesting
+  static boolean isStalePlanError(Throwable throwable) {
+    // The message is the definitive marker; the SQL state is matched too in case a driver words
+    // it differently, and a genuine feature_not_supported costs one retry that fails the same
+    // way. Depth-bounded because a cause chain can be cyclic: Throwable rejects only a throwable
+    // that causes itself, not a pair that cause each other.
+    Throwable t = throwable;
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; t = t.getCause(), depth++) {
+      String message = t.getMessage();
+      if (message != null && message.contains("cached plan must not change result type")) {
+        return true;
+      }
+      if (t instanceof SQLException sqlException
+          && STALE_PLAN_SQL_STATE.equals(sqlException.getSQLState())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Transactional
@@ -397,7 +502,7 @@ public class PlatformReplicationManager {
     // Get the leader instance. It must be present as the leader sends the request.
     PlatformInstance leaderInstance =
         newInstances.stream()
-            .filter(PlatformInstance::getIsLeader)
+            .filter(PlatformInstance::isLeader)
             .findFirst()
             .orElseThrow(
                 () ->
@@ -432,7 +537,7 @@ public class PlatformReplicationManager {
     Optional<HighAvailabilityConfig> config = HighAvailabilityConfig.get();
     if (config.isPresent()) {
       // Ensure the previous leader is marked as a follower to avoid uniqueness violation.
-      if (i.getIsLeader()) {
+      if (i.isLeader()) {
         Optional<PlatformInstance> existingLeader = config.get().getLeader();
         if (existingLeader.isPresent()
             && !existingLeader.get().getAddress().equals(i.getAddress())) {
@@ -444,11 +549,11 @@ public class PlatformReplicationManager {
         // Since we sync instances after sending backups, the leader instance has the source of
         // truth as to when the last backup has been successfully sent to followers.
         existingInstance.get().setLastBackup(i.getLastBackup());
-        existingInstance.get().setIsLeader(i.getIsLeader());
+        existingInstance.get().setState(i.isLeader() ? State.LEADER : State.STAND_BY);
         existingInstance.get().update();
         i = existingInstance.get();
       } else {
-        i.setIsLocal(false);
+        i.setLocal(false);
         i.setConfig(config.get());
         i.save();
       }
@@ -466,6 +571,30 @@ public class PlatformReplicationManager {
       log.error("Error testing connection to {}", address);
     }
     return result;
+  }
+
+  /* Validate the backup locally by checking the time against node agent upgrade time.
+   * This is a best effort that should work majority of the cases.
+   * TODO: This will become unnecessary once PLAT-16195 is done.
+   */
+  public boolean validateBackup(String backupName) {
+    Matcher matcher = BACKUP_FILE_PATTERN.matcher(backupName);
+    if (matcher.find()) {
+      String timePart = matcher.group(2);
+      Instant instant = Instant.from(DATE_TIME_FORMATTER.parse(timePart));
+      log.info("Checking backup time {} and instant {} locally", timePart, instant);
+      // Weird to have the backup validation depend on the node agent upgrade, but this is just a
+      // best effort until PLAT-16195 is done.
+      return replicationHelper.isLiveNodeAgentUpgradePendingAt(instant) == false;
+    }
+    log.error("Backup file name {} doesn't match expected pattern", backupName);
+    return false;
+  }
+
+  /* Makes a remote call to validate the backup. */
+  public boolean validateRemoteBackup(
+      HighAvailabilityConfig config, String remoteAddress, String backupName) {
+    return replicationHelper.validateRemoteBackup(config, remoteAddress, backupName);
   }
 
   @VisibleForTesting
@@ -494,6 +623,29 @@ public class PlatformReplicationManager {
   public void oneOffSync() {
     if (replicationHelper.isBackupScheduleEnabled()) {
       this.sync();
+    }
+  }
+
+  public void coalesceOneOffSync() {
+    if (replicationHelper.isBackupScheduleEnabled()) {
+      replicationCoalesceSyncExecutor.submit(
+          () -> {
+            log.debug("Running coalesced one-off sync");
+            oneOffSync();
+          });
+    }
+  }
+
+  // When adding a new instance, do a sync for all instance and then demote the remote instance
+  // to ensure with "promote" as true, to ensure it gets restarted.
+  public void syncNewInstance(PlatformInstance newInstance) {
+    if (replicationHelper.isBackupScheduleEnabled()) {
+      this.sync();
+      if (!newInstance.isLeader()) {
+        replicationHelper.demoteRemoteInstance(newInstance, true);
+      } else {
+        log.debug("New instance {} is a leader, skipping demotion", newInstance.getAddress());
+      }
     }
   }
 
@@ -579,13 +731,21 @@ public class PlatformReplicationManager {
                               instance.getAddress());
                         }
                       });
+                  remoteInstances.forEach(
+                      instance -> {
+                        try {
+                          replicationHelper.syncToRemoteInstance(instance);
+                        } catch (Exception e) {
+                          log.warn("Error in final sync to instance {}", instance.getAddress(), e);
+                        }
+                      });
                   // Export metric on last backup.
                   remoteInstances.stream()
                       .forEach(
                           instance -> {
                             if (instance.getLastBackup() != null) {
                               HA_LAST_BACKUP_TIME
-                                  .labels(instance.getAddress())
+                                  .labelValues(instance.getAddress())
                                   .set(instance.getLastBackup().toInstant().getEpochSecond());
                             }
                           });
@@ -653,6 +813,7 @@ public class PlatformReplicationManager {
     private final String dbHost;
     // The port that the DB is listening to connection requests on.
     private final int dbPort;
+    private final boolean fipsEnabled;
 
     protected PlatformBackupParams() {
       this.prometheusHost = prometheusConfigHelper.getPrometheusHost();
@@ -661,6 +822,7 @@ public class PlatformReplicationManager {
       this.dbPassword = replicationHelper.getDBPassword();
       this.dbHost = replicationHelper.getDBHost();
       this.dbPort = replicationHelper.getDBPort();
+      this.fipsEnabled = confGetter.getStaticConf().getBoolean(CommonUtils.FIPS_ENABLED);
     }
 
     protected abstract List<String> getCommandSpecificArgs();
@@ -681,6 +843,9 @@ public class PlatformReplicationManager {
       commandArgs.add(String.valueOf(prometheusPort));
       commandArgs.add("--verbose");
       commandArgs.add("--skip_restart");
+      if (fipsEnabled) {
+        commandArgs.add("--fips");
+      }
 
       return commandArgs;
     }
@@ -712,17 +877,57 @@ public class PlatformReplicationManager {
     private final boolean excludePrometheus;
     // Whether to exclude the YB release binaries from the backup or not.
     private final boolean excludeReleases;
+    // Whether to exclude PA collector database from the backup or not.
+    private final boolean excludePADatabase;
+    // Whether to exclude PA collector collected data files from the backup or not.
+    private final boolean excludePAFiles;
+    // When true, dump only the whitelisted PA "configuration" tables (data-only). Mutually
+    // exclusive with excludePADatabase. Used only by the HA replication path so the standby
+    // PA sees the same customer / universe metadata and runtime config as the active PA
+    // without inheriting the active's metrics / anomalies / support-bundle data.
+    private final boolean includePaConfigOnly;
     // Where to output the platform backup
     private final String outputDirectory;
 
     public CreatePlatformBackupParams() {
-      this(true, true, replicationHelper.getBackupDir().toString());
+      this(
+          true /* excludePrometheus */,
+          true /* excludeReleases */,
+          StringUtils.isBlank(
+              confGetter.getStaticConf().getString("yb.pa.url")) /* excludePADatabase */,
+          true /* excludePAFiles */,
+          StringUtils.isNotBlank(
+              confGetter.getStaticConf().getString("yb.pa.url")) /* includePaConfigOnly */,
+          replicationHelper.getBackupDir().toString());
     }
 
     public CreatePlatformBackupParams(
-        boolean excludePrometheus, boolean excludeReleases, String outputDirectory) {
+        boolean excludePrometheus,
+        boolean excludeReleases,
+        boolean excludePADatabase,
+        boolean excludePAFiles,
+        String outputDirectory) {
+      this(
+          excludePrometheus,
+          excludeReleases,
+          excludePADatabase,
+          excludePAFiles,
+          false /* includePaConfigOnly */,
+          outputDirectory);
+    }
+
+    public CreatePlatformBackupParams(
+        boolean excludePrometheus,
+        boolean excludeReleases,
+        boolean excludePADatabase,
+        boolean excludePAFiles,
+        boolean includePaConfigOnly,
+        String outputDirectory) {
       this.excludePrometheus = excludePrometheus;
       this.excludeReleases = excludeReleases;
+      this.excludePADatabase = excludePADatabase;
+      this.excludePAFiles = excludePAFiles;
+      this.includePaConfigOnly = includePaConfigOnly;
       this.outputDirectory = outputDirectory;
     }
 
@@ -736,6 +941,15 @@ public class PlatformReplicationManager {
       }
       if (excludeReleases) {
         commandArgs.add("--exclude_releases");
+      }
+      if (excludePADatabase) {
+        commandArgs.add("--exclude_pa_database");
+      }
+      if (excludePAFiles) {
+        commandArgs.add("--exclude_pa_files");
+      }
+      if (includePaConfigOnly) {
+        commandArgs.add("--include_pa_config_only");
       }
       commandArgs.add("--disable_version_check");
 
@@ -758,10 +972,28 @@ public class PlatformReplicationManager {
     // Where to input a previously taken platform backup from.
     private final File input;
     private final boolean k8sRestoreYbaDbOnRestart;
+    private final boolean skipOldFiles;
+    // Whether to exclude PA collector database from the restore or not.
+    private final boolean excludePADatabase;
+    // Whether to exclude PA collector collected data files from the restore or not.
+    private final boolean excludePAFiles;
 
-    public RestorePlatformBackupParams(File input, boolean k8sRestoreYbaDbOnRestart) {
+    public RestorePlatformBackupParams(
+        File input, boolean k8sRestoreYbaDbOnRestart, boolean skipOldFiles) {
+      this(input, k8sRestoreYbaDbOnRestart, skipOldFiles, true, true);
+    }
+
+    public RestorePlatformBackupParams(
+        File input,
+        boolean k8sRestoreYbaDbOnRestart,
+        boolean skipOldFiles,
+        boolean excludePADatabase,
+        boolean excludePAFiles) {
       this.input = input;
       this.k8sRestoreYbaDbOnRestart = k8sRestoreYbaDbOnRestart;
+      this.skipOldFiles = skipOldFiles;
+      this.excludePADatabase = excludePADatabase;
+      this.excludePAFiles = excludePAFiles;
     }
 
     @Override
@@ -770,6 +1002,12 @@ public class PlatformReplicationManager {
       commandArgs.add("restore");
       commandArgs.add("--input");
       commandArgs.add(input.getAbsolutePath());
+      if (excludePADatabase) {
+        commandArgs.add("--exclude_pa_database");
+      }
+      if (excludePAFiles) {
+        commandArgs.add("--exclude_pa_files");
+      }
       commandArgs.add("--disable_version_check");
       String installation = replicationHelper.getInstallationType();
       if (StringUtils.isNotBlank(installation) && installation.trim().equals("yba-installer")) {
@@ -782,7 +1020,13 @@ public class PlatformReplicationManager {
           && confGetter.getGlobalConf(GlobalConfKeys.k8sYbaRestoreSkipDumpFileDelete)) {
         commandArgs.add("--skip_dump_file_delete");
       }
-
+      if (skipOldFiles) {
+        commandArgs.add("--skip_old_files");
+      }
+      if (!confGetter.getGlobalConf(GlobalConfKeys.disablePlatformHARestoreTransaction)) {
+        log.debug("Setting --single-transaction for platform HA restore");
+        commandArgs.add("--single_transaction");
+      }
       return commandArgs;
     }
   }
@@ -805,27 +1049,114 @@ public class PlatformReplicationManager {
     return response.code == 0;
   }
 
+  public boolean restoreBackupOnStandby(HighAvailabilityConfig config, File input) {
+    // HA sync path: the archive contains a --include_pa_config_only PA dump (whitelisted tables,
+    // data-only). Pass excludePADatabase=false so the script picks it up; it will detect
+    // the pa_ts_config_only.marker file and use the config-only restore path automatically.
+    boolean succeeded =
+        restoreBackup(
+            input,
+            false /* k8sRestoreYbaDbOnRestart */,
+            false /* skipOldFiles */,
+            false /* excludePADatabase */,
+            true /* excludePAFiles */);
+    // Apply stored operator resources to Kubernetes whose persisted resourceVersion
+    // is strictly greater than the live Kubernetes version, or that are absent.
+    if (succeeded && confGetter.getGlobalConf(GlobalConfKeys.KubernetesOperatorEnabled)) {
+      try {
+        operatorResourceRestorer.restoreOperatorResources();
+      } catch (Exception e) {
+        log.error("Failed to restore operator resources to Kubernetes", e);
+        succeeded = false;
+      }
+    }
+    if (succeeded) {
+      // Refetch the latest HA config using the cluster key as UUID can get changed.
+      config =
+          HighAvailabilityConfig.getByClusterKey(config.getClusterKey())
+              .orElseThrow(() -> new IllegalStateException("HA config not found"));
+      // Fix the local instance after restore.
+      updateLocalInstanceAfterRestore(config);
+      // Keep the local instance as follower after restore.
+      config
+          .getLocal()
+          .orElseThrow(
+              () ->
+                  new PlatformServiceException(
+                      BAD_REQUEST, "Local instance not found after restore"))
+          .demote();
+    }
+    return succeeded;
+  }
+
+  public boolean restoreBackup(File input, boolean k8sRestoreYbaDbOnRestart) {
+    return restoreBackup(input, k8sRestoreYbaDbOnRestart, false);
+  }
+
   /**
    * Restore a backup of the YugabyteDB Anywhere
    *
    * @param input is the path to the backup to be restored
+   * @param k8sRestoreYbaDbOnRestart restore Yba DB on restart in k8s
+   * @param skipOldFiles skip restoring old files
    * @return the output/results of running the script
    */
-  public boolean restoreBackup(File input, boolean k8sRestoreYbaDbOnRestart) {
+  public boolean restoreBackup(File input, boolean k8sRestoreYbaDbOnRestart, boolean skipOldFiles) {
+    return restoreBackup(input, k8sRestoreYbaDbOnRestart, skipOldFiles, true, true);
+  }
+
+  public boolean restoreBackup(
+      File input,
+      boolean k8sRestoreYbaDbOnRestart,
+      boolean skipOldFiles,
+      boolean excludePADatabase,
+      boolean excludePAFiles) {
     log.info("Restoring platform backup...");
     ShellResponse response =
         replicationHelper.runCommand(
-            new RestorePlatformBackupParams(input, k8sRestoreYbaDbOnRestart));
+            new RestorePlatformBackupParams(
+                input, k8sRestoreYbaDbOnRestart, skipOldFiles, excludePADatabase, excludePAFiles));
     if (response.code != 0) {
       log.error("Restore failed: {}", response.message);
     } else {
       log.info("Platform backup restored successfully");
+      terminateOtherDbSessions();
       DB.cacheManager().clearAll();
+      DataSource ds = DB.getDefault().dataSource();
+      if (ds instanceof HikariDataSource hds && hds.getHikariPoolMXBean() != null) {
+        hds.getHikariPoolMXBean().softEvictConnections();
+      }
+      // Wait for DB connection to be available after restore.
+      // Restore wipes out tables, invalidating the underlying connections.
+      Util.waitForDBConnection(5);
       // Sync the files stored in DB to FS in case restore is successful.
       fileDataService.syncFileData(AppConfigHelper.getStoragePath(), true);
     }
-
     return response.code == 0;
+  }
+
+  /**
+   * Kills every other session on the YBA DB after a restore.
+   *
+   * <p>The restore drops and recreates the public schema without touching live sessions, and
+   * softEvictConnections below can only close a connection that is idle or returned to the pool. A
+   * session in the middle of a statement has to be ended server-side, which also makes its owner
+   * fail fast rather than carry on against a schema that no longer exists.
+   *
+   * <p>Best effort: a backend that does not allow this must not fail the restore.
+   */
+  private void terminateOtherDbSessions() {
+    try {
+      int terminated =
+          DB.sqlQuery(
+                  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                      + " WHERE datname = current_database() AND pid <> pg_backend_pid()")
+              .findList()
+              .size();
+      log.info("Terminated {} other DB session(s) after restore", terminated);
+    } catch (Exception e) {
+      log.warn("Could not terminate other DB sessions after restore: {}", e.getMessage());
+    }
   }
 
   /**

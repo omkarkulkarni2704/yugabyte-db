@@ -16,6 +16,7 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/pg_types.h"
+#include "yb/common/ql_protocol.messages.h"
 
 #include "yb/qlexpr/index.h"
 
@@ -27,6 +28,7 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/master/catalog_loaders.h"
+#include "yb/master/catalog_manager_util.h"
 #include "yb/master/master_backup.pb.h"
 #include "yb/master/master_defaults.h"
 #include "yb/master/master_snapshot_coordinator.h"
@@ -45,7 +47,6 @@
 
 using namespace std::placeholders;
 
-DECLARE_bool(ysql_enable_db_catalog_version_mode);
 DECLARE_bool(enable_fast_pitr);
 
 namespace yb {
@@ -56,7 +57,7 @@ namespace {
 Status ApplyWriteRequest(
     const docdb::DocReadContextPtr& doc_read_context,
     docdb::SchemaPackingProvider* schema_packing_provider,
-    const QLWriteRequestPB& write_request,
+    const QLWriteRequestMsg& write_request,
     docdb::DocWriteBatch* write_batch) {
   const std::string kLogPrefix = "restored tablet: ";
   dockv::SchemaPackingRegistry schema_packing_registry(kLogPrefix);
@@ -68,10 +69,12 @@ Status ApplyWriteRequest(
   };
   qlexpr::IndexMap index_map;
   docdb::QLWriteOperation operation(
-      write_request, write_request.schema_version(), doc_read_context, index_map, nullptr,
+      write_request,
+      write_request.schema_version(), doc_read_context, index_map,
+      /* unique_index_key_projection= */ nullptr,
       TransactionOperationContext());
-  QLResponsePB response;
-  RETURN_NOT_OK(operation.Init(&response));
+  auto response = write_request.arena().NewArenaObject<LWQLResponsePB>();
+  RETURN_NOT_OK(operation.Init(response));
   return operation.Apply(apply_data);
 }
 
@@ -79,12 +82,13 @@ Status WriteEntry(
     int8_t type, const std::string& item_id, const Slice& data,
     QLWriteRequestPB::QLStmtType op_type, const docdb::DocReadContextPtr& doc_read_context,
     docdb::SchemaPackingProvider* schema_packing_provider, docdb::DocWriteBatch* write_batch) {
-  QLWriteRequestPB write_request;
+  auto arena = SharedThreadSafeArena();
+  auto write_request = arena->NewArenaObject<LWQLWriteRequestPB>();
   RETURN_NOT_OK(FillSysCatalogWriteRequest(
       type, item_id, data, op_type, doc_read_context->schema(),
-      &write_request));
-  write_request.set_schema_version(kSysCatalogSchemaVersion);
-  return ApplyWriteRequest(doc_read_context, schema_packing_provider, write_request, write_batch);
+      write_request));
+  write_request->set_schema_version(kSysCatalogSchemaVersion);
+  return ApplyWriteRequest(doc_read_context, schema_packing_provider, *write_request, write_batch);
 }
 
 bool TableDeletedOrHidden(const SysTablesEntryPB& table) {
@@ -196,7 +200,7 @@ class PgCatalogRestorePatch : public RestorePatch {
     }
     auto column_id = VERIFY_RESULT(
         table_info_->schema().ColumnIdByName(kCurrentVersionColumnName));
-    QLValuePB value_pb;
+    LWQLValuePB value_pb(nullptr);
     value_pb.set_int64_value(catalog_version_);
     auto doc_path = dockv::DocPath(
         catalog_version_key_.Encode(), dockv::KeyEntryValue::MakeColumnId(column_id));
@@ -247,7 +251,7 @@ class PgCatalogRestorePatch : public RestorePatch {
   }
 
   Result<bool> ShouldSkipEntry(const Slice& key, const Slice& value) override {
-    if (!table_.IsPgYbCatalogMeta() || !FLAGS_ysql_enable_db_catalog_version_mode) {
+    if (!table_.IsPgYbCatalogMeta()) {
       return false;
     }
     dockv::SubDocKey sub_doc_key;
@@ -397,13 +401,46 @@ Result<bool> RestoreSysCatalogState::PatchRestoringEntry(
         VERIFY_RESULT(GetPgsqlDatabaseOid(id)), Corruption,
         "Namespace entry in restoring and existing state are different");
   }
+  // Preserve clone_request_seq_no from the existing (pre-restore) state so that post-PITR clones
+  // get a seq_no that doesn't collide with clone state entries that survived the restore.
+  auto it = existing_objects_.namespaces.find(id);
+  if (it != existing_objects_.namespaces.end()) {
+    pb->set_clone_request_seq_no(std::max(
+        pb->clone_request_seq_no(), it->second.clone_request_seq_no()));
+    // Do not let the restore move the next-OID counters backwards. They record which OIDs master
+    // has already given out, and a TServer can still be holding a cached batch of OIDs that the
+    // counter has already moved past. So a counter that moves backwards makes master give those
+    // same OIDs to the next TServer that asks for more, while the first TServer is still handing
+    // out its batch. DocDB table ids and PG relfilenodes both derive from these OIDs, so the
+    // duplicate surfaces as CreateTable "Already present" ("Duplicate table" in PG). The cost of
+    // not rewinding them is that the OIDs master has given out to TServers between the restore
+    // time and the restore are never reused, out of a ~2.2 billion per-database space.
+    if (it->second.has_next_normal_pg_oid()) {
+      LOG_IF(DFATAL, pb->next_normal_pg_oid() > it->second.next_normal_pg_oid())
+          << "Database " << id << " had given out OIDs up to " << pb->next_normal_pg_oid()
+          << " at the restore time but only up to " << it->second.next_normal_pg_oid()
+          << " now: something moved the counter backwards earlier, which is what a master "
+          << "prior to this fix does on every restore";
+      pb->set_next_normal_pg_oid(std::max(
+          pb->next_normal_pg_oid(), it->second.next_normal_pg_oid()));
+    }
+    if (it->second.has_next_secondary_pg_oid()) {
+      LOG_IF(DFATAL, pb->next_secondary_pg_oid() > it->second.next_secondary_pg_oid())
+          << "Database " << id << " had given out secondary space OIDs up to "
+          << pb->next_secondary_pg_oid() << " at the restore time but only up to "
+          << it->second.next_secondary_pg_oid() << " now: something moved the counter backwards "
+          << "earlier, which is what a master prior to this fix does on every restore";
+      pb->set_next_secondary_pg_oid(std::max(
+          pb->next_secondary_pg_oid(), it->second.next_secondary_pg_oid()));
+    }
+  }
   return true;
 }
 
 Result<bool> RestoreSysCatalogState::PatchRestoringEntry(
     const std::string& id, SysTablesEntryPB* pb) {
   if (pb->schema().table_properties().is_ysql_catalog_table()) {
-    if (!GetAtomicFlag(&FLAGS_enable_fast_pitr)) {
+    if (!FLAGS_enable_fast_pitr) {
       restoration_.restoring_system_tables.emplace(id);
       return false;
     }
@@ -412,6 +449,10 @@ Result<bool> RestoreSysCatalogState::PatchRestoringEntry(
     }
     return false;
   }
+
+  // PITR restores in place: an index brought back with a deprecated backend would fail its live
+  // tablets, e.g. one dropped before upgrading and restored to before the drop.
+  RETURN_NOT_OK(ValidateVectorIndexBackend(id, *pb));
 
   auto it = existing_objects_.tables.find(id);
   if (it == existing_objects_.tables.end()) {
@@ -821,7 +862,7 @@ Status RestoreSysCatalogState::CheckExistingEntry(
     restoration_.parent_to_child_tables[pb.parent_table_id()].push_back(id);
   }
   if (pb.schema().table_properties().is_ysql_catalog_table()) {
-    if (!GetAtomicFlag(&FLAGS_enable_fast_pitr)) {
+    if (!FLAGS_enable_fast_pitr) {
       LOG(INFO) << "PITR: Adding " << pb.name() << " for restoring. ID: " << id;
       restoration_.existing_system_tables.emplace(id, pb.name());
       return Status::OK();
@@ -854,7 +895,7 @@ Status RestoreSysCatalogState::CheckExistingEntry(
 Status RestoreSysCatalogState::PrepareWriteBatch(
     const docdb::DocReadContextPtr& doc_read_context,
     docdb::SchemaPackingProvider* schema_packing_provider,
-    docdb::DocWriteBatch* write_batch, HybridTime now_ht) {
+    docdb::DocWriteBatch* write_batch) {
   for (const auto& entry : entries_.entries()) {
     VLOG_WITH_FUNC(4)
         << "type: " << entry.type() << ", id: " << Slice(entry.id()).ToDebugHexString()
@@ -872,7 +913,7 @@ Status RestoreSysCatalogState::PrepareWriteBatch(
   for (const auto& [table_id, pb] : restoration_.non_system_obsolete_tables) {
     VLOG_WITH_FUNC(4) << "Clean up table: " << table_id << ", " << pb.ShortDebugString();
     RETURN_NOT_OK(PrepareTableCleanup(
-        table_id, pb, doc_read_context, schema_packing_provider, write_batch, now_ht));
+        table_id, pb, doc_read_context, schema_packing_provider, write_batch));
   }
 
   return Status::OK();
@@ -898,16 +939,12 @@ Status RestoreSysCatalogState::PrepareTabletCleanup(
 Status RestoreSysCatalogState::PrepareTableCleanup(
     const TableId& id, SysTablesEntryPB pb, const docdb::DocReadContextPtr& doc_read_context,
     docdb::SchemaPackingProvider* schema_packing_provider,
-    docdb::DocWriteBatch* write_batch, HybridTime now_ht) {
+    docdb::DocWriteBatch* write_batch) {
   VLOG_WITH_FUNC(4) << id;
 
-  // For a colocated table, mark it as HIDDEN.
-  if (pb.colocated()) {
-    pb.set_hide_state(SysTablesEntryPB::HIDDEN);
-    pb.set_hide_hybrid_time(now_ht.ToUint64());
-  } else {
-    pb.set_hide_state(SysTablesEntryPB::HIDING);
-  }
+  // Mark colocated tables HIDING too, not HIDDEN: the HIDING -> HIDDEN transition in
+  // CleanUpDeletedTables ends the table's in-progress DDL, if any, and releases its object locks.
+  pb.set_hide_state(SysTablesEntryPB::HIDING);
 
   pb.set_version(pb.version() + 1);
   return WriteEntry(

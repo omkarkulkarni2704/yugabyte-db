@@ -28,6 +28,9 @@
 #include "yb/tserver/tserver_admin.proxy.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
+#include "yb/util/format.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 
 using namespace std::literals;
@@ -43,6 +46,7 @@ DEFINE_test_flag(string, skip_async_insert_packed_schema_for_tablet_id, "",
 DECLARE_int32(tablet_creation_timeout_ms);
 DECLARE_int32(TEST_slowdown_alter_table_rpcs_ms);
 
+DECLARE_bool(TEST_hinted_leader_election_for_existing_tablets);
 DECLARE_bool(ysql_yb_enable_alter_table_rewrite);
 
 namespace yb::master {
@@ -53,7 +57,6 @@ using std::string;
 using std::shared_ptr;
 using std::vector;
 
-using strings::Substitute;
 using consensus::RaftPeerPB;
 using server::MonitoredTaskState;
 using server::MonitoredTaskType;
@@ -246,6 +249,7 @@ AsyncStartElection::AsyncStartElection(Master *master,
                                        LeaderEpoch epoch)
   : RetrySpecificTSRpcTaskWithTable(master, callback_pool, permanent_uuid,
         tablet->table(), std::move(epoch), /* async_task_throttler */ nullptr),
+    tablet_(tablet),
     tablet_id_(tablet->tablet_id()) {
   // May not honor unresponsive deadline, refer to UnresponsiveDeadline().
   deadline_ = start_timestamp_;
@@ -276,6 +280,13 @@ std::string AsyncStartElection::description() const {
 }
 
 bool AsyncStartElection::SendRequest(int attempt) {
+  // A tablet leaves CREATING once a leader is reported. Retrying past that would run an
+  // ELECT_EVEN_IF_LEADER_IS_ALIVE election against that leader.
+  if (tablet_->LockForRead()->pb.state() != SysTabletsEntryPB::CREATING &&
+      PREDICT_TRUE(!FLAGS_TEST_hinted_leader_election_for_existing_tablets)) {
+    AbortTask(STATUS(Aborted, "Tablet is no longer new"));
+    return false;
+  }
   LOG_WITH_PREFIX(INFO) << Format(
       "Hinted Leader start election at $0 for tablet $1, attempt $2",
       permanent_uuid_, tablet_id_, attempt);
@@ -467,6 +478,9 @@ bool AsyncDeleteReplica::SendRequest(int attempt) {
   bool should_abort_active_txns = !table() ||
                                   table()->LockForRead()->started_deleting();
   req.set_should_abort_active_txns(should_abort_active_txns);
+  if (should_abort_active_txns && exclude_aborting_transaction_id_.has_value()) {
+    req.set_transaction_id(exclude_aborting_transaction_id_->ToString());
+  }
 
   ts_admin_proxy_->DeleteTabletAsync(req, &resp_, &rpc_, BindRpcCallback());
   VLOG_WITH_PREFIX(1) << "Send delete tablet request to " << permanent_uuid_
@@ -497,6 +511,7 @@ bool AsyncDeleteReplica::RetryTaskAfterRPCFailure(const Status& status) {
 //  Class AsyncAlterTable.
 // ============================================================================
 void AsyncAlterTable::HandleResponse(int attempt) {
+  ADOPT_WAIT_STATE(wait_state_);
   if (PREDICT_FALSE(FLAGS_TEST_slowdown_alter_table_rpcs_ms > 0)) {
     VLOG_WITH_PREFIX(1) << "Sleeping for " << tablet_->tablet_id()
                         << FLAGS_TEST_slowdown_alter_table_rpcs_ms
@@ -572,7 +587,24 @@ TableType AsyncAlterTable::table_type() const {
   return tablet_->table()->GetTableType();
 }
 
+void AsyncAlterTable::Finished(const Status& status) {
+  // Notify the CDC-SDK batch tracker (if any) so the CreateCDCStream dispatcher can move
+  // on to the next batch once all of this batch's per-tablet RPCs have reached a terminal
+  // state. RetryingRpcTask::Finished() fires exactly once per task at terminal state, so
+  // it's safe to call OnComplete here without worrying about per-attempt double-counting.
+  if (cdc_alter_batch_tracker_) {
+    cdc_alter_batch_tracker_->OnComplete(status);
+  }
+}
+
+void AsyncAlterTable::UnregisterAsyncTaskCallback() {
+  if (state() == MonitoredTaskState::kFailed && table_) {
+    master_->catalog_manager()->HandleAlterTableTaskFailed(*table_);
+  }
+}
+
 bool AsyncAlterTable::SendRequest(int attempt) {
+  ADOPT_WAIT_STATE(wait_state_);
   VLOG_WITH_PREFIX(1) << "Send alter table request to " << permanent_uuid() << " for "
                       << tablet_->tablet_id() << " waiting for a read lock.";
 
@@ -613,6 +645,11 @@ bool AsyncAlterTable::SendRequest(int attempt) {
     }
     req.set_first_provisional_column_id(first_provisional_column_id);
 
+    if (l->pb.has_transaction() && l->pb.transaction().has_using_table_locks() &&
+        l->pb.transaction().using_table_locks()) {
+      req.set_only_abort_txns_not_using_table_locks(true);
+    }
+
     if (table_type() == TableType::PGSQL_TABLE_TYPE && !transaction_id_.IsNil()) {
       VLOG_WITH_PREFIX(1) << "Transaction ID is provided for tablet " << tablet_->tablet_id()
                           << " with ID " << transaction_id_.ToString()
@@ -650,6 +687,7 @@ bool AsyncBackfillDone::SendRequest(int attempt) {
     req.set_tablet_id(tablet_->tablet_id());
     req.set_propagated_hybrid_time(master_->clock()->Now().ToUint64());
     req.set_mark_backfill_done(true);
+    req.set_birth_time(birth_time_);
     schema_version_ = l->pb.version();
   }
 
@@ -676,10 +714,41 @@ bool AsyncInsertPackedSchemaForXClusterTarget::SendRequest(int attempt) {
                             << tablet_id()
                             << " due to FLAGS_TEST_skip_async_insert_packed_schema_for_tablet_id";
       TransitionToCompleteState();
+      // Need to unregister the task here since we don't follow the regular RetryingTSRpcTask flow.
+      UnregisterAsyncTask();
       return true;
     }
   }
   return AsyncAlterTable::SendRequest(attempt);
+}
+
+void AsyncGetLatestCompatibleSchemaVersion::HandleResponse(int attempt) {
+  if (resp_.has_error()) {
+    callback_(StatusFromPB(resp_.error().status()), 0);
+    TransitionToFailedState(
+        server::MonitoredTaskState::kRunning, StatusFromPB(resp_.error().status()));
+    return;
+  }
+
+  if (resp_.has_compatible_schema_version()) {
+    callback_(Status::OK(), resp_.compatible_schema_version());
+    TransitionToCompleteState();
+  } else {
+    auto status = STATUS(IllegalState, "Missing compatible_schema_version in response");
+    callback_(status, 0);
+    TransitionToFailedState(server::MonitoredTaskState::kRunning, status);
+  }
+}
+
+bool AsyncGetLatestCompatibleSchemaVersion::SendRequest(int attempt) {
+  req_.set_tablet_id(tablet_id());
+  req_.mutable_schema()->CopyFrom(schema_);
+
+  ts_proxy_->GetCompatibleSchemaVersionAsync(req_, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Sent get compatible schema version request to " << permanent_uuid()
+                      << " (attempt " << attempt << "):\n"
+                      << req_.DebugString();
+  return true;
 }
 
 // ============================================================================
@@ -740,7 +809,8 @@ TabletId CommonInfoForRaftTask::tablet_id() const {
 std::string AsyncChangeConfigTask::description() const {
   return Format(
       "$0 RPC for tablet $1 ($2) on peer $3 with cas_config_opid_index $4. Reason: $5", type_name(),
-      tablet_->tablet_id(), table_name(), permanent_uuid(), cstate_.config().opid_index(), reason_);
+      tablet_->tablet_id(), table_name(), permanent_uuid(),
+      cstate_.config().committed_op_index(), reason_);
 }
 
 bool AsyncChangeConfigTask::SendRequest(int attempt) {
@@ -748,7 +818,7 @@ bool AsyncChangeConfigTask::SendRequest(int attempt) {
   int64_t latest_index;
   {
     auto tablet_lock = tablet_->LockForRead();
-    latest_index = tablet_lock->pb.committed_consensus_state().config().opid_index();
+    latest_index = tablet_lock->pb.committed_consensus_state().config().committed_op_index();
     // Adding this logic for a race condition that occurs in this scenario:
     // 1. CatalogManager receives a DeleteTable request and sends DeleteTablet requests to the
     // tservers, but doesn't yet update the tablet in memory state to not running.
@@ -764,11 +834,11 @@ bool AsyncChangeConfigTask::SendRequest(int attempt) {
       return false;
     }
   }
-  if (latest_index > cstate_.config().opid_index()) {
+  if (latest_index > cstate_.config().committed_op_index()) {
     auto status = STATUS_FORMAT(
         Aborted,
         "Latest config for has opid_index of $0 while this task has opid_index of $1",
-        latest_index, cstate_.config().opid_index());
+        latest_index, cstate_.config().committed_op_index());
     LOG_WITH_PREFIX(INFO) << status;
     AbortTask(status);
     return false;
@@ -802,6 +872,7 @@ void AsyncChangeConfigTask::HandleResponse(int attempt) {
     case TabletServerErrorPB::CAS_FAILED:
     case TabletServerErrorPB::ADD_CHANGE_CONFIG_ALREADY_PRESENT:
     case TabletServerErrorPB::REMOVE_CHANGE_CONFIG_NOT_PRESENT:
+    case TabletServerErrorPB::LEADER_NEEDS_STEP_DOWN:
     case TabletServerErrorPB::NOT_THE_LEADER:
       LOG_WITH_PREFIX(WARNING) << "ChangeConfig() failed on leader " << permanent_uuid()
                                << ". No further retry: " << status.ToString();
@@ -847,7 +918,7 @@ Status AsyncAddServerTask::PrepareRequest(int attempt) {
   req_.set_dest_uuid(permanent_uuid());
   req_.set_tablet_id(tablet_->tablet_id());
   req_.set_type(consensus::ADD_SERVER);
-  req_.set_cas_config_opid_index(cstate_.config().opid_index());
+  req_.set_cas_config_opid_index(cstate_.config().committed_op_index());
   RaftPeerPB* peer = req_.mutable_server();
   peer->set_permanent_uuid(replacement_replica->permanent_uuid());
   peer->set_member_type(member_type_);
@@ -888,7 +959,7 @@ Status AsyncRemoveServerTask::PrepareRequest(int attempt) {
   req_.set_dest_uuid(permanent_uuid());
   req_.set_tablet_id(tablet_->tablet_id());
   req_.set_type(consensus::REMOVE_SERVER);
-  req_.set_cas_config_opid_index(cstate_.config().opid_index());
+  req_.set_cas_config_opid_index(cstate_.config().committed_op_index());
   RaftPeerPB* peer = req_.mutable_server();
   peer->set_permanent_uuid(change_config_ts_uuid_);
 
@@ -905,8 +976,8 @@ std::string AsyncTryStepDown::description() const {
 }
 
 Status AsyncTryStepDown::PrepareRequest(int attempt) {
-  LOG_WITH_PREFIX(INFO) << Substitute("Prep Leader step down $0, leader_uuid=$1, change_ts_uuid=$2",
-                                      attempt, permanent_uuid(), change_config_ts_uuid_);
+  LOG_WITH_PREFIX(INFO) << Format("Prep Leader step down $0, leader_uuid=$1, change_ts_uuid=$2",
+                                  attempt, permanent_uuid(), change_config_ts_uuid_);
   if (attempt > 1) {
     return STATUS(RuntimeError, "Retry is not allowed");
   }
@@ -950,7 +1021,7 @@ bool AsyncTryStepDown::SendRequest(int attempt) {
 void AsyncTryStepDown::HandleResponse(int attempt) {
   if (!rpc_.status().ok()) {
     AbortTask(rpc_.status());
-    LOG_WITH_PREFIX(WARNING) << Substitute(
+    LOG_WITH_PREFIX(WARNING) << Format(
         "Got error on stepdown for tablet $0 with leader $1, attempt $2 and error $3",
         tablet_->tablet_id(), permanent_uuid(), attempt, rpc_.status().ToString());
 
@@ -962,9 +1033,9 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
                                stepdown_resp_.error().status().code() != AppStatusPB::OK;
   LOG_WITH_PREFIX(INFO) << Format(
       "Leader step down done attempt=$0, leader_uuid=$1, change_uuid=$2, "
-      "error=$3, failed=$4, should_remove=$5 for tablet $6.",
+      "error=$3, failed=$4, also_remove_replica=$5 for tablet $6.",
       attempt, permanent_uuid(), change_config_ts_uuid_, stepdown_resp_.error(),
-      stepdown_failed, should_remove_, tablet_->tablet_id());
+      stepdown_failed, also_remove_replica_, tablet_->tablet_id());
 
   if (stepdown_failed) {
     tablet_->RegisterLeaderStepDownFailure(change_config_ts_uuid_,
@@ -972,7 +1043,7 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
                                     stepdown_resp_.time_since_election_failure_ms() : 0));
   }
 
-  if (should_remove_) {
+  if (also_remove_replica_) {
     auto task = std::make_shared<AsyncRemoveServerTask>(
         master_, callback_pool_, tablet_, cstate_, change_config_ts_uuid_, epoch(),
         Format("Done stepping down leader. Now removing replica as requested: $0", reason_));
@@ -988,13 +1059,15 @@ void AsyncTryStepDown::HandleResponse(int attempt) {
 AsyncAddTableToTablet::AsyncAddTableToTablet(
     Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
     const scoped_refptr<TableInfo>& table, LeaderEpoch epoch,
-    const std::shared_ptr<std::atomic<size_t>>& task_counter)
+    const std::shared_ptr<std::atomic<size_t>>& task_counter,
+    std::function<void(const Status&)> on_done)
     : RetryingTSRpcTaskWithTable(
           master, callback_pool, std::make_unique<PickLeaderReplica>(tablet), table.get(),
           std::move(epoch), /* async_task_throttler */ nullptr),
       tablet_(tablet),
       tablet_id_(tablet->tablet_id()),
-      task_counter_(task_counter) {
+      task_counter_(task_counter),
+      callback_(std::move(on_done)) {
   req_.set_tablet_id(tablet->id());
   auto& add_table = *req_.mutable_add_table();
   add_table.set_table_id(table_->id());
@@ -1016,13 +1089,13 @@ AsyncAddTableToTablet::AsyncAddTableToTablet(
 }
 
 string AsyncAddTableToTablet::description() const {
-  return Substitute("AddTableToTablet RPC ($0) ($1)", table_->ToString(), tablet_->ToString());
+  return Format("AddTableToTablet RPC ($0) ($1)", table_->ToString(), tablet_->ToString());
 }
 
 void AsyncAddTableToTablet::HandleResponse(int attempt) {
   if (!rpc_.status().ok()) {
     AbortTask(rpc_.status());
-    LOG_WITH_PREFIX(WARNING) << Substitute(
+    LOG_WITH_PREFIX(WARNING) << Format(
         "Got error when adding table $0 to tablet $1, attempt $2 and error $3",
         table_->ToString(), tablet_->ToString(), attempt, rpc_.status().ToString());
     return;
@@ -1052,8 +1125,15 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
     TransitionToFailedState(MonitoredTaskState::kRunning, tablets_running_result.status());
     return;
   }
-  LOG_IF(DFATAL, !*tablets_running_result)
-      << "Not all tablets are running while processing AddTableToTablet response";
+  if (!*tablets_running_result) {
+    // A vector index shares the indexed table's tablets, which may include split children the
+    // master has not yet seen RUNNING. Wait for them without resending the RPC: re-adding a
+    // vector index to a tablet is not idempotent.
+    LOG_WITH_PREFIX(INFO) << "Not all tablets are running yet, waiting before promoting table";
+    table_added_ = true;
+    TransitionToWaitingState(MonitoredTaskState::kRunning);
+    return;
+  }
   if (--*task_counter_ == 0) {
     VLOG_WITH_FUNC(1) << "Marking table " << table_->ToString() << " as RUNNING";
     Status s = master_->catalog_manager()->PromoteTableToRunningState(table_, epoch());
@@ -1069,9 +1149,19 @@ void AsyncAddTableToTablet::HandleResponse(int attempt) {
   TransitionToCompleteState();
 }
 
+Status AsyncAddTableToTablet::PickReplica() {
+  // No RPC is sent once the table is added, so the tablet may already be gone (split parent).
+  return table_added_ ? Status::OK() : RetryingTSRpcTaskWithTable::PickReplica();
+}
+
 bool AsyncAddTableToTablet::SendRequest(int attempt) {
   if (PREDICT_FALSE(FLAGS_TEST_stuck_add_tablet_to_table_task_enabled)) {
     LOG_WITH_FUNC(WARNING) << "Causing the task to get stuck";
+    return true;
+  }
+  if (table_added_) {
+    // resp_ still holds the successful response, so HandleResponse only re-checks tablet states.
+    RpcCallback();
     return true;
   }
 
@@ -1079,6 +1169,14 @@ bool AsyncAddTableToTablet::SendRequest(int attempt) {
   VLOG_WITH_PREFIX(1)
       << "Send AddTableToTablet request (attempt " << attempt << "):\n" << req_.DebugString();
   return true;
+}
+
+void AsyncAddTableToTablet::UnregisterAsyncTaskCallback() {
+  if (callback_) {
+    // GetStatus() returns Status::OK() for kComplete and the saved failure status for kFailed /
+    // kAborted (both set via SaveFinalStatusAndCallFinished in TransitionToTerminalState).
+    callback_(GetStatus());
+  }
 }
 
 // ============================================================================
@@ -1097,13 +1195,13 @@ AsyncRemoveTableFromTablet::AsyncRemoveTableFromTablet(
 }
 
 string AsyncRemoveTableFromTablet::description() const {
-  return Substitute("RemoveTableFromTablet RPC ($0) ($1)", table_->ToString(), tablet_->ToString());
+  return Format("RemoveTableFromTablet RPC ($0) ($1)", table_->ToString(), tablet_->ToString());
 }
 
 void AsyncRemoveTableFromTablet::HandleResponse(int attempt) {
   if (!rpc_.status().ok()) {
     AbortTask(rpc_.status());
-    LOG_WITH_PREFIX(WARNING) << Substitute(
+    LOG_WITH_PREFIX(WARNING) << Format(
         "Got error when removing table $0 from tablet $1, attempt $2 and error $3",
         table_->ToString(), tablet_->ToString(), attempt, rpc_.status().ToString());
     return;
@@ -1126,6 +1224,7 @@ void AsyncRemoveTableFromTablet::HandleResponse(int attempt) {
 }
 
 bool AsyncRemoveTableFromTablet::SendRequest(int attempt) {
+  TEST_SYNC_POINT("AsyncRemoveTableFromTablet::SendRequest");
   ts_admin_proxy_->RemoveTableFromTabletAsync(req_, &resp_, &rpc_, BindRpcCallback());
   VLOG_WITH_PREFIX(1) << "Send RemoveTableFromTablet request (attempt " << attempt << "):\n"
                       << req_.DebugString();
@@ -1148,10 +1247,12 @@ bool ShouldRetrySplitTabletRPC(const Status& s) {
 // ============================================================================
 AsyncGetTabletSplitKey::AsyncGetTabletSplitKey(
     Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
-    const ManualSplit is_manual_split, LeaderEpoch epoch, DataCallbackType result_cb)
+    const ManualSplit is_manual_split, int split_factor, LeaderEpoch epoch,
+    DataCallbackType result_cb)
   : AsyncTabletLeaderTask(master, callback_pool, tablet, std::move(epoch)), result_cb_(result_cb) {
   req_.set_tablet_id(tablet_id());
   req_.set_is_manual_split(is_manual_split);
+  req_.set_split_factor(split_factor);
 }
 
 void AsyncGetTabletSplitKey::HandleResponse(int attempt) {
@@ -1198,9 +1299,20 @@ bool AsyncGetTabletSplitKey::SendRequest(int attempt) {
 void AsyncGetTabletSplitKey::Finished(const Status& status) {
   if (result_cb_) {
     if (status.ok()) {
-      result_cb_(Data{
-          .split_encoded_key = resp_.split_encoded_key(),
-          .split_partition_key = resp_.split_partition_key()});
+      Data data;
+      if (resp_.split_partition_keys_size() > 0) {
+        DCHECK_EQ(resp_.split_partition_keys_size(), req_.split_factor() - 1);
+        DCHECK_EQ(resp_.split_encoded_keys_size(), req_.split_factor() - 1);
+        data.split_encoded_keys.assign(
+            resp_.split_encoded_keys().begin(), resp_.split_encoded_keys().end());
+        data.split_partition_keys.assign(
+            resp_.split_partition_keys().begin(), resp_.split_partition_keys().end());
+      } else {
+        data.split_encoded_keys.push_back(resp_.deprecated_split_encoded_key());
+        data.split_partition_keys.push_back(resp_.deprecated_split_partition_key());
+      }
+
+      result_cb_(data);
     } else {
       result_cb_(status);
     }
@@ -1212,15 +1324,21 @@ void AsyncGetTabletSplitKey::Finished(const Status& status) {
 // ============================================================================
 AsyncSplitTablet::AsyncSplitTablet(
     Master* master, ThreadPool* callback_pool, const TabletInfoPtr& tablet,
-    const std::array<TabletId, kNumSplitParts>& new_tablet_ids,
-    const std::string& split_encoded_key, const std::string& split_partition_key,
-                                   LeaderEpoch epoch)
+    const std::vector<TabletId>& new_tablet_ids,
+    const std::vector<std::string>& split_encoded_keys,
+    const std::vector<std::string>& split_partition_keys, LeaderEpoch epoch)
   : AsyncTabletLeaderTask(master, callback_pool, tablet, std::move(epoch)) {
   req_.set_tablet_id(tablet_id());
-  req_.set_new_tablet1_id(new_tablet_ids[0]);
-  req_.set_new_tablet2_id(new_tablet_ids[1]);
-  req_.set_split_encoded_key(split_encoded_key);
-  req_.set_split_partition_key(split_partition_key);
+  DCHECK_EQ(new_tablet_ids.size() - 1, split_encoded_keys.size());
+  DCHECK_EQ(new_tablet_ids.size() - 1, split_partition_keys.size());
+  req_.set_deprecated_new_tablet1_id(new_tablet_ids[0]);
+  req_.set_deprecated_new_tablet2_id(new_tablet_ids[1]);
+  req_.set_deprecated_split_encoded_key(split_encoded_keys.front());
+  req_.set_deprecated_split_partition_key(split_partition_keys.front());
+  req_.mutable_new_tablet_ids()->Add(new_tablet_ids.begin(), new_tablet_ids.end());
+  req_.mutable_split_encoded_keys()->Add(split_encoded_keys.begin(), split_encoded_keys.end());
+  req_.mutable_split_partition_keys()->Add(
+      split_partition_keys.begin(), split_partition_keys.end());
 }
 
 void AsyncSplitTablet::HandleResponse(int attempt) {
@@ -1294,6 +1412,44 @@ bool AsyncUpdateTransactionTablesVersion::SendRequest(int attempt) {
 void AsyncUpdateTransactionTablesVersion::Finished(const Status& status) {
   callback_(status);
 }
+
+// ============================================================================
+//  Class AsyncApplyXClusterGuardedInfoIfNewer.
+// ============================================================================
+AsyncApplyXClusterGuardedInfoIfNewer::AsyncApplyXClusterGuardedInfoIfNewer(
+    Master* master, ThreadPool* callback_pool, const TabletServerId& ts_uuid,
+    std::shared_ptr<const XClusterGuardedInfoPB> info, MonoTime deadline,
+    StdStatusCallback callback)
+    : RetrySpecificTSRpcTask(master, callback_pool, ts_uuid, /*async_task_throttler=*/nullptr),
+      info_(std::move(info)),
+      callback_(std::move(callback)) {
+  deadline_ = deadline;
+}
+
+std::string AsyncApplyXClusterGuardedInfoIfNewer::description() const {
+  return Format(
+      "Apply xCluster-guarded info (version $0) if newer on TServer $1",
+      info_->xcluster_guarded_info_version().ShortDebugString(), permanent_uuid_);
+}
+
+void AsyncApplyXClusterGuardedInfoIfNewer::HandleResponse(int attempt) {
+  if (resp_.has_error()) {
+    // Leave the task running so the framework retries until the deadline.
+    LOG(WARNING) << description() << " failed: " << StatusFromPB(resp_.error().status());
+    return;
+  }
+  TransitionToCompleteState();
+}
+
+bool AsyncApplyXClusterGuardedInfoIfNewer::SendRequest(int attempt) {
+  tserver::ApplyXClusterGuardedInfoIfNewerRequestPB req;
+  *req.mutable_xcluster_guarded_info() = *info_;
+  ts_admin_proxy_->ApplyXClusterGuardedInfoIfNewerAsync(req, &resp_, &rpc_, BindRpcCallback());
+  VLOG_WITH_PREFIX(1) << "Sent " << description();
+  return true;
+}
+
+void AsyncApplyXClusterGuardedInfoIfNewer::Finished(const Status& status) { callback_(status); }
 
 // ============================================================================
 //  Class AsyncTsTestRetry.

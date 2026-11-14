@@ -68,15 +68,27 @@ devops/pex/pexEnv
 devops/pexvenv
 devops/pex/.cache
 
+# Support bundle helper binaries, built by devops/supportbundle/{logparse,serverconfredact,cdcstate}.
+devops/bin/yb-log-parse*
+devops/bin/yb-redact-server-conf*
+devops/bin/yb-dump-cdc-state*
+
 # This is for people using pyenv with a local version for YBA set.
 .python-version
 
 # openapi generated server stubs during build
 src/main/resources/openapi.yaml
-src/main/resources/openapi_public.yaml
 src/main/resources/swagger-all.json
 tmp
 
 # openapi generated JS API stubs
 ui/src/v2/api
 ui/src/v2/validationSchema
+
+# yalc
+.yalc
+yalc.lock
+
+
+#AI Tools
+.cursor/

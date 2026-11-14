@@ -4,6 +4,8 @@ headerTitle: PostgreSQL 15 features
 linkTitle: PG15 features
 description: Use PostgreSQL 15 features in your applications
 headContent: Use PostgreSQL 15 features in your applications
+aliases:
+  - /stable/develop/pg15-features/
 menu:
   stable_api:
     identifier: yb-postgresql-15
@@ -14,7 +16,7 @@ type: docs
 
 The YugabyteDB YSQL API reuses a fork of the PostgreSQL [query layer](../../../architecture/query-layer/). This architecture allows YSQL to support most PostgreSQL features, such as data types, queries, expressions, operators and functions, stored procedures, triggers, extensions, and so on - all of which are expected to work identically on both database systems.
 
-Initially based on PostgreSQL 11.2, YSQL has been continuously enhanced with features, improvements, and security fixes pulled from PostgreSQL 12+, in addition to our own improvements. YugabyteDB {{<release "2025.1">}} is based on PostgreSQL 15, which brings many new features and improvements.
+Initially based on PostgreSQL 11.2, YSQL has been continuously enhanced with features, improvements, and security fixes pulled from PostgreSQL 12+, in addition to our own improvements. Starting with {{<release "2025.1">}} (stable) and {{<release "2.25">}} (preview), YugabyteDB is based on PostgreSQL 15, which brings many new features and improvements.
 
 {{<lead link="https://www.yugabyte.com/blog/yugabytedb-moves-beyond-postgresql-11/">}}
 Learn more about the [journey to PostgreSQL 15](https://www.yugabyte.com/blog/yugabytedb-moves-beyond-postgresql-11/).
@@ -31,19 +33,19 @@ Note that upgrading a PostgreSQL 11-based universe ({{<release "2024.2">}} and e
 | Feature | Description |
 | --------| ----------- |
 
-| [Stored generated columns](../the-sql-language/statements/ddl_create_table#stored-generated-columns)
+| [Stored generated columns](../the-sql-language/statements/ddl_create_table/#stored-generated-columns)
 | Define columns whose values are automatically calculated and stored based on expressions involving other columns.
 |
 
-|[Before&nbsp;row&nbsp;triggers&nbsp;on partitioned tables](../the-sql-language/statements/ddl_create_trigger#partitioned-tables)
+|[Before&nbsp;row&nbsp;triggers&nbsp;on partitioned tables](../the-sql-language/statements/ddl_create_trigger/#partitioned-tables)
 | Enforce custom business logic, perform validation, or even modify row data before it is written to the appropriate partition.
 |
 
-| [Non distinct NULLs in a Unique index](../the-sql-language/statements/ddl_create_index#nulls-not-distinct)
+| [Non distinct NULLs in a Unique index](../the-sql-language/statements/ddl_create_index/#nulls-not-distinct)
 | Enforce that only one NULL value is permitted instead of allowing multiple NULL entries in a unique index.
 |
 
-| [Filter rows while importing data](../the-sql-language/statements/cmd_copy#where)
+| [Filter rows while importing data](../the-sql-language/statements/cmd_copy/#where)
 | Use COPY FROM with WHERE clause while importing data into a table and eliminate preprocessing data files.
 |
 
@@ -51,7 +53,7 @@ Note that upgrading a PostgreSQL 11-based universe ({{<release "2024.2">}} and e
 | Provide `gen_random_uuid` natively, eliminating the need for external libraries or custom implementations to generate UUIDs.
 |
 
-| [Foreign key references for partitioned tables](../../../explore/ysql-language-features/advanced-features/partitions/#foreign-key-references)
+| [Foreign key references for partitioned tables](../the-sql-language/statements/ddl_create_table/#foreign-keys-on-partitioned-tables)
 | Define foreign keys that reference partitioned tables and use partitioned tables as parent tables in a foreign key relationship.
 |
 
@@ -63,7 +65,7 @@ Note that upgrading a PostgreSQL 11-based universe ({{<release "2024.2">}} and e
 | Enable a client to send multiple queries to the server without waiting for each query's response before sending the next one. This reduces the round-trip time between client and server and significantly boosts the performance when running many queries in quick succession.
 |
 
-| [Replace triggers](../the-sql-language/statements/ddl_create_trigger#or-replace)
+| [Replace triggers](../the-sql-language/statements/ddl_create_trigger/#or-replace)
 | Replace an existing trigger with a new one without first having to drop the old trigger and create a new one.
 |
 
@@ -136,22 +138,12 @@ The following PG15 features are not yet implemented but are planned for the futu
 | --------| ----------- |
 
 | [Merge command](https://www.postgresql.org/docs/15/sql-merge.html)
-| INSERT, UPDATE or DELETE in one statement. |
-
-| [Scram authentication as default](../../../secure/authentication/password-authentication#enable-scram-sha-256-authentication)
-| Scram authentication is [supported](../../../secure/authentication/password-authentication/#scram-sha-256) in YugabyteDB but still has md5 as default authentication method. |
+| INSERT, UPDATE, or DELETE in one statement. |
 
 | [Nondeterministic collations](https://www.postgresql.org/docs/12/collation.html#COLLATION-NONDETERMINISTIC)
 | Consider strings to be equal even if they consist of different bytes, for example, case-insensitive, or accent-insensitive comparisons. |
 
 {{%/table%}}
-
-### Features not yet implemented
-
-The following features supported in v2024.2 and earlier are not yet available in v2.25:
-
-- [View terminated queries with yb_terminated_queries](../../../explore/observability/yb-pg-stat-get-queries/)
-- [PostgreSQL_FDW extension](../../../additional-features/pg-extensions/extension-postgres-fdw/)
 
 ## What's changed
 
@@ -159,13 +151,9 @@ The following features have different behaviors as compared to previous versions
 
 When upgrading a YugabyteDB cluster from PostgreSQL 11-compatible versions (v2024.2 and earlier) to a PostgreSQL 15-compatible version (v2.25 and later), review the following to understand how they may affect your upgrade.
 
-{{< warning title="Upgrading to v2.25" >}}
-Currently, upgrades are only supported from v2024.2.2 or later to v2.25.1 or later. Refer to [YSQL major upgrade](../../../manage/ysql-major-upgrade-yugabyted/).
-{{< /warning >}}
-
 ### ysqlsh
 
-To ensure compatibility, make sure you are using the [latest ysqlsh client](/preview/releases/yugabyte-clients/) (v2.25) with YugabyteDB v2.25.
+To ensure compatibility, make sure you are using the [latest ysqlsh client](/stable/releases/yugabyte-clients/).
 
 Due to the addition of the `--csv` option in psql (and hence [ysqlsh](../../ysqlsh/)), you can no longer use the `--c` (double-hyphen) flag in place of `--command`. Use either `-c` (single hyphen) or `--command` instead.
 
@@ -202,6 +190,14 @@ SELECT pid, ssl, version FROM pg_stat_ssl;
 -----+---------+---------
 44345 |    t   | TLSv1.2 |
 ```
+
+### Default password encryption
+
+In versions of YugabyteDB prior to v2025.2 (and versions of PostgreSQL prior to 14), the default method for `password_encryption` was `md5`.
+
+Starting from YugabyteDB v2025.2, the default is `scram-sha-256`.
+
+Refer to [Password authentication methods](../../../secure/authentication/password-authentication/#password-authentication-methods).
 
 ### CREATE permission on public schema revoked for new users
 

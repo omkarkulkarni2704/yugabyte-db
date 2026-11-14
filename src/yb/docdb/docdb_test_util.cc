@@ -28,8 +28,6 @@
 #include "yb/docdb/docdb_debug.h"
 #include "yb/docdb/in_mem_docdb.h"
 
-#include "yb/gutil/strings/substitute.h"
-
 #include "yb/rocksdb/db/filename.h"
 
 #include "yb/rocksutil/write_batch_formatter.h"
@@ -37,6 +35,7 @@
 #include "yb/util/bytes_formatter.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/path_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
@@ -86,7 +85,7 @@ class NonTransactionalStatusProvider: public TransactionStatusManager {
     return STATUS(Expired, "");
   }
 
-  Result<int64_t> RegisterRequest() override {
+  Result<int64_t> RegisterRequest(bool allow_when_closing) override {
     Fail();
     return 0;
   }
@@ -143,8 +142,10 @@ const TransactionOperationContext kNonTransactionalOperationContext = {
     TransactionId::Nil(), &kNonTransactionalStatusProvider
 };
 
-ValueRef GenRandomPrimitiveValue(dockv::RandomNumberGenerator* rng, QLValuePB* holder) {
-  auto custom_value_type = dockv::GenRandomPrimitiveValue(rng, holder);
+ValueRef GenRandomPrimitiveValue(dockv::RandomNumberGenerator* rng, QLValueMsg* holder) {
+  QLValuePB pb_value;
+  auto custom_value_type = dockv::GenRandomPrimitiveValue(rng, &pb_value);
+  *holder = pb_value;
   if (custom_value_type != dockv::ValueEntryType::kInvalid) {
     return ValueRef(custom_value_type);
   }
@@ -260,8 +261,9 @@ void DocDBLoadGenerator::PerformOperation(bool compact_history) {
   }
 
   const dockv::DocPath doc_path(encoded_doc_key, subkeys);
-  QLValuePB value_holder;
-  const auto value = GenRandomPrimitiveValue(&random_, &value_holder);
+  auto arena = SharedThreadSafeArena();
+  auto value_holder = arena->NewArenaObject<LWQLValuePB>();
+  const auto value = GenRandomPrimitiveValue(&random_, value_holder);
   const HybridTime hybrid_time(current_iteration);
   last_operation_ht_ = hybrid_time;
 
@@ -282,7 +284,7 @@ void DocDBLoadGenerator::PerformOperation(bool compact_history) {
         value.ToString());
     auto pv = value.custom_value_type() != ValueEntryType::kInvalid
                   ? dockv::PrimitiveValue(value.custom_value_type())
-                  : dockv::PrimitiveValue::FromQLValuePB(value_holder);
+                  : dockv::PrimitiveValue::FromQLValuePB(*value_holder);
     ASSERT_OK(in_mem_docdb_.SetPrimitive(doc_path, pv));
     const auto set_primitive_status = dwb.SetPrimitive(doc_path, value);
     if (!set_primitive_status.ok()) {
@@ -349,7 +351,7 @@ HybridTime DocDBLoadGenerator::last_operation_ht() const {
 
 void DocDBLoadGenerator::FlushRocksDB() {
   LOG(INFO) << "Forcing a RocksDB flush after hybrid_time " << last_operation_ht().value();
-  ASSERT_OK(fixture_->FlushRocksDbAndWait());
+  ASSERT_OK(fixture_->FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 }
 
 void DocDBLoadGenerator::CaptureDocDbSnapshot() {
@@ -503,7 +505,7 @@ void DocDBRocksDBFixture::FullyCompactHistoryBefore(HybridTime history_cutoff) {
     SetHistoryCutoffHybridTime(HybridTime::kMin);
   });
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   ASSERT_OK(FullyCompactDB(regular_db_.get()));
 }
 
@@ -515,7 +517,7 @@ void DocDBRocksDBFixture::FullyCompactHistoryBefore(
     SetHistoryCutoffHybridTime(HybridTime::kMin);
   });
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   ASSERT_OK(FullyCompactDB(regular_db_.get()));
 }
 
@@ -524,7 +526,7 @@ void DocDBRocksDBFixture::MinorCompaction(
     size_t num_files_to_compact,
     ssize_t start_index) {
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   SetHistoryCutoffHybridTime(history_cutoff);
   auto se = ScopeExit([this] {
     SetHistoryCutoffHybridTime(HybridTime::kMin);
@@ -638,7 +640,7 @@ Status FullyCompactDB(rocksdb::DB* rocksdb) {
 Status DocDBRocksDBFixture::InitRocksDBDir() {
   string test_dir;
   RETURN_NOT_OK(Env::Default()->GetTestDirectory(&test_dir));
-  rocksdb_dir_ = JoinPathSegments(test_dir, StringPrintf("mytestdb-%d", rand()));
+  rocksdb_dir_ = JoinPathSegments(test_dir, Format("mytestdb-$0", rand()));
   CHECK(!rocksdb_dir_.empty());  // Check twice before we recursively delete anything.
   CHECK_NE(rocksdb_dir_, "/");
   RETURN_NOT_OK(Env::Default()->DeleteRecursively(rocksdb_dir_));

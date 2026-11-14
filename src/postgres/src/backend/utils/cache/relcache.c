@@ -91,8 +91,8 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "access/yb_scan.h"
 #include "catalog/index.h"
+#include "catalog/pg_aggregate_d.h"
 #include "catalog/pg_amop.h"
 #include "catalog/pg_cast.h"
 #include "catalog/pg_collation.h"
@@ -115,9 +115,13 @@
 #include "utils/catcache.h"
 #include "utils/partcache.h"
 #include "utils/relcache.h"
+#include "utils/varlena.h"
 #include "utils/yb_inheritscache.h"
 #include "utils/yb_tuplecache.h"
+#include "yb/yql/pggate/util/ybc_guc.h"
 #include "yb/yql/pggate/ybc_gflags.h"
+#include "yb/yql/pggate/ybc_pg_typedefs.h"
+#include <inttypes.h>
 
 #define RELCACHE_INIT_FILEMAGIC		0x573266	/* version ID value */
 
@@ -186,6 +190,8 @@ bool		criticalSharedRelcachesBuilt = false;
 static long relcacheInvalsReceived = 0L;
 
 static long YbNumRelCachePreloads = 0L;
+static long YbNumRelCacheInitFileRevalidated = 0L;
+static long YbNumRelCacheInitFileRevalidationFailed = 0L;
 
 /*
  * Set only when this is a pg auth backend that needs to rebuild the relcache
@@ -266,9 +272,6 @@ do { \
 	} \
 	else \
 		hentry->reldesc = (RELATION); \
-	if (IsYugaByteEnabled() && OidIsValid(MyDatabaseId) && \
-		RELATION->rd_rel->reltablespace >= FirstNormalObjectId) \
-		YBCRecordTablespaceOid(MyDatabaseId, RELATION->rd_id, RELATION->rd_rel->reltablespace); \
 } while(0)
 
 #define RelationIdCacheLookup(ID, RELATION) \
@@ -292,9 +295,6 @@ do { \
 	if (hentry == NULL) \
 		elog(WARNING, "failed to delete relcache entry for OID %u", \
 			 (RELATION)->rd_id); \
-	if (IsYugaByteEnabled() && OidIsValid(MyDatabaseId) && \
-		RELATION->rd_rel->reltablespace >= FirstNormalObjectId) \
-		YBCClearTablespaceOid(MyDatabaseId, RELATION->rd_id); \
 } while(0)
 
 /*
@@ -383,7 +383,7 @@ do { \
  * faked nailed shared relation entries from the previous attempt that failed,
  * so they need to be replaced by the real entries read from the init file.
  */
-#define YbSharedRelationCacheReinsert(RELATION)	\
+#define YbRelationCacheReinsert(RELATION, shared, yb_retry)	\
 do { \
 	Assert(!IsBootstrapProcessingMode()); \
 	RelIdCacheEnt *hentry; bool found; \
@@ -394,28 +394,45 @@ do { \
 	{ \
 		Relation _old_rel = hentry->reldesc; \
 		hentry->reldesc = (RELATION); \
-		/* We should only find fake nailed shared relation cache entries. */ \
-		Assert(_old_rel->rd_isnailed); \
-		Assert(_old_rel->rd_rel->relisshared); \
-		Assert(_old_rel->rd_refcnt == 1); \
-		Assert(!OidIsValid(_old_rel->rd_rel->relowner)); \
+		/* We should only find fake nailed shared relation cache entries the first time. */ \
+		Assert(_old_rel->rd_isnailed || yb_retry); \
+		if (shared) \
+			Assert(_old_rel->rd_rel->relisshared); \
+		else \
+			Assert(!_old_rel->rd_rel->relisshared); \
+		if (_old_rel->rd_isnailed) \
+			Assert(_old_rel->rd_refcnt == 1); \
+		else \
+			Assert(_old_rel->rd_refcnt == 0); \
+		/*
+		 * On a retry, we may have already loaded an entry successfully last time.
+		 * In that case the entry is valid and therefore has a valid relowner.
+		 */ \
+		Assert(!OidIsValid(_old_rel->rd_rel->relowner) || yb_retry); \
 		/*
 		 * Calling RelationDecrementReferenceCount on a fake nailed
 		 * relation hits assertion failure because it expects a resource
 		 * owner, but a fake entry's relowner is InvalidOid. Simply set
 		 * rd_refcnt to 0 for RelationDestroyRelation to work.
 		 */ \
-		_old_rel->rd_refcnt = 0; \
+		if (_old_rel->rd_isnailed) \
+			_old_rel->rd_refcnt = 0; \
 		RelationDestroyRelation(_old_rel, false); \
-		/* The new relation must be valid nailed shared relation */ \
-		Assert(RELATION->rd_isnailed); \
-		Assert(RELATION->rd_rel->relisshared); \
-		Assert(RELATION->rd_refcnt == 1); \
+		/* The new relation must be valid relation */ \
+		Assert(RELATION->rd_isnailed || yb_retry); \
+		if (shared) \
+			Assert(RELATION->rd_rel->relisshared); \
+		else \
+			Assert(!RELATION->rd_rel->relisshared); \
+		if (RELATION->rd_isnailed) \
+			Assert(RELATION->rd_refcnt == 1); \
+		else \
+			Assert(RELATION->rd_refcnt == 0); \
 		Assert(OidIsValid(RELATION->rd_rel->relowner)); \
 	} \
 	else \
 		hentry->reldesc = (RELATION); \
-		/* No need to call YBCRecordTablespaceOid on a shared relation */ \
+	Assert(RELATION->rd_id < FirstNormalObjectId); \
 } while(0)
 
 /*
@@ -452,8 +469,9 @@ static void AssertPendingSyncConsistency(Relation relation);
 static void AtEOXact_cleanup(Relation relation, bool isCommit);
 static void AtEOSubXact_cleanup(Relation relation, bool isCommit,
 								SubTransactionId mySubid, SubTransactionId parentSubid);
-static bool load_relcache_init_file(bool shared);
+static bool load_relcache_init_file(bool shared, bool yb_retry);
 static void write_relcache_init_file(bool shared);
+static void YbResetRelationCacheAfterPreloadFailure(void);
 static void write_item(const void *data, Size len, FILE *fp);
 
 static void formrdesc(const char *relationName, Oid relationReltype,
@@ -484,6 +502,9 @@ static OpClassCacheEnt *LookupOpclassInfo(Oid operatorClassOid,
 static void RelationCacheInitFileRemoveInDir(const char *tblspcpath);
 static void YbRelationCacheInitFileRemoveInDir(const char *initfiledir);
 static void unlink_initfile(const char *initfilename, int elevel);
+
+/* YB declarations */
+static bool YbIndexAttHasOptionsProc(Relation indexrel, AttrNumber attnum);
 
 
 /*
@@ -616,6 +637,9 @@ AllocateRelationDesc(Form_pg_class relp)
 	relation->rd_att = CreateTemplateTupleDesc(relationForm->relnatts);
 	/* which we mark as a reference-counted tupdesc */
 	relation->rd_att->tdrefcount = 1;
+
+	/* YB: See struct field's comment for explanation. */
+	relation->belongs_to_yb_system_db = false;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -951,6 +975,7 @@ YBRelationBuildRuleLock(Relation relation)
 		Datum		rule_datum;
 		char	   *rule_str;
 		RewriteRule *rule;
+		Oid			check_as_user;
 
 		rule = (RewriteRule *) MemoryContextAlloc(rulescxt,
 												  sizeof(RewriteRule));
@@ -990,10 +1015,23 @@ YBRelationBuildRuleLock(Relation relation)
 		pfree(rule_str);
 
 		/*
-		 * We want the rule's table references to be checked as though by the
-		 * table owner, not the user referencing the rule.  Therefore, scan
-		 * through the rule's actions and set the checkAsUser field on all
-		 * rtable entries.  We have to look at the qual as well, in case it
+		 * If this is a SELECT rule defining a view, and the view has
+		 * "security_invoker" set, we must perform all permissions checks on
+		 * relations referred to by the rule as the invoking user.
+		 *
+		 * In all other cases (including non-SELECT rules on security invoker
+		 * views), perform the permissions checks as the relation owner.
+		 */
+		if (rule->event == CMD_SELECT &&
+			relation->rd_rel->relkind == RELKIND_VIEW &&
+			RelationHasSecurityInvoker(relation))
+			check_as_user = InvalidOid;
+		else
+			check_as_user = relation->rd_rel->relowner;
+
+		/*
+		 * Scan through the rule's actions and set the checkAsUser field on
+		 * all rtable entries. We have to look at the qual as well, in case it
 		 * contains sublinks.
 		 *
 		 * The reason for doing this when the rule is loaded, rather than when
@@ -1002,8 +1040,8 @@ YBRelationBuildRuleLock(Relation relation)
 		 * the rule tree during load is relatively cheap (compared to
 		 * constructing it in the first place), so we do it here.
 		 */
-		setRuleCheckAsUser((Node *) rule->actions, relation->rd_rel->relowner);
-		setRuleCheckAsUser(rule->qual, relation->rd_rel->relowner);
+		setRuleCheckAsUser((Node *) rule->actions, check_as_user);
+		setRuleCheckAsUser(rule->qual, check_as_user);
 
 		if (numlocks >= maxlocks)
 		{
@@ -1366,6 +1404,7 @@ YbIsNonAlterableRelation(Relation rel)
 typedef struct YbUpdateRelationCacheState
 {
 	bool		sys_relations_update_required;
+	bool		sys_relations_only;
 	bool		has_partitioned_tables;
 	bool		has_relations_with_trigger;
 	bool		has_relations_with_row_security;
@@ -1385,6 +1424,21 @@ YbCleanupUpdateRelationCacheState(YbUpdateRelationCacheState *state)
 }
 
 /*
+ * A scratch context for one row of a relcache preload scan, reset by
+ * YbSystableGetNextInContext.  The scans may also process their rows in it:
+ * everything a relcache entry keeps is allocated explicitly in
+ * CacheMemoryContext (or a child of it), the same as when RelationBuildDesc
+ * runs in a throwaway workspace context.
+ */
+static MemoryContext
+YbCreatePreloadRowContext(void)
+{
+	return AllocSetContextCreate(CurrentMemoryContext,
+								 "relcache preload row",
+								 ALLOCSET_DEFAULT_SIZES);
+}
+
+/*
  * YugaByte-mode only utility used to load up the relcache on initialization
  * to minimize the number on YB-master queries needed.
  * It is based on (and similar to) RelationBuildDesc but does all relations
@@ -1400,6 +1454,8 @@ YbCleanupUpdateRelationCacheState(YbUpdateRelationCacheState *state)
  *  the second phase. This is because updating the partition information requires attribute
  *  information to be loaded for pg_partitioned_table, pg_type etc.
  *
+ *  If YbUseMinimalCatalogCachePreload is in operation, this will only prepare
+ *  relcache entries for system relations because only those entries are prefetched.
  *  Note: We assume that any error happening here will fatal so as to not end
  *  up with partial information in the cache.
  */
@@ -1408,7 +1464,7 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 {
 	Relation	pg_class_desc = table_open(RelationRelationId, AccessShareLock);
 	SysScanDesc scandesc = systable_beginscan(pg_class_desc,
-											  RelationRelationId,
+											  InvalidOid,
 											  false /* indexOk */ ,
 											  NULL,
 											  0,
@@ -1416,12 +1472,30 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 
 	HeapTuple	pg_class_tuple;
 	int			num_tuples = 0;
+	MemoryContext row_cxt = YbCreatePreloadRowContext();
+	MemoryContext oldcxt = MemoryContextSwitchTo(row_cxt);
 
-	while (HeapTupleIsValid(pg_class_tuple = systable_getnext(scandesc)))
+	while (HeapTupleIsValid(pg_class_tuple =
+							YbSystableGetNextInContext(scandesc, row_cxt)))
 	{
 		/* get information from the pg_class_tuple */
 		Form_pg_class relp = (Form_pg_class) GETSTRUCT(pg_class_tuple);
 		Oid			relid = relp->oid;
+
+		if (state->sys_relations_only && !IsSystemClass(relid, relp))
+			continue;
+
+		/*
+		 * Indexes on temp tables use PostgreSQL's access methods, whose
+		 * opclasses can have options.  Loading those looks up ATTNUM and the
+		 * options function's PROCOID, which yb_test_catalog_preload_cache_list
+		 * may leave unfilled, so such indexes are built on demand instead.
+		 */
+		if (YbCatalogPreloadCacheListIsSet() &&
+			relp->relpersistence == RELPERSISTENCE_TEMP &&
+			(relp->relkind == RELKIND_INDEX ||
+			 relp->relkind == RELKIND_PARTITIONED_INDEX))
+			continue;
 
 		++num_tuples;
 
@@ -1542,6 +1616,9 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 		/* make sure relation is marked as having no open file yet */
 		relation->rd_smgr = NULL;
 
+		if (yb_debug_log_catcache_events)
+			elog(LOG, "Insert relcache entry %p for %s (oid %u)", relation,
+				 RelationGetRelationName(relation), relid);
 		RelationCacheInsert(relation, true);
 
 		/* It's fully valid */
@@ -1561,6 +1638,9 @@ YBLoadRelations(YbUpdateRelationCacheState *state)
 		state->has_partitioned_tables |= (relation->rd_rel->relkind ==
 										  RELKIND_PARTITIONED_TABLE);
 	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(row_cxt);
+
 	if (yb_debug_log_catcache_events)
 		elog(LOG, "Inserted %d entries into relcache", num_tuples);
 
@@ -1928,12 +2008,18 @@ YbCompleteAttrProcessingImpl(const YbAttrProcessorState *state)
 	}
 
 	if (relation->rd_rel->relhastriggers)
+	{
+		Assert(state->pg_trigger_cache != NULL);
 		RelationBuildTriggers(relation, state->pg_trigger_cache);
+	}
 	else
 		relation->trigdesc = NULL;
 
 	if (relation->rd_rel->relrowsecurity)
+	{
+		Assert(state->pg_policy_cache != NULL);
 		RelationBuildRowSecurity(relation, state->pg_policy_cache);
+	}
 	else
 		relation->rd_rsdesc = NULL;
 }
@@ -1976,12 +2062,16 @@ YBUpdateRelationsAttributes(const YbUpdateRelationCacheState *cache_update_state
 	state.pg_attrdef_cache = &cache_update_state->pg_attrdef_cache;
 	state.pg_constraint_cache = &cache_update_state->pg_constraint_cache;
 	state.pg_trigger_cache = &cache_update_state->pg_trigger_cache;
+	state.pg_policy_cache = &cache_update_state->pg_policy_cache;
 
 	const bool	sys_rel_update_required = cache_update_state->sys_relations_update_required;
 
 	HeapTuple	htup;
+	MemoryContext row_cxt = YbCreatePreloadRowContext();
+	MemoryContext oldcxt = MemoryContextSwitchTo(row_cxt);
 
-	while (HeapTupleIsValid(htup = systable_getnext(scandesc)))
+	while (HeapTupleIsValid(htup = YbSystableGetNextInContext(scandesc,
+															  row_cxt)))
 	{
 		if (!YbApplyAttr(&state, attrel, htup))
 		{
@@ -1991,6 +2081,8 @@ YBUpdateRelationsAttributes(const YbUpdateRelationCacheState *cache_update_state
 		}
 	}
 	YbCompleteAttrProcessing(&state);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(row_cxt);
 	systable_endscan(scandesc);
 	table_close(attrel, AccessShareLock);
 }
@@ -1999,13 +2091,16 @@ static void
 YBUpdateRelationsPartitioning(const YbUpdateRelationCacheState *state)
 {
 	Relation	partrel = table_open(PartitionedRelationId, AccessShareLock);
-	SysScanDesc scandesc = systable_beginscan(partrel, PartitionedRelationId,
+	SysScanDesc scandesc = systable_beginscan(partrel, InvalidOid,
 											  false /* indexOk */ , NULL, 0,
 											  NULL);
 
 	HeapTuple	htup;
+	MemoryContext row_cxt = YbCreatePreloadRowContext();
+	MemoryContext oldcxt = MemoryContextSwitchTo(row_cxt);
 
-	while (HeapTupleIsValid(htup = systable_getnext(scandesc)))
+	while (HeapTupleIsValid(htup = YbSystableGetNextInContext(scandesc,
+															  row_cxt)))
 	{
 		Form_pg_partitioned_table part_table_form = (Form_pg_partitioned_table) GETSTRUCT(htup);
 		Relation	relation;
@@ -2022,46 +2117,59 @@ YBUpdateRelationsPartitioning(const YbUpdateRelationCacheState *state)
 			RelationBuildPartitionDesc(relation, true /* omit_detached */ );
 		}
 	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(row_cxt);
 
 	systable_endscan(scandesc);
 	table_close(partrel, AccessShareLock);
 }
 
-typedef struct YbIndexProcessorState
+typedef struct YbIndiciesHTABEntryData
 {
-	Oid			relid;
 	Relation	relation;
 	List	   *result;
 	Oid			pkeyIndex;
 	Oid			candidateIndex;
-} YbIndexProcessorState;
+} YbIndiciesHTABEntryData;
 
-static inline bool
-YbIsIndexProcessingStarted(const YbIndexProcessorState *state)
+typedef struct YbIndiciesHTABEntry
 {
-	return OidIsValid(state->relid);
-}
+	Oid			key;
+	YbIndiciesHTABEntryData data;
+} YbIndiciesHTABEntry;
 
-static inline bool
-YbIsIndexProcessingRequired(const YbIndexProcessorState *state)
+static void
+YbProcessIndexTuple(HeapTuple htup, HTAB *indicies, bool sys_rel_update_required)
 {
-	return state->relation;
-}
+	Form_pg_index index	 = (Form_pg_index) GETSTRUCT(htup);
 
-static bool
-YbApplyIndex(YbIndexProcessorState *state, HeapTuple htup)
-{
-	Form_pg_index index = (Form_pg_index) GETSTRUCT(htup);
+	/*
+	 * Ignore any indexes that are currently being dropped.  This will
+	 * prevent them from being searched, inserted into, or considered in
+	 * HOT-safety decisions.  It's unsafe to touch such an index at all
+	 * since its catalog entries could disappear at any instant.
+	 */
+	if (!index->indislive)
+		return;
 
-	if (!YbIsIndexProcessingStarted(state) || state->relid != index->indrelid)
-		return false;
-	if (!YbIsIndexProcessingRequired(state))
-		return true;
+	bool found = false;
+	YbIndiciesHTABEntry *entry = hash_search(indicies, &index->indrelid, HASH_ENTER, &found);
+	YbIndiciesHTABEntryData *data = &entry->data;
+	if (!found)
+	{
+		Relation rel;
+		RelationIdCacheLookup(index->indrelid, rel);
+		if (rel && !sys_rel_update_required && IsSystemRelation(rel))
+			rel = NULL;
+		*data = (YbIndiciesHTABEntryData) {.relation = rel};
+	}
+	if (!data->relation)
+		return;
 
 	/* Further code is copy-paste from the RelationGetIndexList function */
 
 	/* add index's OID to result list */
-	state->result = lappend_oid(state->result, index->indexrelid);
+	data->result = lappend_oid(data->result, index->indexrelid);
 
 	/*
 	 * Invalid, non-unique, non-immediate or predicate indexes aren't
@@ -2071,27 +2179,33 @@ YbApplyIndex(YbIndexProcessorState *state, HeapTuple htup)
 	if (!index->indisvalid || !index->indisunique ||
 		!index->indimmediate ||
 		!heap_attisnull(htup, Anum_pg_index_indpred, NULL))
-		return true;
+		return;
 
 	/* remember primary key index if any */
 	if (index->indisprimary)
-		state->pkeyIndex = index->indexrelid;
+		data->pkeyIndex = index->indexrelid;
 
 	/* remember explicitly chosen replica index */
 	if (index->indisreplident)
-		state->candidateIndex = index->indexrelid;
-
-	return true;
+		data->candidateIndex = index->indexrelid;
 }
 
 static void
-YbCompleteIndexProcessingImpl(const YbIndexProcessorState *state)
+YbApplyIndex(const YbIndiciesHTABEntryData *data, bool indicies_are_oid_ordered)
 {
-	Assert(YbIsIndexProcessingRequired(state));
-	Relation	relation = state->relation;
-	Oid			pkeyIndex = state->pkeyIndex;
-	Oid			candidateIndex = state->candidateIndex;
-	List	   *result = state->result;
+	if (!data->relation)
+		return;
+
+	if (!indicies_are_oid_ordered)
+	{
+		/* Sort the result list into OID order, per API spec. */
+		list_sort(data->result, list_oid_cmp);
+	}
+
+	Relation	relation = data->relation;
+	Oid			pkeyIndex = data->pkeyIndex;
+	Oid			candidateIndex = data->candidateIndex;
+	List	   *result = data->result;
 	char		replident = relation->rd_rel->relreplident;
 
 	/* Further code is copy-paste from the RelationGetIndexList function */
@@ -2102,7 +2216,9 @@ YbCompleteIndexProcessingImpl(const YbIndexProcessorState *state)
 
 	relation->rd_indexlist = list_copy(result);
 	relation->rd_pkindex = pkeyIndex;
-	if (replident == REPLICA_IDENTITY_DEFAULT && OidIsValid(pkeyIndex))
+	/* YB: In replica identity CHANGE, we always get the primary key of the row. */
+	if ((replident == REPLICA_IDENTITY_DEFAULT ||
+		 replident == YB_REPLICA_IDENTITY_CHANGE) && OidIsValid(pkeyIndex))
 		relation->rd_replidindex = pkeyIndex;
 	else if (replident == REPLICA_IDENTITY_INDEX && OidIsValid(candidateIndex))
 		relation->rd_replidindex = candidateIndex;
@@ -2113,43 +2229,6 @@ YbCompleteIndexProcessingImpl(const YbIndexProcessorState *state)
 
 	/* Don't leak the old list, if there is one */
 	list_free(oldlist);
-}
-
-static void
-YbCompleteIndexProcessing(YbIndexProcessorState *state)
-{
-	if (!YbIsIndexProcessingStarted(state))
-		return;
-	if (YbIsIndexProcessingRequired(state))
-		YbCompleteIndexProcessingImpl(state);
-
-	list_free(state->result);
-	*state = (struct YbIndexProcessorState)
-	{
-		0
-	};
-}
-
-static void
-YbStartNewIndexProcessing(YbIndexProcessorState *state,
-						  bool sys_rel_update_required,
-						  HeapTuple htup)
-{
-	Assert(!YbIsIndexProcessingStarted(state));
-	Form_pg_index index = (Form_pg_index) GETSTRUCT(htup);
-
-	Assert(OidIsValid(index->indrelid));
-	state->relid = index->indrelid;
-	Relation	relation;
-
-	RelationIdCacheLookup(state->relid, relation);
-	if (!relation || (!sys_rel_update_required && IsSystemRelation(relation)))
-		return;
-	state->relation = relation;
-	bool		applied = YbApplyIndex(state, htup);
-
-	Assert(applied);
-	(void) applied;
 }
 
 /*
@@ -2172,37 +2251,52 @@ YbStartNewIndexProcessing(YbIndexProcessorState *state,
 static void
 YBUpdateRelationsIndicies(const YbUpdateRelationCacheState *cache_update_state)
 {
-	Relation	indrel = table_open(IndexRelationId, AccessShareLock);
-	SysScanDesc indscan = systable_beginscan(indrel, IndexIndrelidIndexId,
-											 true /* indexOk */ , NULL, 0,
-											 NULL);
-	HeapTuple	htup;
-	YbIndexProcessorState state = {0};
+	MemoryContext ctx = AllocSetContextCreate(CurrentMemoryContext,
+											  "update rel indicies",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldctx = MemoryContextSwitchTo(ctx);
+	MemoryContext row_ctx = YbCreatePreloadRowContext();
+	Relation indrel = table_open(IndexRelationId, AccessShareLock);
+	/*
+	 * Fetch tuples from IndexRelationId in PK order (ordered by index oid).
+	 * Note: Prefetcher internally might use secondary index, so runtime check is required to make
+	 *       sure desired order is preserved.
+	 * TODO: Remove runtime check after fixing #34746.
+	 */
+	SysScanDesc scan = systable_beginscan(indrel, InvalidOid, false /* indexOk */ , NULL, 0, NULL);
+	HeapTuple htup;
+	HASHCTL ctl = {0};
+	ctl.hcxt = ctx;
+	ctl.keysize = sizeof(Oid);
+	ctl.entrysize = sizeof(YbIndiciesHTABEntry);
+	HTAB *indicies = hash_create("indicies hash", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	Oid prev_index_oid = InvalidOid;
+	bool indicies_are_oid_ordered = true;
 
-	while (HeapTupleIsValid(htup = systable_getnext(indscan)))
+	while (HeapTupleIsValid(htup = YbSystableGetNextInContext(scan, row_ctx)))
 	{
-		Form_pg_index index = (Form_pg_index) GETSTRUCT(htup);
-
-		/*
-		 * Ignore any indexes that are currently being dropped.  This will
-		 * prevent them from being searched, inserted into, or considered in
-		 * HOT-safety decisions.  It's unsafe to touch such an index at all
-		 * since its catalog entries could disappear at any instant.
-		 */
-		if (!index->indislive)
-			continue;
-
-		if (!YbApplyIndex(&state, htup))
+		YbProcessIndexTuple(htup, indicies, cache_update_state->sys_relations_update_required);
+		if (indicies_are_oid_ordered)
 		{
-			YbCompleteIndexProcessing(&state);
-			YbStartNewIndexProcessing(&state,
-									  cache_update_state->sys_relations_update_required,
-									  htup);
+			const Oid index_oid	= ((Form_pg_index) GETSTRUCT(htup))->indexrelid;
+			if (prev_index_oid != InvalidOid && index_oid <= prev_index_oid)
+				indicies_are_oid_ordered = false;
+			prev_index_oid = index_oid;
 		}
 	}
-	YbCompleteIndexProcessing(&state);
-	systable_endscan(indscan);
+
+	HASH_SEQ_STATUS seq;
+	YbIndiciesHTABEntry *entry;
+	hash_seq_init(&seq, indicies);
+	while ((entry = hash_seq_search(&seq)) != NULL)
+	{
+		YbApplyIndex(&entry->data, indicies_are_oid_ordered);
+	}
+	hash_destroy(indicies);
+	systable_endscan(scan);
 	table_close(indrel, AccessShareLock);
+	MemoryContextSwitchTo(oldctx);
+	MemoryContextDelete(ctx);
 }
 
 static void
@@ -2211,14 +2305,17 @@ YbRaiseInvalidDBConnectionError()
 	ereport(FATAL,
 			(errcode(ERRCODE_CONNECTION_FAILURE),
 			 errmsg("could not reconnect to database"),
-			 errhint("Database might have been dropped by another user.")));
+			 errhint("Database may have been dropped and recreated. "
+					 "Ensure your client connection pool or metadata cache "
+					 "is refreshed to pick up the new database OID.")));
 }
 
 typedef enum YbPFetchTable
 {
 	YB_PFETCH_TABLE_FIRST = 0,
 
-	YB_PFETCH_TABLE_PG_AM = YB_PFETCH_TABLE_FIRST,
+	YB_PFETCH_TABLE_PG_AGGREGATE = YB_PFETCH_TABLE_FIRST,
+	YB_PFETCH_TABLE_PG_AM,
 	YB_PFETCH_TABLE_PG_AMOP,
 	YB_PFETCH_TABLE_PG_AMPROC,
 	YB_PFETCH_TABLE_PG_ATTRDEF,
@@ -2271,7 +2368,7 @@ typedef struct YbCatalogNameToPfTableId
 static int
 YbBinSearchCatNamesComp(const void *a, const void *b)
 {
-	return strcmp(((YbCatNamePfId *) a)->name, ((YbCatNamePfId *) b)->name);
+	return pg_strcasecmp(((YbCatNamePfId *) a)->name, ((YbCatNamePfId *) b)->name);
 }
 
 /*
@@ -2283,6 +2380,7 @@ YbBinSearchCatNamesComp(const void *a, const void *b)
  * in production.
  */
 static const YbCatNamePfId YbCatalogNamesPfIds[] = {
+	{"pg_aggregate", YB_PFETCH_TABLE_PG_AGGREGATE},
 	{"pg_am", YB_PFETCH_TABLE_PG_AM},
 	{"pg_amop", YB_PFETCH_TABLE_PG_AMOP},
 	{"pg_amproc", YB_PFETCH_TABLE_PG_AMPROC},
@@ -2361,12 +2459,22 @@ typedef struct YbTablePrefetcherState
 {
 	YbPFetchTableState tables[YB_PFETCH_TABLES_COUNT];
 	YbPFetchTableState tables_end;
+	/*
+	 * Tables the relcache build registered for its own use, such as for
+	 * partitioned tables.  All their caches are filled whatever
+	 * yb_test_catalog_preload_cache_list says.
+	 */
+	bool		prefill_needed[YB_PFETCH_TABLES_COUNT];
+	/* The catalog caches filled so far. */
+	bool		cache_filled[SysCacheSize];
 } YbTablePrefetcherState;
 
 static const YbPFetchTableInfo *
 YbGetPrefetchableTableInfo(YbPFetchTable table)
 {
 	static YbPFetchTableInfo tables[YB_PFETCH_TABLES_COUNT] = {
+		[YB_PFETCH_TABLE_PG_AGGREGATE] =
+		(YbPFetchTableInfo) {AggregateRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_NO_INDEX,.cat_cache = {AGGFNOID}}},
 		[YB_PFETCH_TABLE_PG_AM] =
 		(YbPFetchTableInfo) {AccessMethodRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {AMOID, AMNAME}}},
 		[YB_PFETCH_TABLE_PG_AMOP] =
@@ -2378,7 +2486,7 @@ YbGetPrefetchableTableInfo(YbPFetchTable table)
 		[YB_PFETCH_TABLE_PG_ATTRIBUTE] =
 		(YbPFetchTableInfo) {AttributeRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {ATTNAME, ATTNUM}}},
 		[YB_PFETCH_TABLE_PG_AUTH_MEMBERS] =
-		(YbPFetchTableInfo) {AuthMemRelationId},
+		(YbPFetchTableInfo) {AuthMemRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {AUTHMEMMEMROLE, AUTHMEMROLEMEM}}},
 		[YB_PFETCH_TABLE_PG_AUTHID] =
 		(YbPFetchTableInfo) {AuthIdRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {AUTHOID, AUTHNAME}}},
 		[YB_PFETCH_TABLE_PG_CAST] =
@@ -2412,7 +2520,7 @@ YbGetPrefetchableTableInfo(YbPFetchTable table)
 		[YB_PFETCH_TABLE_PG_PROC] =
 		(YbPFetchTableInfo) {ProcedureRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {PROCOID, PROCNAMEARGSNSP}}},
 		[YB_PFETCH_TABLE_PG_RANGE] =
-		(YbPFetchTableInfo) {RangeRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_NO_INDEX,.cat_cache = {RANGETYPE}}},
+		(YbPFetchTableInfo) {RangeRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX,.cat_cache = {RANGETYPE,RANGEMULTIRANGE}}},
 		[YB_PFETCH_TABLE_PG_REWRITE] =
 		(YbPFetchTableInfo) {RewriteRelationId, {YB_TABLE_CACHE_TYPE_CAT_CACHE_NO_INDEX,.cat_cache = {RULERELNAME}}},
 		[YB_PFETCH_TABLE_PG_STATISTIC] =
@@ -2460,8 +2568,320 @@ YbRegisterTables(YbTablePrefetcherState *prefetcher,
 	}
 }
 
+/*
+ * Register tables the relcache build needs for its own use.  See the
+ * prefill_needed field of YbTablePrefetcherState.
+ */
+static void
+YbRegisterTablesForPrefill(YbTablePrefetcherState *prefetcher,
+						   const YbPFetchTable *table,
+						   size_t count)
+{
+	for (const YbPFetchTable *end = table + count; table != end; ++table)
+	{
+		YbPFetchTableState *ts = prefetcher->tables + *table;
+
+		YbRegisterTable(prefetcher, *table);
+		prefetcher->prefill_needed[*table] = true;
+		/*
+		 * If yb_test_catalog_preload_cache_list selected only some of its
+		 * caches, the next YbFillCaches fills the rest.
+		 */
+		if (*ts == YB_PFETCH_STATE_CACHE_FILLED)
+			*ts = YB_PFETCH_STATE_LOADED;
+	}
+}
+
+/*
+ * Catalog caches the preload looks up while the prefetcher is active, in the
+ * relcache build and right after it.  They are always filled, because each
+ * lookup in an unfilled cache scans all prefetched rows of its table.  The
+ * pg_inherits cache, which is not a catalog cache, is always filled for the
+ * same reason.
+ *
+ * Besides the caches the build looks up for every relation, these are
+ * TYPEOID and COLLOID for the partition keys and bounds of partitioned
+ * tables, and AUTHOID and NAMESPACENAME for the lookup of the user's
+ * namespace at the end of the preload.
+ */
+static const int yb_required_preload_caches[] = {
+	AMOID,
+	AMPROCNUM,
+	AUTHOID,
+	CLAOID,
+	COLLOID,
+	DATABASEOID,
+	INDEXRELID,
+	NAMESPACENAME,
+	PARTRELID,
+	RELOID,
+	RULERELNAME,
+	TYPEOID
+};
+
+/*
+ * Parsed yb_test_catalog_preload_cache_list: the catalog caches it names.
+ * NULL when the list is empty.
+ */
+typedef struct YbCatalogPreloadCacheList
+{
+	bool		selected[SysCacheSize];
+} YbCatalogPreloadCacheList;
+
+static const YbCatalogPreloadCacheList *yb_catalog_preload_cache_list = NULL;
+
+static const YbCatNamePfId *
+YbFindPrefetchTableByName(const char *name)
+{
+	YbCatNamePfId entry = {name, YB_PFETCH_TABLE_LAST};
+
+	return bsearch(&entry, YbCatalogNamesPfIds, YB_PFETCH_TABLE_LAST,
+				   sizeof(YbCatNamePfId), YbBinSearchCatNamesComp);
+}
+
+/*
+ * Get the catalog caches filled from a prefetched table, returning how many
+ * there are.
+ */
+static int
+YbGetPrefetchTableCacheIds(YbPFetchTable table, int cache_ids[2])
+{
+	const YbTableCacheInfo *cache = &YbGetPrefetchableTableInfo(table)->cache;
+
+	switch (cache->type)
+	{
+		case YB_TABLE_CACHE_TYPE_CAT_CACHE_NO_INDEX:
+			cache_ids[0] = cache->cat_cache.id;
+			return 1;
+		case YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX:
+			cache_ids[0] = cache->cat_cache.id;
+			cache_ids[1] = cache->cat_cache.index_id;
+			return 2;
+		case YB_TABLE_CACHE_TYPE_NO_CACHE:
+		case YB_TABLE_CACHE_TYPE_CUSTOM_CACHE:
+			break;
+	}
+	return 0;
+}
+
+static YbPFetchTable
+YbGetCatalogCachePrefetchTable(int cache_id)
+{
+	for (YbPFetchTable table = YB_PFETCH_TABLE_FIRST;
+		 table < YB_PFETCH_TABLE_LAST;
+		 ++table)
+	{
+		int			cache_ids[2];
+		int			num_cache_ids = YbGetPrefetchTableCacheIds(table, cache_ids);
+
+		for (int i = 0; i < num_cache_ids; ++i)
+		{
+			if (cache_ids[i] == cache_id)
+				return table;
+		}
+	}
+	return YB_PFETCH_TABLE_LAST;
+}
+
+static bool
+YbIsRequiredPreloadCache(int cache_id)
+{
+	for (int i = 0; i < lengthof(yb_required_preload_caches); ++i)
+	{
+		if (yb_required_preload_caches[i] == cache_id)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Select the catalog caches named by an item of
+ * yb_test_catalog_preload_cache_list: a catalog table name (all its caches),
+ * a catalog cache name (ATTNAME), or the name of the index of a catalog cache
+ * (pg_attribute_relid_attnam_index), as the CatalogCacheMisses metric labels
+ * it.  Names are matched case-insensitively.
+ *
+ * An item that selects no catalog cache is ignored with a warning rather than
+ * rejected: the value comes from the configuration file, where an invalid
+ * value keeps postgres from starting.
+ */
+static void
+YbSelectCatalogPreloadItem(const char *name, YbCatalogPreloadCacheList *list)
+{
+	/*
+	 * The check hook runs in the postmaster and in every backend on each
+	 * reload, so warn only once, from the postmaster.
+	 */
+	const int	elevel = IsUnderPostmaster ? DEBUG2 : WARNING;
+	const YbCatNamePfId *table = YbFindPrefetchTableByName(name);
+
+	if (table)
+	{
+		const YbTableCacheInfo *cache =
+			&YbGetPrefetchableTableInfo(table->pfetchTable)->cache;
+		int			cache_ids[2];
+		int			num_cache_ids;
+
+		if (cache->type == YB_TABLE_CACHE_TYPE_NO_CACHE)
+		{
+			ereport(elevel,
+					(errmsg("ignoring \"%s\" in yb_test_catalog_preload_cache_list",
+							name),
+					 errdetail("Catalog \"%s\" has no catalog cache.", name)));
+			return;
+		}
+		if (cache->type == YB_TABLE_CACHE_TYPE_CUSTOM_CACHE)
+		{
+			ereport(elevel,
+					(errmsg("ignoring \"%s\" in yb_test_catalog_preload_cache_list",
+							name),
+					 errdetail("The cache of catalog \"%s\" is always filled.",
+							   name)));
+			return;
+		}
+		num_cache_ids = YbGetPrefetchTableCacheIds(table->pfetchTable, cache_ids);
+		for (int i = 0; i < num_cache_ids; ++i)
+			list->selected[cache_ids[i]] = true;
+		return;
+	}
+
+	for (int cache_id = 0; cache_id < SysCacheSize; ++cache_id)
+	{
+		if (pg_strcasecmp(name, YbGetCatalogCacheName(cache_id)) != 0 &&
+			pg_strcasecmp(name, YbGetCatalogCacheIndexName(cache_id)) != 0)
+			continue;
+
+		if (YbGetCatalogCachePrefetchTable(cache_id) == YB_PFETCH_TABLE_LAST)
+		{
+			ereport(elevel,
+					(errmsg("ignoring \"%s\" in yb_test_catalog_preload_cache_list",
+							name),
+					 errdetail("Catalog cache %s is on catalog \"%s\", which cannot be preloaded.",
+							   YbGetCatalogCacheName(cache_id),
+							   YbGetCatalogCacheTableNameFromCacheId(cache_id))));
+			return;
+		}
+
+		list->selected[cache_id] = true;
+		return;
+	}
+
+	ereport(elevel,
+			(errmsg("ignoring \"%s\" in yb_test_catalog_preload_cache_list", name),
+			 errdetail("\"%s\" is neither a preloadable catalog nor a catalog cache.",
+					   name)));
+}
+
+/*
+ * Parse yb_test_catalog_preload_cache_list into list, setting *is_empty if it
+ * names nothing, as a value of only whitespace does.
+ */
+static bool
+YbParseCatalogPreloadCacheList(const char *value, YbCatalogPreloadCacheList *list,
+							   bool *is_empty)
+{
+	char	   *rawstring = pstrdup(value);
+	List	   *items;
+	ListCell   *lc;
+	bool		result = true;
+
+	memset(list, 0, sizeof(*list));
+	if (!SplitGUCList(rawstring, ',', &items))
+	{
+		GUC_check_errdetail("List syntax is invalid.");
+		result = false;
+	}
+	*is_empty = items == NIL;
+	if (result)
+	{
+		foreach(lc, items)
+			YbSelectCatalogPreloadItem(lfirst(lc), list);
+	}
+	list_free(items);
+	pfree(rawstring);
+	return result;
+}
+
+bool
+yb_check_test_catalog_preload_cache_list(char **newval, void **extra,
+										 GucSource source)
+{
+	YbCatalogPreloadCacheList list;
+	YbCatalogPreloadCacheList *result;
+	bool		is_empty;
+
+	if (!YbParseCatalogPreloadCacheList(*newval, &list, &is_empty))
+		return false;
+	if (is_empty)
+		return true;
+
+	result = malloc(sizeof(YbCatalogPreloadCacheList));
+	if (!result)
+		return false;
+	*result = list;
+	*extra = result;
+	return true;
+}
+
+void
+yb_assign_test_catalog_preload_cache_list(const char *newval, void *extra)
+{
+	yb_catalog_preload_cache_list = extra;
+}
+
+/*
+ * Whether yb_test_catalog_preload_cache_list is set.  It then replaces the
+ * ysql_catalog_preload_additional_tables and
+ * ysql_catalog_preload_additional_table_list gflags.
+ */
+bool
+YbCatalogPreloadCacheListIsSet(void)
+{
+	return yb_catalog_preload_cache_list != NULL;
+}
+
+/*
+ * Whether to fill a catalog cache when its table is prefetched.  If
+ * yb_test_catalog_preload_cache_list is not set, every catalog cache is
+ * filled.  If it is set, only the caches it names are filled, besides the
+ * required caches and those of tables the relcache build needs.
+ */
+static bool
+YbCatalogCachePreloadSelected(int cache_id, bool prefill_needed)
+{
+	const YbCatalogPreloadCacheList *list = yb_catalog_preload_cache_list;
+
+	return (!list || list->selected[cache_id] || prefill_needed ||
+			YbIsRequiredPreloadCache(cache_id));
+}
+
+static void
+YbRegisterCatalogPreloadCacheListTables(YbTablePrefetcherState *prefetcher)
+{
+	const YbCatalogPreloadCacheList *list = yb_catalog_preload_cache_list;
+
+	if (!list)
+		return;
+	for (YbPFetchTable table = YB_PFETCH_TABLE_FIRST;
+		 table < YB_PFETCH_TABLE_LAST;
+		 ++table)
+	{
+		int			cache_ids[2];
+		int			num_cache_ids = YbGetPrefetchTableCacheIds(table, cache_ids);
+
+		for (int i = 0; i < num_cache_ids; ++i)
+		{
+			if (list->selected[cache_ids[i]])
+			{
+				YbRegisterTable(prefetcher, table);
+				break;
+			}
+		}
+	}
+}
+
 static YbcStatus
-YbPrefetch(YbTablePrefetcherState *prefetcher)
+YbPrefetch(YbTablePrefetcherState *prefetcher, bool completes_connection_prefetch)
 {
 	bool		prefetched = false;
 
@@ -2473,7 +2893,8 @@ YbPrefetch(YbTablePrefetcherState *prefetcher)
 		{
 			if (!prefetched)
 			{
-				YbcStatus	status = YBCPrefetchRegisteredSysTables();
+				YbcStatus	status =
+					YBCPrefetchRegisteredSysTables(completes_connection_prefetch);
 
 				if (status)
 					return status;
@@ -2500,12 +2921,28 @@ YbFillCache(YbTablePrefetcherState *prefetcher, YbPFetchTable table)
 			Assert(false);
 			break;
 		case YB_TABLE_CACHE_TYPE_CAT_CACHE_NO_INDEX:
-			YbPreloadCatalogCache(info->cache.cat_cache.id, -1);
-			break;
 		case YB_TABLE_CACHE_TYPE_CAT_CACHE_WITH_INDEX:
-			YbPreloadCatalogCache(info->cache.cat_cache.id,
-								  info->cache.cat_cache.index_id);
-			break;
+			{
+				const bool	prefill_needed = prefetcher->prefill_needed[table];
+				int			cache_ids[2];
+				int			num_cache_ids = YbGetPrefetchTableCacheIds(table, cache_ids);
+				int			selected[2];
+				int			num_selected = 0;
+
+				for (int i = 0; i < num_cache_ids; ++i)
+				{
+					if (!prefetcher->cache_filled[cache_ids[i]] &&
+						YbCatalogCachePreloadSelected(cache_ids[i], prefill_needed))
+					{
+						selected[num_selected++] = cache_ids[i];
+						prefetcher->cache_filled[cache_ids[i]] = true;
+					}
+				}
+				if (num_selected > 0)
+					YbPreloadCatalogCache(selected[0],
+										  num_selected > 1 ? selected[1] : -1);
+				break;
+			}
 		case YB_TABLE_CACHE_TYPE_CUSTOM_CACHE:
 			info->cache.custom_loader();
 			break;
@@ -2537,6 +2974,13 @@ typedef struct YbRunWithPrefetcherContext
 {
 	YbTablePrefetcherState prefetcher;
 	bool		is_using_response_cache;
+
+	/*
+	 * Whether this prefetch belongs to a connection starting up: the only kind that reads an
+	 * older version back, and the only kind whose own prefetch is worth recording a version for.
+	 * See the last YbPrefetch in YbPrefetchRequiredDataImpl.
+	 */
+	bool		completes_connection_prefetch;
 } YbRunWithPrefetcherContext;
 
 typedef struct YbPrefetcherStarterFunctor
@@ -2547,7 +2991,8 @@ typedef struct YbPrefetcherStarterFunctor
 static YbcStatus
 YbRunWithPrefetcherImpl(YbPrefetcherStarterFunctor *prefetcher_starter,
 						YbcStatus (*func) (YbRunWithPrefetcherContext *ctx),
-						bool keep_prefetcher)
+						bool keep_prefetcher,
+						bool completes_connection_prefetch)
 {
 	const bool	is_using_response_cache = prefetcher_starter->call(prefetcher_starter);
 	YbcStatus	result = NULL;
@@ -2557,6 +3002,7 @@ YbRunWithPrefetcherImpl(YbPrefetcherStarterFunctor *prefetcher_starter,
 		YbRunWithPrefetcherContext ctx = {};
 
 		ctx.is_using_response_cache = is_using_response_cache;
+		ctx.completes_connection_prefetch = completes_connection_prefetch;
 		result = func(&ctx);
 	}
 	PG_CATCH();
@@ -2583,6 +3029,10 @@ typedef struct YbPrefetcherStarterWithCache
 	YbPrefetcherStarterFunctor functor;
 	const YbcPgLastKnownCatalogVersionInfo *version;
 	YbcPgSysTablePrefetcherCacheMode mode;
+	YbcPgSysTablePrefetchKind kind;
+	/* Cleared once this attempt has been sent away, so the next one runs without the ask. */
+	bool		send_away_if_fill_in_flight;
+	bool		part_of_connection_prefetch;
 } YbPrefetcherStarterWithCache;
 
 static bool
@@ -2590,13 +3040,17 @@ YbPrefetcherStarterWithCacheCall(YbPrefetcherStarterFunctor *functor)
 {
 	const YbPrefetcherStarterWithCache *this = (const YbPrefetcherStarterWithCache *) functor;
 
-	YBCStartSysTablePrefetching(MyDatabaseId, *this->version, this->mode);
+	YBCStartSysTablePrefetching(MyDatabaseId, *this->version, this->mode, this->kind,
+								this->send_away_if_fill_in_flight,
+								this->part_of_connection_prefetch);
 	return true;
 }
 
 static YbPrefetcherStarterWithCache
 MakeStarterWithCache(YbcPgSysTablePrefetcherCacheMode mode,
-					 const YbcPgLastKnownCatalogVersionInfo *version)
+					 const YbcPgLastKnownCatalogVersionInfo *version,
+					 YbcPgSysTablePrefetchKind kind,
+					 bool part_of_connection_prefetch)
 {
 	return (YbPrefetcherStarterWithCache)
 	{
@@ -2606,22 +3060,305 @@ MakeStarterWithCache(YbcPgSysTablePrefetcherCacheMode mode,
 		},
 			.version = version,
 			.mode = mode,
+			.kind = kind,
+			.send_away_if_fill_in_flight = false,
+			.part_of_connection_prefetch = part_of_connection_prefetch,
 	};
 }
+
+typedef struct YbPrefetcherStarterNoCache
+{
+	/* YbPrefetcherStarterFunctor have to be the first field due to cast */
+	YbPrefetcherStarterFunctor functor;
+	YbcPgSysTablePrefetchKind kind;
+} YbPrefetcherStarterNoCache;
 
 static bool
 YbPrefetcherStarterNoCacheCall(YbPrefetcherStarterFunctor *functor)
 {
-	YBCStartSysTablePrefetchingNoCache();
+	const YbPrefetcherStarterNoCache *this = (const YbPrefetcherStarterNoCache *) functor;
+
+	YBCStartSysTablePrefetchingNoCache(this->kind);
 	return false;
+}
+
+/*
+ * Whether a conn-mgr auth backend (or auth passthrough) should serve its
+ * connection-auth prefetch from the lifetime-bounded TRUST_CACHE_AUTH response
+ * cache. Combines the auth-backend/passthrough scoping with the (backend-type-
+ * agnostic) YbUseTserverResponseCacheForAuth gflag/precondition check. Shared by
+ * the two relcache-init call sites below.
+ */
+static bool
+YbAuthBackendUsesTserverResponseCache(uint64_t shared_catalog_version)
+{
+	return YbIsPerformingConnMgrAuth() &&
+		YbUseTserverResponseCacheForAuth(shared_catalog_version);
+}
+
+/*
+ * A connection that read the catalog at a version this node already had cached, and the
+ * invalidation messages that carry it to the version it would otherwise have read at.
+ * YbTryPrepareStaleCatalogPrefetch collects them, which is what establishes that a complete run
+ * exists and that this release can apply it; applying is deferred to a point in startup where
+ * removing a relcache entry is safe. They outlive RelationCacheInitializePhase3, so they are
+ * allocated in TopMemoryContext.
+ */
+static bool YbStaleCatalogPrefetchPending = false;
+static uint64_t YbStaleCatalogPrefetchTargetVersion = 0;
+static YbcCatalogMessageLists YbStaleCatalogPrefetchMessages = {0};
+
+static void
+YbReleaseStaleCatalogPrefetchMessages(void)
+{
+	for (int i = 0; i < YbStaleCatalogPrefetchMessages.num_lists; ++i)
+		if (YbStaleCatalogPrefetchMessages.message_lists[i].message_list)
+			pfree(YbStaleCatalogPrefetchMessages.message_lists[i].message_list);
+	if (YbStaleCatalogPrefetchMessages.message_lists)
+		pfree(YbStaleCatalogPrefetchMessages.message_lists);
+	YbStaleCatalogPrefetchMessages.message_lists = NULL;
+	YbStaleCatalogPrefetchMessages.num_lists = 0;
+}
+
+void
+YbFinishStaleCatalogPrefetch(void)
+{
+	if (!YbStaleCatalogPrefetchPending)
+		return;
+	YbStaleCatalogPrefetchPending = false;
+
+	/*
+	 * Invalidation messages cannot take effect while the prefetcher is alive, since it still
+	 * answers catalog reads out of the rows they supersede. What startup reads after this point
+	 * is mostly served by the catalog caches the prefetch already filled; anything else is an
+	 * ordinary catalog read.
+	 */
+	if (YBCIsSysTablePrefetchingStarted())
+		YBCStopSysTablePrefetching();
+
+	/*
+	 * The messages are applied here rather than by calling the refresh a running backend uses.
+	 * That path does a full catalog cache refresh when the messages are missing or cannot be
+	 * applied, and YBRefreshCache refuses to run inside a transaction, since it would leak
+	 * cache references for the relations that transaction has open. Its check does not fire
+	 * here: it reads postgres.c's xact_started, which InitPostgres does not set, so it cannot
+	 * see the transaction InitPostgres holds open across startup.
+	 */
+	YbResetNeedInvalidateAllTableCache();
+
+	/*
+	 * Applying a message can rebuild a relcache entry, which takes a lock, which runs
+	 * AcceptInvalidationMessages and arrives in YbMaybeRefreshCache. Every reason that function
+	 * has to decline is absent right here: the prefetcher has just been stopped, and this backend
+	 * still reports the older version, so it would start a refresh on top of the apply already
+	 * running. The two other places that apply messages hold this same flag against the same
+	 * reentrancy.
+	 */
+	yb_refresh_cache_in_progress = true;
+	PG_TRY();
+	{
+		if (!YbApplyInvalidationMessages(&YbStaleCatalogPrefetchMessages))
+		{
+			/*
+			 * Cannot happen: this applies the messages YbTryPrepareStaleCatalogPrefetch checked,
+			 * and whether they can be applied depends only on their bytes, which nothing has
+			 * touched since. It is reported rather than asserted because there is no way back
+			 * from here if it ever does -- the caches hold the older version, and a full refresh
+			 * is not available inside the transaction InitPostgres has open. Startup has no error
+			 * handler of its own, so if we ever reach here, this terminates the connection.
+			 */
+			elog(ERROR,
+				 "could not apply the invalidation messages this connection was started with");
+		}
+	}
+	PG_FINALLY();
+	{
+		yb_refresh_cache_in_progress = false;
+	}
+	PG_END_TRY();
+
+	YbUpdateCatalogCacheVersion(YbStaleCatalogPrefetchTargetVersion);
+	YbUpdatePggateTableCacheAfterApply();
+
+	YbReleaseStaleCatalogPrefetchMessages();
+
+	/*
+	 * Applying messages instead of refetching the catalog is an incremental refresh, the same
+	 * thing YbRefreshCacheUsingInvalMsgs counts when a live backend does it. Every connection
+	 * counted here is counted there too.
+	 */
+	YbIncrementCatCacheDeltaRefreshes();
+	YbIncrementStaleCatalogPrefetches();
+
+	/*
+	 * The backend now reports the version it caught up to, and the shared version may already
+	 * have moved past it. Startup takes more locks after this -- process_settings reads
+	 * pg_db_role_setting -- so AcceptInvalidationMessages can reach YbMaybeRefreshCache with
+	 * neither the prefetcher nor the flag above suppressing it. It refreshes incrementally, or
+	 * fully where that newer gap has no usable run of messages, discarding the catalog this just
+	 * assembled. Slower, not wrong: the YBCStopSysTablePrefetching above dropped the prefetcher's
+	 * read time with it, so the reads that rebuild the caches are not pinned to the older one.
+	 */
+}
+
+/*
+ * The part of YbTryPrepareStaleCatalogPrefetch that reads nothing and waits for nothing: whether
+ * this node holds a version older than the one being read for, and whether the gap is narrow
+ * enough that a run of messages could cover it. Says only that the older read is worth trying,
+ * not that it will work.
+ *
+ * Separate because a connection start that is not taking the older read still has to decide
+ * whether to ask the tserver for one if it finds a fill already under way. That decision is paid
+ * on every connection start, so it cannot afford the wait and the message fetch the full check
+ * makes, and being wrong costs no more than the attempt that follows.
+ *
+ * Fills last_prefetched and num_catalog_versions, which the caller that goes on to prepare the
+ * read needs anyway.
+ */
+static bool
+YbStaleCatalogPrefetchLooksPossible(const YbcPgLastKnownCatalogVersionInfo version,
+									uint64_t *last_prefetched,
+									uint32_t *num_catalog_versions)
+{
+	YbcStatus	status;
+
+	if (!yb_enable_stale_catalog_prefetch)
+		return false;
+
+	if (!YbIsInvalidationMessageEnabled())
+		return false;
+
+	if (version.version == YB_CATCACHE_VERSION_UNINITIALIZED || !OidIsValid(MyDatabaseId))
+		return false;
+
+	status = YBCGetSharedDbLastPrefetchedCatalogVersion(MyDatabaseId, last_prefetched);
+	if (status)
+	{
+		YBCFreeStatus(status);
+		return false;
+	}
+
+	/* Nothing cached for this database, or nothing older than what we were going to read anyway. */
+	if (*last_prefetched == 0 || *last_prefetched >= version.version)
+		return false;
+
+	/*
+	 * The tserver keeps a bounded number of message lists per database, so a gap wider than that
+	 * cannot have a complete run behind it.
+	 */
+	*num_catalog_versions = version.version - *last_prefetched;
+	if (*num_catalog_versions >
+		*YBCGetGFlags()->ysql_max_invalidation_message_queue_size)
+		return false;
+
+	return true;
+}
+
+/*
+ * Decide whether this backend can read the catalog at an older version from the local tserver's
+ * response cache, rather than fetching the whole catalog from the master leader. The backend
+ * reads at that older version and YbFinishStaleCatalogPrefetch later applies the invalidation
+ * messages collected here, which leaves it where a connection that had fetched from the leader
+ * would have been.
+ *
+ * The messages that bridge the gap are collected here rather than when they are applied: doing
+ * it before any catalog is read is what lets a refusal cost nothing, and it means the apply
+ * cannot later find the run gone and be left with no way forward.
+ *
+ * Whether the master leader's load permits reading an older version at all is the caller's to
+ * decide; this function does not look at it. The two callers answer it differently, and each
+ * says why where it calls.
+ *
+ * On success fills stale_version with the older version to read at and returns true. Every check
+ * is made before any catalog is read, so a refusal leaves nothing loaded to undo. It is not free,
+ * though: the wait below runs before the checks that follow it and is paid whether or not they
+ * pass.
+ */
+static bool
+YbTryPrepareStaleCatalogPrefetch(const YbcPgLastKnownCatalogVersionInfo version,
+								 YbcPgLastKnownCatalogVersionInfo *stale_version)
+{
+	uint64_t	last_prefetched = 0;
+	uint32_t	num_catalog_versions;
+	YbcStatus	status;
+	MemoryContext oldcxt;
+
+	if (!YbStaleCatalogPrefetchLooksPossible(version, &last_prefetched,
+											 &num_catalog_versions))
+		return false;
+
+	/*
+	 * The tserver only has the messages once its own shared catalog version has reached the one
+	 * being read for, so wait for that rather than refuse a run that is about to become
+	 * available. The version arrives on a heartbeat, so that is normally the length of the wait.
+	 * YbWaitForSharedCatalogVersionToCatchup gives up after ten heartbeats or a minute,
+	 * whichever is longer, which a connection reaches only once heartbeats have stopped coming
+	 * back -- a worse problem than this path is for.
+	 */
+	YbWaitForSharedCatalogVersionToCatchup(version.version);
+
+	Assert(!YbStaleCatalogPrefetchPending);
+
+	/* The message lists outlive the prefetch that follows, so not the current context. */
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	status = YBCGetTserverCatalogMessageLists(MyDatabaseId, last_prefetched,
+											  num_catalog_versions,
+											  &YbStaleCatalogPrefetchMessages);
+	MemoryContextSwitchTo(oldcxt);
+	if (status)
+	{
+		YBCFreeStatus(status);
+		return false;
+	}
+
+	/* No consecutive run of message lists covering the gap. */
+	if (YbStaleCatalogPrefetchMessages.num_lists == 0)
+		return false;
+
+	/* A message this release cannot apply leaves the gap no cheaper to close than a full fetch. */
+	if (yb_test_fail_stale_catalog_message_check ||
+		!YbCanApplyInvalidationMessages(&YbStaleCatalogPrefetchMessages))
+	{
+		YbReleaseStaleCatalogPrefetchMessages();
+		return false;
+	}
+
+	YbStaleCatalogPrefetchTargetVersion = version.version;
+	stale_version->version = last_prefetched;
+	stale_version->is_db_catalog_version_mode = version.is_db_catalog_version_mode;
+	elog(DEBUG1, "reading catalog at version %" PRIu64 ", %u versions behind %" PRIu64
+		 ", for database %u", last_prefetched, num_catalog_versions, version.version,
+		 MyDatabaseId);
+	return true;
 }
 
 static void
 YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
-					bool keep_prefetcher)
+					bool keep_prefetcher,
+					YbcPgSysTablePrefetchKind kind,
+					bool preload_rel_cache)
 {
 	YbcPgLastKnownCatalogVersionInfo catalog_version = {};
 	uint64_t	shared_catalog_version;
+
+	/*
+	 * A connection starting up that reads the whole catalog. Each condition rules out a
+	 * different prefetch:
+	 *
+	 * - the kind rules out a refresh on a live backend and the relcache-init backend, which
+	 *   both prefetch as YB_YQL_PREFETCH_KIND_HIGH_PRIORITY;
+	 * - the auth check rules out a backend authenticating for connection manager, which
+	 *   prefetches as a connection start and so is not caught by the kind;
+	 * - preload_rel_cache rules out a connection that reads only a few small tables, which was
+	 *   never going to make the large catalog read that this is all about.
+	 *
+	 * A connection of this kind either reads an older version out of the cache or goes to the
+	 * master leader and fills the cache itself, and the version it reads was filled by an earlier
+	 * connection of this kind.
+	 */
+	const bool	is_full_connection_start =
+		kind == YB_YQL_PREFETCH_KIND_CONNECTION_START && !YbIsPerformingConnMgrAuth() &&
+		preload_rel_cache;
 
 	HandleYBStatus(YBCGetSharedCatalogVersion(&shared_catalog_version));
 	/*
@@ -2632,27 +3369,59 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 	 * latest master catalog version instead of the shared catalog version.
 	 */
 	const bool	use_tserver_cache_for_auth =
-		YbUseTserverResponseCacheForAuth(shared_catalog_version) && !YbNeedNewCacheFileForPgAuthBackend;
+		YbAuthBackendUsesTserverResponseCache(shared_catalog_version) &&
+		!YbNeedNewCacheFileForPgAuthBackend;
 	YbcPgSysTablePrefetcherCacheMode trust_mode =
 		use_tserver_cache_for_auth ? YB_YQL_PREFETCHER_TRUST_CACHE_AUTH
 		: YB_YQL_PREFETCHER_TRUST_CACHE;
-	YbPrefetcherStarterWithCache trust_cache = MakeStarterWithCache(trust_mode, &catalog_version);
-	YbPrefetcherStarterWithCache renew_soft = MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_SOFT,
-																   &catalog_version);
-	YbPrefetcherStarterWithCache renew_hard = MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_HARD,
-																   &catalog_version);
-	YbPrefetcherStarterFunctor no_cache = {
-		.call = &YbPrefetcherStarterNoCacheCall,
+	YbPrefetcherStarterWithCache trust_cache =
+		MakeStarterWithCache(trust_mode, &catalog_version, kind, is_full_connection_start);
+	YbPrefetcherStarterWithCache renew_soft =
+		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_SOFT, &catalog_version, kind,
+							 is_full_connection_start);
+	YbPrefetcherStarterWithCache renew_hard =
+		MakeStarterWithCache(YB_YQL_PREFETCHER_RENEW_CACHE_HARD, &catalog_version, kind,
+							 is_full_connection_start);
+	YbPrefetcherStarterNoCache no_cache = {
+		.functor =
+		{
+			.call = &YbPrefetcherStarterNoCacheCall
+		},
+			.kind = kind,
 	};
 
+	/*
+	 * Reading an older catalog version out of the local response cache instead of asking the
+	 * master leader for a fresh copy. Reached when the leader says it is loaded, or when the
+	 * tserver sends this connection away from a fill already under way, and in no other case: a
+	 * full prefetch is what advances the version the node has cached, and nothing would advance
+	 * it if every connection took this path.
+	 *
+	 * version_read_time is left unset. It only supplies a read time for rows a cache-trusting
+	 * prefetch still has to go and read, and a lookup-only prefetch reads nothing.
+	 */
+	YbcPgLastKnownCatalogVersionInfo stale_catalog_version = {};
+	YbPrefetcherStarterWithCache stale_cache =
+		MakeStarterWithCache(YB_YQL_PREFETCHER_TRUST_CACHE_LOOKUP_ONLY,
+							 &stale_catalog_version, kind, is_full_connection_start);
+
 	YbPrefetcherStarterFunctor *prefetcher_starters[] = {
+		&stale_cache.functor,
 		&trust_cache.functor,
 		&renew_soft.functor,
 		&renew_hard.functor,
-		&no_cache
+		&no_cache.functor
 	};
 
 	static const size_t kStartersCount = lengthof(prefetcher_starters);
+
+	/*
+	 * Positions in prefetcher_starters. The stale read is first in the array, followed by the
+	 * starters that read the catalog from the master leader. Which position a connection begins
+	 * at is decided below.
+	 */
+	static const size_t kStalePrefetchIdx = 0;
+	static const size_t kFirstFullPrefetchIdx = 1;
 
 	size_t		starter_idx = kStartersCount - 1;
 
@@ -2665,12 +3434,19 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 	 * become stale for subsequent connections used for restoring catalog metadata.
 	 * When a subsequent connection works with stale catalog metadata to do retore
 	 * work, it can lead to incorrect catalog restore result.
+	 *
+	 * yb_read_time != 0 indicates the session reads the catalog as of a point in
+	 * time in the past. The response cache key does not include yb_read_time, so
+	 * a cache hit would return rows as of the entry's fill time instead of
+	 * yb_read_time, while a cache miss reads at yb_read_time. Even if we fixed this,
+	 * it doesn't worth using the limited LRU cache in response_cache to hold
+	 * yb_read_time requests which likely don't reuse the read time often.
 	 */
 	if (!YBCIsInitDbModeEnvVarSet() &&
 		!IsBinaryUpgrade &&
+		yb_read_time == 0 &&
 		*YBCGetGFlags()->ysql_enable_read_request_caching)
 	{
-		starter_idx = 0;
 		if (use_tserver_cache_for_auth)
 		{
 			/*
@@ -2686,23 +3462,165 @@ YbRunWithPrefetcher(YbcStatus (*func) (YbRunWithPrefetcherContext *),
 		}
 		else
 			catalog_version = YbGetCatalogCacheVersionForTablePrefetching();
+
+		starter_idx = kFirstFullPrefetchIdx;
+
+		if (is_full_connection_start)
+		{
+			/*
+			 * The older version is read unasked only while the master leader says it is turning
+			 * prefetches away. A full prefetch is what records a newer version for this node to
+			 * read back later, so a backend that always read the cached version instead would
+			 * stop anything recording one, and the gap would grow until the messages needed to
+			 * close it no longer exist.
+			 */
+			const bool	leader_is_shedding =
+				YBCGetSharedYsqlCatalogPrefetchLoad() >= YB_CATALOG_PREFETCH_LOAD_BUSY;
+
+			if (leader_is_shedding &&
+				YbTryPrepareStaleCatalogPrefetch(catalog_version, &stale_catalog_version))
+				starter_idx = kStalePrefetchIdx;
+			else if (!leader_is_shedding)
+			{
+				/*
+				 * The leader is not refusing prefetches, so read the current version as usual.
+				 * Ask the tserver not to queue this behind a fill another connection already has
+				 * under way, though: that wait is as long as the leader takes, and every
+				 * connection that arrives during it waits too. Being sent away costs an attempt
+				 * at the older read, which waits for this node's shared catalog version to reach
+				 * the one asked for -- normally a heartbeat, and bounded either way, against a
+				 * fill with no bound.
+				 *
+				 * Only the cheap checks here, since this is paid whether or not a fill turns out
+				 * to be under way. The wait and the message fetch come later, and only for a
+				 * connection that is actually sent away.
+				 *
+				 * Not asked for when the leader is shedding and the read above was refused: a
+				 * send-away does no more than try that read again, so it would end in the same
+				 * refusal a round trip later.
+				 */
+				uint64_t	last_prefetched;
+				uint32_t	num_catalog_versions;
+
+				trust_cache.send_away_if_fill_in_flight =
+					YbStaleCatalogPrefetchLooksPossible(catalog_version, &last_prefetched,
+														&num_catalog_versions);
+			}
+		}
 	}
 	for (;;)
 	{
+		const bool	is_stale_attempt = (starter_idx == kStalePrefetchIdx);
+
+		/* Both set by the send-away branch below, and read just after it. */
+		bool		sent_away = false;
+		bool		older_read_prepared = false;
 		YbcStatus	status = YbRunWithPrefetcherImpl(prefetcher_starters[starter_idx],
-													 func, keep_prefetcher);
+													 func, keep_prefetcher,
+													 is_full_connection_start);
 
 		if (!status)
-			break;
-		if (++starter_idx == kStartersCount ||
-			!YBCStatusIsSnapshotTooOld(status))
 		{
-			HandleYBStatus(status);
-			return;
+			if (is_stale_attempt)
+			{
+				/*
+				 * This backend holds the catalog as of the older version, so that is the version
+				 * it reports until YbFinishStaleCatalogPrefetch carries it the rest of the way.
+				 * That cannot happen here: the critical system indexes are loaded further down in
+				 * RelationCacheInitializePhase3, from relcache entries an invalidation message is
+				 * allowed to remove, and load_critical_index does not rebuild what it cannot
+				 * find.
+				 *
+				 * Without a relcache preload nothing else would set the version, leaving the
+				 * backend claiming a version newer than the rows it just read.
+				 */
+				YbUpdateCatalogCacheVersion(stale_catalog_version.version);
+				YbStaleCatalogPrefetchPending = true;
+			}
+			break;
+		}
+		/*
+		 * Any failure of the stale read falls through to a full prefetch. Reading an older version
+		 * is an optimization, so nothing it does should turn a connection that the full prefetch
+		 * would have served into one that fails. Finding nothing in the tserver response cache is
+		 * the expected case and is not worth reporting; anything else is logged, since it is
+		 * either a bug or a case worth knowing about.
+		 */
+		if (is_stale_attempt)
+		{
+			/* The full prefetch reads the current version, so there is nothing left to bridge. */
+			YbReleaseStaleCatalogPrefetchMessages();
+			if (!YBCStatusIsResponseCacheMiss(status))
+				elog(LOG, "stale catalog prefetch for database %u failed, falling back to a full "
+					 "prefetch: %s", MyDatabaseId, YBCMessageAsCString(status));
+		}
+
+		/*
+		 * Sent away from a fill already under way in this database rather than queued behind
+		 * it. Read the version this node holds instead. The request is cleared first, so if
+		 * that read cannot be prepared or goes on to fail, the attempt after it runs as it
+		 * would have without the ask -- queueing behind the fill when it wants the entry being
+		 * filled, and starting one of its own when it does not -- so the two cannot send each
+		 * other back and forth.
+		 *
+		 * No leader check here, unlike the attempt above. What that check protects is that
+		 * something still records newer versions, and that is held instead by the gap: once a
+		 * node falls further behind than the message queue can bridge, no connection is sent
+		 * away and the next one reads the catalog in full. The fill this caller was sent away
+		 * from need not be the thing that records -- it may be a refresh on a live backend,
+		 * which records nothing.
+		 *
+		 * Only the cache miss means a fill was under way, and that test is load-bearing: any
+		 * other failure is a real one, and turning it into a stale read would hide it. No test
+		 * reaches it, since nothing makes the first attempt fail any other way.
+		 *
+		 * The starter test bounds this to the trust attempt: the flag it reads belongs to
+		 * trust_cache and survives into later starters.
+		 */
+		if (trust_cache.send_away_if_fill_in_flight &&
+			starter_idx == kFirstFullPrefetchIdx &&
+			YBCStatusIsResponseCacheMiss(status))
+		{
+			sent_away = true;
+			trust_cache.send_away_if_fill_in_flight = false;
+			older_read_prepared =
+				YbTryPrepareStaleCatalogPrefetch(catalog_version,
+												 &stale_catalog_version);
+		}
+
+		if (older_read_prepared)
+			starter_idx = kStalePrefetchIdx;
+		else if (!sent_away)
+		{
+			/*
+			 * A send-away leaves starter_idx alone, so the same starter runs again with the ask
+			 * cleared and this connection does what it would have without it. Advancing would raise
+			 * the Incomplete here, since it is neither a snapshot-too-old nor a stale attempt --
+			 * failing a connection the full prefetch would have served.
+			 */
+			if (++starter_idx == kStartersCount ||
+				!(YBCStatusIsSnapshotTooOld(status) || is_stale_attempt))
+			{
+				HandleYBStatus(status);
+				return;
+			}
 		}
 		YBCFreeStatus(status);
-		/* Reset catalog caches before next attempt */
+
+		/*
+		 * Reset the caches before the next attempt. The relcache has to go too: a prefetch that
+		 * failed partway may already have run YBLoadRelations, and that function expects to find
+		 * no alterable entry for a relation it is about to build.
+		 *
+		 * Only while starting up. This loop is also reached by a refresh on a live backend
+		 * retrying a read whose snapshot was too old, and that backend holds relations open:
+		 * YbResetRelationCacheAfterPreloadFailure asserts a reference count of at most one and
+		 * then destroys the entry, so it is kept to connection startup here for the same reason
+		 * the preload's own recovery keeps it there.
+		 */
 		ResetCatalogCaches();
+		if (IsInitProcessingMode())
+			YbResetRelationCacheAfterPreloadFailure();
 	}
 }
 
@@ -2730,6 +3648,130 @@ YbExtractPolicyTupleCacheKey(HeapTuple htup)
 	return ((Form_pg_policy) GETSTRUCT(htup))->polrelid;
 }
 
+typedef struct YbStatExtListEntry
+{
+	Oid			stxrelid;		/* hash key, must be first */
+	List	   *stat_oids;		/* OIDs of the relation's pg_statistic_ext rows */
+} YbStatExtListEntry;
+
+/*
+ * YBUpdateRelationsStatExtLists populates the rd_statlist/rd_statvalid fields
+ * for all preloaded relations, the analogue of calling RelationGetStatExtList
+ * on each one but doing it in a single pass while pg_statistic_ext is still
+ * available from prefetched data.
+ *
+ * RelationGetStatExtList is otherwise invoked lazily by the planner
+ * (get_relation_info) the first time a relation is referenced in a query. By
+ * then the preload window has closed, so that scan of pg_statistic_ext turns
+ * into a master read for every relation in the query -- even though almost no
+ * relation has extended statistics. Precomputing the (usually empty) list here
+ * avoids those reads.
+ */
+static void
+YBUpdateRelationsStatExtLists(YbTablePrefetcherState *prefetcher)
+{
+	/*
+	 * pg_statistic_ext is not part of the core preload set; it is only fetched
+	 * when requested via ysql_catalog_preload_additional_tables. If it wasn't
+	 * prefetched, scanning it here would issue the very master reads we are
+	 * trying to avoid (just at connection setup instead of plan time), so leave
+	 * rd_statlist to be built lazily as upstream does.
+	 */
+	if (prefetcher->tables[YB_PFETCH_TABLE_PG_STATISTIC_EXT] ==
+		YB_PFETCH_STATE_EMPTY)
+		return;
+
+	/*
+	 * Collect the statistics object OIDs per relation with a single pass over
+	 * pg_statistic_ext. Extended statistics are uncommon, so this table is
+	 * usually empty and the map is never even created.
+	 *
+	 * This must be a sequential scan: the prefetcher only serves reads that
+	 * match how the table was fetched, and pg_statistic_ext is registered with
+	 * its name index, so a scan through any other index would bypass the
+	 * prefetched data (DFATAL in debug builds).
+	 */
+	HTAB	   *stat_lists = NULL;
+	Relation	statrel = table_open(StatisticExtRelationId, AccessShareLock);
+	SysScanDesc scan = systable_beginscan(statrel, InvalidOid,
+										  false /* indexOk */ , NULL, 0, NULL);
+	HeapTuple	htup;
+
+	while (HeapTupleIsValid(htup = systable_getnext(scan)))
+	{
+		Form_pg_statistic_ext staForm = (Form_pg_statistic_ext) GETSTRUCT(htup);
+		YbStatExtListEntry *entry;
+		bool		found;
+
+		if (stat_lists == NULL)
+		{
+			HASHCTL		ctl;
+
+			MemSet(&ctl, 0, sizeof(ctl));
+			ctl.keysize = sizeof(Oid);
+			ctl.entrysize = sizeof(YbStatExtListEntry);
+			ctl.hcxt = CurrentMemoryContext;
+			stat_lists = hash_create("YB stat ext list map", 32, &ctl,
+									 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		}
+
+		entry = hash_search(stat_lists, &staForm->stxrelid, HASH_ENTER, &found);
+		if (!found)
+			entry->stat_oids = NIL;
+		entry->stat_oids = lappend_oid(entry->stat_oids, staForm->oid);
+	}
+	systable_endscan(scan);
+	table_close(statrel, AccessShareLock);
+
+	/*
+	 * Stamp every relation that can carry extended statistics with its list
+	 * (empty in the common case) and mark it valid, so the planner's later
+	 * RelationGetStatExtList call returns immediately without a catalog scan.
+	 * A subsequent CREATE/DROP STATISTICS sends a relcache invalidation that
+	 * resets rd_statvalid, keeping this consistent.
+	 */
+	HASH_SEQ_STATUS status;
+	RelIdCacheEnt *idhentry;
+
+	hash_seq_init(&status, RelationIdCache);
+	while ((idhentry = (RelIdCacheEnt *) hash_seq_search(&status)) != NULL)
+	{
+		Relation	relation = idhentry->reldesc;
+		char		relkind = relation->rd_rel->relkind;
+		List	   *stat_oids = NIL;
+
+		if (relation->rd_statvalid)
+			continue;
+
+		if (relkind != RELKIND_RELATION &&
+			relkind != RELKIND_MATVIEW &&
+			relkind != RELKIND_PARTITIONED_TABLE &&
+			relkind != RELKIND_FOREIGN_TABLE)
+			continue;
+
+		if (stat_lists != NULL)
+		{
+			YbStatExtListEntry *entry =
+				hash_search(stat_lists, &RelationGetRelid(relation),
+							HASH_FIND, NULL);
+
+			if (entry != NULL)
+				stat_oids = entry->stat_oids;
+		}
+
+		MemoryContext oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+
+		relation->rd_statlist = list_copy(stat_oids);
+		/* Keep the API contract that the list is sorted by OID. */
+		list_sort(relation->rd_statlist, list_oid_cmp);
+		relation->rd_statvalid = true;
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	if (stat_lists != NULL)
+		hash_destroy(stat_lists);
+}
+
 static void
 YbInitUpdateRelationCacheState(YbUpdateRelationCacheState *state)
 {
@@ -2749,7 +3791,8 @@ YbUpdateRelationCacheImpl(YbUpdateRelationCacheState *state,
 						  YbRunWithPrefetcherContext *ctx)
 {
 	if (yb_debug_log_catcache_events)
-		elog(LOG, "Updating relcache");
+		elog(LOG, "Updating relcache%s",
+			 (state->sys_relations_only || YbUseMinimalCatalogCachesPreload()) ? " (system-only)" : "");
 
 	YBLoadRelations(state);
 
@@ -2776,26 +3819,33 @@ YbUpdateRelationCacheImpl(YbUpdateRelationCacheState *state,
 			YB_PFETCH_TABLE_PG_PROC,
 		};
 
-		YbRegisterTables(prefetcher, tables, lengthof(tables));
+		YbRegisterTablesForPrefill(prefetcher, tables, lengthof(tables));
 	}
 
-	YbcStatus	status = YbPrefetch(prefetcher);
+	YbcStatus	status = YbPrefetch(prefetcher, false /* completes_connection_prefetch */ );
 
 	if (status)
 		return status;
 
 	YBUpdateRelationsAttributes(state);
 
-	YBUpdateRelationsPartitioning(state);
-
+	/*
+	 * Fill pg_proc before building partition keys: an expression key looks
+	 * up PROCOID while it is simplified.  Filling scans the catalogs through
+	 * their relcache entries, whose tuple descriptors are built just above.
+	 */
 	YbFillCaches(prefetcher);
 
+	YBUpdateRelationsPartitioning(state);
+
 	YBUpdateRelationsIndicies(state);
+
+	YBUpdateRelationsStatExtLists(prefetcher);
 	return NULL;
 }
 
 static YbcStatus
-YbUpdateRelationCache(YbRunWithPrefetcherContext *ctx)
+YbUpdateRelationCache(YbRunWithPrefetcherContext *ctx, bool sys_relations_only)
 {
 	MemoryContext own_mem_ctx = AllocSetContextCreate(CurrentMemoryContext,
 													  "UpdateRelationCacheContext",
@@ -2805,6 +3855,7 @@ YbUpdateRelationCache(YbRunWithPrefetcherContext *ctx)
 	YbUpdateRelationCacheState state = {0};
 
 	YbInitUpdateRelationCacheState(&state);
+	state.sys_relations_only = sys_relations_only;
 	YbcStatus	status = YbUpdateRelationCacheImpl(&state, ctx);
 
 	YbCleanupUpdateRelationCacheState(&state);
@@ -2893,11 +3944,7 @@ YbParseAdditionalCatalogList(YbPFetchTable **prefetch_tables,
 	for (char *cattoken = strtok(preload_catstr, ","); cattoken != NULL;
 		 cattoken = strtok(NULL, ","))
 	{
-		YbCatNamePfId entry = {cattoken, YB_PFETCH_TABLE_LAST};
-		const YbCatNamePfId *found = bsearch(&entry, YbCatalogNamesPfIds,
-											 YB_PFETCH_TABLE_LAST,
-											 sizeof(YbCatNamePfId),
-											 YbBinSearchCatNamesComp);
+		const YbCatNamePfId *found = YbFindPrefetchTableByName(cattoken);
 
 		if (found)
 		{
@@ -2947,12 +3994,28 @@ YbGetRelCachePreloads()
 	return YbNumRelCachePreloads;
 }
 
+long
+YbGetRelCacheInitFileRevalidated()
+{
+	return YbNumRelCacheInitFileRevalidated;
+}
+
+long
+YbGetRelCacheInitFileRevalidationFailed()
+{
+	return YbNumRelCacheInitFileRevalidationFailed;
+}
+
 static YbcStatus
 YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 {
 	YbNumRelCachePreloads++;
-	if (Log_connections)
-		elog(LOG, "Preloading relcache");
+	int log_level =
+		(Log_connections ||
+		 yb_debug_log_catcache_events ||
+		 *(YBCGetGFlags()->ysql_enable_relcache_init_optimization)) ? LOG : DEBUG1;
+	elog(log_level, "Preloading relcache for database %u, session user id: %u, yb_read_time: %" PRIu64,
+		 MyDatabaseId, GetSessionUserId(), yb_read_time);
 
 	/*
 	 * During relcache loading postgres reads the data from multiple sys tables.
@@ -2983,7 +4046,10 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	YbTryRegisterCatalogVersionTableForPrefetching();
 	YbRegisterTables(prefetcher, core_tables, lengthof(core_tables));
 
-	YbRegisterAdditionalCatalogs(prefetcher);
+	if (YbCatalogPreloadCacheListIsSet())
+		YbRegisterCatalogPreloadCacheListTables(prefetcher);
+	else
+		YbRegisterAdditionalCatalogs(prefetcher);
 
 	if (*YBCGetGFlags()->ysql_enable_profile && YbLoginProfileCatalogsExist)
 	{
@@ -2993,10 +4059,10 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 			YB_PFETCH_TABLE_PG_CAST
 		};
 
-		YbRegisterTables(prefetcher, tables, lengthof(tables));
+		YbRegisterTablesForPrefill(prefetcher, tables, lengthof(tables));
 	}
 
-	YbcStatus	status = YbPrefetch(prefetcher);
+	YbcStatus	status = YbPrefetch(prefetcher, false /* completes_connection_prefetch */ );
 
 	if (status)
 		return status;
@@ -3024,9 +4090,52 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	YbFillCache(prefetcher, YB_PFETCH_TABLE_PG_ATTRIBUTE);
 	YbFillCaches(prefetcher);
 
-	status = YbUpdateRelationCache(ctx);
-	if (status)
-		return status;
+	long		misses_before PG_USED_FOR_ASSERTS_ONLY = YbNumCatalogCacheMisses;
+
+	{
+		MemoryContext saved_context = CurrentMemoryContext;
+
+		PG_TRY();
+		{
+			status = YbUpdateRelationCache(ctx, false /* sys_relations_only */ );
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(saved_context);
+
+			/*
+			 * Only attempt recovery during connection setup (InitProcessing).
+			 * In normal operation (e.g. DDL-triggered relcache refresh),
+			 * propagate the error as-is.
+			 */
+			if (!IsInitProcessingMode())
+				PG_RE_THROW();
+
+			ErrorData  *edata = CopyErrorData();
+
+			if (edata->elevel >= FATAL)
+				PG_RE_THROW();
+
+			FlushErrorState();
+
+			ereport(WARNING,
+					(errcode(edata->sqlerrcode),
+					 errmsg("relcache preload failed, retrying with "
+							"system-only mode: %s",
+							edata->message),
+					 edata->detail ? errdetail("%s", edata->detail) : 0,
+					 edata->context ? errcontext("%s", edata->context) : 0));
+			FreeErrorData(edata);
+
+			YbResetRelationCacheAfterPreloadFailure();
+
+			status = YbUpdateRelationCache(ctx, true /* sys_relations_only */ );
+		}
+		PG_END_TRY();
+
+		if (status)
+			return status;
+	}
 
 	/*
 	 * DB connection is not valid anymore in case:
@@ -3053,17 +4162,42 @@ YbPreloadRelCacheImpl(YbRunWithPrefetcherContext *ctx)
 	 * here. As far as data for the `pg_namespace` table is preloaded no RPC
 	 * will be sent a master and negative cache entry will be created for a
 	 * future use.
+	 *
+	 * Note: When minimal catalog caches preload is enabled, pg_namespace is
+	 * only partially preloaded (system namespaces only). Calling
+	 * get_namespace_oid here for a user namespace would result in a false
+	 * negative cache entry because the active prefetcher would intercept the
+	 * scan and return 0 rows. Therefore, we skip this optimization in that case.
 	 */
-	get_namespace_oid(GetUserNameFromId(GetUserId(), false), true);
+	if (!YbUseMinimalCatalogCachesPreload())
+		get_namespace_oid(GetUserNameFromId(GetUserId(), false), true);
+
+	/*
+	 * The required caches must cover every catalog cache lookup above, so
+	 * that none of them scans the prefetched rows of a table.  Without
+	 * negative cache entries, the lookup of a user namespace that does not
+	 * exist misses even in a filled cache.
+	 */
+	Assert(!YbCatalogPreloadCacheListIsSet() ||
+		   !yb_enable_negative_catcache_entries ||
+		   YbNumCatalogCacheMisses == misses_before);
 
 	YbUpdateCatalogCacheVersion(YbGetMasterCatalogVersion());
+	elog(log_level, "Preloading relcache complete");
 	return NULL;
 }
 
 void
 YBPreloadRelCache()
 {
-	YbRunWithPrefetcher(&YbPreloadRelCacheImpl, false /* keep_prefetcher */ );
+	/*
+	 * Reached from a full catalog cache refresh on a connection that is already serving a
+	 * session. The master admits these ahead of prefetches from connections that are still
+	 * starting up: this backend cannot run anything until it has the data.
+	 */
+	YbRunWithPrefetcher(&YbPreloadRelCacheImpl, false /* keep_prefetcher */ ,
+						YB_YQL_PREFETCH_KIND_HIGH_PRIORITY,
+						true /* preload_rel_cache */ );
 }
 
 static YbcStatus
@@ -3093,7 +4227,33 @@ YbPrefetchRequiredDataImpl(YbRunWithPrefetcherContext *ctx,
 	YbRegisterTable(prefetcher, YB_PFETCH_TABLE_PG_AUTH_MEMBERS);
 	YbRegisterTable(prefetcher, YB_PFETCH_TABLE_PG_DATABASE);
 	YbRegisterTable(prefetcher, YB_PFETCH_TABLE_PG_DB_ROLE_SETTINGS);
-	status = YbPrefetch(prefetcher);
+
+	/*
+	 * YB: Prefetch the LCV table for AP specifically, as YbPrefetchRequiredData
+	 * is called by AP in postgres.c.
+	 * When called by regular backends in postinit.c via
+	 * RelationCacheInitializePhase3, the LCV has already been read from the
+	 * systable, so no need to prefetch it.
+	 */
+	if (YbIsAuthPassthroughInProgress(MyProcPort))
+		YbTryRegisterLogicalClientVersionTableForPrefetching();
+
+	/*
+	 * This YbPrefetch call is the last read of a connection start, so once it is cached this
+	 * node holds everything such a connection reads. That is what a recorded version promises,
+	 * and why only this call can record one: a connection reads every request back, so a
+	 * partial set would send it to the master leader anyway. Which prefetches are allowed to
+	 * record at all is decided by is_full_connection_start in YbRunWithPrefetcher.
+	 *
+	 * Beyond the core tables this round adds only pg_auth_members and pg_db_role_setting, and
+	 * both are names ysql_catalog_preload_additional_table_list accepts. An operator who lists
+	 * them leaves nothing registered here, YbPrefetch issues no request, and with no request
+	 * there is nothing to cache and no version recorded -- the stale read then stays unavailable
+	 * on that node, in the preload configuration it is meant for. Issuing the round regardless
+	 * would need pggate to accept a prefetch with no tables registered, which its Prefetch
+	 * DCHECKs against.
+	 */
+	status = YbPrefetch(prefetcher, ctx->completes_connection_prefetch);
 	if (status)
 		return status;
 	YbFillCaches(prefetcher);
@@ -3115,10 +4275,29 @@ YbPrefetchRequiredDataWithRelCache(YbRunWithPrefetcherContext *ctx)
 void
 YbPrefetchRequiredData(bool preload_rel_cache)
 {
+	YbcPgSysTablePrefetchKind kind;
+
+	/*
+	 * The relcache-init builder backend produces the init file that every new
+	 * connection on this node waits for, so its prefetch is not one that can
+	 * afford to queue behind connections that are merely starting up. It is also
+	 * not the expensive one: that backend preloads minimally, taking system
+	 * catalog rows rather than user objects, and a deployment that preloads
+	 * additional catalog tables skips the init-file optimization entirely (see
+	 * catalog_preload_required in RelationCacheInitializePhase3) and does that
+	 * large preload on the connection itself, as a CONNECTION_START prefetch.
+	 */
+	if (MyBackendType == YB_RELCACHE_INIT_BACKEND)
+		kind = YB_YQL_PREFETCH_KIND_HIGH_PRIORITY;
+	else
+		kind = YB_YQL_PREFETCH_KIND_CONNECTION_START;
+
 	YbRunWithPrefetcher((preload_rel_cache ?
 						 &YbPrefetchRequiredDataWithRelCache :
 						 &YbPrefetchRequiredDataWithoutRelCache),
-						true /* keep_prefetcher */ );
+						true /* keep_prefetcher */ ,
+						kind,
+						preload_rel_cache);
 }
 
 /*
@@ -3406,7 +4585,7 @@ retry:
 
 		INSTR_TIME_SET_CURRENT(duration);
 		INSTR_TIME_SUBTRACT(duration, start);
-		elog(LOG, "Rebuilding relcache entry for %s (oid %d) took %ld us",
+		elog(LOG, "Building relcache entry %p for %s (oid %u) took %ld us", relation,
 			 RelationGetRelationName(relation), RelationGetRelid(relation),
 			 INSTR_TIME_GET_MICROSEC(duration));
 	}
@@ -4143,6 +5322,9 @@ formrdesc(const char *relationName, Oid relationReltype,
 	 */
 	RelationCacheInsert(relation, false);
 
+	/* YB: See struct field's comment for explanation. */
+	relation->belongs_to_yb_system_db = false;
+
 	/* It's fully valid */
 	relation->rd_isvalid = true;
 }
@@ -4692,6 +5874,10 @@ RelationClearRelation(Relation relation, bool rebuild)
 	 */
 	if (!rebuild)
 	{
+		if (yb_debug_log_catcache_events)
+			elog(LOG, "Delete relcache entry %p for %s (oid %u)", relation,
+				 RelationGetRelationName(relation), RelationGetRelid(relation));
+
 		/* Remove it from the hash table */
 		RelationCacheDelete(relation);
 
@@ -4794,6 +5980,10 @@ RelationClearRelation(Relation relation, bool rebuild)
 			 */
 			elog(ERROR, "relation %u deleted while still in use", save_relid);
 		}
+
+		if (yb_debug_log_catcache_events)
+			elog(LOG, "Rebuild relcache entry %p for %s (oid %u)", relation,
+				 RelationGetRelationName(relation), save_relid);
 
 		keep_tupdesc = equalTupleDescs(relation->rd_att, newrel->rd_att);
 		keep_rules = equalRuleLocks(relation->rd_rules, newrel->rd_rules);
@@ -5205,6 +6395,43 @@ YbRelationCacheInvalidate()
 		Assert(!relation->rd_isnailed);
 		/* Delete this entry immediately */
 		RelationClearRelation(relation, false);
+	}
+}
+
+/*
+ * YbResetRelationCacheAfterPreloadFailure — tear down all non-nailed relcache
+ * entries after a failed relcache preload so that a retry can
+ * re-populate with system-only relations.
+ *
+ */
+static void
+YbResetRelationCacheAfterPreloadFailure(void)
+{
+	HASH_SEQ_STATUS status;
+	RelIdCacheEnt *idhentry;
+
+	hash_seq_init(&status, RelationIdCache);
+
+	while ((idhentry = (RelIdCacheEnt *) hash_seq_search(&status)) != NULL)
+	{
+		Relation	relation = idhentry->reldesc;
+
+		if (relation->rd_isnailed)
+		{
+			Assert(relation->rd_refcnt <= 2);
+			if (relation->rd_refcnt == 2)
+				RelationDecrementReferenceCount(relation);
+			continue;
+		}
+
+		RelationCloseSmgr(relation);
+
+		Assert(relation->rd_refcnt <= 1);
+		if (relation->rd_refcnt == 1)
+			RelationDecrementReferenceCount(relation);
+
+		RelationCacheDelete(relation);
+		RelationDestroyRelation(relation, false);
 	}
 }
 
@@ -5905,6 +7132,9 @@ RelationBuildLocalRelation(const char *relname,
 	 */
 	EOXactListAdd(rel);
 
+	/* YB: See struct field's comment for explanation. */
+	rel->belongs_to_yb_system_db = false;
+
 	/* It's fully valid */
 	rel->rd_isvalid = true;
 
@@ -5933,7 +7163,8 @@ RelationBuildLocalRelation(const char *relname,
  */
 void
 RelationSetNewRelfilenode(Relation relation, char persistence,
-						  bool yb_copy_split_options)
+						  bool yb_copy_split_options,
+						  YbOptSplit *preserved_index_split_options)
 {
 	Oid			newrelfilenode;
 	Relation	pg_class;
@@ -6009,7 +7240,7 @@ RelationSetNewRelfilenode(Relation relation, char persistence,
 			 * an implicit part of the base table.
 			 */
 			YbIndexSetNewRelfileNode(relation, newrelfilenode,
-									 yb_copy_split_options);
+									 yb_copy_split_options, preserved_index_split_options);
 		else if (relation->rd_rel->relkind == RELKIND_RELATION ||
 				 relation->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 		{
@@ -6276,7 +7507,7 @@ RelationCacheInitializePhase2(void)
 	 * Try to load the shared relcache cache file.  If unsuccessful, bootstrap
 	 * the cache with pre-made descriptors for the critical shared catalogs.
 	 */
-	if (!load_relcache_init_file(true))
+	if (!load_relcache_init_file(true, false /* yb_retry */ ))
 	{
 		formrdesc("pg_database", DatabaseRelation_Rowtype_Id, true,
 				  Natts_pg_database, Desc_pg_database);
@@ -6305,6 +7536,167 @@ RelationCacheInitializePhase2(void)
 	}
 
 	MemoryContextSwitchTo(oldcxt);
+}
+
+static void
+YbTriggerInternalRelcacheBuild()
+{
+	const char *dbname = YBCGetDatabaseName(MyDatabaseId);
+	MemoryContext oldcxt;
+
+	int			i;
+	for (i = 0; i < 20; i++)
+	{
+		/* Trigger an internal connection to rebuild the relcache file. */
+		HandleYBStatus(YBCTriggerRelcacheInitConnection(dbname));
+
+		/*
+		 * Reload the relcache init files that are newly generated by the
+		 * internal connection.
+		 */
+		oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
+		if (load_relcache_init_file(true /* shared */, true /* yb_retry */ ) &&
+			load_relcache_init_file(false /* shared */, true /* yb_retry */ ))
+			return;
+
+		/*
+		 * Sometimes the newly generated relcache init files are already
+		 * stale. This can happen when this call to YBCTriggerRelcacheInitConnection
+		 * finds that the tserver already has an internal connection in progress
+		 * so it will not trigger another new one. But since the in progress internal
+		 * connection has already started earlier, it might have written a stale
+		 * relcache init file when there are back-to-back DDLs that have increased
+		 * catalog version multiple times.
+		 */
+		elog(LOG, "retry to load relcache init file for database %u, attempt: %d",
+			 MyDatabaseId, i + 1);
+		MemoryContextSwitchTo(oldcxt);
+	}
+	elog(ERROR, "failed to load relcache init file for database %u", MyDatabaseId);
+}
+
+static bool
+YbTryRevalidateRelcacheFile(uint64_t stored_version, uint64_t catalog_version, int *reason)
+{
+	if (!YbIsInvalidationMessageEnabled())
+	{
+		*reason = 1;
+		return false;
+	}
+	if (IsBinaryUpgrade)
+	{
+		/*
+		 * IsBinaryUpgrade=true indicates we are doing catalog restore during a
+		 * major version update. In this case local tserver is actually yb-master
+		 * which has not implemented YBCGetTserverCatalogMessageLists.
+		 */
+		*reason = 2;
+		return false;
+	}
+
+	if (catalog_version - stored_version >
+		*YBCGetGFlags()->ysql_max_invalidation_message_queue_size)
+	{
+		/* We cannot get all the invalidation messages needed for revalidation. */
+		*reason = 3;
+		return false;
+	}
+
+	YbcCatalogMessageLists message_lists = {0};
+	uint32_t    num_catalog_versions = catalog_version - stored_version;
+	Assert(OidIsValid(MyDatabaseId));
+	/*
+	 * Let the new connection waits for the local tserver's shared memory catalog
+	 * version to catch up, making the invalidation messages more likely to be
+	 * available.
+	 */
+	YbWaitForSharedCatalogVersionToCatchup(catalog_version);
+	HandleYBStatus(YBCGetTserverCatalogMessageLists(MyDatabaseId,
+													stored_version,
+													num_catalog_versions,
+													&message_lists));
+	if (message_lists.num_lists == 0)
+	{
+		*reason = 4;
+		/* No match found, incremental refresh of relcache not possible. */
+		return false;
+	}
+
+	for (YbcCatalogMessageList *msglist = message_lists.message_lists;
+		 msglist < message_lists.message_lists + message_lists.num_lists;
+		 ++msglist)
+	{
+		/*
+		 * Each msglist represents the invalidation messages associated with
+		 * a new catalog version. Check the message list for the current new
+		 * catalog version at invalMessages.
+		 */
+		const SharedInvalidationMessage *invalMessages =
+			(const SharedInvalidationMessage *) msglist->message_list;
+
+		/*
+		 * We do not have the invalidation messages for this new version. This
+		 * can happen if we only incremented the catalog version without providing
+		 * the invalidation messages (UPDATE pg_yb_catalog_version SET current_version =
+		 * current_version + 1), or a DDL generated too many invalidation messages
+		 * that exceeded yb_max_num_invalidation_messages.
+		 */
+		if (!invalMessages)
+		{
+			*reason = 5;
+			return false;
+		}
+
+		/*
+		 * We have an empty message which means the new version does not invalidate
+		 * any cache at all. Just skip it.
+		 */
+		if (msglist->num_bytes == 0)
+			continue;
+
+		/*
+		 * Sanity check, this can happen when the messages are generated by a
+		 * different release. In this case we do not understand the new
+		 * messages.
+		 */
+		if (msglist->num_bytes % sizeof(SharedInvalidationMessage) != 0)
+		{
+			*reason = 6;
+			return false;
+		}
+
+		size_t		nmsgs = msglist->num_bytes / sizeof(SharedInvalidationMessage);
+
+		for (size_t i = 0; i < nmsgs; ++i)
+		{
+			const SharedInvalidationMessage *msg = invalMessages + i;
+			if (!YbCanApplyMessage(msg))
+			{
+				*reason = 7;
+				return false;
+			}
+			/* Only SHAREDINVALRELCACHE_ID can invalidate relcache. */
+			if (msg->id != SHAREDINVALRELCACHE_ID)
+				continue;
+			/* The entire relcache is invalidated. */
+			if (msg->rc.relId == InvalidOid)
+			{
+				*reason = 8;
+				return false;
+			}
+			/* A relation in the relcache init file is invalidated. */
+			if (RelationIdIsInInitFile(msg->rc.relId))
+			{
+				*reason = 9;
+				return false;
+			}
+		}
+	}
+	/*
+	 * No need to set *reason which is only meaningful when the function
+	 * returns false.
+	 */
+	return true;
 }
 
 /*
@@ -6346,7 +7738,7 @@ RelationCacheInitializePhase3(void)
 	if (YBIsDBCatalogVersionMode())
 	{
 		/*
-		 * load_relcache_init_file(true) has been called earlier when
+		 * load_relcache_init_file(true, false) has been called earlier when
 		 * MyDatabaseId is not known yet. That makes Postgres think
 		 * that the shared relcache init file does not exist and therefore
 		 * it sets needNewCacheFile to true.
@@ -6354,13 +7746,12 @@ RelationCacheInitializePhase3(void)
 		Assert(needNewCacheFile);
 
 		/*
-		 * Now that we know MyDatabaseId, call load_relcache_init_file(true)
+		 * Now that we know MyDatabaseId, call load_relcache_init_file(true, false)
 		 * again and re-compute needNewCacheFile.
 		 */
 		Assert(OidIsValid(MyDatabaseId));
-		needNewCacheFile = !load_relcache_init_file(true) &&
-			!YbNeedAdditionalCatalogTables() &&
-			*YBCGetGFlags()->ysql_use_relcache_file;
+		needNewCacheFile = !load_relcache_init_file(true, false /* yb_retry */ ) &&
+						   !YbCatalogPreloadRequired();
 	}
 
 	/*
@@ -6369,7 +7760,7 @@ RelationCacheInitializePhase3(void)
 	 * catalogs.
 	 */
 	if (IsBootstrapProcessingMode() ||
-		!load_relcache_init_file(false))
+		!load_relcache_init_file(false, false /* yb_retry */ ))
 	{
 		needNewCacheFile = true;
 
@@ -6399,17 +7790,22 @@ RelationCacheInitializePhase3(void)
 	{
 		Assert(!YBCIsSysTablePrefetchingStarted());
 
-		bool		preload_rel_cache = (needNewCacheFile ||
-										 YBCIsInitDbModeEnvVarSet() ||
-										 YbNeedAdditionalCatalogTables() ||
-										 !*YBCGetGFlags()->ysql_use_relcache_file);
+		bool		catalog_preload_required = YBCIsInitDbModeEnvVarSet() ||
+											   YbCatalogPreloadRequired();
+		bool		preload_rel_cache = needNewCacheFile || catalog_preload_required;
 
 		if (preload_rel_cache)
 		{
 			uint64_t	shared_catalog_version;
 
 			HandleYBStatus(YBCGetSharedCatalogVersion(&shared_catalog_version));
-			if (YbUseTserverResponseCacheForAuth(shared_catalog_version))
+			/*
+			 * This branch is conn-mgr-auth-backend-specific: it either signals
+			 * "rebuild the init file from fresh master data" or skips the
+			 * relcache preload entirely (auth backends don't need a full
+			 * relcache).
+			 */
+			if (YbAuthBackendUsesTserverResponseCache(shared_catalog_version))
 			{
 				if (needNewCacheFile)
 					YbNeedNewCacheFileForPgAuthBackend = true;
@@ -6425,11 +7821,54 @@ RelationCacheInitializePhase3(void)
 			}
 		}
 
-		YbPrefetchRequiredData(preload_rel_cache);
+		bool enable_relcache_init_optimization =
+			*(YBCGetGFlags()->ysql_enable_relcache_init_optimization);
+
+		/*
+		 * If MaxConnections <= 3 and we have not reserved any backends, we are
+		 * very short of connections. Let's not bother with an extra internal
+		 * relcache init connection for the optimization.
+		 */
+		if (MaxConnections <= 3 && ReservedBackends == 0)
+			enable_relcache_init_optimization = false;
+
+		/*
+		 * If catalog_preload_required is true, this connection will incur a memory spike
+		 * on purpose anyway, no need to trigger an internal connection.
+		 * IsBinaryUpgrade=true indicates we are doing catalog restore during a
+		 * major version update. In this case local tserver is actually yb-master
+		 * which has not implemented YBCTriggerRelcacheInitConnection.
+		 * The dedicated relcache-init builder backend (YB_RELCACHE_INIT_BACKEND)
+		 * is exempted so it actually rebuilds the file itself; other internal
+		 * connections (e.g. xCluster DDL queue, call-home) still go through the
+		 * trigger and get a separate relcache-init connection spawned for them.
+		 */
+		if (enable_relcache_init_optimization &&
+			YBIsDBCatalogVersionMode() &&
+			needNewCacheFile &&
+			!catalog_preload_required &&
+			MyBackendType != YB_RELCACHE_INIT_BACKEND &&
+			!IsBinaryUpgrade)
+		{
+			YbTriggerInternalRelcacheBuild();
+			/* Resume preloading of the core catalog tables only. */
+			YbPrefetchRequiredData(false);
+
+			/*
+			 * Do not overwrite the relcache init file which is newly generated
+			 * by the internal connection.
+			 */
+			needNewCacheFile = false;
+		}
+		else
+			YbPrefetchRequiredData(preload_rel_cache);
 
 		Assert(YBCIsSysTablePrefetchingStarted());
 		Assert(YbCheckCatalogCacheIndexNameTable());
 		Assert(YbCheckSysCacheNames());
+
+		if (YbStaleCatalogPrefetchPending)
+			needNewCacheFile = false;
 	}
 
 	/*
@@ -6684,6 +8123,12 @@ load_critical_index(Oid indexoid, Oid heapoid)
 	LockRelationOid(indexoid, AccessShareLock);
 	if (IsYugaByteEnabled())
 	{
+		/*
+		 * The prefetcher must be started to ensure we do not accept any
+		 * invalidation messages which can remove relcache entries that we
+		 * have just built.
+		 */
+		Assert(YBCIsSysTablePrefetchingStarted());
 		RelationIdCacheLookup(indexoid, ird);
 	}
 	else
@@ -7257,7 +8702,9 @@ RelationGetIndexList(Relation relation)
 	oldlist = relation->rd_indexlist;
 	relation->rd_indexlist = list_copy(result);
 	relation->rd_pkindex = pkeyIndex;
-	if (replident == REPLICA_IDENTITY_DEFAULT && OidIsValid(pkeyIndex))
+	/* YB: In replica identity CHANGE, we always get the primary key of the row. */
+	if ((replident == REPLICA_IDENTITY_DEFAULT ||
+		 replident == YB_REPLICA_IDENTITY_CHANGE) && OidIsValid(pkeyIndex))
 		relation->rd_replidindex = pkeyIndex;
 	else if (replident == REPLICA_IDENTITY_INDEX && OidIsValid(candidateIndex))
 		relation->rd_replidindex = candidateIndex;
@@ -7595,6 +9042,9 @@ RelationGetIndexPredicate(Relation relation)
  *
  * The returned result is palloc'd in the caller's memory context and should
  * be bms_free'd when not needed anymore.
+ *
+ * TODO(kramanathan): Cache the results of this computation at planning
+ * time to avoid repeated work. (#29126)
  */
 void
 YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
@@ -7609,9 +9059,12 @@ YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
 	if (isnull)
 		return;
 
-	Node	   *indexNode = stringToNode(TextDatumGetCString(datum));
+	char *datum_str = TextDatumGetCString(datum);
+	Node	   *indexNode = stringToNode(datum_str);
 
 	pull_varattnos_min_attr(indexNode, 1, indexattrs, attr_offset + 1);
+
+	pfree((void *) datum_str);
 }
 
 bool
@@ -8320,11 +9773,7 @@ RelationGetIndexRawAttOptions(Relation indexrel)
 
 	for (attnum = 1; attnum <= natts; attnum++)
 	{
-		if (indexrel->rd_indam->amoptsprocnum == 0)
-			continue;
-
-		if (!OidIsValid(index_getprocid(indexrel, attnum,
-										indexrel->rd_indam->amoptsprocnum)))
+		if (!YbIndexAttHasOptionsProc(indexrel, attnum))
 			continue;
 
 		if (!options)
@@ -8375,6 +9824,15 @@ RelationGetIndexAttOptions(Relation relation, bool copy)
 
 	for (i = 0; i < natts; i++)
 	{
+		/*
+		 * YB: Skip the pg_attribute lookup for a column that cannot have
+		 * options.  A full catalog cache refresh does this for every index
+		 * column, and without the pg_attribute catcaches preloaded each
+		 * lookup scans the whole prefetched pg_attribute.
+		 */
+		if (IsYugaByteEnabled() && !YbIndexAttHasOptionsProc(relation, i + 1))
+			continue;
+
 		if (criticalRelcachesBuilt && relid != AttributeRelidNumIndexId)
 		{
 			Datum		attoptions = get_attoptions(relid, i + 1);
@@ -8536,7 +9994,7 @@ errtableconstraint(Relation rel, const char *conname)
  * NOTE: we assume we are already switched into CacheMemoryContext.
  */
 static bool
-load_relcache_init_file(bool shared)
+load_relcache_init_file(bool shared, bool yb_retry)
 {
 	FILE	   *fp;
 	char		initfilename[MAXPGPATH];
@@ -8548,7 +10006,9 @@ load_relcache_init_file(bool shared)
 				nailed_indexes,
 				magic;
 	int			i;
-	uint64		ybc_stored_cache_version = 0;
+	uint64_t	ybc_stored_cache_version = 0;
+	bool		yb_stale_version = false;
+	bool		yb_need_update_relcache_file = false;
 
 	/*
 	 * YB: Disable shared init file in per database catalog version mode when
@@ -8577,16 +10037,18 @@ load_relcache_init_file(bool shared)
 	 * TODO: either put this under a GUC variable or remove the old code
 	 * below.
 	 */
-	if (IsYugaByteEnabled() &&
-		(YbNeedAdditionalCatalogTables() ||
-		 !*YBCGetGFlags()->ysql_use_relcache_file))
+	if (IsYugaByteEnabled() && YbCatalogPreloadRequired())
 		return false;
 
 	RelCacheInitFileName(initfilename, shared);
 
 	fp = AllocateFile(initfilename, PG_BINARY_R);
 	if (fp == NULL)
+	{
+		if (IsYugaByteEnabled())
+			YBC_LOG_INFO("DEBUG: cannot open init file %s", initfilename);
 		return false;
+	}
 
 	/*
 	 * Read the index relcache entries from the file.  Note we will not enter
@@ -8619,10 +10081,34 @@ load_relcache_init_file(bool shared)
 		 * If we already have a newer cache version (e.g. from reading the
 		 * shared init file) or master has newer catalog version then this file is too old.
 		 */
-		if (YbGetCatalogCacheVersion() > ybc_stored_cache_version)
+		const uint64_t catalog_cache_version = YbGetCatalogCacheVersion();
+		if (catalog_cache_version > ybc_stored_cache_version)
 		{
-			unlink_initfile(initfilename, ERROR);
-			goto read_failed;
+			/* only meaningful when YbTryRevalidateRelcacheFile returns false. */
+			int reason = 0;
+			const bool revalidated =
+				YbTryRevalidateRelcacheFile(ybc_stored_cache_version, catalog_cache_version, &reason);
+			if (revalidated)
+			{
+				YbNumRelCacheInitFileRevalidated++;
+				elog(DEBUG1, "Revalidated %srelcache init file for database %u from version %" PRIu64 " to %" PRIu64,
+					 (shared ? "shared " : ""),
+					 MyDatabaseId, ybc_stored_cache_version, catalog_cache_version);
+				ybc_stored_cache_version = catalog_cache_version;
+				yb_need_update_relcache_file = true;
+			}
+			else
+			{
+				YbNumRelCacheInitFileRevalidationFailed++;
+				elog(LOG,
+					 "Cannot revalidate %srelcache init file for database %u from version %" PRIu64 " to %" PRIu64
+					 ", reason: %d",
+					 (shared ? "shared " : ""),
+					 MyDatabaseId, ybc_stored_cache_version, catalog_cache_version, reason);
+				yb_stale_version = true;
+				unlink_initfile(initfilename, ERROR);
+				goto read_failed;
+			}
 		}
 	}
 
@@ -8976,8 +10462,14 @@ load_relcache_init_file(bool shared)
 	 */
 	for (relno = 0; relno < num_rels; relno++)
 	{
-		if (shared && YBIsDBCatalogVersionMode())
-			YbSharedRelationCacheReinsert(rels[relno]);
+		if (YBIsDBCatalogVersionMode())
+		{
+			Relation relation = rels[relno];
+			if (yb_debug_log_catcache_events)
+				elog(LOG, "Reinsert relcache entry %p for %s (oid %u)", relation,
+					 RelationGetRelationName(relation), RelationGetRelid(relation));
+			YbRelationCacheReinsert(rels[relno], shared, yb_retry);
+		}
 		else
 			RelationCacheInsert(rels[relno], false);
 	}
@@ -9003,6 +10495,8 @@ load_relcache_init_file(bool shared)
 		criticalSharedRelcachesBuilt = true;
 	else
 		criticalRelcachesBuilt = true;
+	if (yb_need_update_relcache_file)
+		write_relcache_init_file(shared);
 	return true;
 
 	/*
@@ -9014,6 +10508,15 @@ read_failed:
 	pfree(rels);
 	FreeFile(fp);
 
+	if (IsYugaByteEnabled())
+	{
+		if (yb_stale_version)
+			YBC_LOG_INFO("DEBUG: init file %s is stale: %" PRIu64 " < %" PRIu64,
+						 initfilename,
+						 ybc_stored_cache_version, YbGetCatalogCacheVersion());
+		else
+			YBC_LOG_INFO("DEBUG: init file %s is corrupted", initfilename);
+	}
 	return false;
 }
 
@@ -9034,6 +10537,12 @@ write_relcache_init_file(bool shared)
 
 	if (shared && YBIsDBCatalogVersionMode())
 		Assert(OidIsValid(MyDatabaseId));
+
+	/*
+	 * YB mode uses local-tserver prefetching instead of relcache file.
+	 */
+	if (IsYugaByteEnabled() && YbCatalogPreloadRequired())
+		return;
 
 	/*
 	 * If we have already received any relcache inval events, there's no
@@ -9075,10 +10584,10 @@ write_relcache_init_file(bool shared)
 	if (fwrite(&magic, 1, sizeof(magic), fp) != sizeof(magic))
 		elog(FATAL, "could not write init file");
 
+	const uint64_t catalog_cache_version = YbGetCatalogCacheVersion();
 	if (IsYugaByteEnabled())
 	{
 		/* Write the ysql_catalog_version */
-		const uint64_t catalog_cache_version = YbGetCatalogCacheVersion();
 
 		if (fwrite(&catalog_cache_version,
 				   1,
@@ -9222,10 +10731,23 @@ write_relcache_init_file(bool shared)
 		 * file on failure.
 		 */
 		if (rename(tempfilename, finalfilename) < 0)
+		{
+			if (IsYugaByteEnabled())
+				YBC_LOG_INFO("DEBUG: rename %s to %s failed, catalog version %" PRIu64,
+							 tempfilename, finalfilename, catalog_cache_version);
 			unlink(tempfilename);
+		}
+		else if (IsYugaByteEnabled() &&
+				 *(YBCGetGFlags()->ysql_enable_relcache_init_optimization))
+			YBC_LOG_INFO("DEBUG: rename %s to %s succeeded, catalog version %" PRIu64,
+						 tempfilename, finalfilename, catalog_cache_version);
 	}
 	else
 	{
+		if (IsYugaByteEnabled())
+			YBC_LOG_INFO("DEBUG: unlink the already-obsolete %s, catalog_version %" PRIu64,
+						 tempfilename, catalog_cache_version);
+
 		/* Delete the already-obsolete temp file */
 		unlink(tempfilename);
 	}
@@ -9489,4 +11011,80 @@ unlink_initfile(const char *initfilename, int elevel)
 					 errmsg("could not remove cache file \"%s\": %m",
 							initfilename)));
 	}
+}
+
+/*
+ * Whether the opclass of an index column has an options procedure.  Index
+ * creation rejects options for a column whose opclass has none, so there are
+ * no options to look up for it.  This is false for INCLUDE columns, whose
+ * support procedures are all zero.
+ */
+static bool
+YbIndexAttHasOptionsProc(Relation indexrel, AttrNumber attnum)
+{
+	return (indexrel->rd_indam->amoptsprocnum != 0 &&
+			OidIsValid(index_getprocid(indexrel, attnum,
+									   indexrel->rd_indam->amoptsprocnum)));
+}
+
+/*
+ * YbRelationGetUnConstifiedIndexExpressions -- RelationGetIndexExpressions,
+ * but without constant folding.
+ *
+ * The expression tree is returned exactly as stored in indexprs of pg_index.
+ * This form is not cached, since rd_indexprs holds the folded one.
+ */
+List *
+YbRelationGetUnConstifiedIndexExpressions(Relation relation)
+{
+	List	   *result;
+	Datum		exprsDatum;
+	bool		isnull;
+	char	   *exprsString;
+
+	if (relation->rd_indextuple == NULL ||
+		heap_attisnull(relation->rd_indextuple, Anum_pg_index_indexprs, NULL))
+		return NIL;
+
+	exprsDatum = heap_getattr(relation->rd_indextuple,
+							  Anum_pg_index_indexprs,
+							  GetPgIndexDescriptor(),
+							  &isnull);
+	Assert(!isnull);
+	exprsString = TextDatumGetCString(exprsDatum);
+	result = (List *) stringToNode(exprsString);
+	pfree(exprsString);
+
+	return result;
+}
+
+/*
+ * YbRelationGetUnConstifiedIndexPredicate -- RelationGetIndexPredicate, but
+ * without constant folding  and conversion to implicit-AND form.
+ *
+ * The expression tree is returned exactly as stored in indpred of pg_index.
+ * This form is not cached, since indpred holds the folded one.
+ */
+Node *
+YbRelationGetUnConstifiedIndexPredicate(Relation relation)
+{
+	Node	   *result;
+	Datum		predDatum;
+	bool		isnull;
+	char	   *predString;
+
+	if (relation->rd_indextuple == NULL ||
+		heap_attisnull(relation->rd_indextuple, Anum_pg_index_indpred, NULL))
+		return NULL;
+
+	predDatum = heap_getattr(relation->rd_indextuple,
+							 Anum_pg_index_indpred,
+							 GetPgIndexDescriptor(),
+							 &isnull);
+	Assert(!isnull);
+	predString = TextDatumGetCString(predDatum);
+	result = (Node *) stringToNode(predString);
+	pfree(predString);
+
+	return result;
 }

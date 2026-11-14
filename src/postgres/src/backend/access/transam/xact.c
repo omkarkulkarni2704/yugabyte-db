@@ -73,6 +73,9 @@
 
 /* YB includes */
 #include "pg_yb_utils.h"
+#include "tcop/tcopprot.h"
+#include "yb/yql/pggate/ybc_dist_trace.h"
+#include "yb/yql/pggate/ybc_gflags.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 
 /*
@@ -2092,6 +2095,7 @@ YBStartTransaction(TransactionState s)
 
 	if (IsYugaByteEnabled())
 	{
+		YbEnableSkipIntentsForNewTransaction();
 		YBInitializeTransaction();
 	}
 }
@@ -2124,19 +2128,11 @@ YBGetEffectivePggateIsolationLevel()
 	return mapped_pg_isolation_level;
 }
 
-static YbcPgInitTransactionData
-YBBuildInitTransactionData()
+static TimestampTz
+ToUnixEpochUs(TimestampTz pg_timestamp)
 {
-	return (YbcPgInitTransactionData)
-	{
-		.xact_start_timestamp = xactStartTimestamp,
-			.xact_read_only = XactReadOnly,
-			.xact_deferrable = XactDeferrable,
-			.enable_tracing = YBEnableTracing(),
-			.effective_pggate_isolation_level = YBGetEffectivePggateIsolationLevel(),
-			.read_from_followers_enabled = YBReadFromFollowersEnabled(),
-			.follower_read_staleness_ms = YBFollowerReadStalenessMs()
-	};
+	return pg_timestamp +
+		((POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY * USECS_PER_SEC);
 }
 
 static void
@@ -2146,13 +2142,14 @@ YBRunWithInitTransactionData(YbcStatus (*Callback) (const YbcPgInitTransactionDa
 	{
 		const YbcPgInitTransactionData data =
 		{
-			.xact_start_timestamp = xactStartTimestamp,
+			.xact_start_timestamp = ToUnixEpochUs(xactStartTimestamp),
 			.xact_read_only = XactReadOnly,
 			.xact_deferrable = XactDeferrable,
 			.enable_tracing = YBEnableTracing(),
 			.effective_pggate_isolation_level = YBGetEffectivePggateIsolationLevel(),
 			.read_from_followers_enabled = YBReadFromFollowersEnabled(),
-			.follower_read_staleness_ms = YBFollowerReadStalenessMs()
+			.follower_read_staleness_ms = YBFollowerReadStalenessMs(),
+			.origination_time = yb_origination_time
 		};
 
 		HandleYBStatus((*Callback) (&data));
@@ -2311,6 +2308,31 @@ StartTransaction(void)
 	/* Mark xactStopTimestamp as unset. */
 	xactStopTimestamp = 0;
 
+	if (IsYugaByteEnabled())
+	{
+		/*
+		 * A statement keeps the object locking mode of its first transaction,
+		 * so that it never builds state in one mode and uses it in the other.
+		 * Upstream gets the same effect for its own settings by applying a
+		 * config reload only between client messages, but a statement's first
+		 * transaction can start in an earlier message (Parse or Bind) than the
+		 * one that runs it (Execute), and a statement can start more
+		 * transactions while it runs (ANALYZE of several tables, CREATE INDEX,
+		 * COMMIT in a procedure).
+		 */
+		if (!YbIsStatementTransactionStarted())
+			YbSetObjectLockingForCurrTxn();
+
+		/*
+		 * A background worker receives no messages, so it takes a fresh
+		 * origination time for each transaction, before AtStart_Cache
+		 * refreshes the catalog cache the transaction uses.  A parallel
+		 * worker keeps its leader's.
+		 */
+		if (IsBackgroundWorker && !IsParallelWorker())
+			YbRefreshOriginationTime();
+	}
+
 	/*
 	 * initialize other subsystems for new transaction
 	 */
@@ -2341,6 +2363,18 @@ StartTransaction(void)
 void
 YBCRestartWriteTransaction()
 {
+	/*
+	 * Roll back every open savepoint / subtransaction so the trans_stack is
+	 * clean before we recreate the top-level write state. Without this, the
+	 * per-statement RC internal subtxn (and any user-defined SAVEPOINTs on
+	 * top of it) survive the surgical write-state reset, leaving the
+	 * after-trigger trans_stack pointing at slots whose state field was
+	 * never re-initialized -- which then SIGSEGVs at pfree() during the
+	 * eventual ROLLBACK in AfterTriggerEndSubXact (#31550).
+	 */
+	while (CurrentTransactionState->parent != NULL)
+		RollbackAndReleaseCurrentSubTransaction();
+
 	/*
 	 * Presence of triggers pushes additional snapshots. Pop all of them. Given
 	 * that we restart the writes only when we haven't sent any data back to the
@@ -2488,6 +2522,7 @@ CommitTransaction(void)
 	/* Commit updates to the relation map --- do this as late as possible */
 	AtEOXact_RelationMap(true, is_parallel_worker);
 
+	YB_DIST_TRACE_START_SPAN("commit");
 	if (IsYugaByteEnabled())
 	{
 		bool		increment_pg_txns = YbTrackPgTxnInvalMessagesForAnalyze();
@@ -2536,6 +2571,7 @@ CommitTransaction(void)
 		ParallelWorkerReportLastRecEnd(XactLastRecEnd);
 	}
 
+	YB_DIST_TRACE_END_SPAN();
 	TRACE_POSTGRESQL_TRANSACTION_COMMIT(MyProc->lxid);
 
 	/*
@@ -2626,6 +2662,11 @@ CommitTransaction(void)
 	AtEOXact_PgStat(true, is_parallel_worker);
 	AtEOXact_Snapshot(true, false);
 	AtEOXact_ApplyLauncher(true);
+	if (IsYugaByteEnabled())
+	{
+		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
 	pgstat_report_xact_timestamp(0);
 
 	CurrentResourceOwner = NULL;
@@ -2825,7 +2866,7 @@ PrepareTransaction(void)
 	StartPrepare(gxact);
 
 	AtPrepare_Notify();
-	if (YBIsPgLockingEnabled())
+	if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
 	{
 		AtPrepare_Locks();
 		AtPrepare_PredicateLocks();
@@ -2855,7 +2896,8 @@ PrepareTransaction(void)
 	 * ProcArrayClearTransaction().  Otherwise, a GetLockConflicts() would
 	 * conclude "xact already committed or aborted" for our locks.
 	 */
-	PostPrepare_Locks(xid);
+	if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
+		PostPrepare_Locks(xid);
 
 	/*
 	 * Let others know about no transaction in progress by me.  This has to be
@@ -2896,7 +2938,7 @@ PrepareTransaction(void)
 
 	PostPrepare_MultiXact(xid);
 
-	if (YBIsPgLockingEnabled())
+	if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
 		PostPrepare_PredicateLocks(xid);
 
 	ResourceOwnerRelease(TopTransactionResourceOwner,
@@ -2925,6 +2967,11 @@ PrepareTransaction(void)
 	AtEOXact_HashTables(true);
 	/* don't call AtEOXact_PgStat here; we fixed pgstat state above */
 	AtEOXact_Snapshot(true, true);
+	if (IsYugaByteEnabled())
+	{
+		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
 	pgstat_report_xact_timestamp(0);
 
 	CurrentResourceOwner = NULL;
@@ -2995,7 +3042,7 @@ AbortTransaction(void)
 	/* Cancel condition variable sleep */
 	ConditionVariableCancelSleep();
 
-	if (YBIsPgLockingEnabled())
+	if (YBGetObjectLockMode() == PG_OBJECT_LOCK_MODE)
 	{
 		/*
 		 * Also clean up any open wait for lock, since the lock manager will choke
@@ -3103,6 +3150,7 @@ AbortTransaction(void)
 		XLogSetAsyncXactLSN(XactLastRecEnd);
 	}
 
+	YB_DIST_TRACE_START_SPAN("abort");
 	TRACE_POSTGRESQL_TRANSACTION_ABORT(MyProc->lxid);
 
 	/*
@@ -3153,7 +3201,19 @@ AbortTransaction(void)
 		pgstat_report_xact_timestamp(0);
 	}
 
+	/*
+	 * YB: This is done outside the block above, which is skipped when the
+	 * transaction fails before creating a resource owner.  A stale stamp or
+	 * upgrade OID counter has to be cleared on every exit.
+	 */
+	if (IsYugaByteEnabled())
+	{
+		YbAtEOXact_ReplicationOrigin();
+		YbAtEOXact_UpgradeNextOid();
+	}
+
 	YBCAbortTransaction();
+	YB_DIST_TRACE_END_SPAN();
 
 	/* Reset the value of the sticky connection */
 	s->ybUncommittedStickyObjectCount = 0;
@@ -3280,7 +3340,19 @@ YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint
 				 * We could have solved the recursion problem by plumbing a flag to skip calling
 				 * BeginInternalSubTransaction() again, but it is simpler and less error-prone to just copy
 				 * the minimal required logic.
+				 *
+				 * Release any previous internal savepoints. This avoids a long
+				 * chain of nested CurTransactionContexts and a subsequent crash
+				 * at COMMIT time when we attempt to MemoryContextDelete the
+				 * TopTransactionContext.
 				 */
+				const char *cur_transaction_name = GetCurrentTransactionName();
+				if (cur_transaction_name && (strcmp(cur_transaction_name,
+													YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) == 0))
+				{
+					ReleaseCurrentSubTransaction();
+				}
+
 				YbBeginInternalSubTransactionForReadCommittedStatement();
 			}
 
@@ -3329,21 +3401,21 @@ YBStartTransactionCommandInternal(bool yb_skip_read_committed_internal_savepoint
 void
 YbCommitTransactionCommandIntermediate(void)
 {
-	NodeTag		yb_node_tag;
-	CommandTag	yb_command_tag;
+	YbDdlOriginalStmtState yb_ddl_stmt_state;
 	bool		is_ddl_mode = YBCPgIsDdlMode();
 	YbDdlMode	ddl_mode;
+
+	bool		ddl_txn_block_enabled = YBIsDdlTransactionBlockEnabled();
 
 	elog(DEBUG2, "YbCommitTransactionCommandIntermediate");
 
 	/*
-	 * Remember the NodeTag and the CommandTag of the DDL currently being
-	 * executed so that we can set it into the next transaction.
+	 * Remember DDL state of the statement currently being executed so that we
+	 * can restore it on the next transaction.
 	 */
-	if (YBIsDdlTransactionBlockEnabled() && is_ddl_mode)
+	if (ddl_txn_block_enabled && is_ddl_mode)
 	{
-		yb_node_tag = YBGetCurrentStmtDdlNodeTag();
-		yb_command_tag = YBGetCurrentStmtDdlCommandTag();
+		YBGetDdlOriginalStmtState(&yb_ddl_stmt_state);
 		ddl_mode = YBGetCurrentDdlMode();
 	}
 
@@ -3353,10 +3425,27 @@ YbCommitTransactionCommandIntermediate(void)
 	CommitTransactionCommand();
 	StartTransactionCommand();
 
-	if (YBIsDdlTransactionBlockEnabled() && is_ddl_mode)
+	/*
+	 * YB: A caller that runs inside a client statement kept the object
+	 * locking mode in the new transaction (see StartTransaction). A caller
+	 * outside one reads the flag again here: a pg_cron background worker that
+	 * runs a scheduled ANALYZE of several tables, for example. If the mode
+	 * changed, the rest of the statement would run in the other mode while
+	 * the state it already built belongs to this one, so fail the statement
+	 * instead.
+	 */
+	if (YBIsDdlTransactionBlockEnabled() != ddl_txn_block_enabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("transactional DDL was %s while the statement was "
+						"running",
+						ddl_txn_block_enabled ? "disabled" : "enabled"),
+				 errhint("Retry the statement.")));
+
+	if (ddl_txn_block_enabled && is_ddl_mode)
 	{
 		YBAddDdlTxnState(ddl_mode);
-		YBSetDdlOriginalNodeAndCommandTag(yb_node_tag, yb_command_tag);
+		YBSetDdlOriginalStmtState(&yb_ddl_stmt_state);
 	}
 }
 
@@ -4999,19 +5088,13 @@ RollbackToSavepoint(const char *name)
 void
 BeginInternalSubTransaction(const char *name)
 {
-	YbcFlushDebugContext yb_debug_context = {
-		.reason = YB_BEGIN_SUBTRANSACTION,
-		.uintarg = CurrentTransactionState->subTransactionId,
-		.strarg1 = name,
-	};
-
 	/*
 	 * YB: The subtransaction corresponding to the buffered operations must be
 	 * current and in the INPROGRESS state for correct error handling.
 	 * An error thrown while/after switching over to a new subtransaction
 	 * would lead to a fatal error or unpredictable behavior.
 	 */
-	YBFlushBufferedOperations(&yb_debug_context);
+	YBFlushBufferedOperations(YBCMakeFlushDebugContextBeginSubTxn(CurrentTransactionState->subTransactionId, name));
 	TransactionState s = CurrentTransactionState;
 
 	/*
@@ -5088,13 +5171,7 @@ BeginInternalSubTransaction(const char *name)
 void
 YbBeginInternalSubTransactionForReadCommittedStatement()
 {
-	YbcFlushDebugContext debug_context = {
-		.reason = YB_BEGIN_SUBTRANSACTION,
-		.uintarg = CurrentTransactionState->subTransactionId,
-		.strarg1 = "read committed transaction",
-	};
-
-	YBFlushBufferedOperations(&debug_context);
+	YBFlushBufferedOperations(YBCMakeFlushDebugContextBeginSubTxn(CurrentTransactionState->subTransactionId, "read committed transaction"));
 	TransactionState s = CurrentTransactionState;
 
 	Assert(s->blockState == TBLOCK_SUBINPROGRESS ||
@@ -5118,7 +5195,7 @@ YbBeginInternalSubTransactionForReadCommittedStatement()
 }
 
 bool
-YBTransactionContainsNonReadCommittedSavepoint(void)
+YBTransactionContainsNonReadCommittedSavepoint(bool skip_backward_compat_escape_hatch)
 {
 	if (!IsTransactionBlock())
 		return false;
@@ -5130,8 +5207,31 @@ YBTransactionContainsNonReadCommittedSavepoint(void)
 
 	while (s != NULL)
 	{
-		if (s->name != NULL &&
-			strcmp(s->name, YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) != 0)
+		if (s->name == NULL)
+		{
+			/*
+			 * This represents an anonymous internal subtransaction, such as one
+			 * implicitly created by a PL/pgSQL EXCEPTION block or explicitly
+			 * created by extensions calling BeginInternalSubTransaction(NULL).
+			 *
+			 * Previously, DDL was incorrectly allowed within these blocks even
+			 * when ysql_yb_enable_ddl_savepoint_support was disabled. We now
+			 * correctly catch this, but to avoid breaking existing extensions
+			 * (like pg_partman) during upgrades, we skip returning true if
+			 * the backward-compatibility flag is enabled.
+			 *
+			 * That escape hatch exists only to preserve the behavior of the
+			 * buggy DDL code path, so it must not be extended to other callers.
+			 * Those pass skip_backward_compat_escape_hatch to opt out of it.
+			 */
+			if (s->parent)
+			{
+				if (skip_backward_compat_escape_hatch ||
+					!*YBCGetGFlags()->ysql_bypass_anonymous_savepoint_ddl_check)
+					return true;
+			}
+		}
+		else if (strcmp(s->name, YB_READ_COMMITTED_INTERNAL_SUB_TXN_NAME) != 0)
 			return true;
 
 		s = s->parent;
@@ -5150,18 +5250,13 @@ YBTransactionContainsNonReadCommittedSavepoint(void)
 void
 ReleaseCurrentSubTransaction(void)
 {
-	YbcFlushDebugContext yb_debug_context = {
-		.reason = YB_END_SUBTRANSACTION,
-		.uintarg = CurrentTransactionState->subTransactionId,
-	};
-
 	/*
 	 * YB: The subtransaction corresponding to the buffered operations must be
 	 * current and in the INPROGRESS state for correct error handling.
 	 * An error thrown while/after commiting/releasing it would lead to a
 	 * fatal error or unpredictable behavior.
 	 */
-	YBFlushBufferedOperations(&yb_debug_context);
+	YBFlushBufferedOperations(YBCMakeFlushDebugContextEndSubTxn(CurrentTransactionState->subTransactionId));
 	TransactionState s = CurrentTransactionState;
 
 	/*
@@ -5685,6 +5780,9 @@ AbortSubTransaction(void)
 			 TransStateAsString(s->state));
 
 	s->state = TRANS_ABORT;
+
+	if (IsYugaByteEnabled())
+		YBCPgClearSessionState();
 
 	/*
 	 * Reset user ID which might have been changed transiently.  (See notes in
@@ -6882,6 +6980,7 @@ YbClearParallelContexts()
 	TransactionState s = CurrentTransactionState;
 
 	Assert(IsInParallelMode());
+	ConditionVariableCancelSleep();
 	if (s->subTransactionId == InvalidSubTransactionId)
 		AtEOXact_Parallel(false);
 	else

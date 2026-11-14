@@ -554,7 +554,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 		leaf_part_rri->ri_IndexRelationDescs == NULL)
 		ExecOpenIndices(leaf_part_rri,
 						(node != NULL &&
-						 node->onConflictAction != ONCONFLICT_NONE));
+						 YbOnConflictClauseIsExplicitlySpecified(node->onConflictAction)));
 
 	/*
 	 * Build WITH CHECK OPTION constraints for the partition.  Note that we
@@ -693,7 +693,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 	/*
 	 * If there is an ON CONFLICT clause, initialize state for it.
 	 */
-	if (node && node->onConflictAction != ONCONFLICT_NONE)
+	if (node && YbOnConflictClauseIsExplicitlySpecified(node->onConflictAction))
 	{
 		TupleDesc	partrelDesc = RelationGetDescr(partrel);
 		ExprContext *econtext = mtstate->ps.ps_ExprContext;
@@ -1057,7 +1057,8 @@ ExecInitRoutingInfo(ModifyTableState *mtstate,
 		partRelInfo->ri_BatchSize = 1;
 
 	/* YB: also handle YB insert on conflict read batching. */
-	if (YbIsInsertOnConflictReadBatchingPossible(partRelInfo))
+	if (YbIsInsertOnConflictReadBatchingPossible(partRelInfo,
+												 mtstate->yb_ioc_batch_size))
 		partRelInfo->ri_ybIocBatchingPossible = true;
 
 	/*
@@ -1137,11 +1138,18 @@ ExecInitPartitionDispatchInfo(EState *estate,
 	 * "no partition for tuple" error when a tuple is inserted into a
 	 * partition that's being detached concurrently, but a transaction in
 	 * repeatable-read mode can still use such a partition.
+	 *
+	 * YB: Since YB does not maintain per-row xmin, the snapshot-based
+	 * visibility check for pending-detach partitions is meaningless.  Always
+	 * omit partitions marked as pending detach so that RI checks (and
+	 * partition routing in general) never reference a partition that is being
+	 * concurrently detached.
 	 */
+	bool yb_omit_detached = IsYugaByteEnabled() || !IsolationUsesXactSnapshot();
 	if (estate->es_partition_directory == NULL)
 		estate->es_partition_directory =
 			CreatePartitionDirectory(estate->es_query_cxt,
-									 !IsolationUsesXactSnapshot());
+				yb_omit_detached);
 
 	oldcxt = MemoryContextSwitchTo(proute->memcxt);
 

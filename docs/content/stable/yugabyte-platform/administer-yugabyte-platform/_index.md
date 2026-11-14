@@ -4,6 +4,8 @@ headerTitle: Administer YugabyteDB Anywhere
 linkTitle: Administer
 description: Administer YugabyteDB Anywhere
 headcontent: Manage your YugabyteDB Anywhere installation
+aliases:
+  - /stable/yugabyte-platform/administer-yp
 menu:
   stable_yugabyte-platform:
     parent: yugabytedb-anywhere
@@ -31,7 +33,7 @@ For information on configuring alerts, health checks, and diagnostics reporting 
   {{<index/item
     title="Back up and restore YugabyteDB Anywhere"
     body="Back up and restore the YugabyteDB Anywhere server."
-    href="back-up-restore-yp/"
+    href="back-up-restore-yba/"
     icon="fa-thin fa-arrow-down-to-bracket">}}
 
   {{<index/item
@@ -39,6 +41,12 @@ For information on configuring alerts, health checks, and diagnostics reporting 
     body="Configure standby instances of YugabyteDB Anywhere."
     href="high-availability/"
     icon="fa-thin fa-clone">}}
+
+  {{<index/item
+    title="Operator high availability"
+    body="Synchronize Kubernetes Operator resources during YBA failover and failback."
+    href="operator-high-availability/"
+    icon="fa-thin fa-arrows-rotate">}}
 
   {{<index/item
     title="Manage runtime configuration settings"

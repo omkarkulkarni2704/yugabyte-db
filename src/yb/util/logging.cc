@@ -44,8 +44,10 @@
 #include <signal.h>
 #include <stdio.h>
 
+#include <ctime>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <regex>
 
 #include <boost/uuid/uuid_generators.hpp>
@@ -59,6 +61,8 @@
 #include "yb/util/debug-util.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
+#include "yb/util/path_util.h"
+#include "yb/util/status_log.h"
 #include "yb/util/symbolize.h"
 #include "yb/util/thread.h"
 
@@ -101,6 +105,25 @@ const std::regex kStackTraceLineFormatRe(R"#(^\s*@\s+(0x[0-9a-f]+)\s+.*\n?$)#");
 // Sink which implements special handling for LOG(FATAL) and CHECK failures, such as disabling
 // core dumps and printing the failure stack trace into a separate file.
 unique_ptr<LogFatalHandlerSink> log_fatal_handler_sink;
+
+static const time_t kProcessStartTime = time(nullptr);
+
+// Never freed: the fatal handler can read this at any point.
+static const std::string* fatal_details_header = nullptr;
+
+void SetFatalDetailsHeader(const std::string& version_info) {
+  if (fatal_details_header != nullptr) {
+    return;
+  }
+  std::string header = "Version: " + version_info + "\n";
+  struct tm start_tm;
+  if (kProcessStartTime != 0 && localtime_r(&kProcessStartTime, &start_tm) != nullptr) {
+    header += "Process start time: ";
+    StringAppendStrftime(&header, "%Y%m%d %H:%M:%S", &start_tm);
+    header += "\n";
+  }
+  fatal_details_header = new std::string(std::move(header));
+}
 
 namespace {
 
@@ -368,6 +391,30 @@ void GetFullLogFilename(google::LogSeverity severity, string* filename) {
   *filename = ss.str();
 }
 
+string GetLogFilePathnamePrefix() {
+  if (FLAGS_log_dir.empty() || FLAGS_log_filename.empty()) {
+    return "<empty_log_dir_or_filename>";
+  }
+  return JoinPathSegments(FLAGS_log_dir, FLAGS_log_filename);
+}
+
+// This code is a copy of the google/glog C++ library code to build the
+// time_pid_string used in CreateLogfile() for log file name suffix.
+// This helper function is used to print the suffix in tserver.err/master.err
+// at boot time to help locate the right log file during incident troubleshooting.
+string GetTimePidString(uint64_t now_micros, int pid) {
+  time_t now_seconds = static_cast<time_t>(now_micros / 1000000);
+  struct ::tm tm_time;
+  localtime_r(&now_seconds, &tm_time);
+  ostringstream time_pid_stream;
+  time_pid_stream.fill('0');
+  time_pid_stream << 1900 + tm_time.tm_year << setw(2) << 1 + tm_time.tm_mon
+                  << setw(2) << tm_time.tm_mday << '-' << setw(2)
+                  << tm_time.tm_hour << setw(2) << tm_time.tm_min << setw(2)
+                  << tm_time.tm_sec << '.' << pid;
+  return time_pid_stream.str();
+}
+
 void ShutdownLoggingSafe() {
   SpinLockHolder l(&logging_mutex);
   if (!logging_initialized) return;
@@ -381,22 +428,11 @@ void ShutdownLoggingSafe() {
   logging_initialized = false;
 }
 
-// Support for the special THROTTLE_MSG token in a log message stream.
-ostream& operator<<(ostream &os, const PRIVATE_ThrottleMsg&) {
-  using google::LogMessage;
-#ifdef DISABLE_RTTI
-  LogMessage::LogStream *log = static_cast<LogMessage::LogStream*>(&os);
-#else
-  LogMessage::LogStream *log = dynamic_cast<LogMessage::LogStream*>(&os);
-#endif
-  CHECK(log && log == log->self())
-      << "You must not use COUNTER with non-glog ostream";
-  int ctr = log->ctr();
-  if (ctr > 0) {
-    os << " [suppressed " << ctr << " similar messages]";
-  }
-  return os;
+namespace logging_internal {
+ThrottledLogWriter MakeThrottledLogWriter(google::LogMessage&& log_writer, const char* prefix) {
+  return ThrottledLogWriter(std::move(log_writer), prefix);
 }
+} // namespace logging_internal
 
 void DisableCoreDumps() {
   struct rlimit lim;
@@ -462,13 +498,15 @@ void LogFatalHandlerSink::send(
   StringAppendStrftime(&timestamp_for_filename, "%Y-%m-%dT%H_%M_%S", tm_time);
   const string output_path = Format(
       "$0.$1.pid$2.txt", GetFatalDetailsPathPrefix(), timestamp_for_filename, getpid());
+  string output_str = fatal_details_header != nullptr ? *fatal_details_header : string();
+
   // Use a line format similar to glog with a couple of slight differences:
   // - Report full file path.
   // - Time has no microsecond component.
-  string output_str = "F";
+  output_str += "F";
   StringAppendStrftime(&output_str, "%Y%m%d %H:%M:%S", tm_time);
   // TODO: append thread id if we need to.
-  StringAppendF(&output_str, " %s:%d] ", full_filename, line_number);
+  output_str += Format(" $0:$1] ", full_filename, line_number);
   output_str += std::string(message, message_len);
   output_str += "\n";
   output_str += GetStackTrace();

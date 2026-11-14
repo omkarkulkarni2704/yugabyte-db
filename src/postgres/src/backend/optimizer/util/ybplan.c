@@ -23,22 +23,28 @@
 
 #include "access/htup_details.h"
 #include "access/relation.h"
-#include "catalog/catalog.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "catalog/yb_catalog_version.h"
 #include "executor/ybExpr.h"
+#include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/primnodes.h"
 #include "nodes/print.h"
 #include "optimizer/ybplan.h"
+#include "parser/parsetree.h"
 #include "pg_yb_utils.h"
+#include "utils/array.h"
 #include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
+#include "utils/uuid.h"
 #include "yb/yql/pggate/ybc_pggate.h"
 
 /*
@@ -88,7 +94,8 @@ static void YbUpdateComputeForeignKeyColumnReferences(const Relation rel,
  *
  * Full list of the conditions we check here:
  *  - there is only one target table;
- *  - there is no ON CONFLICT clause;
+ *  - ON CONFLICT is not used, except for DO NOTHING when IOC pushdown is
+ *    possible;
  *  - there is no init plan;
  *  - there is only one source plan, which is a simple form of Result;
  *  - all expressions in the Result's target list and in the returning list are
@@ -98,7 +105,8 @@ static void YbUpdateComputeForeignKeyColumnReferences(const Relation rel,
  *  - not in transaction block;
  *  - is a single-plan execution;
  *  - target table has no triggers to fire;
- *  - target table has no indexes to update.
+ *  - target table has no indexes to update;
+ *  - ON CONFLICT DO NOTHING uses IOC pushdown.
  * And if all are true we will execute this op as a single-row transaction
  * rather than a distributed transaction.
  */
@@ -116,7 +124,9 @@ ModifyTableIsSingleRowWrite(ModifyTable *modifyTable)
 		return false;
 
 	/* ON CONFLICT clause may require another write request */
-	if (modifyTable->onConflictAction != ONCONFLICT_NONE)
+	if (modifyTable->onConflictAction != ONCONFLICT_NONE &&
+		!(modifyTable->onConflictAction == ONCONFLICT_NOTHING &&
+		  modifyTable->ybInsertOnConflictPushdownPossible))
 		return false;
 
 	/* Init plan execution would require request(s) to DocDB */
@@ -158,31 +168,93 @@ YBCIsSingleRowModify(PlannedStmt *pstmt)
 }
 
 /*
- * Returns true if this ModifyTable can be executed by a single RPC, without
- * an initial table scan fetching a target tuple.
+ * The plan carries one statement-level IOC pushdown hint, so plans with
+ * multiple target relations are excluded.  The executor makes the final
+ * eligibility decision for the sole target relation.
+ */
+static RangeTblEntry *
+YbGetSingleModifytableTargetRte(PlannerInfo *root, ModifyTable *node)
+{
+	Index		rti;
+	RangeTblEntry *rte;
+
+	if (list_length(node->resultRelations) != 1)
+		return NULL;
+
+	rti = linitial_int(node->resultRelations);
+	rte = planner_rt_fetch(rti, root);
+	Assert(rte != NULL && rte->rtekind == RTE_RELATION);
+
+	return rte;
+}
+
+/*
+ * A Result without an outer plan produces at most one row without reading from
+ * DocDB.  At plan time, only validate the shape of the arbiter list; the
+ * executor verifies that an explicitly specified arbiter is the target
+ * relation's primary key.
+ */
+static bool
+YbIocDoNothingPushdownPossible(ModifyTable *node)
+{
+	Plan	   *source = outerPlan(&node->plan);
+
+	if (!IsA(source, Result) || outerPlan(source))
+		return false;
+
+	return (node->arbiterIndexes == NIL ||
+			list_length(node->arbiterIndexes) == 1);
+}
+
+/*
+ * Check the requirements specific to DO UPDATE pushdown.  This action is not
+ * supported yet.
+ */
+static bool
+YbIocDoUpdatePushdownPossible(ModifyTable *node)
+{
+	return false;
+}
+
+/*
+ * Produce a plan-time hint based on the action's pushdown setting and the
+ * statement and plan shape.  The executor combines this hint with checks that
+ * require the opened target relation, such as its primary key, secondary
+ * indexes, and triggers, before selecting pushdown.
  *
- * Right now, this is true iff:
- *  - it is UPDATE or DELETE command.
- *  - source data is a Result node (meaning we are skipping scan and thus
- *    are single row).
+ * Partitioned targets are excluded for now because their relation-specific
+ * eligibility can only be decided after tuple routing identifies the leaf
+ * partition.
+ *
+ * The executor also rechecks YbIsIocPushdownEnabled() so that execution
+ * honors the current setting even when reusing a cached plan.
  */
 bool
-YbCanSkipFetchingTargetTupleForModifyTable(ModifyTable *modifyTable)
+YbIocPushdownPossible(PlannerInfo *root, ModifyTable *node)
 {
-	/* Support UPDATE and DELETE. */
-	if (modifyTable->operation != CMD_UPDATE &&
-		modifyTable->operation != CMD_DELETE)
+	if (node->operation != CMD_INSERT ||
+		!YbIsIocPushdownEnabled(node->onConflictAction))
 		return false;
 
-	/*
-	 * Verify the single data source is a Result node and does not have outer plan.
-	 * Note that Result node never has inner plan.
-	 */
-	if (!IsA(outerPlan(&modifyTable->plan), Result) ||
-		outerPlan(outerPlan(&modifyTable->plan)))
+	RangeTblEntry *rte = YbGetSingleModifytableTargetRte(root, node);
+
+	if (rte == NULL)
 		return false;
 
-	return true;
+	if (rte->relkind != RELKIND_RELATION)
+		return false;
+
+	switch (node->onConflictAction)
+	{
+		case ONCONFLICT_NOTHING:
+			return YbIocDoNothingPushdownPossible(node);
+		case ONCONFLICT_UPDATE:
+			return YbIocDoUpdatePushdownPossible(node);
+		default:
+			return false;
+	}
+
+	return false;
 }
 
 /*
@@ -226,13 +298,14 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
 							 bool bitmapindex)
 {
 	ListCell   *lc;
+	int			ncols = indexinfo->ncolumns - indexinfo->yb_num_decoded_pk_cols;
 
 	foreach(lc, colrefs)
 	{
 		bool		found = false;
 		YbExprColrefDesc *colref = castNode(YbExprColrefDesc, lfirst(lc));
 
-		for (int i = 0; i < indexinfo->ncolumns; i++)
+		for (int i = 0; i < ncols; i++)
 		{
 			if (colref->attno == indexinfo->indexkeys[i])
 			{
@@ -304,13 +377,17 @@ is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
  *	  point to valid lists. The output parameters idx_remote_quals and
  *	  idx_colrefs may be NULL if the indexinfo is NULL.
  *    - relid is the OID of the relation being scanned.
+ *
+ * Note - If you are modifying this function, consider changing
+ * function yb_extract_pushdown_clauses_from_index_predicate as well.
  */
 void
 yb_extract_pushdown_clauses(List *restrictinfo_list,
 							IndexOptInfo *indexinfo, bool bitmapindex,
 							List **local_quals, List **rel_remote_quals,
 							List **rel_colrefs, List **idx_remote_quals,
-							List **idx_colrefs, Oid relid)
+							List **idx_colrefs, Oid relid,
+							Bitmapset *non_pushable_attnums)
 {
 	ListCell   *lc;
 
@@ -331,6 +408,28 @@ yb_extract_pushdown_clauses(List *restrictinfo_list,
 		 * outer references replaced with Params.
 		 */
 		Assert(!ri->yb_pushable || pushable);
+
+		/*
+		 * If the filter clause involves a decoded PK
+		 * column, disable pushdown.
+		 */
+		if (pushable && non_pushable_attnums)
+		{
+			ListCell   *lc2;
+
+			foreach(lc2, colrefs)
+			{
+				YbExprColrefDesc *colref =
+					castNode(YbExprColrefDesc, lfirst(lc2));
+
+				if (bms_is_member(colref->attno, non_pushable_attnums))
+				{
+					pushable = false;
+					break;
+				}
+			}
+		}
+
 		if (!pushable)
 			*local_quals = lappend(*local_quals, ri->clause);
 		/*
@@ -349,6 +448,40 @@ yb_extract_pushdown_clauses(List *restrictinfo_list,
 		{
 			*idx_colrefs = list_concat(*idx_colrefs, colrefs);
 			*idx_remote_quals = lappend(*idx_remote_quals, ri->clause);
+		}
+	}
+}
+
+/*
+ * yb_extract_pushdown_clauses_from_index_predicate
+ *	  This functions extracts pushdown clauses from an index's predicate or
+ *	  expression list. This function is intended to be used in the context of
+ *	  index backfills where the pushable quals are pushed down to the main table
+ *	  (and not the index). Therefore this function does not populate index
+ *	  quals.
+ *
+ * Note - If you are modifying this function, consider changing
+ * function yb_extract_pushdown_clauses as well.
+ */
+void
+yb_extract_pushdown_clauses_from_index_predicate(List *expr_list, List **local_quals,
+												 List **rel_remote_quals, List **rel_colrefs,
+												 Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, expr_list)
+	{
+		Expr	   *expr = (Expr *) lfirst(lc);
+		List	   *colrefs = NIL;
+		bool		pushable = YbCanPushdownExpr(expr, &colrefs, relid);
+
+		if (!pushable)
+			*local_quals = lappend(*local_quals, expr);
+		else
+		{
+			*rel_colrefs = list_concat(*rel_colrefs, colrefs);
+			*rel_remote_quals = lappend(*rel_remote_quals, expr);
 		}
 	}
 }
@@ -571,7 +704,7 @@ YbLogUpdateMatrix(const YbUpdateAffectedEntities *affected_entities)
 	headers[0] = '-';
 	headers[1] = '\t';
 	prev_len = 2;				/* for '-\t' chars */
-	for (int j = 0; j < nentities; j++)
+	for (int j = 0; j < nfields; j++)
 	{
 		AttrNumber	attnum = affected_entities->col_info_list[j].attnum;
 
@@ -858,9 +991,10 @@ YbUpdateComputeIndexColumnReferences(const Relation rel,
 								  skip_entities);
 	}
 
+	List *index_list = RelationGetIndexList(rel);
 	ListCell   *lc = NULL;
 
-	foreach(lc, rel->rd_indexlist)
+	foreach(lc, index_list)
 	{
 		Oid			index_oid = lfirst_oid(lc);
 
@@ -897,20 +1031,19 @@ YbUpdateComputeIndexColumnReferences(const Relation rel,
 		 * over the respective expression trees. It is possible that the
 		 * expression or predicate isn't applicable to this update, but the cost
 		 * of validating that will be prohibitively expensive.
+		 * Note: It is not guaranteed that indexDesc will contain the expression
+		 * trees at this point. Therefore, the NULL values of rd_indpred or
+		 * rd_indexprs cannot be relied upon. Instead, directly lookup the
+		 * pg_index entry of the index which should have been cached by now.
+		 * This is done in YbComputeIndexExprOrPredicateAttrs().
 		 */
 		Bitmapset  *extraattrs = NULL;
 
-		if (indexDesc->rd_indpred)
-		{
-			YbComputeIndexExprOrPredicateAttrs(&extraattrs, indexDesc,
-											   Anum_pg_index_indpred, offset);
-		}
+		YbComputeIndexExprOrPredicateAttrs(&extraattrs, indexDesc,
+										   Anum_pg_index_indpred, offset);
 
-		if (indexDesc->rd_indexprs)
-		{
-			YbComputeIndexExprOrPredicateAttrs(&extraattrs, indexDesc,
-											   Anum_pg_index_indexprs, offset);
-		}
+		YbComputeIndexExprOrPredicateAttrs(&extraattrs, indexDesc,
+										   Anum_pg_index_indexprs, offset);
 
 		if (extraattrs)
 		{
@@ -979,4 +1112,24 @@ YbUpdateComputeForeignKeyColumnReferences(const Relation rel,
 		if (!pk_maybe_modified && !fkey_maybe_modified)
 			YbAddEntityToSkipList(etype, fkey->conoid, skip_entities);
 	}
+}
+
+/*
+ * Look up the hardcoded "server_uuid" column on 'relid' and return its
+ * AttrNumber. Errors if no such column exists or if it exists but is not of
+ * UUID type - a federated foreign table must expose it.
+ */
+AttrNumber
+yb_get_federated_tserver_uuid_attno(Oid relid)
+{
+	AttrNumber	attno = get_attnum(relid, "server_uuid");
+
+	if (attno == InvalidAttrNumber || get_atttype(relid, attno) != UUIDOID)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("federated foreign table \"%s\" must have a "
+						"\"server_uuid\" column of type UUID",
+						get_rel_name(relid))));
+
+	return attno;
 }

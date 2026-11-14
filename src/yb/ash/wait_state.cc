@@ -15,7 +15,12 @@
 
 #include <arpa/inet.h>
 
+#include "yb/common/common.messages.h"
+#include "yb/common/common.pb.h"
+
+#include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
+#include "yb/util/format.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/tostring.h"
 #include "yb/util/trace.h"
@@ -42,8 +47,8 @@ DEFINE_test_flag(bool, trace_ash_wait_code_updates, yb::kIsDebug,
     "Add a trace line whenever the wait state code is updated.");
 DEFINE_test_flag(uint32, yb_ash_sleep_at_wait_state_ms, 0,
     "How long to sleep/delay when entering a particular wait state.");
-DEFINE_test_flag(uint32, yb_ash_wait_code_to_sleep_at, 0,
-    "If enabled, add a sleep/delay when we enter the specified wait state.");
+DEFINE_test_flag(string, yb_ash_wait_code_to_sleep_at, "",
+    "Comma-separated list of wait state codes (as integers) at which to sleep/delay.");
 DEPRECATE_FLAG(bool, TEST_export_ash_uuids_as_hex_strings, "04_2024");
 DEFINE_test_flag(bool, ash_debug_aux, false, "Set ASH aux_info to the first 16 characters"
     " of the method tserver is running");
@@ -56,6 +61,25 @@ DEFINE_test_flag(string, yb_test_wait_event_aux_to_sleep_at_csv, "",
 
 namespace yb::ash {
 
+bool TEST_ShouldSleepAtWaitCode(WaitStateCode c) {
+  const auto& csv = FLAGS_TEST_yb_ash_wait_code_to_sleep_at;
+  if (csv.empty()) {
+    return false;
+  }
+  auto code_str = std::to_string(std::to_underlying(c));
+  for (size_t pos = 0; pos < csv.size();) {
+    auto end = csv.find(',', pos);
+    if (end == std::string::npos) {
+      end = csv.size();
+    }
+    if (csv.compare(pos, end - pos, code_str) == 0) {
+      return true;
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
 namespace {
 
 // The current wait_state_ for this thread.
@@ -63,7 +87,7 @@ thread_local WaitStateInfoPtr threadlocal_wait_state_;
 std::atomic_bool TEST_entered_wait_state_code_for_sleep{false};
 
 void MaybeSleepForTests(WaitStateInfo* state, WaitStateCode c) {
-  if (FLAGS_TEST_yb_ash_wait_code_to_sleep_at != std::to_underlying(c)) {
+  if (!TEST_ShouldSleepAtWaitCode(c)) {
     return;
   }
 
@@ -101,6 +125,14 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "A YSQL backend is waiting for a table write from DocDB.";
     case WaitStateCode::kWaitingOnTServer:
       return "A YSQL backend is waiting on TServer, check wait_event_aux for the RPC.";
+    case WaitStateCode::kTransactionCommit:
+      return "A YSQL backend is committing a transaction.";
+    case WaitStateCode::kTransactionTerminate:
+      return "A YSQL backend is terminating/rolling back a transaction.";
+    case WaitStateCode::kTransactionRollbackToSavepoint:
+      return "A YSQL backend is rolling back to a savepoint.";
+    case WaitStateCode::kTransactionCancel:
+      return "A YSQL backend is canceling a transaction.";
     case WaitStateCode::kOnCpu_Active:
       return "A rpc/task is being actively processed on a thread.";
     case WaitStateCode::kOnCpu_Passive:
@@ -115,6 +147,10 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kRetryableRequests_SaveToDisk:
       return "The in-memory state of the retryable requests is being saved to the disk. "
           "This generally happens in the background during a WAL log roll, or remote bootstrap.";
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
+      return "An rpc/task is waiting for an internal YSQL query to complete. This occurs during "
+          "features that use libpq internally, such as xCluster DDL replication, index backfills, "
+          "and global views.";
     case WaitStateCode::kMVCC_WaitForSafeTime:
       return "A read/write rpc is waiting for the safe time to be at least the desired read-time.";
     case WaitStateCode::kWaitForReadTime:
@@ -138,7 +174,7 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "Writing initial sys catalog snapshot during initdb.";
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
       return "DumpRunningRpcs is waiting on reactor threads.";
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
       return "A read/write rpc is waiting to identify conflicting transactions.";
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:
       return "A read/write rpc is waiting for conflicting transactions to complete.";
@@ -159,7 +195,10 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kSnapshot_RestoreCheckpoint:
       return "A snapshot operation is restoring a database checkpoint.";
     case WaitStateCode::kXCluster_WaitingForGetChanges:
-      return "XCluster Poller on target universe is waiting for changes from source universe.";
+      return "xCluster Poller on target universe is waiting for changes from source universe.";
+    case WaitStateCode::kXCluster_WaitForSafeTime:
+      return "A read rpc on target universe is waiting for the xCluster safe time to reach a "
+          "time when it can perform consistent reads.";
     case WaitStateCode::kRaft_WaitingForReplication:
       return "A write rpc is waiting for Raft replication.";
     case WaitStateCode::kRaft_ApplyingEdits:
@@ -176,6 +215,8 @@ std::string GetWaitStateDescription(WaitStateCode code) {
     case WaitStateCode::kReplicaState_TakeUpdateLock:
       return "A write/alter RPC needs to wait for the ReplicaState lock to replicate a "
           "batch of writes through Raft.";
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
+      return "A WaitForAsyncWrite rpc is waiting for a pipelined write to be Raft replicated.";
     case WaitStateCode::kRocksDB_ReadBlockFromFile:
       return "RocksDB is reading a block from a file.";
     case WaitStateCode::kRocksDB_OpenFile:
@@ -200,6 +241,9 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "RocksDB is waiting for a new iterator to be created.";
     case WaitStateCode::kRocksDB_CreateCheckpoint:
       return "RocksDB is creating a database checkpoint.";
+    case WaitStateCode::kXCluster_RateLimiter:
+      return "xCluster on source / target universe is slowing down due to rate limiter "
+          "throttling the replication rate.";
     case WaitStateCode::kYCQL_Parse:
       return "YCQL is parsing a query.";
     case WaitStateCode::kYCQL_Read:
@@ -216,6 +260,13 @@ std::string GetWaitStateDescription(WaitStateCode code) {
       return "YB client is looking up tablet information from the master.";
     case WaitStateCode::kYBClient_WaitingOnMaster:
       return "YB client is waiting on an RPC sent to the master.";
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
+      return "YB client is waiting for its pipelined writes to be Raft replicated before it can "
+             "commit the transaction.";
+    case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
+      return "Waiting for index backfill chunk to be processed.";
+    case WaitStateCode::kVectorIndex_Search:
+      return "The vector index is performing an approximate nearest neighbor search.";
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
 }
@@ -233,6 +284,7 @@ bool AshIsPGClass(ash::Class class_id) {
     case ash::Class::kTabletWait:
     case ash::Class::kRocksDB:
     case ash::Class::kCommon:
+    case ash::Class::kVectorIndex:
       return false;
   }
   FATAL_INVALID_ENUM_VALUE(ash::Class, class_id);
@@ -273,10 +325,26 @@ void AshMetadata::clear_rpc_request_id() {
   rpc_request_id = 0;
 }
 
+void AshMetadata::RootRequestIdToPB(AshMetadataPB* pb) const {
+  pb->set_root_request_id(root_request_id.data(), root_request_id.size());
+}
+
+void AshMetadata::RootRequestIdToPB(LWAshMetadataPB* pb) const {
+  pb->dup_root_request_id(root_request_id.AsSlice());
+}
+
+void AshMetadata::TopLevelNodeIdToPB(AshMetadataPB* pb) const {
+  pb->set_top_level_node_id(top_level_node_id.data(), top_level_node_id.size());
+}
+
+void AshMetadata::TopLevelNodeIdToPB(LWAshMetadataPB* pb) const {
+  pb->dup_top_level_node_id(top_level_node_id.AsSlice());
+}
+
 std::string AshMetadata::ToString() const {
   return YB_STRUCT_TO_STRING(
-      top_level_node_id, root_request_id, query_id, database_id,
-      rpc_request_id, client_host_port, addr_family, pid);
+      top_level_node_id, root_request_id, query_id, plan_id, database_id,
+      user_id, rpc_request_id, client_host_port, addr_family, pid);
 }
 
 std::string AshAuxInfo::ToString() const {
@@ -369,11 +437,11 @@ void WaitStateInfo::UpdateAuxInfo(const AshAuxInfo &aux) {
   aux_info_.UpdateFrom(aux);
 }
 
-void WaitStateInfo::UpdateTabletId(const TabletId& tablet_id) {
-  UpdateAuxInfo({.tablet_id = tablet_id});
+void WaitStateInfo::UpdateTabletId(TabletIdView tablet_id) {
+  UpdateAuxInfo({.tablet_id = TabletId(tablet_id)});
 }
 
-void WaitStateInfo::UpdateCurrentTabletId(const TabletId& tablet_id) {
+void WaitStateInfo::UpdateCurrentTabletId(TabletIdView tablet_id) {
   if (const auto& wait_state = CurrentWaitState()) {
     wait_state->UpdateTabletId(tablet_id);
   }
@@ -419,7 +487,7 @@ std::vector<WaitStatesDescription> WaitStateInfo::GetWaitStatesDescription() {
 }
 
 int WaitStateInfo::GetCircularBufferSizeInKiBs() {
-  int num_cpus = base::NumCPUs();
+  int num_cpus = NumEffectiveCPUs();
   int bytes;
   if (num_cpus <= 2) {
     bytes = 32_MB;
@@ -560,6 +628,10 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kIndexWrite:
     case WaitStateCode::kTableWrite:
     case WaitStateCode::kWaitingOnTServer:
+    case WaitStateCode::kTransactionCommit:
+    case WaitStateCode::kTransactionTerminate:
+    case WaitStateCode::kTransactionRollbackToSavepoint:
+    case WaitStateCode::kTransactionCancel:
       return WaitStateType::kRPCWait;
 
     case WaitStateCode::kOnCpu_Active:
@@ -577,6 +649,8 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kMVCC_WaitForSafeTime:
     case WaitStateCode::kBackfillIndex_WaitForAFreeSlot:
     case WaitStateCode::kWaitForReadTime:
+    case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
+    case WaitStateCode::kXCluster_WaitForSafeTime:
       return WaitStateType::kWaitOnCondition;
 
     case WaitStateCode::kCreatingNewTablet:
@@ -584,6 +658,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
       return WaitStateType::kDiskIO;
 
     case WaitStateCode::kTransactionStatusCache_DoGetCommitData:
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
       return WaitStateType::kRPCWait;
 
     case WaitStateCode::kWaitForYSQLBackendsCatalogVersion:
@@ -597,7 +672,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kRemoteBootstrap_RateLimiter:
       return WaitStateType::kWaitOnCondition;
 
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
       return WaitStateType::kRPCWait;
 
     case WaitStateCode::kLockedBatchEntry_Lock:
@@ -605,6 +680,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
       return WaitStateType::kLock;
 
     case WaitStateCode::kRaft_WaitingForReplication:
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
     case WaitStateCode::kRemoteBootstrap_StartRemoteSession:
     case WaitStateCode::kRemoteBootstrap_FetchData:
     case WaitStateCode::kXCluster_WaitingForGetChanges:
@@ -641,6 +717,7 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
 
     case WaitStateCode::kRocksDB_RateLimiter:
     case WaitStateCode::kRocksDB_WaitForSubcompaction:
+    case WaitStateCode::kXCluster_RateLimiter:
       return WaitStateType::kWaitOnCondition;
 
     case WaitStateCode::kRocksDB_NewIterator:
@@ -656,7 +733,11 @@ WaitStateType GetWaitStateType(WaitStateCode code) {
     case WaitStateCode::kYBClient_WaitingOnDocDB:
     case WaitStateCode::kYBClient_LookingUpTablet:
     case WaitStateCode::kYBClient_WaitingOnMaster:
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
       return WaitStateType::kRPCWait;
+
+    case WaitStateCode::kVectorIndex_Search:
+      return WaitStateType::kCpu;
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
 }
@@ -671,6 +752,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kYBClient_WaitingOnDocDB:
     case WaitStateCode::kYBClient_LookingUpTablet:
     case WaitStateCode::kYBClient_WaitingOnMaster:
+    case WaitStateCode::kYBClient_WaitingForPipelinedWrites:
     case WaitStateCode::kRetryableRequests_SaveToDisk:
     case WaitStateCode::kMVCC_WaitForSafeTime:
     case WaitStateCode::kLockedBatchEntry_Lock:
@@ -681,7 +763,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kWaitForYSQLBackendsCatalogVersion:
     case WaitStateCode::kWriteSysCatalogSnapshotToDisk:
     case WaitStateCode::kDumpRunningRpc_WaitOnReactor:
-    case WaitStateCode::kConflictResolution_ResolveConficts:
+    case WaitStateCode::kConflictResolution_ResolveConflicts:
     case WaitStateCode::kConflictResolution_WaitOnConflictingTxns:
     case WaitStateCode::kRemoteBootstrap_FetchData:
     case WaitStateCode::kRemoteBootstrap_StartRemoteSession:
@@ -692,6 +774,7 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kSnapshot_CleanupSnapshotDir:
     case WaitStateCode::kSnapshot_RestoreCheckpoint:
     case WaitStateCode::kRaft_WaitingForReplication:
+    case WaitStateCode::kRaft_WaitingForPipelinedReplication:
     case WaitStateCode::kRaft_ApplyingEdits:
     case WaitStateCode::kWAL_Append:
     case WaitStateCode::kWAL_Sync:
@@ -710,6 +793,10 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kRocksDB_NewIterator:
     case WaitStateCode::kRocksDB_CreateCheckpoint:
     case WaitStateCode::kXCluster_WaitingForGetChanges:
+    case WaitStateCode::kBackfillIndex_WaitToBackfillTablet:
+    case WaitStateCode::kXCluster_RateLimiter:
+    case WaitStateCode::kXCluster_WaitForSafeTime:
+    case WaitStateCode::kVectorIndex_Search:
       return "This contains tablet ID.";
 
     case WaitStateCode::kYCQL_Parse:
@@ -722,14 +809,27 @@ const char* GetWaitStateAuxDescription(WaitStateCode code) {
     case WaitStateCode::kWaitingOnTServer:
       return "Name of the PgClient - TServer RPC.";
 
-    case WaitStateCode::kYSQLReserved:
     case WaitStateCode::kCatalogRead:
-    case WaitStateCode::kIndexRead:
-    case WaitStateCode::kTableRead:
-    case WaitStateCode::kStorageFlush:
     case WaitStateCode::kCatalogWrite:
-    case WaitStateCode::kIndexWrite:
+      return "OID of the catalog relation which is read or written. It is empty when a single "
+             "request covers more than one catalog relation, which is the case for the catalog "
+             "prefetching done when a connection starts.";
+
+    case WaitStateCode::kTableRead:
     case WaitStateCode::kTableWrite:
+    case WaitStateCode::kIndexRead:
+    case WaitStateCode::kIndexWrite:
+    case WaitStateCode::kStorageFlush:
+      return "OID of the relation which the request is sent to. It is empty when a single "
+             "request covers more than one relation, which is the case for a flush of buffered "
+             "writes to several relations.";
+
+    case WaitStateCode::kYSQLReserved:
+    case WaitStateCode::kTransactionCommit:
+    case WaitStateCode::kTransactionTerminate:
+    case WaitStateCode::kTransactionRollbackToSavepoint:
+    case WaitStateCode::kTransactionCancel:
+    case WaitStateCode::kWaitForInternalYSQLQueryCompletion:
       return "";
   }
   FATAL_INVALID_ENUM_VALUE(WaitStateCode, code);
@@ -742,6 +842,7 @@ WaitStateTracker raft_log_appender_wait_states_tracker;
 WaitStateTracker pg_shared_memory_perform_tracker;
 WaitStateTracker pg_shared_memory_acquire_object_lock_tracker;
 WaitStateTracker xcluster_poller_tracker;
+WaitStateTracker min_running_hybrid_time_tracker;
 
 }  // namespace
 
@@ -763,6 +864,10 @@ WaitStateTracker& SharedMemoryPgAcquireObjectLockTracker() {
 
 WaitStateTracker& XClusterPollerTracker() {
   return xcluster_poller_tracker;
+}
+
+WaitStateTracker& MinRunningHybridTimeTracker() {
+  return min_running_hybrid_time_tracker;
 }
 
 }  // namespace yb::ash

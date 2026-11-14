@@ -17,16 +17,20 @@
 #include <boost/preprocessor/cat.hpp>
 #include <boost/preprocessor/stringize.hpp>
 
+#include "yb/gutil/sysinfo.h"
+
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_log.h"
 #include "yb/util/tcmalloc_impl_util.h"
 
 #if YB_GPERFTOOLS_TCMALLOC
 #include <gperftools/heap-profiler.h>
 #endif
 
-using yb::operator"" _MB;
+using yb::operator""_MB;
 
 DEFINE_NON_RUNTIME_int64(server_tcmalloc_max_total_thread_cache_bytes, -1,
     "Total number of bytes to use for the thread cache for tcmalloc across all threads in the "
@@ -78,7 +82,7 @@ DECLARE_string(tmp_dir);
 
 namespace yb {
 
-int64_t GetTCMallocProperty(const char* prop) {
+uint64_t GetTCMallocProperty(const char* prop) {
 #if YB_TCMALLOC_ENABLED
   size_t value = 0;
 #if YB_GOOGLE_TCMALLOC
@@ -105,7 +109,7 @@ int64_t GetTCMallocProperty(const char* prop) {
 }
 
 int64_t GetTCMallocPhysicalBytesUsed() {
-  const char* property_name;
+  const char* property_name = "";
 #if YB_GOOGLE_TCMALLOC
   // In Google tcmalloc, this is calculated as
   //
@@ -169,6 +173,38 @@ void TCMallocReleaseMemoryToSystem(int64_t bytes) {
 #endif
 #if YB_GPERFTOOLS_TCMALLOC
   MallocExtension::instance()->ReleaseToSystem(bytes);
+#endif
+}
+
+void TCMallocReleaseMemoryToSystemWithLookbacks(
+    int64_t bytes, int64_t short_interval_ms, int64_t long_interval_ms) {
+#if YB_GOOGLE_TCMALLOC
+  const auto short_interval = tcmalloc::MallocExtension::GetSkipSubreleaseShortInterval();
+  const auto long_interval = tcmalloc::MallocExtension::GetSkipSubreleaseLongInterval();
+  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(
+      absl::Milliseconds(short_interval_ms));
+  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(absl::Milliseconds(long_interval_ms));
+  TCMallocReleaseMemoryToSystem(bytes);
+  tcmalloc::MallocExtension::SetSkipSubreleaseShortInterval(short_interval);
+  tcmalloc::MallocExtension::SetSkipSubreleaseLongInterval(long_interval);
+#else
+  TCMallocReleaseMemoryToSystem(bytes);
+#endif
+}
+
+void TCMallocReleaseMemoryToSystemIgnoringRecentDemand(int64_t bytes) {
+  TCMallocReleaseMemoryToSystemWithLookbacks(bytes, 0, 0);
+}
+
+void TCMallocDrainCpuCaches() {
+#if YB_GOOGLE_TCMALLOC
+  if (!tcmalloc::MallocExtension::PerCpuCachesActive()) {
+    return;
+  }
+  static const int num_cpus = base::MaxCPUIndex() + 1;
+  for (int cpu = 0; cpu < num_cpus; ++cpu) {
+    tcmalloc::MallocExtension::ReleaseCpuMemory(cpu);
+  }
 #endif
 }
 
@@ -239,7 +275,7 @@ void ConfigureTCMalloc(int64_t mem_limit) {
   }
 
   if (FLAGS_heap_profile_path.empty()) {
-    const auto path = strings::Substitute(
+    const auto path = Format(
         "$0/$1.$2", FLAGS_tmp_dir, google::ProgramInvocationShortName(), getpid());
     CHECK_OK(SET_FLAG_DEFAULT_AND_CURRENT(heap_profile_path, path));
   }

@@ -32,8 +32,10 @@
 #include "yb/rocksdb/util/histogram.h"
 #include "yb/rocksdb/util/stop_watch.h"
 
+#include "yb/util/format.h"
 #include "yb/util/priority_thread_pool.h"
 #include "yb/util/stats/iostats_context_imp.h"
+#include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_kill.h"
@@ -69,8 +71,9 @@ Status RandomAccessFileReader::Read(uint64_t offset, size_t n, Slice* result,
   uint64_t elapsed = 0;
   auto* effective_statistics = statistics ? statistics : stats_;
   {
-    StopWatch sw(env_, effective_statistics, hist_type_,
-                 (effective_statistics != nullptr) ? &elapsed : nullptr);
+    StopWatchMicro sw(
+        env_, effective_statistics, hist_type_,
+        (effective_statistics != nullptr) ? &elapsed : nullptr);
     IOSTATS_TIMER_GUARD(read_nanos);
     s = file_->Read(offset, n, result, scratch);
     IOSTATS_ADD_IF_POSITIVE(bytes_read, result->size());
@@ -88,8 +91,9 @@ Status RandomAccessFileReader::ReadAndValidate(
   uint64_t elapsed = 0;
   auto* effective_statistics = statistics ? statistics : stats_;
   {
-    StopWatch sw(env_, effective_statistics, hist_type_,
-                 (effective_statistics != nullptr) ? &elapsed : nullptr);
+    StopWatchMicro sw(
+        env_, effective_statistics, hist_type_,
+        (effective_statistics != nullptr) ? &elapsed : nullptr);
     IOSTATS_TIMER_GUARD(read_nanos);
     constexpr auto kMaxReadAttempts = 2;
     for (size_t read_attempt = 1; read_attempt <= kMaxReadAttempts; ++read_attempt) {
@@ -246,11 +250,12 @@ Status WritableFileWriter::Flush() {
     }
   }
 
-  s = writable_file_->Flush();
-
-  if (!s.ok()) {
-    return s;
-  }
+  // Note: we intentionally do not call writable_file_->Flush() here. Historically the rocksdb
+  // PosixWritableFile::Flush() was a no-op; the unified yb::PosixWritableFile::Flush() issues a
+  // sync_file_range() writeback over the whole file on every call, which regresses write-heavy
+  // workloads. RocksDB paces writeback itself through the bytes_per_sync_ RangeSync() below and
+  // achieves durability via Sync(), so an unconditional per-flush writeback is both redundant and
+  // harmful here.
 
   // sync OS cache to disk for every bytes_per_sync_
   // TODO: give log file and sst file different options (log

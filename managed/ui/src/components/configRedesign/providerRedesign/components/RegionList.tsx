@@ -24,7 +24,7 @@ import {
   RbacValidator
 } from '../../../../redesign/features/rbac/common/RbacApiPermValidator';
 import { ApiPermissionMap } from '../../../../redesign/features/rbac/ApiAndUserPermMapping';
-import ErrorIcon from '../../../../redesign/assets/error.svg';
+import ErrorIcon from '../../../../redesign/assets/error.svg?img';
 
 import { ValidationErrMsgDelimiter } from '../forms/utils';
 import { SupportedRegionField } from '../forms/configureRegion/types';
@@ -123,7 +123,8 @@ const contextualHelpers = ({
   switch (providerCode) {
     case ProviderCode.AWS:
     case ProviderCode.AZU:
-    case ProviderCode.GCP: {
+    case ProviderCode.GCP:
+    case ProviderCode.OCI: {
       const handleViewRegion = (regionField: CloudVendorRegionField) => {
         setRegionSelection(regionField);
         showEditRegionFormModal(RegionOperation.VIEW);

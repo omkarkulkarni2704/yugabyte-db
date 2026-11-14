@@ -15,16 +15,19 @@ import {
   RunTimeConfigEntry,
   StorageType
 } from '../../../utils/dto';
-import { isEphemeralAwsStorageInstance } from '../InstanceTypeField/InstanceTypeFieldHelper';
+import { isEphemeralStorageInstance } from '../InstanceTypeField/InstanceTypeFieldHelper';
 import { RuntimeConfigKey } from '../../../../../../helpers/constants';
 
 export const IO1_DEFAULT_DISK_IOPS = 1000;
 export const IO1_MAX_DISK_IOPS = 64000;
 
+export const IO2_DEFAULT_DISK_IOPS = 1000;
+export const IO2_MAX_DISK_IOPS = 256000;
+
 export const GP3_DEFAULT_DISK_IOPS = 3000;
-export const GP3_MAX_IOPS = 16000;
+export const GP3_MAX_IOPS = 80000;
 export const GP3_DEFAULT_DISK_THROUGHPUT = 125;
-export const GP3_MAX_THROUGHPUT = 1000;
+export const GP3_MAX_THROUGHPUT = 2000;
 export const GP3_IOPS_TO_MAX_DISK_THROUGHPUT = 4;
 
 export const UltraSSD_DEFAULT_DISK_IOPS = 3000;
@@ -62,11 +65,13 @@ export interface StorageTypeOption {
 export const DEFAULT_STORAGE_TYPES = {
   [CloudType.aws]: StorageType.GP3,
   [CloudType.gcp]: StorageType.Persistent,
-  [CloudType.azu]: StorageType.Premium_LRS
+  [CloudType.azu]: StorageType.Premium_LRS,
+  [CloudType.oci]: StorageType.OCI_BALANCED
 };
 
 export const AWS_STORAGE_TYPE_OPTIONS: StorageTypeOption[] = [
   { value: StorageType.IO1, label: 'IO1' },
+  { value: StorageType.IO2, label: 'IO2' },
   { value: StorageType.GP2, label: 'GP2' },
   { value: StorageType.GP3, label: 'GP3' }
 ];
@@ -104,6 +109,8 @@ export const getMaxDiskIops = (storageType: StorageType, volumeSize: number) => 
   switch (storageType) {
     case StorageType.IO1:
       return IO1_MAX_DISK_IOPS;
+    case StorageType.IO2:
+      return IO2_MAX_DISK_IOPS;
     case StorageType.UltraSSD_LRS:
       return volumeSize * UltraSSD_DISK_IOPS_MAX_PER_GB;
     case StorageType.PremiumV2_LRS:
@@ -157,6 +164,8 @@ export const getStorageTypeOptions = (
 export const getIopsByStorageType = (storageType: StorageType) => {
   if (storageType === StorageType.IO1) {
     return IO1_DEFAULT_DISK_IOPS;
+  }else if (storageType === StorageType.IO2) {
+      return IO2_DEFAULT_DISK_IOPS;
   } else if (storageType === StorageType.GP3) {
     return GP3_DEFAULT_DISK_IOPS;
   } else if (storageType === StorageType.UltraSSD_LRS) {
@@ -247,8 +256,8 @@ const getVolumeSize = (instance: InstanceType, providerRuntimeConfigs: any) => {
 
 const getStorageType = (instance: InstanceType, providerRuntimeConfigs: any) => {
   let storageType = null;
-  if (isEphemeralAwsStorageInstance(instance))
-    //aws ephemeral storage
+  if (isEphemeralStorageInstance(instance))
+    // local NVMe / AWS instance store
     return storageType;
 
   if (instance.providerCode === CloudType.aws) {
@@ -263,6 +272,8 @@ const getStorageType = (instance: InstanceType, providerRuntimeConfigs: any) => 
     storageType = providerRuntimeConfigs?.configEntries?.find(
       (c: RunTimeConfigEntry) => c.key === RuntimeConfigKey.AZURE_DEFAULT_STORAGE_TYPE
     )?.value;
+  } else if (instance.providerCode === CloudType.oci) {
+    storageType = DEFAULT_STORAGE_TYPES[CloudType.oci];
   }
   return storageType;
 };
@@ -277,7 +288,7 @@ export const getDeviceInfoFromInstance = (
 
   const { volumeDetailsList } = instance.instanceTypeDetails;
   const volumeSize = volumeDetailsList[0].volumeSizeGB;
-  const defaultInstanceVolumeSize = isEphemeralAwsStorageInstance(instance)
+  const defaultInstanceVolumeSize = isEphemeralStorageInstance(instance)
     ? volumeSize
     : getVolumeSize(instance, providerRuntimeConfigs);
   const storageType = isEditMode

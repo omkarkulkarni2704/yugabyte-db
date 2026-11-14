@@ -25,6 +25,14 @@ struct od_client_ctl {
 
 #define OD_CLIENT_MAX_PEERLEN 128
 
+/*
+ * YB: Largest client certificate (DER) that conn mgr forwards to Postgres.
+ * base64 inflates it by roughly 4/3, and the encoded certificate has to share
+ * Postgres' 10000 byte startup packet budget (MAX_STARTUP_PACKET_LENGTH) with
+ * the user, database and GUC parameters.
+ */
+#define YB_CLIENT_CERT_DER_MAX 4096
+
 struct od_client {
 	od_client_state_t state;
 	od_pool_client_type_t type;
@@ -44,7 +52,20 @@ struct od_client {
 	uint64_t time_last_active;
 
 	kiwi_be_startup_t startup;
-	kiwi_vars_t vars;
+	/*
+	 * YB: All GUC settings sent in startup packet other than
+	 * user, database & replication. This includes GUC settings
+	 * set via the `options` arg in the startup packet - these
+	 * are stored as a raw string, without parsing.
+	 * Because of this, GUC lookups should not be done against
+	 * yb_startup_settings.
+	 */
+	kiwi_vars_t yb_startup_settings;
+
+	/* YB: vars set through startup packet */
+	kiwi_vars_t yb_vars_startup;
+	/* YB: vars set through SET statements */
+	kiwi_vars_t yb_vars_session;
 	kiwi_key_t key;
 
 	od_server_t *server;
@@ -87,16 +108,25 @@ struct od_client {
 	 */
 	od_client_t *yb_external_client;
 
-	/* logical client version of the client. This field is populated 
-	 * after successful authentication via auth backend.
+	/* 
+	 * YB: logical client version of the client. This field is populated 
+	 * after successful authentication via auth backend or passthrough
 	 */
-	int64_t logical_client_version;
+	int64_t yb_logical_client_version;
 
 	/*
 	 * This stores the last unnamed prepared statement.
 	 * Fields are NULL/0 if no such case.
 	 */
 	kiwi_prepared_statement_t yb_unnamed_prep_stmt;
+
+	/*
+	 * YB: The client's leaf certificate (DER), captured during the
+	 * client to conn mgr TLS handshake. Allocated by i2d_X509;
+	 * free with OPENSSL_free().
+	 */
+	unsigned char *yb_client_cert_der;
+	int yb_client_cert_der_len;
 };
 
 static const size_t OD_CLIENT_DEFAULT_HASHMAP_SZ = 420;
@@ -135,7 +165,9 @@ static inline void od_client_init(od_client_t *client)
 #endif
 
 	kiwi_be_startup_init(&client->startup);
-	kiwi_vars_init(&client->vars);
+	kiwi_vars_init(&client->yb_startup_settings, false);
+	kiwi_vars_init(&client->yb_vars_startup, false);
+	kiwi_vars_init(&client->yb_vars_session, true);
 	kiwi_key_init(&client->key);
 
 	od_io_init(&client->io);
@@ -155,8 +187,10 @@ static inline void od_client_init(od_client_t *client)
 
 	client->yb_is_authenticating = false;
 	client->yb_external_client = NULL;
-	client->logical_client_version = 0;
+	client->yb_logical_client_version = 0;
 	yb_prepared_statement_init(&client->yb_unnamed_prep_stmt);
+	client->yb_client_cert_der = NULL;
+	client->yb_client_cert_der_len = 0;
 }
 
 static inline od_client_t *od_client_allocate(void)
@@ -179,15 +213,20 @@ static inline void od_client_free(od_client_t *client)
 	if (client->prep_stmt_ids) {
 		od_hashmap_free(client->prep_stmt_ids);
 	}
-	if (client->vars.vars) {
-		free(client->vars.vars);
-		client->vars.vars = NULL;
-	}
+	kiwi_be_startup_free(&client->startup);
+	yb_kiwi_vars_free(&client->yb_vars_startup);
+	yb_kiwi_vars_free(&client->yb_vars_session);
+	yb_kiwi_vars_free(&client->yb_startup_settings);
 	if (client->deploy_err) {
 		free(client->deploy_err);
 		client->deploy_err = NULL;
 	}
 	yb_prepared_statement_free(&client->yb_unnamed_prep_stmt);
+	if (client->yb_client_cert_der) {
+		OPENSSL_free(client->yb_client_cert_der);
+		client->yb_client_cert_der = NULL;
+		client->yb_client_cert_der_len = 0;
+	}
 	free(client);
 }
 

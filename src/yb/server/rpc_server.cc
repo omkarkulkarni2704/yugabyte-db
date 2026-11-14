@@ -84,9 +84,10 @@ RpcServer::RpcServer(const std::string& name, RpcServerOptions opts,
         LOG(INFO) << "yb::server::RpcServer created at " << this;
       }
 
-RpcServer::~RpcServer() {
-  Shutdown();
-}
+// The RPC server does not own the messenger and all of its state lives in the messenger, so there
+// is nothing to clean up here. RpcServerBase shuts the messenger down before destroying it, which
+// also destroys the messenger before this object, so touching it here would be a use after free.
+RpcServer::~RpcServer() = default;
 
 string RpcServer::ToString() const {
   // TODO: include port numbers, etc.
@@ -130,10 +131,21 @@ Status RpcServer::RegisterService(size_t queue_limit,
   const scoped_refptr<MetricEntity>& metric_entity = messenger_->metric_entity();
   string service_name = service->service_name();
 
-  rpc::ThreadPool& thread_pool = messenger_->ThreadPool(priority);
-
   scoped_refptr<rpc::ServicePool> service_pool(new rpc::ServicePool(
-      queue_limit, &thread_pool, &messenger_->scheduler(), std::move(service), metric_entity));
+      queue_limit,
+      [this, priority](rpc::ThreadPoolTag tag) {
+        if (priority == rpc::ServicePriority::kNormal) {
+          auto result = messenger_->TaggedThreadPool(tag);
+          if (result.ok()) {
+            return *result;
+          } else {
+            // Could be shutting down.
+            LOG(WARNING) << "Failed to get thread pool with tag " << tag << ": " << result.status();
+          }
+        }
+        return messenger_->ThreadPoolPtr(priority);
+      },
+      &messenger_->scheduler(), std::move(service), metric_entity));
   RETURN_NOT_OK(messenger_->RegisterService(service_name, service_pool));
   return Status::OK();
 }
@@ -167,14 +179,6 @@ Status RpcServer::Start() {
   LOG(INFO) << "RPC server started. Bound to: " << bound_addrs_str;
 
   return Status::OK();
-}
-
-void RpcServer::Shutdown() {
-  if (messenger_) {
-    messenger_->ShutdownThreadPools();
-    messenger_->ShutdownAcceptor();
-    messenger_->UnregisterAllServices();
-  }
 }
 
 const rpc::ServicePool* RpcServer::TEST_service_pool(const string& service_name) const {

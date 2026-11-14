@@ -35,16 +35,18 @@
 #include <csignal>
 #include <string>
 
+#include "yb/common/version_info.h"
+
 #include "yb/gutil/cpu.h"
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
+
 #include "yb/util/env.h"
 #include "yb/util/env_util.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/path_util.h"
 #include "yb/util/status.h"
-#include "yb/common/version_info.h"
 
 #if defined(__linux__)
 #include <sys/prctl.h>
@@ -53,7 +55,8 @@
 using std::string;
 
 DEFINE_NON_RUNTIME_string(fs_data_dirs, "",
-              "Comma-separated list of data directories. This argument must be specified.");
+    "Comma-separated list of data directories.  These must be absolute paths.  This argument "
+    "must be specified.");
 TAG_FLAG(fs_data_dirs, stable);
 
 DEFINE_NON_RUNTIME_bool(stop_on_parent_termination, false,
@@ -75,15 +78,17 @@ void ShowVersionAndExit() {
   exit(0);
 }
 // REGISTER_CALLBACK cannot be used since this flag is defined in the gflags library.
+// NOLINTBEGIN(cppcoreguidelines-interfaces-global-init)
 auto show_version_callback = flags_callback_internal::RegisterGlobalFlagUpdateCallback(
     &FLAGS_version, "ShowVersionAndExit", &ShowVersionAndExit);
+// NOLINTEND(cppcoreguidelines-interfaces-global-init)
 
 }  // namespace
 
 const char* kTopLevelDataDirName = "yb-data";
 
 Status BadCPUStatus(const base::CPU& cpu, const char* instruction_set) {
-  return STATUS(NotSupported, strings::Substitute(
+  return STATUS(NotSupported, Format(
       "The CPU on this system ($0) does not support the $1 instruction "
       "set which is required for running YB.",
       cpu.cpu_brand(), instruction_set));
@@ -121,7 +126,7 @@ Status SetupLogDir(const std::string& server_type) {
     Status s = SetupRootDir(Env::Default(), data_paths[0], server_type, &out_dir, &created);
     if (!s.ok()) {
       return STATUS(
-          InvalidArgument, strings::Substitute(
+          InvalidArgument, Format(
           "Cannot create directory for logging, please check the --fs_data_dirs parameter "
           "(Passed: $0). Path does not exist: $1\nDetails: $2",
           FLAGS_fs_data_dirs, data_paths[0], s.ToString()));
@@ -153,6 +158,7 @@ Status InitYB(const std::string &server_type, const char* argv0) {
   RETURN_NOT_OK(CheckCPUFlags());
   RETURN_NOT_OK(SetupLogDir(server_type));
   RETURN_NOT_OK(VersionInfo::Init());
+  SetFatalDetailsHeader(VersionInfo::GetShortVersionString());
   SetGLogHeader();
   InitGoogleLoggingSafe(argv0);
   return Status::OK();

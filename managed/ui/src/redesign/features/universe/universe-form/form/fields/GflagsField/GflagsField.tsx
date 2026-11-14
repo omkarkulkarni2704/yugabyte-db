@@ -35,10 +35,10 @@ import { api, QUERY_KEY } from '../../../../../../utils/api';
 import { isVersionPGSupported } from '../../../utils/helpers';
 import { GFLAG_GROUPS } from '../../../../../../helpers/constants';
 //Icons
-import Edit from '../../../../../../assets/edit_pen.svg';
-import Close from '../../../../../../assets/close.svg';
-import Plus from '../../../../../../assets/plus.svg';
-import MoreIcon from '../../../../../../assets/ellipsis.svg';
+import EditIcon from '../../../../../../assets/edit_pen.svg?img';
+import CloseIcon from '../../../../../../assets/close.svg?img';
+import PlusIcon from '../../../../../../assets/plus.svg?img';
+import MoreIcon from '../../../../../../assets/ellipsis.svg?img';
 import '../../../../../../../components/universes/UniverseForm/UniverseForm.scss';
 
 /* TODO :
@@ -238,7 +238,7 @@ export const GFlagsField = ({
           const newFlagArr: Gflag[] = [];
           if (Object.keys(formValues).length > 0) {
             Object.entries(formValues).forEach(([key, val]) => {
-              const obj = { Name: key, [values?.server]: val };
+              const obj = { Name: key, [values?.server]: val, isNewlyAdded: true };
               checkExistsAndPush(obj);
               newFlagArr.push(obj);
             });
@@ -258,8 +258,11 @@ export const GFlagsField = ({
       case ADD_GFLAG: {
         const obj: AddGFlagConfObject = {
           Name: values?.flagname,
-          [values?.server]: values?.flagvalue
+          [values?.server]: values?.flagvalue,
+          isNewlyAdded: true
         };
+        if (values?.tags !== null) obj.tags = values.tags;
+        if (values?.requiresRestart !== null) obj.requiresRestart = values.requiresRestart;
         if (MULTILINE_GFLAGS_ARRAY.includes(values?.server)) {
           // In case of any multi-line csv flags, the below variables
           // will have concatenated string and preview flag value to be displayed
@@ -346,7 +349,7 @@ export const GFlagsField = ({
               }
             >
               <Button bsClass="flag-icon-button mb-2" onClick={() => remove(index)}>
-                <img alt="Remove" src={Close} width="22" />
+                <img alt="Remove" src={CloseIcon} width="22" />
               </Button>
             </OverlayTrigger>
             &nbsp;
@@ -448,7 +451,7 @@ export const GFlagsField = ({
                     bsClass="flag-icon-button mr-10 mb-2"
                     onClick={() => handleSelectedOption(modalProps)}
                   >
-                    <img alt="Edit" src={Edit} width="20" />
+                    <img alt="Edit" src={EditIcon} width="20" />
                   </Button>
                 </OverlayTrigger>
               )}
@@ -469,7 +472,7 @@ export const GFlagsField = ({
                     handleRemoveFlag(row, index, server, checkFlagExistsOnOtherServer(server))
                   }
                 >
-                  <img alt="Remove" src={Close} width="22" />
+                  <img alt="Remove" src={CloseIcon} width="22" />
                 </Button>
               </OverlayTrigger>
             </div>
@@ -498,7 +501,7 @@ export const GFlagsField = ({
               bsClass="flag-icon-button display-inline-flex mb-2"
               onClick={() => handleSelectedOption(modalProps)}
             >
-              <img alt="Add" src={Plus} width="20" />
+              <img alt="Add" src={PlusIcon} width="20" />
               <span className="add-label">{t('universeForm.gFlags.addValue')}</span>
             </Button>
           )}
@@ -518,7 +521,7 @@ export const GFlagsField = ({
           tableStyle={{ overflow: 'scroll' }}
         >
           <TableHeaderColumn
-            width={isReadReplica ? '60%' : '40%'}
+            width={isReadReplica ? '50%' : '30%'}
             dataField="Name"
             dataFormat={nameFormatter}
             isKey
@@ -527,7 +530,7 @@ export const GFlagsField = ({
           </TableHeaderColumn>
           <TableHeaderColumn
             dataField="TSERVER"
-            width={isReadReplica ? '40%' : '30%'}
+            width={isReadReplica ? '30%' : '25%'}
             dataFormat={(cell, row, e, index) => valueFormatter(cell, row, index, TSERVER)}
           >
             <span className="header-title">{t('universeForm.gFlags.tServerValue')}</span>
@@ -535,7 +538,7 @@ export const GFlagsField = ({
           {!isReadReplica && (
             <TableHeaderColumn
               dataField="MASTER"
-              width="30%"
+              width="25%"
               dataFormat={(cell, row, e, index) => valueFormatter(cell, row, index, MASTER)}
             >
               <span className="header-title">{t('universeForm.gFlags.masterValue')}</span>

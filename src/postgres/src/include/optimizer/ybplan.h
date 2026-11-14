@@ -31,8 +31,6 @@
 
 bool		YBCIsSingleRowModify(PlannedStmt *pstmt);
 
-bool		YbCanSkipFetchingTargetTupleForModifyTable(ModifyTable *modifyTable);
-
 bool		YBCAllPrimaryKeysProvided(Relation rel, Bitmapset *attrs);
 
 bool		is_index_only_attribute_nums(List *colrefs, IndexOptInfo *indexinfo,
@@ -42,7 +40,12 @@ extern void yb_extract_pushdown_clauses(List *restrictinfo_list,
 										IndexOptInfo *indexinfo, bool bitmapindex,
 										List **local_quals, List **rel_remote_quals,
 										List **rel_colrefs, List **idx_remote_quals,
-										List **idx_colrefs, Oid relid);
+										List **idx_colrefs, Oid relid,
+										Bitmapset *non_pushable_attnums);
+
+extern void yb_extract_pushdown_clauses_from_index_predicate(List *expr_list, List **local_quals,
+													   List **rel_remote_quals, List **rel_colrefs,
+													   Oid relid);
 
 /* YbSkippableEntities helper functions */
 extern YbSkippableEntities *YbInitSkippableEntities(List *no_update_index_list);
@@ -56,3 +59,10 @@ extern void YbClearSkippableEntities(YbSkippableEntities *skip_entities);
 extern struct YbUpdateAffectedEntities *YbComputeAffectedEntitiesForRelation(ModifyTable *modifyTable,
 																			 const Relation rel,
 																			 Bitmapset *update_attrs);
+
+extern AttrNumber yb_get_federated_tserver_uuid_attno(Oid relid);
+
+struct PlannerInfo;
+
+extern bool YbIocPushdownPossible(struct PlannerInfo *root,
+								  ModifyTable *node);

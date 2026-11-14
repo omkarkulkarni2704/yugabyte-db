@@ -19,7 +19,6 @@
 
 #include "yb/gutil/bits.h"
 #include "yb/gutil/strings/human_readable.h"
-#include "yb/gutil/sysinfo.h"
 
 #include "yb/rocksdb/cache.h"
 #include "yb/rocksdb/memory_monitor.h"
@@ -31,9 +30,12 @@
 #include "yb/tserver/server_main_util.h"
 
 #include "yb/util/background_task.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/mem_tracker.h"
+#include "yb/util/size_literals.h"
 #include "yb/util/status_log.h"
 
 using namespace std::literals;
@@ -98,9 +100,12 @@ TAG_FLAG(db_block_cache_num_shard_bits, advanced);
 DEFINE_test_flag(bool, pretend_memory_exceeded_enforce_flush, false,
                   "Always pretend memory has been exceeded to enforce background flush.");
 
+DEFINE_NON_RUNTIME_int64(read_wal_memory_bytes, 512_MB,
+    "Limit on amount of memory used to hold WAL records temporarily read in from disk; -1 means "
+    "no limit.");
+
 namespace yb::tserver {
 
-using strings::Substitute;
 
 namespace {
 
@@ -173,7 +178,7 @@ int64_t GetTargetBlockCacheSize(int32_t default_block_cache_size_percentage) {
   if (target_block_cache_size_bytes == DB_CACHE_SIZE_USE_PERCENTAGE) {
     // Check some bounds.
     CHECK(target_block_cache_size_percentage > 0 && target_block_cache_size_percentage <= 100)
-        << Substitute(
+        << Format(
                "tablet_block_cache_size_percentage must be between 0 and 100. Current value: "
                "$0",
                target_block_cache_size_percentage);
@@ -197,7 +202,7 @@ TabletMemoryManager::TabletMemoryManager(
   tablets_overhead_mem_tracker_ = MemTracker::FindOrCreateTracker(
       /*no limit*/ -1, "Tablets_overhead", server_mem_tracker_);
   read_wal_mem_tracker_ = MemTracker::FindOrCreateTracker(
-     /*no limit*/ -1, "Log Reader Memory", server_mem_tracker_);
+      FLAGS_read_wal_memory_bytes, "Log Reader Memory", server_mem_tracker_);
 
   InitBlockCache(metrics, default_block_cache_size_percentage, options);
   InitLogCacheGC();
@@ -220,6 +225,10 @@ void TabletMemoryManager::Shutdown() {
 
 std::shared_ptr<MemTracker> TabletMemoryManager::block_based_table_mem_tracker() {
   return block_based_table_mem_tracker_;
+}
+
+std::shared_ptr<MemTracker> TabletMemoryManager::block_based_table_builder_mem_tracker() {
+  return block_based_table_builder_mem_tracker_;
 }
 
 std::shared_ptr<MemTracker> TabletMemoryManager::read_wal_mem_tracker() {
@@ -248,6 +257,11 @@ void TabletMemoryManager::InitBlockCache(
       "BlockBasedTable",
       server_mem_tracker_);
 
+  // We can also set block_based_table_builder_mem_tracker_ explicitly to track
+  // BlockBasedTableBuilder memory usage separately under BlockBasedTableBuilder->server->root.
+  // Otherwise, it is tracked under
+  // BlockBasedTableBuilder->[Regular|Intents]DB->tablet-<tablet_id>->Tablets_overhead->server->root
+
   if (block_cache_size_bytes != DB_CACHE_SIZE_CACHE_DISABLED) {
     options->block_cache = rocksdb::NewLRUCache(block_cache_size_bytes,
                                                 GetDbBlockCacheNumShardBits());
@@ -267,7 +281,7 @@ void TabletMemoryManager::InitLogCacheGC() {
 void TabletMemoryManager::ConfigureBackgroundTask(tablet::TabletOptions* options) {
   // Calculate memstore_size_bytes based on total RAM available and global percentage.
   CHECK(FLAGS_global_memstore_size_percentage > 0 && FLAGS_global_memstore_size_percentage <= 100)
-    << Substitute(
+    << Format(
         "Flag FLAGS_global_memstore_size_percentage must be between 0 and 100. Current value: "
         "$0",
         FLAGS_global_memstore_size_percentage);
@@ -361,13 +375,15 @@ void TabletMemoryManager::FlushTabletIfLimitExceeded() {
       // we will schedule a second flush, which will unnecessarily stall writes for a short time.
       // This will not happen often, but should be fixed.
       if (tablet_to_flush) {
-        LOG(INFO) << LogPrefix(peer_to_flush) << "Flushing tablet " << tablet_to_flush->tablet_id()
-                  << ", which has oldest memstore write time of "
-                  << tablet_to_flush->OldestMutableMemtableWriteHybridTime();
+        LOG(DETAIL) << LogPrefix(peer_to_flush) << "Flushing tablet "
+                    << tablet_to_flush->tablet_id()
+                    << ", which has oldest memstore write time of "
+                    << tablet_to_flush->OldestMutableMemtableWriteHybridTime();
         WARN_NOT_OK(
             tablet_to_flush->Flush(
-                tablet::FlushMode::kAsync, tablet::FlushFlags::kAllDbs, flush_tick),
-            Substitute("Flush failed on $0", peer_to_flush->tablet_id()));
+                tablet::FlushMode::kAsync, tablet::FlushFlags::kAllDbs, flush_tick,
+                rocksdb::FlushReason::kGlobalMemstoreLimit),
+            Format("Flush failed on $0", peer_to_flush->tablet_id()));
         WARN_NOT_OK(
             peer_to_flush->log()->AsyncAllocateSegmentAndRollover(),
             Format("Roll log failed on $0", peer_to_flush->tablet_id()));
@@ -378,7 +394,7 @@ void TabletMemoryManager::FlushTabletIfLimitExceeded() {
     }
     first_iteration = false;
   }
-  LOG(INFO) << Format(
+  LOG(DETAIL) << Format(
       "RocksDB reported write buffers size of $0 bytes now under Memstore global limit",
       memory_monitor_->memory_usage());
 }
@@ -408,7 +424,7 @@ tablet::TabletPeerPtr TabletMemoryManager::TabletToFlush() {
 }
 
 std::string TabletMemoryManager::LogPrefix(const tablet::TabletPeerPtr& peer) const {
-  return Substitute("T $0 P $1 : ",
+  return Format("T $0 P $1 : ",
       peer->tablet_id(),
       peer->permanent_uuid());
 }
@@ -423,7 +439,7 @@ int64 ComputeTabletOverheadLimit() {
 int32_t GetDbBlockCacheNumShardBits() {
   auto num_cache_shard_bits = FLAGS_db_block_cache_num_shard_bits;
   if (num_cache_shard_bits < 0) {
-    const auto num_cores = base::NumCPUs();
+    const auto num_cores = NumEffectiveCPUs();
     if (num_cores <= 16) {
       return rocksdb::kSharedLRUCacheDefaultNumShardBits;
     }

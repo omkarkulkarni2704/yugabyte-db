@@ -1,6 +1,10 @@
 import { TableType } from '../../redesign/helpers/dtos';
 import { Metrics } from './XClusterTypes';
 
+// Type-only import: `src/actions/xClusterReplication` imports from this module's barrel, so a value
+// import here would introduce a cycle.
+import type { UniverseTableFilters } from '../../actions/xClusterReplication';
+
 //------------------------------------------------------------------------------------
 // XCluster Status Constants
 export const XClusterConfigStatus = {
@@ -12,7 +16,7 @@ export const XClusterConfigStatus = {
   FAILED: 'Failed',
   DRAINED_DATA: 'DrainedData'
 } as const;
-export type XClusterConfigStatus = typeof XClusterConfigStatus[keyof typeof XClusterConfigStatus];
+export type XClusterConfigStatus = (typeof XClusterConfigStatus)[keyof typeof XClusterConfigStatus];
 
 export const BROKEN_XCLUSTER_CONFIG_STATUSES: readonly XClusterConfigStatus[] = [
   XClusterConfigStatus.DELETED_UNIVERSE,
@@ -32,7 +36,7 @@ export const XClusterConfigState = {
   RUNNING: XClusterConfigStatus.RUNNING,
   PAUSED: 'Paused'
 } as const;
-export type XClusterConfigState = typeof XClusterConfigState[keyof typeof XClusterConfigState];
+export type XClusterConfigState = (typeof XClusterConfigState)[keyof typeof XClusterConfigState];
 
 export const XClusterTableStatus = {
   RUNNING: 'Running',
@@ -53,7 +57,7 @@ export const XClusterTableStatus = {
   DROPPED_FROM_SOURCE: 'DroppedFromSource',
   DROPPED_FROM_TARGET: 'DroppedFromTarget'
 } as const;
-export type XClusterTableStatus = typeof XClusterTableStatus[keyof typeof XClusterTableStatus];
+export type XClusterTableStatus = (typeof XClusterTableStatus)[keyof typeof XClusterTableStatus];
 
 /**
  * Tables status which indicate the table only exists on the target universe.
@@ -68,9 +72,8 @@ export const SOURCE_MISSING_XCLUSTER_TABLE_STATUSES: readonly XClusterTableStatu
  * Table statuses which are considered in the xCluster config, but may require bootstrapping if present in
  * the edit table selection.
  */
-export const POTENTIAL_IN_CONFIG_SET_UP_BOOTSTRAP_REQUIRED_TABLES_STATUSES: readonly XClusterTableStatus[] = [
-  XClusterTableStatus.DROPPED_FROM_TARGET
-];
+export const POTENTIAL_IN_CONFIG_SET_UP_BOOTSTRAP_REQUIRED_TABLES_STATUSES: readonly XClusterTableStatus[] =
+  [XClusterTableStatus.DROPPED_FROM_TARGET];
 
 export const UNCONFIGURED_XCLUSTER_TABLE_STATUSES: readonly XClusterTableStatus[] = [
   XClusterTableStatus.EXTRA_TABLE_ON_SOURCE,
@@ -106,14 +109,14 @@ export const XClusterConfigAction = {
   EDIT: 'edit',
   DB_SYNC: 'dbSync'
 } as const;
-export type XClusterConfigAction = typeof XClusterConfigAction[keyof typeof XClusterConfigAction];
+export type XClusterConfigAction = (typeof XClusterConfigAction)[keyof typeof XClusterConfigAction];
 
 export const XClusterConfigType = {
   BASIC: 'Basic',
   TXN: 'Txn',
   DB_SCOPED: 'Db'
 } as const;
-export type XClusterConfigType = typeof XClusterConfigType[keyof typeof XClusterConfigType];
+export type XClusterConfigType = (typeof XClusterConfigType)[keyof typeof XClusterConfigType];
 
 export const XClusterConfigTypeLabel = {
   [XClusterConfigType.BASIC]: 'Basic',
@@ -128,13 +131,14 @@ export const XClusterSchemaChangeMode = {
   DB_SCOPED: 'dbScoped',
   AUTOMATIC_DDL_REPLICATION: 'automaticDdlReplication'
 } as const;
-export type XClusterSchemaChangeMode = typeof XClusterSchemaChangeMode[keyof typeof XClusterSchemaChangeMode];
+export type XClusterSchemaChangeMode =
+  (typeof XClusterSchemaChangeMode)[keyof typeof XClusterSchemaChangeMode];
 
 export const UniverseXClusterRole = {
   SOURCE: 'source',
   TARGET: 'target'
 } as const;
-export type UniverseXClusterRole = typeof UniverseXClusterRole[keyof typeof UniverseXClusterRole];
+export type UniverseXClusterRole = (typeof UniverseXClusterRole)[keyof typeof UniverseXClusterRole];
 
 //------------------------------------------------------------------------------------
 // Table Selection Constants
@@ -153,7 +157,8 @@ export const XClusterTableEligibility = {
   // Eligible - The table is already in the current xCluster config
   ELIGIBLE_IN_CURRENT_CONFIG: 'eligibleInCurrentConfig'
 } as const;
-export type XClusterTableEligibility = typeof XClusterTableEligibility[keyof typeof XClusterTableEligibility];
+export type XClusterTableEligibility =
+  (typeof XClusterTableEligibility)[keyof typeof XClusterTableEligibility];
 
 export const XCLUSTER_TABLE_INELIGIBLE_STATUSES: readonly XClusterTableEligibility[] = [
   XClusterTableEligibility.INELIGIBLE_IN_USE
@@ -181,7 +186,7 @@ export const BootstrapCategory = {
   TARGET_TABLE_MISSING: 'targetTableMissing',
   DR_WITH_AUTOMATIC_DDL_MODE: 'drWithAutomaticDdlMode'
 } as const;
-export type BootstrapCategory = typeof BootstrapCategory[keyof typeof BootstrapCategory];
+export type BootstrapCategory = (typeof BootstrapCategory)[keyof typeof BootstrapCategory];
 
 //------------------------------------------------------------------------------------
 
@@ -266,7 +271,7 @@ export const MetricName = {
   HA_BACKUP_LAG: 'yba_ha_backup_lag',
   HA_LAST_BACKUP_SIZE: 'yba_ha_last_backup_size_mb'
 } as const;
-export type MetricName = typeof MetricName[keyof typeof MetricName];
+export type MetricName = (typeof MetricName)[keyof typeof MetricName];
 
 // TODO: Add as type for layout alias keys in Metric type.
 export const MetricTraceName = {
@@ -288,12 +293,14 @@ export const AlertName = {
 
 export const PollingIntervalMs = {
   UNIVERSE_STATE_TRANSITIONS: 10_000,
+  UNIVERSE_STATE: 30_000,
   DR_CONFIG: 30_000,
   DR_CONFIG_STATE_TRANSITIONS: 10_000,
   XCLUSTER_CONFIG: 30_000,
   XCLUSTER_CONFIG_STATE_TRANSITIONS: 10_000,
   XCLUSTER_METRICS: 15_000,
-  ALERT_CONFIGURATION: 15_000
+  ALERT_CONFIGURATION: 15_000,
+  FOCUSED_TASK: 10_000
 } as const;
 
 export const XCLUSTER_METRIC_REFETCH_INTERVAL_MS = PollingIntervalMs.XCLUSTER_METRICS;
@@ -317,9 +324,19 @@ export const XClusterModalName = {
   SYNC_XCLUSTER_CONFIG_WITH_DB: 'syncXClusterConfigWithDB'
 } as const;
 
-export const XCLUSTER_UNIVERSE_TABLE_FILTERS = {
-  xClusterSupportedOnly: true
-};
+/**
+ * Builds the universe table list filters used by every xCluster/DR table selection surface.
+ *
+ * `includeMatviewTables` must only be set when the replication config is in automatic DDL mode and
+ * both universes run a YBDB version that replicates materialized views. The value is part of the
+ * react-query key, so all consumers sharing a cache entry have to pass the same value.
+ */
+export const getXClusterUniverseTableFilters = (
+  includeMatviewTables = false
+): UniverseTableFilters => ({
+  xClusterSupportedOnly: true,
+  includeMatviewTables
+});
 
 /**
  * Standard input field width for all xCluster text fields and dropdowns.
@@ -338,8 +355,13 @@ export const TRANSACTIONAL_ATOMICITY_YB_SOFTWARE_VERSION_THRESHOLD = '2.17.3.0-b
 
 export const DB_SCOPED_XCLUSTER_VERSION_THRESHOLD_STABLE = '2024.1.3.0-b104';
 export const DB_SCOPED_XCLUSTER_VERSION_THRESHOLD_PREVIEW = '2.23.0.0-b393';
-export const AUTOMATIC_DDL_REPLICATION_VERSION_THRESHOLD_STABLE = '2025.1.0.0-b167';
-export const AUTOMATIC_DDL_REPLICATION_VERSION_THRESHOLD_PREVIEW = '2.25.1.0-b0';
+export const AUTOMATIC_DDL_REPLICATION_VERSION_THRESHOLD_STABLE = '2025.2.1.0-b0';
+export const AUTOMATIC_DDL_REPLICATION_VERSION_THRESHOLD_PREVIEW = '2.29.0.0-b0';
+
+// YBDB replicates materialized views only in automatic DDL mode, and only from these versions on.
+// Keep in sync with XClusterUtil.MINIMUM_VERSION_MATVIEW_XCLUSTER_SUPPORT_{STABLE,PREVIEW}.
+export const MATVIEW_XCLUSTER_VERSION_THRESHOLD_STABLE = '2025.2.1.0-b124';
+export const MATVIEW_XCLUSTER_VERSION_THRESHOLD_PREVIEW = '2.29.0.0-b400';
 
 export const XCLUSTER_REPLICATION_DOCUMENTATION_URL =
   'https://docs.yugabyte.com/preview/yugabyte-platform/create-deployments/async-replication-platform/';

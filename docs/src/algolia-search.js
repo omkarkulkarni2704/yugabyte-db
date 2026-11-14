@@ -1,4 +1,5 @@
 import algoliasearch from 'algoliasearch';
+import { getCookie } from 'browser-cookie-utils';
 
 /* eslint no-underscore-dangle: 0 */
 (function () {
@@ -8,31 +9,7 @@ import algoliasearch from 'algoliasearch';
   const ignoreClickOnMeElement = document.querySelector('body:not(.td-searchpage) .search-area');
   const searchInput = document.getElementById('search-query');
 
-  /**
-   * Decode the cookie and return the appropriate cookie value if found
-   * Otherwise empty string is returned.
-   *
-   * return string
-   */
-  function getCookie(cname) {
-    const splittedCookie = document.cookie.split(';');
-    const splittedLength = splittedCookie.length;
-
-    let fetchCookie = 0;
-    let matchedCookie = '';
-
-    while (fetchCookie < splittedLength) {
-      const cookiePair = splittedCookie[fetchCookie].split('=');
-      if (cname === cookiePair[0].trim() && cookiePair[1].trim() !== '') {
-        matchedCookie = decodeURIComponent(cookiePair[1]);
-        break;
-      }
-
-      fetchCookie += 1;
-    }
-
-    return matchedCookie;
-  }
+  let activeGroups = window.OnetrustActiveGroups || '';
 
   /**
    * Kapa modal Styling and add shadow on root.
@@ -46,7 +23,7 @@ import algoliasearch from 'algoliasearch';
         const style = document.createElement('style');
 
         // Original (Unminified) file located in `docs/assets/scss/_yb_kapa_modal_styling.scss`.
-        style.textContent = `.mantine-SegmentedControl-label{color:#4e5f6d;font-size:13px;font-style:normal;font-weight:400;line-height:16px;display:flex;padding:4px 12px 4px 8px;align-items:center;height:24px;gap: 4px}.mantine-Image-imageWrapper img{border-radius:0}.mantine-SegmentedControl-root span{display:none}.mantine-SegmentedControl-root{padding:0;overflow:visible}.mantine-SegmentedControl-controlActive{gap:4px;background:#fff;border-radius:8px;box-shadow:0 0 0 1px #7879f1}.mantine-SegmentedControl-control:not(:last-child) label:before{content:"";width:24px;height:24px;background:url(/icons/ai-icon.svg) center no-repeat;display:inline-block;filter:grayscale(1) brightness(1.2)}.mantine-SegmentedControl-control:not(:last-child).mantine-SegmentedControl-controlActive label:before{filter:none}.mantine-SegmentedControl-control:not(:last-child).mantine-SegmentedControl-controlActive label{background:linear-gradient(273deg,#ed35ec 5.14%,#ed35c5 38.93%,#7879f1 48.17%,#5e60f0 98.9%);background-clip:text;-webkit-background-clip:text;-webkit-text-fill-color:transparent;font-weight:600}.mantine-SegmentedControl-control:last-child.mantine-SegmentedControl-controlActive label{color:#2b59c3;font-weight:600}.mantine-SegmentedControl-controlActive label{border-radius:8px;border:0;font-size:13px;font-style:normal;font-weight:600;line-height:16px;display:flex;gap:4px}.mantine-SegmentedControl-control:last-child label {padding: 4px 12px;}`;
+        style.textContent = `.mantine-Image-root{border-radius:0}`;
 
         shadowRoot.appendChild(style);
       }
@@ -493,7 +470,11 @@ import algoliasearch from 'algoliasearch';
 
         if (hits.length > 0 && sectionHTML !== '') {
           if (searchSummary !== null) {
-            searchSummary.innerHTML = `${totalResults} results found for <b>"${searchedTerm}"</b>. <a role="button" id="ai-search">Try this search in AI</a>.`;
+            if (activeGroups.indexOf('C0002') > -1) {
+              searchSummary.innerHTML = `${totalResults} results found for <b>"${searchedTerm}"</b>. <a role="button" id="ai-search">Try this search in AI</a>.`;
+            } else {
+              searchSummary.innerHTML = `${totalResults} results found for <b>"${searchedTerm}"</b>.`;
+            }
           }
 
           const btnSearchVal = document.querySelector('.yb-kapa-button .search-val');
@@ -503,11 +484,18 @@ import algoliasearch from 'algoliasearch';
 
           setTimeout(() => {
             if (document.querySelector('.yb-kapa-button')) {
-              document.querySelector('.yb-kapa-button').style.display = 'block';
+              if (activeGroups.indexOf('C0002') > -1) {
+                document.querySelector('.yb-kapa-button').classList.remove('hidden');
+              } else {
+                document.querySelector('.yb-kapa-button').classList.add('hidden');
+              }
             }
           }, 500);
         } else {
-          const noResultMessage = `No results found for <b>"${searchedTerm}"</b>. <a role="button" id="ai-search">Try this search in AI</a>.`;
+          let noResultMessage = `No results found for <b>"${searchedTerm}"</b>.`;
+          if (activeGroups.indexOf('C0002') > -1) {
+            noResultMessage = `No results found for <b>"${searchedTerm}"</b>. <a role="button" id="ai-search">Try this search in AI</a>.`;
+          }
           if (searchSummary) {
             searchSummary.innerHTML = noResultMessage;
           } else {
@@ -515,7 +503,7 @@ import algoliasearch from 'algoliasearch';
           }
 
           if (document.querySelector('.yb-kapa-button')) {
-            document.querySelector('.yb-kapa-button').style.display = 'none';
+            document.querySelector('.yb-kapa-button').classList.add('hidden');
           }
         }
 
@@ -547,7 +535,7 @@ import algoliasearch from 'algoliasearch';
           </nav>`;
         }
 
-        if (searchResults) {
+        if (searchResults && activeGroups.indexOf('C0002') > -1) {
           searchResults.addEventListener('click', clickEvents);
           searchResults.addEventListener('contextmenu', clickEvents);
         }
@@ -598,6 +586,10 @@ import algoliasearch from 'algoliasearch';
 
   addSearchEvents();
   kapaAskAI();
+
+  window.addEventListener('OneTrustGroupsUpdated', () => {
+    activeGroups = window.OnetrustActiveGroups;
+  });
 
   document.addEventListener('keydown', (event) => {
     if (event.target.nodeName === 'TEXTAREA') {

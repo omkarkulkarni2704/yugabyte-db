@@ -2,6 +2,8 @@
 title: View live queries with pg_stat_activity
 linkTitle: Live queries
 description: Using pg_stat_activity to troubleshoot issues and help to identify long running transactions.
+aliases:
+  - /stable/explore/query-1-performance/pg-stat-activity/
 headerTitle: View live queries with pg_stat_activity
 menu:
   stable:
@@ -79,7 +81,7 @@ In this listing:
 
 ### Identify and terminate an open transaction
 
-Often enough, you may need to identify long-running queries, because these queries could indicate deeper problems. The pg_stat_activity view can help identify these issues. In this example, you create an open transaction, identify it, and terminate it. The example uses the [Retail Analytics sample dataset](../../../sample-data/retail-analytics/).
+Often enough, you may need to identify long-running queries, because these queries could indicate deeper problems. The pg_stat_activity view can help identify these issues. In this example, you create an open transaction, identify it, and terminate it. The example uses the [Retail Analytics sample dataset](/stable/develop/sample-data/retail-analytics/).
 
 #### Create an open transaction
 
@@ -206,6 +208,7 @@ yugabyte=# SELECT datname, pid, application_name, state, query, xact_start
 
 ## Learn more
 
+- Refer to [Cluster-wide database views](../cluster-wide-db-views/) to query `pg_stat_activity` across every live YB-TServer from a single session (`gv$pg_stat_activity`).
 - Refer to [Get query statistics using pg_stat_statements](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-stat-statements/) to track planning and execution of all the SQL statements.
 - Refer to [View COPY progress with pg_stat_progress_copy](../pg-stat-progress-copy/) to track the COPY operation status.
 - Refer to [Analyze queries with EXPLAIN](../../../launch-and-manage/monitor-and-alert/query-tuning/explain-analyze/) to optimize YSQL's EXPLAIN and EXPLAIN ANALYZE queries.

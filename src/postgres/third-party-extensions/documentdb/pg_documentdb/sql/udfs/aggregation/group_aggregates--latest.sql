@@ -43,6 +43,27 @@ CREATE OR REPLACE AGGREGATE __API_CATALOG_SCHEMA__.BSONMIN(__CORE_SCHEMA__.bson)
     PARALLEL = SAFE
 );
 
+-- For now we make the count aggregate take int4 as argument
+-- since for distributed scenarios * is not distributed to the workers.
+-- However this argument is not used in the aggregate.
+CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONCOUNT(int4)
+(
+    SFUNC = __API_SCHEMA_INTERNAL_V2__.bson_count_transition,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_count_final,
+    stype = int8,
+    COMBINEFUNC = __API_SCHEMA_INTERNAL_V2__.bson_count_combine,
+    PARALLEL = SAFE
+);
+
+CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONCOMMANDCOUNT(int4)
+(
+    SFUNC = __API_SCHEMA_INTERNAL_V2__.bson_count_transition,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_command_count_final,
+    stype = int8,
+    COMBINEFUNC = __API_SCHEMA_INTERNAL_V2__.bson_count_combine,
+    PARALLEL = SAFE
+);
+
 
 /*
 * __API_CATALOG_SCHEMA__.bsonFIRST and __API_CATALOG_SCHEMA__.bsonLAST are the custom aggregation for first() and
@@ -135,7 +156,7 @@ CREATE OR REPLACE AGGREGATE __API_CATALOG_SCHEMA__.BSONLASTONSORTED(__CORE_SCHEM
 CREATE OR REPLACE AGGREGATE __API_CATALOG_SCHEMA__.BSONFIRSTN(__CORE_SCHEMA__.bson, bigint, __CORE_SCHEMA__.bson[])
 (
     SFUNC = __API_CATALOG_SCHEMA__.bson_firstn_transition,
-    FINALFUNC = __API_CATALOG_SCHEMA__.bson_firstn_lastn_final,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_firstn_final,
     stype = bytea,
     COMBINEFUNC = __API_CATALOG_SCHEMA__.bson_firstn_combine,
     PARALLEL = SAFE
@@ -147,7 +168,7 @@ CREATE OR REPLACE AGGREGATE __API_CATALOG_SCHEMA__.BSONFIRSTN(__CORE_SCHEMA__.bs
 CREATE OR REPLACE AGGREGATE __API_CATALOG_SCHEMA__.BSONLASTN(__CORE_SCHEMA__.bson, bigint, __CORE_SCHEMA__.bson[])
 (
     SFUNC = __API_CATALOG_SCHEMA__.bson_lastn_transition,
-    FINALFUNC = __API_CATALOG_SCHEMA__.bson_firstn_lastn_final,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_lastn_final,
     stype = bytea,
     COMBINEFUNC = __API_CATALOG_SCHEMA__.bson_lastn_combine,
     PARALLEL = SAFE
@@ -300,7 +321,7 @@ CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONLAST(__CORE_SCHEMA__.
 CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONFIRSTN(__CORE_SCHEMA__.bson, bigint, __CORE_SCHEMA__.bson[], __CORE_SCHEMA__.bson)
 (
     SFUNC = __API_SCHEMA_INTERNAL_V2__.bson_firstn_transition,
-    FINALFUNC = __API_CATALOG_SCHEMA__.bson_firstn_lastn_final,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_firstn_final,
     stype = bytea,
     COMBINEFUNC = __API_CATALOG_SCHEMA__.bson_firstn_combine,
     PARALLEL = SAFE
@@ -312,7 +333,7 @@ CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONFIRSTN(__CORE_SCHEMA_
 CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONLASTN(__CORE_SCHEMA__.bson, bigint, __CORE_SCHEMA__.bson[], __CORE_SCHEMA__.bson)
 (
     SFUNC = __API_SCHEMA_INTERNAL_V2__.bson_lastn_transition,
-    FINALFUNC = __API_CATALOG_SCHEMA__.bson_firstn_lastn_final,
+    FINALFUNC = __API_SCHEMA_INTERNAL_V2__.bson_lastn_final,
     stype = bytea,
     COMBINEFUNC = __API_CATALOG_SCHEMA__.bson_lastn_combine,
     PARALLEL = SAFE

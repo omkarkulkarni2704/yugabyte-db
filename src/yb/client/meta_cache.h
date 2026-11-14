@@ -47,6 +47,8 @@
 
 #include "yb/dockv/partition.h"
 #include "yb/common/tablespace_parser.h"
+
+#include "yb/consensus/consensus_fwd.h"
 #include "yb/consensus/metadata.pb.h"
 
 #include "yb/gutil/macros.h"
@@ -110,6 +112,7 @@ class RemoteTabletServer {
   explicit RemoteTabletServer(const master::TSInfoPB& pb);
   explicit RemoteTabletServer(const master::TSInformationPB& pb);
   explicit RemoteTabletServer(const consensus::RaftPeerPB& raft_peer);
+  explicit RemoteTabletServer(const consensus::LWRaftPeerPB& raft_peer);
   ~RemoteTabletServer();
 
   // Initialize the RPC proxy to this tablet server, if it is not already set up.
@@ -127,7 +130,8 @@ class RemoteTabletServer {
   void Update(const master::TSInformationPB& pb);
 
   // Requires that the raft_peer's UUID matches this RemoteTabletServer
-  void UpdateFromRaftPeer(const consensus::RaftPeerPB& raft_peer);
+  template <class PB>
+  void UpdateFromRaftPeer(const PB& raft_peer);
 
   // Is this tablet server local?
   bool IsLocal() const;
@@ -201,10 +205,11 @@ struct RemoteReplica {
   std::string ToString() const;
 };
 
-typedef std::unordered_map<std::string, std::unique_ptr<RemoteTabletServer>> TabletServerMap;
+using TabletServerMap = UnorderedStringMap<TabletServerId, std::unique_ptr<RemoteTabletServer>>;
 
 YB_STRONGLY_TYPED_BOOL(UpdateLocalTsState);
 YB_STRONGLY_TYPED_BOOL(IncludeFailedReplicas);
+YB_STRONGLY_TYPED_BOOL(MarkStaleOnFailure);
 
 struct ReplicasCount {
   ReplicasCount(int expected_live_replicas, int expected_read_replicas) {
@@ -259,12 +264,15 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
       const TabletServerMap& tservers,
       const google::protobuf::RepeatedPtrField<master::TabletLocationsPB_ReplicaPB>& replicas);
 
-  // Update this tablet's replica locations with raft_config from a Tablet Server.
-  Status RefreshFromRaftConfig(
-      const TabletServerMap& tservers,
-      const consensus::RaftConfigPB& raft_config,
-      const consensus::ConsensusStatePB& consensus_state
-  );
+  // Returns OK if consensus_state is newer than what this tablet has cached.
+  template <class ConsensusPB>
+  Status CheckRaftConfigIsNewer(const ConsensusPB& consensus_state) const EXCLUDES(mutex_);
+
+  // Update this tablet's replica locations from raft_config if it is newer than what is cached.
+  template <class RaftPB, class ConsensusPB>
+  Status RefreshFromRaftConfigIfNewer(
+      const TabletServerMap& tservers, const RaftPB& raft_config,
+      const ConsensusPB& consensus_state) EXCLUDES(mutex_);
 
   // Mark this tablet as stale, indicating that the cached tablet metadata is
   // out of date. Staleness is checked by the MetaCache when
@@ -317,6 +325,10 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   // callers should always check the result against NULL.
   RemoteTabletServer* LeaderTServer() const;
 
+  /// Same as LeaderTServer(), but optionally marks the tablet as stale when there is no leader.
+  /// A failed replica is cleared only by a refresh from master, which a stale tablet forces.
+  RemoteTabletServer* LeaderTServer(MarkStaleOnFailure mark_stale_on_failure);
+
   // Writes this tablet's TSes (across all replicas) to 'servers' for all available replicas. If a
   // replica has failed recently, check if it is available now if it is local. For remote replica,
   // wait for some time (configurable) before retrying.
@@ -349,7 +361,7 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   bool MarkTServerAsLeader(const RemoteTabletServer* server) WARN_UNUSED_RESULT;
 
   // Mark the specified tablet server as a follower in the cache.
-  void MarkTServerAsFollower(const RemoteTabletServer* server);
+  bool MarkTServerAsFollower(const RemoteTabletServer* server);
 
   // Return stringified representation of the list of replicas for this tablet.
   std::string ReplicasAsString() const;
@@ -367,7 +379,9 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
 
   int64_t lookups_without_new_replicas() const { return lookups_without_new_replicas_; }
 
-  int64_t raft_config_opid_index() const { return raft_config_opid_index_; }
+  int64_t raft_config_opid_index() const {
+    return raft_config_opid_index_.load();
+  }
 
   // The last version of the table's partition list that we know the tablet was serving data with.
   PartitionListVersion GetLastKnownPartitionListVersion() const;
@@ -383,6 +397,10 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
 
   // Same as ReplicasAsString(), except that the caller must hold mutex_.
   std::string ReplicasAsStringUnlocked() const;
+
+  template <class ConsensusPB>
+  Status CheckRaftConfigIsNewerUnlocked(const ConsensusPB& consensus_state) const
+      REQUIRES_SHARED(mutex_);
 
   const std::string tablet_id_;
   const std::string log_prefix_;
@@ -404,7 +422,8 @@ class RemoteTablet : public RefCountedThreadSafe<RemoteTablet> {
   // The opid of the latest committed raft config that we fetched from a tablet
   // server. Defaulted to kUnknownOpIdIndex so when it is first created, it will be
   // refreshed when we next try a partial update because of stale leadership or raft config.
-  int64_t raft_config_opid_index_;
+  // Written only under mutex_; atomic so it is readable without the lock.
+  std::atomic<int64_t> raft_config_opid_index_;
   // Can be updated only when remote tablet is refreshed after a lookup to master or via a
   // TabletConsensusInfo piggybacked from a response.
   std::vector<std::shared_ptr<RemoteReplica>> replicas_;
@@ -443,9 +462,11 @@ struct VersionedPartitionStartKey {
   std::string ToString() const;
 };
 
-typedef PartitionKey PartitionGroupStartKey;
-typedef PartitionKeyPtr PartitionGroupStartKeyPtr;
-typedef VersionedPartitionStartKey VersionedPartitionGroupStartKey;
+// Adding aliases to distinguish (for reader's clarity) between the cases when we work with
+// partition group or partition keys.
+using PartitionGroupStartKey = PartitionKey;
+using PartitionGroupStartKeyPtr = PartitionKeyPtr;
+using VersionedPartitionGroupStartKey = VersionedPartitionStartKey;
 
 using LookupCallbackParam = boost::variant<RemoteTabletPtr, std::vector<RemoteTabletPtr>>;
 
@@ -529,6 +550,31 @@ class LookupCallbackVisitor : public boost::static_visitor<> {
   const std::optional<Status> error_status_;
 };
 
+struct LookupContext {
+  LookupRpc* const rpc = nullptr;
+  const TableId* const table_id = nullptr;
+  std::optional<PartitionListVersion> const table_partition_list_version = std::nullopt;
+
+  LookupContext(const TableId& lookup_table_id, PartitionListVersion table_partition_list_version)
+      : LookupContext(/* rpc = */ nullptr, &lookup_table_id, table_partition_list_version) {
+  }
+
+  std::string ToString() const;
+
+  static Result<LookupContext> Create(
+      LookupRpc* rpc, std::optional<PartitionListVersion> table_partition_list_version);
+
+ private:
+  LookupContext(
+      LookupRpc* rpc_,
+      const TableId* table_id_,
+      std::optional<PartitionListVersion> table_partition_list_version_)
+      : rpc(rpc_),
+        table_id(table_id_),
+        table_partition_list_version(table_partition_list_version_) {
+  }
+};
+
 YB_STRONGLY_TYPED_BOOL(FailOnPartitionListRefreshed);
 
 // Manager of RemoteTablets and RemoteTabletServers. The client consults
@@ -596,6 +642,11 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // not be returned in future cache lookups.
   void MarkTSFailed(RemoteTabletServer* ts, const Status& status);
 
+  // For each tserver UUID in the given list, mark any replicas hosted by that tserver as
+  // followers across all cached tablets. Used to proactively demote leaders on
+  // leader-blacklisted tservers.
+  void MarkTServersAsFollowers(const std::vector<std::string>& ts_uuids);
+
   // Acquire or release a permit to perform a (slow) master lookup.
   //
   // If acquisition fails, caller may still do the lookup, but is first
@@ -615,10 +666,11 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // just skip updating cache for these tablets until they become running.
   Status ProcessTabletLocations(
       const google::protobuf::RepeatedPtrField<master::TabletLocationsPB>& locations,
-      std::optional<PartitionListVersion> table_partition_list_version, LookupRpc* lookup_rpc,
-      AllowSplitTablet allow_split_tablets);
+      AllowSplitTablet allow_split_tablets, const LookupContext& lookup_context);
 
   void InvalidateTableCache(const YBTable& table);
+  void InvalidateTableCache(
+      const TableId& table_id, VersionedTablePartitionListPtr table_partition_list);
 
   void AddAllTabletInfo(JsonWriter* writer) const;
 
@@ -632,6 +684,9 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // Returns Status::OK() if and only if the meta-cache was updated.
   Status RefreshTabletInfoWithConsensusInfo(
       const tserver::TabletConsensusInfoPB& tablet_consensus_info);
+
+  Status RefreshTabletInfoWithConsensusInfo(
+      const tserver::LWTabletConsensusInfoPB& tablet_consensus_info);
 
   int64_t GetRaftConfigOpidIndex(const TabletId& tablet_id);
 
@@ -659,7 +714,15 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // the latest host/port info for a server.
   void UpdateTabletServerUnlocked(const master::TSInfoPB& pb) REQUIRES(mutex_);
 
-  Status UpdateTabletServerWithRaftPeerUnlocked(const consensus::RaftPeerPB& pb) REQUIRES(mutex_);
+  // Refreshes the ts_cache_ entry of every peer of raft_config.
+  template <class RaftPB>
+  void UpdateCachedTabletServersWithRaftPeersUnlocked(const RaftPB& raft_config)
+      REQUIRES_SHARED(mutex_);
+
+  // Caches a RemoteTabletServer for every peer of raft_config not already in ts_cache_.
+  template <class RaftPB>
+  Status InsertMissingTabletServersFromRaftPeersUnlocked(const RaftPB& raft_config)
+      REQUIRES(mutex_);
 
   // Notify appropriate callbacks that lookup of specified partition group of specified table
   // was failed because of specified status.
@@ -721,16 +784,19 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
       LookupTabletCallback* callback);
 
   template <class Lock>
-  bool DoLookupAllTablets(const std::shared_ptr<const YBTable>& table,
-                          CoarseTimePoint deadline,
-                          LookupTabletRangeCallback* callback);
+  bool DoLookupAllTablets(
+      const std::shared_ptr<const YBTable>& table,
+      CoarseTimePoint deadline,
+      LookupTabletRangeCallback* callback);
 
   void RefreshTablePartitions(const std::shared_ptr<YBTable>& table, StdStatusCallback callback);
 
   Result<RemoteTabletPtr> ProcessTabletLocation(
-      const master::TabletLocationsPB& locations, ProcessedTablesMap* processed_tables,
-      const std::optional<PartitionListVersion>& table_partition_list_version,
-      LookupRpc* lookup_rpc) REQUIRES(mutex_);
+      const master::TabletLocationsPB& locations, const LookupContext& lookup_context,
+      ProcessedTablesMap* processed_tables) REQUIRES(mutex_);
+
+  template <class PB>
+  Status DoRefreshTabletInfoWithConsensusInfo(const PB& tablet_consensus_info);
 
   YBClient* const client_;
 
@@ -741,23 +807,21 @@ class MetaCache : public RefCountedThreadSafe<MetaCache> {
   // Given that the set of tablet servers is bounded by physical machines, we never
   // evict entries from this map until the MetaCache is destructed. So, no need to use
   // shared_ptr, etc.
-  //
-  // Protected by mutex_.
-  TabletServerMap ts_cache_;
+  TabletServerMap ts_cache_ GUARDED_BY(mutex_);
 
   // Local tablet server.
   RemoteTabletServer* local_tserver_ = nullptr;
 
   // Cache of tablets, keyed by table ID, then by start partition key.
-  std::unordered_map<TableId, TableData> tables_ GUARDED_BY(mutex_);
+  UnorderedStringMap<TableId, TableData> tables_ GUARDED_BY(mutex_);
 
   // Cache of tablets, keyed by tablet ID.
-  std::unordered_map<TabletId, RemoteTabletPtr> tablets_by_id_ GUARDED_BY(mutex_);
+  UnorderedStringMap<TabletId, RemoteTabletPtr> tablets_by_id_ GUARDED_BY(mutex_);
 
-  std::unordered_map<TabletId, LookupDataGroup> tablet_lookups_by_id_ GUARDED_BY(mutex_);
+  UnorderedStringMap<TabletId, LookupDataGroup> tablet_lookups_by_id_ GUARDED_BY(mutex_);
 
   // Cache of deleted tablets.
-  std::unordered_set<TabletId> deleted_tablets_ GUARDED_BY(mutex_);
+  UnorderedStringSet<TabletId> deleted_tablets_ GUARDED_BY(mutex_);
 
   // Prevents master lookup "storms" by delaying master lookups when all
   // permits have been acquired.

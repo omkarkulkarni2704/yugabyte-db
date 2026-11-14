@@ -17,6 +17,7 @@
 
 #include "yb/util/pb_util.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
 
 using namespace yb::size_literals;
 
@@ -78,6 +79,10 @@ void LightweightMessage::AppendToString(std::string* out) const {
   auto old_size = out->size();
   out->resize(old_size + size);
   SerializeToArray(pointer_cast<uint8_t*>(out->data()) + old_size);
+}
+
+std::byte* LightweightMessage::SerializeToArray(std::byte* out) const {
+  return pointer_cast<std::byte*>(DoSerializeToArray(pointer_cast<uint8_t*>(out)));
 }
 
 std::string LightweightMessage::ShortDebugString() const {
@@ -375,6 +380,27 @@ void SetupLimit(google::protobuf::io::CodedInputStream* in) {
 ThreadSafeArena& empty_arena() {
   static ThreadSafeArena arena(static_cast<size_t>(0), 0);
   return arena;
+}
+
+void TracingAttributeCollector::Add(std::string key, std::string value) {
+  entries_[std::move(key)].insert(std::move(value));
+}
+
+std::vector<std::pair<std::string, std::string>> TracingAttributeCollector::Finish() {
+  std::vector<std::pair<std::string, std::string>> result;
+  result.reserve(entries_.size());
+  for (auto& [key, values] : entries_) {
+    std::string joined;
+    for (const auto& value : values) {
+      if (!joined.empty()) {
+        joined += ", ";
+      }
+      joined += value;
+    }
+    result.emplace_back(std::move(key), std::move(joined));
+  }
+  entries_.clear();
+  return result;
 }
 
 } // namespace rpc

@@ -1,6 +1,14 @@
 --
 -- Yugabyte-owned test for ybgin access method.
 --
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (costs off)'
 -- Always choose index scan.
 SET enable_seqscan = off;
 SET enable_bitmapscan = on;
@@ -26,6 +34,12 @@ INSERT INTO vectors (v) VALUES
     (to_tsvector('simple', 'a a a a a a')),
     (to_tsvector('simple', 'cc')); -- test aminsert
 -- test amgetbitmap
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a') ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a') ORDER BY i;
                    QUERY PLAN                    
 -------------------------------------------------
@@ -43,6 +57,12 @@ SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a') ORDER BY i;
  4 | 'a':1,2,3,4,5,6
 (3 rows)
 
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a & e') ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a & e') ORDER BY i;
                      QUERY PLAN                      
 -----------------------------------------------------
@@ -58,6 +78,12 @@ SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'a & e') ORDER BY i;
  2 | 'a':2 'bb':1 'e':3 'i':4 'o':5 'u':6
 (1 row)
 
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb | cc') ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb | cc') ORDER BY i;
                       QUERY PLAN                       
 -------------------------------------------------------
@@ -70,6 +96,12 @@ EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb | 
 SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb | cc') ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 2.
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb & !ccc') ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb & !ccc') ORDER BY i;
                        QUERY PLAN                        
 ---------------------------------------------------------
@@ -82,6 +114,12 @@ EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb & 
 SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'bb & !ccc') ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 2.
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'cc:*') ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'cc:*') ORDER BY i;
                    QUERY PLAN                    
 -------------------------------------------------
@@ -99,6 +137,12 @@ SELECT * FROM vectors WHERE v @@ to_tsquery('simple', 'cc:*') ORDER BY i;
  5 | 'cc':1
 (3 rows)
 
+SELECT $$
+:P SELECT count(*) FROM vectors WHERE v @@ to_tsquery('simple', 'a');
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM vectors WHERE v @@ to_tsquery('simple', 'a');
                    QUERY PLAN                    
 -------------------------------------------------
@@ -126,6 +170,12 @@ INSERT INTO arrays (a) VALUES
     ('{3, 3, 3}'),
     ('{10, 20, 30}'); -- test aminsert
 -- test amgetbitmap
+SELECT $$
+:P SELECT * FROM arrays WHERE a && '{1, 100, 3}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM arrays WHERE a && '{1, 100, 3}' ORDER BY i;
                     QUERY PLAN                     
 ---------------------------------------------------
@@ -138,6 +188,12 @@ EXPLAIN (costs off) SELECT * FROM arrays WHERE a && '{1, 100, 3}' ORDER BY i;
 SELECT * FROM arrays WHERE a && '{1, 100, 3}' ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 3.
+SELECT $$
+:P SELECT * FROM arrays WHERE a @> '{5, 3}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM arrays WHERE a @> '{5, 3}' ORDER BY i;
                   QUERY PLAN                   
 -----------------------------------------------
@@ -154,6 +210,12 @@ SELECT * FROM arrays WHERE a @> '{5, 3}' ORDER BY i;
  2 | {2,3,5}
 (2 rows)
 
+SELECT $$
+:P SELECT * FROM arrays WHERE a <@ '{5, 4, 3, 2}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM arrays WHERE a <@ '{5, 4, 3, 2}' ORDER BY i;
                     QUERY PLAN                     
 ---------------------------------------------------
@@ -166,6 +228,12 @@ EXPLAIN (costs off) SELECT * FROM arrays WHERE a <@ '{5, 4, 3, 2}' ORDER BY i;
 SELECT * FROM arrays WHERE a <@ '{5, 4, 3, 2}' ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: include-empty.
+SELECT $$
+:P SELECT * FROM arrays WHERE a = '{3}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM arrays WHERE a = '{3}' ORDER BY i;
                   QUERY PLAN                   
 -----------------------------------------------
@@ -181,6 +249,12 @@ SELECT * FROM arrays WHERE a = '{3}' ORDER BY i;
  4 | {3}
 (1 row)
 
+SELECT $$
+:P SELECT count(*) FROM arrays WHERE a = '{3}';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM arrays WHERE a = '{3}';
                   QUERY PLAN                   
 -----------------------------------------------
@@ -208,6 +282,12 @@ INSERT INTO jsonbs (j) VALUES
     ('3.0'),
     ('{"aaa":{"bbb":[2,4], "ccc":{"ddd":6}}, "eee":8}'); -- test aminsert
 -- test amgetbitmap
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j ? 'aaa' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j ? 'aaa' ORDER BY i;
                   QUERY PLAN                   
 -----------------------------------------------
@@ -226,6 +306,12 @@ SELECT * FROM jsonbs WHERE j ? 'aaa' ORDER BY i;
  6 | {"aaa": {"bbb": [2, 4], "ccc": {"ddd": 6}}, "eee": 8}
 (4 rows)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j ?| '{"ggg", "eee"}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j ?| '{"ggg", "eee"}' ORDER BY i;
                    QUERY PLAN                   
 ------------------------------------------------
@@ -238,6 +324,12 @@ EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j ?| '{"ggg", "eee"}' ORDER BY i;
 SELECT * FROM jsonbs WHERE j ?| '{"ggg", "eee"}' ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 2.
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j ?& '{"aaa", "eee"}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j ?& '{"aaa", "eee"}' ORDER BY i;
                    QUERY PLAN                   
 ------------------------------------------------
@@ -253,6 +345,12 @@ SELECT * FROM jsonbs WHERE j ?& '{"aaa", "eee"}' ORDER BY i;
  6 | {"aaa": {"bbb": [2, 4], "ccc": {"ddd": 6}}, "eee": 8}
 (1 row)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @> '{"bbb":[4]}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @> '{"bbb":[4]}' ORDER BY i;
                     QUERY PLAN                    
 --------------------------------------------------
@@ -267,6 +365,12 @@ SELECT * FROM jsonbs WHERE j @> '{"bbb":[4]}' ORDER BY i;
 ---+---
 (0 rows)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
                         QUERY PLAN                         
 -----------------------------------------------------------
@@ -282,6 +386,12 @@ SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
  6 | {"aaa": {"bbb": [2, 4], "ccc": {"ddd": 6}}, "eee": 8}
 (1 row)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
                          QUERY PLAN                         
 ------------------------------------------------------------
@@ -297,6 +407,12 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
  1 | {"aaa": [1, 2.00, 3]}
 (1 row)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORDER BY i;
                             QUERY PLAN                             
 -------------------------------------------------------------------
@@ -309,6 +425,12 @@ EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORD
 SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORDER BY i;
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: all.
+SELECT $$
+:P SELECT count(*) FROM jsonbs WHERE j ? 'aaa';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM jsonbs WHERE j ? 'aaa';
                   QUERY PLAN                   
 -----------------------------------------------
@@ -357,6 +479,12 @@ EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j ?& '{"aaa", "eee"}' ORDER BY i;
          Storage Filter: (j ?& '{aaa,eee}'::text[])
 (4 rows)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
                         QUERY PLAN                         
 -----------------------------------------------------------
@@ -372,6 +500,12 @@ SELECT * FROM jsonbs WHERE j @> '{"aaa":{"bbb":[4]}}' ORDER BY i;
  6 | {"aaa": {"bbb": [2, 4], "ccc": {"ddd": 6}}, "eee": 8}
 (1 row)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
                          QUERY PLAN                         
 ------------------------------------------------------------
@@ -387,6 +521,12 @@ SELECT * FROM jsonbs WHERE j @? '$.aaa[*] ? (@ == 2)' ORDER BY i;
  1 | {"aaa": [1, 2.00, 3]}
 (1 row)
 
+SELECT $$
+:P SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT * FROM jsonbs WHERE j @@ '$.ggg starts with "aa"' ORDER BY i;
                             QUERY PLAN                             
 -------------------------------------------------------------------
@@ -423,6 +563,12 @@ CREATE INDEX ON expression USING ybgin (
     jsonb_to_tsvector('simple', j, '["string"]')); -- test ambuild
 INSERT INTO expression VALUES
     (to_tsvector('simple', 'a a'), ARRAY['d', 'd'], '{"g":"g"}'); -- test aminsert
+SELECT $$
+:P SELECT count(*) FROM expression WHERE tsvector_to_array(v) && ARRAY['b'];
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM expression WHERE tsvector_to_array(v) && ARRAY['b'];
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -437,6 +583,12 @@ SELECT count(*) FROM expression WHERE tsvector_to_array(v) && ARRAY['b'];
      1
 (1 row)
 
+SELECT $$
+:P SELECT count(*) FROM expression WHERE array_to_tsvector(a) @@ 'e';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM expression WHERE array_to_tsvector(a) @@ 'e';
                               QUERY PLAN                               
 -----------------------------------------------------------------------
@@ -451,8 +603,13 @@ SELECT count(*) FROM expression WHERE array_to_tsvector(a) @@ 'e';
      1
 (1 row)
 
-EXPLAIN (costs off) SELECT count(*) FROM expression
-    WHERE jsonb_to_tsvector('simple', j, '["string"]') @@ 'h';
+SELECT $$
+:P SELECT count(*) FROM expression WHERE jsonb_to_tsvector('simple', j, '["string"]') @@ 'h';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT count(*) FROM expression WHERE jsonb_to_tsvector('simple', j, '["string"]') @@ 'h';
                                                 QUERY PLAN                                                
 ----------------------------------------------------------------------------------------------------------
  Aggregate
@@ -460,8 +617,7 @@ EXPLAIN (costs off) SELECT count(*) FROM expression
          Index Cond: (jsonb_to_tsvector('simple'::regconfig, j, '["string"]'::jsonb) @@ '''h'''::tsquery)
 (3 rows)
 
-SELECT count(*) FROM expression
-    WHERE jsonb_to_tsvector('simple', j, '["string"]') @@ 'h';
+SELECT count(*) FROM expression WHERE jsonb_to_tsvector('simple', j, '["string"]') @@ 'h';
  count 
 -------
      1
@@ -477,7 +633,10 @@ CREATE INDEX ON partial USING ybgin (a) WHERE j @> '{"g":["i"]}'; -- test ambuil
 CREATE INDEX ON partial USING ybgin (j) WHERE a && ARRAY['f']; -- test ambuild
 INSERT INTO partial VALUES
     (to_tsvector('simple', 'a b c'), ARRAY['d', 'd'], '{"g":"g"}'); -- test aminsert
-EXPLAIN (costs off) SELECT count(*) FROM partial WHERE v @@ 'b';
+SELECT $$
+:explain SELECT count(*) FROM partial WHERE v @@ 'b';
+$$ AS query \gset
+:query
                    QUERY PLAN                    
 -------------------------------------------------
  Finalize Aggregate
@@ -486,6 +645,12 @@ EXPLAIN (costs off) SELECT count(*) FROM partial WHERE v @@ 'b';
          Partial Aggregate: true
 (4 rows)
 
+SELECT $$
+:P SELECT count(*) FROM partial WHERE v @@ 'c';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
 EXPLAIN (costs off) SELECT count(*) FROM partial WHERE v @@ 'c';
                       QUERY PLAN                      
 ------------------------------------------------------
@@ -496,7 +661,10 @@ EXPLAIN (costs off) SELECT count(*) FROM partial WHERE v @@ 'c';
 SELECT count(*) FROM partial WHERE v @@ 'c';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method does not support non-default search mode: everything.
-EXPLAIN (costs off) SELECT count(*) FROM partial WHERE a && ARRAY['e'];
+SELECT $$
+:explain SELECT count(*) FROM partial WHERE a && ARRAY['e'];
+$$ AS query \gset
+:query
               QUERY PLAN              
 --------------------------------------
  Aggregate
@@ -504,8 +672,13 @@ EXPLAIN (costs off) SELECT count(*) FROM partial WHERE a && ARRAY['e'];
          Filter: (a && '{e}'::text[])
 (3 rows)
 
-EXPLAIN (costs off) SELECT count(*) FROM partial
-    WHERE a && ARRAY['e'] and j @> '{"g":["i"]}';
+SELECT $$
+:P SELECT count(*) FROM partial WHERE a && ARRAY['e'] and j @> '{"g":["i"]}';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT count(*) FROM partial WHERE a && ARRAY['e'] and j @> '{"g":["i"]}';
                    QUERY PLAN                    
 -------------------------------------------------
  Aggregate
@@ -513,15 +686,16 @@ EXPLAIN (costs off) SELECT count(*) FROM partial
          Index Cond: (a && '{e}'::text[])
 (3 rows)
 
-SELECT count(*) FROM partial
-    WHERE a && ARRAY['e'] and j @> '{"g":["i"]}';
+SELECT count(*) FROM partial WHERE a && ARRAY['e'] and j @> '{"g":["i"]}';
  count 
 -------
      1
 (1 row)
 
-EXPLAIN (costs off) SELECT count(*) FROM partial
-    WHERE j @? '$.g[*] ? (@ == "h")';
+SELECT $$
+:explain SELECT count(*) FROM partial WHERE j @? '$.g[*] ? (@ == "h")';
+$$ AS query \gset
+:query
                            QUERY PLAN                           
 ----------------------------------------------------------------
  Finalize Aggregate
@@ -530,8 +704,13 @@ EXPLAIN (costs off) SELECT count(*) FROM partial
          Partial Aggregate: true
 (4 rows)
 
-EXPLAIN (costs off) SELECT count(*) FROM partial
-    WHERE j @? '$.g[*] ? (@ == "h")' and a && ARRAY['f'];
+SELECT $$
+:P SELECT count(*) FROM partial WHERE j @? '$.g[*] ? (@ == "h")' and a && ARRAY['f'];
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT count(*) FROM partial WHERE j @? '$.g[*] ? (@ == "h")' and a && ARRAY['f'];
                          QUERY PLAN                         
 ------------------------------------------------------------
  Aggregate
@@ -539,8 +718,7 @@ EXPLAIN (costs off) SELECT count(*) FROM partial
          Index Cond: (j @? '$."g"[*]?(@ == "h")'::jsonpath)
 (3 rows)
 
-SELECT count(*) FROM partial
-    WHERE j @? '$.g[*] ? (@ == "h")' and a && ARRAY['f'];
+SELECT count(*) FROM partial WHERE j @? '$.g[*] ? (@ == "h")' and a && ARRAY['f'];
  count 
 -------
      1

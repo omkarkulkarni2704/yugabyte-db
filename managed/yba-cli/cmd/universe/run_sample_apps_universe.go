@@ -10,6 +10,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/universe/universeutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
@@ -42,12 +43,7 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 
 		r, response, err := universeListRequest.Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(
-				response,
-				err,
-				"Universe",
-				"Run Sample Apps - List Universe")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Run Sample Apps - List Universe")
 		}
 
 		if len(r) < 1 {
@@ -79,7 +75,9 @@ var runSampleAppsUniverseCmd = &cobra.Command{
 
 		}
 
-		userIntent := clusters[0].GetUserIntent()
+		primaryCluster, _ := universeutil.MustFindPrimaryCluster(
+			clusters, universeName, universe.GetUniverseUUID())
+		userIntent := primaryCluster.GetUserIntent()
 		providerCode := userIntent.GetProviderType()
 
 		nodes := details.GetNodeDetailsSet()

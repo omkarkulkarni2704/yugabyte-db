@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <optional>
 #include <ostream>
 #include <vector>
 
@@ -21,8 +22,10 @@
 #include "yb/common/common_fwd.h"
 #include "yb/common/constants.h"
 
+#include "yb/dockv/decode_policy.h"
 #include "yb/dockv/dockv_fwd.h"
 #include "yb/dockv/key_bytes.h"
+#include "yb/dockv/key_entry_value.h"
 #include "yb/dockv/primitive_value.h"
 
 #include "yb/util/ref_cnt_buffer.h"
@@ -59,8 +62,7 @@ namespace yb::dockv {
 //     1. Each range component consists of a type byte (ValueType) followed by the encoded
 //        representation of the respective type (see PrimitiveValue's key encoding).
 //     2. ValueType::kGroupEnd terminates the sequence.
-YB_DEFINE_ENUM(
-    DocKeyPart,
+YB_DEFINE_ENUM(DocKeyPart,
     (kUpToHashCode)
     (kUpToHash)
     (kUpToId)
@@ -211,8 +213,36 @@ class DocKey {
   static Result<size_t> EncodedSize(
       Slice slice, DocKeyPart part, AllowSpecial allow_special = AllowSpecial::kFalse);
 
+  // Same as EncodedSize, but for callers that treat a non-DocKey input as a normal outcome:
+  // returns nullopt on failure and does not build an error description.
+  static std::optional<size_t> TryGetEncodedSize(
+      Slice slice, DocKeyPart part, AllowSpecial allow_special = AllowSpecial::kFalse);
+
+  // Whether DecodeFrom would succeed, without describing a failure. Unlike TryGetEncodedSize it
+  // decodes the values, so it also runs the value checks that a size-only walk skips, e.g. that a
+  // uuid component is 16 bytes long.
+  static bool IsDecodable(
+      Slice slice, DocKeyPart part_to_decode = DocKeyPart::kWholeDocKey,
+      AllowSpecial allow_special = AllowSpecial::kFalse);
+
   // Returns size of the encoded `part` of DocKey and whether it has hash code present.
   static Result<std::pair<size_t, bool>> EncodedSizeAndHashPresent(Slice slice, DocKeyPart part);
+
+  // Probe counterpart of EncodedSizeAndHashPresent, see TryGetEncodedSize.
+  static std::optional<std::pair<size_t, bool>> TryGetEncodedSizeAndHashPresent(
+      Slice slice, DocKeyPart part);
+
+  // Returns the size of the first num_components components of slice, which is an encoded DocKey
+  // or its prefix without the closing range group end. Components are as in
+  // Schema::HashGroupAndRangeComponentIndex. The size covers the cotable or colocation id, but
+  // never the closing range group end. Returns nullopt when slice has fewer components.
+  static Result<std::optional<size_t>> EncodedHashGroupAndRangeComponentsSize(
+      Slice slice, size_t num_components);
+
+  // Like EncodedHashGroupAndRangeComponentsSize, but fails with Corruption when slice has fewer
+  // components.
+  static Result<size_t> EncodedHashGroupAndRangeComponentsSizeStrict(
+      Slice slice, size_t num_components);
 
   // Returns size of encoded hash part and whole part of DocKey.
   static Result<DocKeySizes> EncodedHashPartAndDocKeySizes(
@@ -227,7 +257,8 @@ class DocKey {
 
   // Converts the document key to a human-readable representation.
   std::string ToString(AutoDecodeKeys auto_decode_keys = AutoDecodeKeys::kFalse) const;
-  static std::string DebugSliceToString(Slice slice);
+  static std::string DebugSliceToString(
+      Slice slice, DocKeyPart part_to_decode = DocKeyPart::kWholeDocKey);
 
   // Check if it is an empty key.
   bool empty() const {
@@ -290,18 +321,20 @@ class DocKey {
   }
 
   // Converts a redis string key to a doc key
-  static DocKey FromRedisKey(uint16_t hash, const std::string& key);
-  static KeyBytes EncodedFromRedisKey(uint16_t hash, const std::string &key);
+  static DocKey FromRedisKey(uint16_t hash, std::string_view key);
+  static KeyBytes EncodedFromRedisKey(uint16_t hash, std::string_view key);
 
  private:
   class DecodeFromCallback;
   friend class DecodeFromCallback;
 
-  template<class Callback>
-  static Status DoDecode(DocKeyDecoder* decoder,
-                                 DocKeyPart part_to_decode,
-                                 AllowSpecial allow_special,
-                                 const Callback& callback);
+  // Reports failure according to DecodePolicy<kDescribeErrors>.
+  template<bool kDescribeErrors, class Callback>
+  static typename DecodePolicy<kDescribeErrors>::StatusType DoDecode(
+      DocKeyDecoder* decoder,
+      DocKeyPart part_to_decode,
+      AllowSpecial allow_special,
+      const Callback& callback);
 
   // Uuid of the non-primary table this DocKey belongs to co-located in a tablet. Nil for the
   // primary or single-tenant table.
@@ -319,12 +352,20 @@ class DocKey {
   KeyEntryValues range_group_;
 };
 
+inline void AppendToKey(const KeyEntryValue& value, KeyBytes& key_bytes) {
+  value.AppendToKey(&key_bytes);
+}
+
+inline void AppendToKey(Slice value, KeyBytes& key_bytes) {
+  key_bytes.AppendRawBytes(value);
+}
+
 template <class Collection>
-void AppendDocKeyItems(const Collection& doc_key_items, KeyBytes* result) {
+void AppendDocKeyItems(const Collection& doc_key_items, KeyBytes& result) {
   for (const auto& item : doc_key_items) {
-    item.AppendToKey(result);
+    AppendToKey(item, result);
   }
-  result->AppendGroupEnd();
+  result.AppendGroupEnd();
 }
 
 class DocKeyEncoderAfterHashStep {
@@ -333,7 +374,7 @@ class DocKeyEncoderAfterHashStep {
 
   template <class Collection>
   void Range(const Collection& range_group) {
-    AppendDocKeyItems(range_group, out_);
+    AppendDocKeyItems(range_group, *out_);
   }
 
  private:
@@ -364,7 +405,17 @@ class DocKeyEncoderAfterTableIdStep {
     // We are not setting the "more items in group" bit on the hash field because it is not part
     // of "hashed" or "range" groups.
     AppendHash(hash, out_);
-    AppendDocKeyItems(hashed_group, out_);
+    AppendDocKeyItems(hashed_group, *out_);
+
+    return DocKeyEncoderAfterHashStep(out_);
+  }
+
+  template <class Collection>
+  DocKeyEncoderAfterHashStep Hash(Slice hash, const Collection& hashed_group) {
+    // We are not setting the "more items in group" bit on the hash field because it is not part
+    // of "hashed" or "range" groups.
+    out_->AppendRawBytes(hash);
+    AppendDocKeyItems(hashed_group, *out_);
 
     return DocKeyEncoderAfterHashStep(out_);
   }
@@ -402,12 +453,23 @@ class DocKeyDecoder {
  public:
   explicit DocKeyDecoder(const Slice& input) : input_(input) {}
 
+  // The template versions report failure according to DecodePolicy<kDescribeErrors>.
+  template <bool kDescribeErrors>
+  typename DecodePolicy<kDescribeErrors>::template ResultType<bool> DecodeCotableId(
+      Uuid* uuid = nullptr);
   Result<bool> DecodeCotableId(Uuid* uuid = nullptr);
+
+  template <bool kDescribeErrors>
+  typename DecodePolicy<kDescribeErrors>::template ResultType<bool> DecodeColocationId(
+      ColocationId* colocation_id = nullptr);
   Result<bool> DecodeColocationId(ColocationId* colocation_id = nullptr);
 
   Status DecodeToKeys();
   Result<bool> HasPrimitiveValue(AllowSpecial allow_special = AllowSpecial::kFalse);
 
+  template <bool kDescribeErrors>
+  typename DecodePolicy<kDescribeErrors>::template ResultType<bool> DecodeHashCode(
+      uint16_t* out = nullptr, AllowSpecial allow_special = AllowSpecial::kFalse);
   Result<bool> DecodeHashCode(
       uint16_t* out = nullptr, AllowSpecial allow_special = AllowSpecial::kFalse);
 
@@ -441,9 +503,12 @@ class DocKeyDecoder {
 // Clears range components from provided key. Returns true if they were exists.
 Result<bool> ClearRangeComponents(KeyBytes* out, AllowSpecial allow_special = AllowSpecial::kFalse);
 
-// Returns true if both keys have hashed components and them are equal or both keys don't have
-// hashed components and first range components are equal and false otherwise.
-Result<bool> HashedOrFirstRangeComponentsEqual(const Slice& lhs, const Slice& rhs);
+// Returns true iff lhs and rhs have the same hash code and all hashed components, or, when no hash
+// code is present, an equal first range component. Two keys with the same hash code and an empty
+// hashed group satisfy the first case, as the hash code is present but there are no hashed
+// components to compare.
+// NOTE: If provided keys have no hash code and no range components, returns false.
+Result<bool> HashedOrFirstRangeComponentsExistAndEqual(const Slice& lhs, const Slice& rhs);
 
 bool DocKeyBelongsTo(Slice doc_key, const Schema& schema);
 
@@ -673,7 +738,14 @@ class SubDocKey {
 
   Status FullyDecodeFromKeyWithOptionalHybridTime(const Slice& slice);
 
-  std::string ToString(AutoDecodeKeys auto_decode_keys = AutoDecodeKeys::kFalse) const;
+  std::string ToString(
+      AutoDecodeKeys auto_decode_keys = AutoDecodeKeys::kFalse,
+      IncludeWriteTime include_write_time = IncludeWriteTime::kTrue) const;
+
+  std::string ToString(IncludeWriteTime include_write_time) const {
+    return ToString(AutoDecodeKeys::kFalse, include_write_time);
+  }
+
   static std::string DebugSliceToString(Slice slice);
   static Result<std::string> DebugSliceToStringAsResult(Slice slice);
 

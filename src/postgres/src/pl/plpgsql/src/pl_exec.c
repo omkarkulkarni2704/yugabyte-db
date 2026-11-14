@@ -2033,16 +2033,7 @@ exec_stmts(PLpgSQL_execstate *estate, List *stmts)
 
 		/* YB: Check if flush is required before executing statement. */
 		if (YbIsFlushRequiredForPlStmt(stmt->cmd_type))
-		{
-			YbcFlushDebugContext yb_debug_context = {
-				.reason = YB_UNBATCHABLE_PL_STMT,
-				.oidarg = estate->func->fn_oid,
-				.strarg1 = plpgsql_stmt_typename(stmt),
-				.strarg2 = estate->func->fn_signature,
-			};
-
-			YBFlushBufferedOperations(&yb_debug_context);
-		}
+			YBFlushBufferedOperations(YBCMakeFlushDebugContextUnbatchablePlStmt(plpgsql_stmt_typename(stmt), estate->func->fn_signature));
 
 		estate->err_stmt = stmt;
 
@@ -4317,16 +4308,7 @@ exec_stmt_execsql(PLpgSQL_execstate *estate,
 
 	Assert(stmt->yb_flush_before_stmt_set);
 	if (stmt->yb_flush_before_stmt)
-	{
-		YbcFlushDebugContext yb_debug_context = {
-			.reason = YB_UNBATCHABLE_SQL_STMT_IN_PL_FUNCTION,
-			.oidarg = estate->func->fn_oid,
-			.strarg1 = GetCommandTagName(yb_flush_before_command_tag),
-			.strarg2 = estate->func->fn_signature,
-		};
-
-		YBFlushBufferedOperations(&yb_debug_context);
-	}
+		YBFlushBufferedOperations(YBCMakeFlushDebugContextUnbatchableStmtInPlFunc(GetCommandTagName(yb_flush_before_command_tag), estate->func->fn_signature));
 
 	/*
 	 * Set up ParamListInfo to pass to executor
@@ -7984,12 +7966,20 @@ get_cast_hashentry(PLpgSQL_execstate *estate,
 		 * If there's no cast path according to the parser, fall back to using
 		 * an I/O coercion; this is semantically dubious but matches plpgsql's
 		 * historical behavior.  We would need something of the sort for
-		 * UNKNOWN literals in any case.  (This is probably now only reachable
-		 * in the case where srctype is UNKNOWN/RECORD.)
+		 * UNKNOWN literals in any case.  The only case we reject is casting
+		 * to/from INTERNAL.  (Other than that case, this is probably now only
+		 * reachable in the case where srctype is UNKNOWN/RECORD.)
 		 */
 		if (cast_expr == NULL)
 		{
 			CoerceViaIO *iocoerce = makeNode(CoerceViaIO);
+
+			if (srctype == INTERNALOID || dsttype == INTERNALOID)
+				ereport(ERROR,
+						(errcode(ERRCODE_CANNOT_COERCE),
+						 errmsg("cannot cast type %s to %s",
+								format_type_be(srctype),
+								format_type_be(dsttype))));
 
 			iocoerce->arg = (Expr *) placeholder;
 			iocoerce->resulttype = dsttype;

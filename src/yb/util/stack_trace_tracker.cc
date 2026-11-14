@@ -23,7 +23,9 @@
 #include "yb/util/debug.h"
 #include "yb/util/flags.h"
 #include "yb/util/flags/flags_callback.h"
+#include "yb/util/result.h"
 #include "yb/util/stack_trace.h"
+#include "yb/util/status_format.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/unique_lock.h"
 
@@ -88,14 +90,14 @@ class GlobalStackTraceTracker {
 
   std::mutex mutex_;
   MonoTime last_reset_ GUARDED_BY(mutex_);
-  UnorderedStringMap<StackTraceEntry> traces_ GUARDED_BY(mutex_);
+  UnorderedStringMap<std::string, StackTraceEntry> traces_ GUARDED_BY(mutex_);
   std::unordered_map<std::thread::id, ThreadStackTraceTracker*> thread_trackers_ GUARDED_BY(mutex_);
 };
 
 static GlobalStackTraceTracker global_tracker;
 
 void TrackStackTraceToggleCallback() {
-  if (GetAtomicFlag(&FLAGS_track_stack_traces)) {
+  if (FLAGS_track_stack_traces) {
     global_tracker.ResetTrackedStackTraces();
   }
 }
@@ -151,7 +153,7 @@ class ThreadStackTraceTracker {
   };
 
   std::mutex mutex_;
-  UnorderedStringMap<LocalCounts> counts_ GUARDED_BY(mutex_);
+  UnorderedStringMap<std::string, LocalCounts> counts_ GUARDED_BY(mutex_);
 };
 
 thread_local ThreadStackTraceTracker thread_tracker;
@@ -192,7 +194,7 @@ void GlobalStackTraceTracker::MergeLocalTracker(ThreadStackTraceTracker* tracker
 } // namespace
 
 void TrackStackTrace(StackTraceTrackingGroup group, size_t weight) {
-  if (GetAtomicFlag(&FLAGS_track_stack_traces)) {
+  if (FLAGS_track_stack_traces) {
     thread_tracker.Trace(group, weight);
   }
 }

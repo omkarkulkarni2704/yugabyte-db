@@ -8,6 +8,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1460
+aliases:
+  - /stable/api/cassandra/type_uuid
+  - /stable/api/ycql/type_uuid
 type: docs
 ---
 
@@ -74,4 +77,4 @@ id                                   | ordered_id
 ## See also
 
 - [`Date and time Functions`](../function_datetime)
-- [Data types](..#data-types)
+- [Data types](../#data-types)

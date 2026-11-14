@@ -4,6 +4,8 @@ linkTitle: Terminated queries
 description: View terminated queries for all SQL statements executed by a server.
 headerTitle: View terminated queries with yb_terminated_queries
 headcontent: See why a query failed
+aliases:
+  - /explore/query-1-performance/yb-pg-stat-get-queries/
 menu:
   stable:
     identifier: yb-terminated-queries
@@ -11,10 +13,6 @@ menu:
     weight: 350
 type: docs
 ---
-
-{{< warning title="Not currently compatible with PostgreSQL 15 versions of YugabyteDB" >}}
-The yb_terminated_queries view (supported in v2024.2 and earlier) is not yet available in v2025.1. For more information on PostgreSQL in YugabyteDB, refer to [PostgreSQL features](../../../api/ysql/pg15-features/).
-{{< /warning >}}
 
 Use the YugabyteDB `yb_terminated_queries` view to see terminated queries and the reason for their termination.
 
@@ -250,6 +248,7 @@ new_db=# SELECT query_text FROM yb_terminated_queries WHERE databasename='new_db
 
 ## Learn more
 
+- Refer to [Cluster-wide database views](../cluster-wide-db-views/) to query terminated queries across every live YB-TServer from a single session (`gv$yb_terminated_queries`).
 - For information on the temporary file limit, refer to [temp_file_limit](../../../reference/configuration/yb-tserver/#temp-file-limit) YB-TServer flag.
 - Refer to [Get query statistics using pg_stat_statements](../../../launch-and-manage/monitor-and-alert/query-tuning/pg-stat-statements/) to track planning and execution of all the SQL statements.
 - Refer to [View live queries with pg_stat_activity](../pg-stat-activity/) to analyze live queries.

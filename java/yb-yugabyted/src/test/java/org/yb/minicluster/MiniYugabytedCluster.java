@@ -5,6 +5,7 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,6 +33,7 @@ import org.yb.util.SystemUtil;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.net.HostAndPort;
 import com.google.gson.Gson;
@@ -89,6 +91,15 @@ public class MiniYugabytedCluster implements AutoCloseable {
             REDIS_PORT };
 
     /**
+     * Ports the generated yugabyted config file does not override, so the daemons always bind
+     * them on their compiled-in defaults: Redis and YCQL proxy webservers, YSQL metrics and the
+     * yugabyted UI. They fall inside TestUtils' random port range, so handing one of them out as
+     * an RPC/web/API port kills the daemon that owns the default with a bind failure.
+     */
+    private static final ImmutableSet<Integer> YUGABYTED_FIXED_PORTS =
+            ImmutableSet.of(11000, 12000, 13000, 15433);
+
+    /**
      * Hard memory limit for YB daemons. This should be consistent with the memory
      * limit set for C++
      * based mini clusters in external_mini_cluster.cc.
@@ -108,6 +119,10 @@ public class MiniYugabytedCluster implements AutoCloseable {
     private static final String YUGABYTED_YCQL_PORT = "ycql_port";
     private static final String YUGABYTED_YSQL_PORT = "ysql_port";
     private static final String YUGABYTED_CALLHOME = "callhome";
+
+    /** Max time to wait for `yugabyted status` to report Stopped after `yugabyted stop`. */
+    private static final long NODE_STOP_WAIT_MS = 30000;
+    private static final long NODE_STOP_POLL_MS = 2000;
 
     // These are used to assign master/tserver indexes used in the logs (the "m1",
     // "ts2", etc.
@@ -157,7 +172,7 @@ public class MiniYugabytedCluster implements AutoCloseable {
 
     @Override
     public void close() throws Exception {
-        throw new UnsupportedOperationException("Unimplemented method 'close'");
+        shutdown();
     }
 
     public void restart() throws Exception {
@@ -165,7 +180,41 @@ public class MiniYugabytedCluster implements AutoCloseable {
         // restart(true /* waitForMasterLeader */);
     }
 
+    /**
+     * Runs `yugabyted stop` and `yugabyted destroy` for one node
+     */
+    private void stopDestroyYugabytedInstance(String baseDir) {
+        if (baseDir == null || baseDir.isEmpty()) {
+            return;
+        }
+        try {
+            YugabytedCommands.stop(baseDir);
+        } catch (Exception e) {
+            LOG.warn("yugabyted stop failed for base_dir {}: {}", baseDir, e.getMessage());
+        }
+        long deadline = System.currentTimeMillis() + NODE_STOP_WAIT_MS;
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                if (YugabytedTestUtils.checkNodeStatus(baseDir, "Stopped")) {
+                    break;
+                }
+                Thread.sleep(NODE_STOP_POLL_MS);
+            }
+        } catch (Exception e) {
+            LOG.warn("Error while waiting for yugabyted node ({}) to stop {}",
+                     baseDir, e.getMessage());
+        }
+        try {
+            YugabytedCommands.destroy(baseDir);
+        } catch (Exception e) {
+            LOG.warn("yugabyted destroy failed for base_dir {}: {}", baseDir, e.getMessage());
+        }
+    }
+
     public void shutdown() throws Exception {
+        for (MiniYBDaemon daemon : yugabytedProcesses.values()) {
+            stopDestroyYugabytedInstance(daemon.getDataDirPath());
+        }
     }
 
     public Map<HostAndPort, MiniYBDaemon> getYugabytedNodes() {
@@ -188,6 +237,17 @@ public class MiniYugabytedCluster implements AutoCloseable {
      */
     public List<HostAndPort> getMasterHostPorts() {
         return yugabytedMasterHostAndPorts;
+    }
+
+    public List<InetSocketAddress> getPostgresContactPoints() {
+        if (ysqlPort == null) {
+            return Collections.emptyList();
+        }
+        List<InetSocketAddress> result = new ArrayList<>();
+        for (HostAndPort hp : yugabytedMasterHostAndPorts) {
+            result.add(new InetSocketAddress(hp.getHost(), ysqlPort));
+        }
+        return result;
     }
 
     /**
@@ -349,9 +409,11 @@ public class MiniYugabytedCluster implements AutoCloseable {
             if (perTserverFlagsCounter < numNodes)
                 perTserverFlagsCounter++;
 
-            // Wait for Yugabyted Node to start all processes
+            // Wait for Yugabyted Node to start all processes. Bringing up the master, the tserver
+            // and postgres normally takes ~15s, but under parallel test load YSQL readiness can
+            // lag well past the original 70s budget.
             YugabytedTestUtils.waitForNodeToStart(nodeConfig.baseDir, yugabytedAdvertiseAddress,
-                                                ysqlPort,70000, 5000);
+                                                ysqlPort, 150000, 5000);
 
             Thread.sleep(20000);
             i++;
@@ -376,14 +438,22 @@ public class MiniYugabytedCluster implements AutoCloseable {
         LOG.info("Wrote flags file content: " + content);
     }
 
+    private static int findFreeYugabytedPort(String bindAddress) throws IOException {
+        int port;
+        do {
+            port = TestUtils.findFreePort(bindAddress);
+        } while (YUGABYTED_FIXED_PORTS.contains(port));
+        return port;
+    }
+
     private List<YugabytedMasterHostPortAllocation> reserveHostAndPort(int numNodes)
         throws Exception {
 
     final List<YugabytedMasterHostPortAllocation> yugabytedHostPortAllocList = new ArrayList<>();
 
     String yugabytedBindAddress = getYugabytedBindAddress();
-    int rpcPort = TestUtils.findFreePort(yugabytedBindAddress);
-    int webPort = TestUtils.findFreePort(yugabytedBindAddress);
+    int rpcPort = findFreeYugabytedPort(yugabytedBindAddress);
+    int webPort = findFreeYugabytedPort(yugabytedBindAddress);
 
     // Add the first node
     yugabytedHostPortAllocList.add(
@@ -581,10 +651,10 @@ public class MiniYugabytedCluster implements AutoCloseable {
             Map<String, String> yugabyatedAdvancedFlags) throws IOException {
 
         if (i==0){
-            tserverRpcPort = TestUtils.findFreePort(advertiseAddress);
-            tserverWebPort = TestUtils.findFreePort(advertiseAddress);
-            ycqlPort = TestUtils.findFreePort(advertiseAddress);
-            ysqlPort = TestUtils.findFreePort(advertiseAddress);
+            tserverRpcPort = findFreeYugabytedPort(advertiseAddress);
+            tserverWebPort = findFreeYugabytedPort(advertiseAddress);
+            ycqlPort = findFreeYugabytedPort(advertiseAddress);
+            ysqlPort = findFreeYugabytedPort(advertiseAddress);
         }
 
         Map<String, Object> customFlags = new HashMap<String, Object>();
@@ -773,4 +843,19 @@ public class MiniYugabytedCluster implements AutoCloseable {
         return tserverWebPort;
     }
 
+    public static void configureDataPlacement(
+                String baseDir, String dataPlacement) throws Exception {
+        String binDir = YugabytedTestUtils.getYugabytedBinDir();
+        String command = binDir + "/yugabyted configure data_placement" +
+            " --constraint_value=" + dataPlacement +
+            " --base_dir=" + baseDir;
+        LOG.info("Running command: " + command);
+        ProcessBuilder procBuilder = new ProcessBuilder("/bin/sh", "-c", command);
+        procBuilder.redirectErrorStream(true);
+        Process proc = procBuilder.start();
+        int exitCode = proc.waitFor();
+        if (exitCode != 0) {
+            LOG.error("Configure data placement command failed with exit code: " + exitCode);
+        }
+    }
 }

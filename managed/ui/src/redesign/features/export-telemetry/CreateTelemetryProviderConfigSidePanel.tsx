@@ -1,9 +1,10 @@
-import { FC } from 'react';
+import { FC, useState } from 'react';
 import { toast } from 'react-toastify';
 import { useMutation, useQuery } from 'react-query';
 import { useTranslation, Trans } from 'react-i18next';
-import { useForm, FormProvider } from 'react-hook-form';
-import { Box, Typography, MenuItem, Divider } from '@material-ui/core';
+import { useForm, FormProvider, useFieldArray } from 'react-hook-form';
+import { Box, Collapse, Typography, MenuItem, Divider, IconButton } from '@material-ui/core';
+import { CloseSharp } from '@material-ui/icons';
 import clsx from 'clsx';
 
 import {
@@ -14,7 +15,9 @@ import {
   RadioGroupOrientation,
   YBSelect,
   YBTooltip,
-  YBPasswordField
+  YBPasswordField,
+  YBButton,
+  YBCheckboxField
 } from '../../components';
 import { YBDropZoneField } from '../../../components/configRedesign/providerRedesign/components/YBDropZone/YBDropZoneField';
 import { createErrorMessage } from '../universe/universe-form/utils/helpers';
@@ -25,8 +28,19 @@ import {
   ExportLogPayload,
   TelemetryProviderItem
 } from './types';
-import { DATADOG_SITES, LOKI_AUTH_TYPES } from './constants';
+import {
+  DATADOG_SITES,
+  LOKI_AUTH_TYPES,
+  OTLP_AUTH_TYPES,
+  OTLP_PROTOCOLS,
+  S3_PARTITIONS,
+  S3_MARSHALERS
+} from './constants';
+import { headerItemsToRecord, headerRecordToItems } from './utils';
 import { api, runtimeConfigQueryKey } from '../../helpers/api';
+import InfoIcon from '../../assets/info-message.svg?img';
+import TriangleArrowDownIcon from '@app/redesign/assets/approved/triangle-arrow-down.svg';
+
 //RBAC
 import { RuntimeConfigKey } from '../../helpers/constants';
 import { hasNecessaryPerm } from '../rbac/common/RbacApiPermValidator';
@@ -35,7 +49,6 @@ import { RBAC_ERR_MSG_NO_PERM } from '../rbac/common/validator/ValidatorUtils';
 
 //styles
 import { useExportTelemetryStyles } from './styles';
-import InfoIcon from '../../assets/info-message.svg';
 import { usePillStyles } from '@app/redesign/styles/styles';
 
 interface CreateTelemetryProviderConfigSidePanelProps {
@@ -46,23 +59,31 @@ interface CreateTelemetryProviderConfigSidePanelProps {
 
 const TRANSLATION_KEY_PREFIX = 'exportTelemetry';
 
-export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderConfigSidePanelProps> = ({
-  open,
-  onClose,
-  formProps
-}) => {
+export const CreateTelemetryProviderConfigSidePanel: FC<
+  CreateTelemetryProviderConfigSidePanelProps
+> = ({ open, onClose, formProps }) => {
   const classes = useExportTelemetryStyles();
   const pillClasses = usePillStyles();
   const { t } = useTranslation('translation', { keyPrefix: TRANSLATION_KEY_PREFIX });
   const isViewMode = formProps !== null;
-  const formDefaultValues = isViewMode
-    ? formProps
+  const formDefaultValues: ExportLogFormFields = isViewMode
+    ? {
+        ...formProps,
+        config: {
+          ...formProps.config,
+          headerItems: headerRecordToItems(formProps.config?.headers)
+        }
+      }
     : {
+        name: '',
         config: {
           type: TelemetryProviderType.DATA_DOG,
-          site: DATADOG_SITES[0].value
+          site: DATADOG_SITES[0].value,
+          headerItems: []
         }
       };
+
+  const [isS3AdvancedExpanded, setIsS3AdvancedExpanded] = useState(isViewMode);
 
   const formMethods = useForm<ExportLogFormFields>({
     defaultValues: formDefaultValues,
@@ -70,7 +91,16 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
     reValidateMode: 'onChange'
   });
 
-  const { control, handleSubmit, watch, setValue } = formMethods;
+  const { control, handleSubmit, watch, setValue, getValues, unregister, clearErrors } =
+    formMethods;
+  const {
+    fields: headerFields,
+    append: appendHeader,
+    remove: removeHeader
+  } = useFieldArray({
+    control,
+    name: 'config.headerItems'
+  });
 
   const createTelemetryProvider = useMutation(
     (values: ExportLogPayload) => {
@@ -89,15 +119,27 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
 
   const providerTypeValue = watch('config.type');
   const dataDogSiteValue = watch('config.site');
-  const lokiAuthTypeValue = watch('config.authType');
+  const authTypeValue = watch('config.authType');
+
+  // Shared config.endpoint keeps prior RHF rules across provider switches unless cleared.
+  const handleProviderTypeChange = () => {
+    unregister('config.endpoint');
+    clearErrors('config.endpoint');
+  };
 
   const runtimeConfigQuery = useQuery(runtimeConfigQueryKey.globalScope(), () =>
     api.fetchRuntimeConfigs()
   );
-  const runtimeConfigEntries = runtimeConfigQuery.data.configEntries ?? [];
+  const runtimeConfigEntries = runtimeConfigQuery.data?.configEntries ?? [];
   const isLokiTelemetryEnabled =
     runtimeConfigEntries.find((config: any) => config.key === RuntimeConfigKey.LOKI_TELEMETRY_ALLOW)
-      ?.value ?? false;
+      ?.value === 'true';
+  const isOtlpTelemetryEnabled =
+    runtimeConfigEntries.find((config: any) => config.key === RuntimeConfigKey.OTLP_TELEMETRY_ALLOW)
+      ?.value === 'true';
+  const isS3TelemetryEnabled =
+    runtimeConfigEntries.find((config: any) => config.key === RuntimeConfigKey.S3_TELEMETRY_ALLOW)
+      ?.value === 'true';
 
   const handleFormSubmit = handleSubmit(async (values) => {
     try {
@@ -141,7 +183,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
         payload.config.roleARN = values.config?.roleARN;
         payload.config.endpoint = values.config?.endpoint;
       }
-      if (values.config.type == TelemetryProviderType.LOKI) {
+      if (values.config.type === TelemetryProviderType.LOKI) {
         payload.config.endpoint = values.config?.endpoint;
 
         payload.config.organizationID = values.config?.organizationID;
@@ -153,8 +195,43 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
         }
       }
       if (values.config.type === TelemetryProviderType.DYNATRACE) {
-        payload.config.endpoint = values.config?.endpointUrl;
+        payload.config.endpoint = values.config?.endpoint;
         payload.config.apiToken = values.config?.apiToken;
+      }
+      if (values.config.type === TelemetryProviderType.S3) {
+        payload.config.bucket = values.config?.bucket;
+        payload.config.region = values.config?.region;
+        payload.config.accessKey = values.config?.accessKey;
+        payload.config.secretKey = values.config?.secretKey;
+        payload.config.directoryPrefix = values.config?.directoryPrefix?.trim() || undefined;
+        payload.config.filePrefix = values.config?.filePrefix?.trim() || undefined;
+        payload.config.partition = values.config?.partition ?? 'minute';
+        payload.config.marshaler = values.config?.marshaler ?? 'OTLP_JSON';
+        payload.config.roleArn = values.config?.roleArn;
+        payload.config.endpoint = values.config?.endpoint;
+        payload.config.disableSSL = values.config?.disableSSL ?? false;
+        payload.config.forcePathStyle = values.config?.forcePathStyle ?? false;
+        payload.config.includeUniverseAndNodeInPrefix =
+          values.config?.includeUniverseAndNodeInPrefix ?? false;
+      }
+      if (values.config.type === TelemetryProviderType.OTLP) {
+        payload.config.endpoint = values.config?.endpoint;
+        payload.config.protocol = values.config?.protocol ?? 'gRPC';
+        payload.config.authType = values.config?.authType ?? 'NoAuth';
+        if (values.config?.basicAuth) {
+          payload.config.basicAuth = values.config.basicAuth;
+        }
+        if (values.config?.bearerToken?.token) {
+          payload.config.bearerToken = { token: values.config.bearerToken.token };
+        }
+        const headers = headerItemsToRecord(values.config?.headerItems);
+        if (headers) {
+          payload.config.headers = headers;
+        }
+        payload.config.logsEndpoint = values.config?.logsEndpoint ?? undefined;
+        payload.config.metricsEndpoint = values.config?.metricsEndpoint ?? undefined;
+        payload.config.compression = values.config?.compression ?? 'gzip';
+        payload.config.timeoutSeconds = values.config?.timeoutSeconds ?? 5;
       }
       return await createTelemetryProvider.mutateAsync(payload);
     } catch (e) {}
@@ -167,11 +244,12 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
       <>
         <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
           <YBLabel>{t('dataDogApiKey')}</YBLabel>
-          <YBInputField
+          <YBPasswordField
             control={control}
             name="config.apiKey"
             fullWidth
             disabled={isViewMode}
+            hidePasswordButton={isViewMode}
             inputProps={{
               'data-testid': 'DatadogForm-APIKey'
             }}
@@ -240,25 +318,37 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
     return (
       <>
         <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
-          <YBLabel>{t('splunkToken')}</YBLabel>
-          <YBInputField
+          <YBLabel>
+            {t('splunkToken')} &nbsp;
+            <YBTooltip title={t('splunkTokenTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBPasswordField
             control={control}
             name="config.token"
             fullWidth
             disabled={isViewMode}
+            hidePasswordButton={isViewMode}
             inputProps={{
               'data-testid': 'SplunkForm-Token'
             }}
           />
         </Box>
         <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
-          <YBLabel>{t('endpointURL')}</YBLabel>
+          <YBLabel>
+            {t('endpointURL')} &nbsp;
+            <YBTooltip title={t('splunkURLTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
           <YBInputField
             control={control}
             name="config.endpoint"
-            placeholder="https://"
+            placeholder={t('splunkURLPlaceholder')}
             fullWidth
             disabled={isViewMode}
+            shouldUnregister
             inputProps={{
               'data-testid': 'SplunkForm-EndPoint'
             }}
@@ -322,6 +412,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             placeholder={t('lokiEndpointPlaceholder')}
             fullWidth
             disabled={isViewMode}
+            shouldUnregister
             inputProps={{
               'data-testid': 'LokiForm-EndPoint'
             }}
@@ -356,7 +447,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             orientation={RadioGroupOrientation.VERTICAL}
             isDisabled={isViewMode}
           />
-          {lokiAuthTypeValue === 'BasicAuth' && renderLokiBasicAuthForm()}
+          {authTypeValue === 'BasicAuth' && renderLokiBasicAuthForm()}
         </Box>
       </>
     );
@@ -384,11 +475,12 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
         </Box>
         <Box display="flex" flexDirection="column" width="100%" mt={3}>
           <YBLabel>{t('lokiPassword')}</YBLabel>
-          <YBInputField
+          <YBPasswordField
             control={control}
             name="config.basicAuth.password"
             fullWidth
             disabled={isViewMode}
+            hidePasswordButton={isViewMode}
             inputProps={{
               'data-testid': 'LokiForm-Password'
             }}
@@ -418,12 +510,13 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
         </Box>
         <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
           <YBLabel>{t('awsSecretKey')}</YBLabel>
-          <YBInputField
+          <YBPasswordField
             control={control}
             rules={{ required: 'This field is required' }}
             name="config.secretKey"
             fullWidth
             disabled={isViewMode}
+            hidePasswordButton={isViewMode}
             inputProps={{
               'data-testid': 'AWSWatchForm-SecretKey'
             }}
@@ -488,6 +581,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             placeholder="https://"
             fullWidth
             disabled={isViewMode}
+            shouldUnregister
             inputProps={{
               'data-testid': 'AWSWatchForm-EndPoint'
             }}
@@ -523,7 +617,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             disabled={isViewMode}
             descriptionText={
               <span>
-                <Trans i18nKey={'gcpDescription'} />
+                <Trans i18nKey={`${TRANSLATION_KEY_PREFIX}.gcpDescription`} />
               </span>
             }
           />
@@ -538,7 +632,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
    * component.
    * Given we are supporting more providers, we should refactor this so each provider
    * integration is a separate file.
-   * Opened a ticket to track this refactoring:
+   * Opened a ticket to track this refactoring: PLAT-18780
    */
   const renderDynatraceForm = () => {
     return (
@@ -559,9 +653,10 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
           </YBLabel>
           <YBInputField
             control={control}
-            name="config.endpointUrl"
+            name="config.endpoint"
             fullWidth
             disabled={isViewMode}
+            shouldUnregister
             inputProps={{
               'data-testid': 'DynatraceForm-EndpointUrl'
             }}
@@ -607,6 +702,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             name="config.apiToken"
             fullWidth
             disabled={isViewMode}
+            hidePasswordButton={isViewMode}
             inputProps={{
               'data-testid': 'DynatraceForm-AccessToken'
             }}
@@ -627,6 +723,503 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
               />
             </Typography>
           </Box>
+        </Box>
+      </>
+    );
+  };
+
+  const renderOtlpForm = () => {
+    return (
+      <>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel>
+            {t('otlp.endpoint')}
+            <YBTooltip title={t('otlp.endpointTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            name="config.endpoint"
+            fullWidth
+            placeholder="https://"
+            disabled={isViewMode}
+            shouldUnregister
+            inputProps={{ 'data-testid': 'OtlpForm-Endpoint' }}
+            required={true}
+            rules={{ required: t('otlp.validationEndpointRequired') }}
+          />
+        </Box>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel>{t('otlp.protocol')}</YBLabel>
+          <YBRadioGroupField
+            name="config.protocol"
+            control={control}
+            options={OTLP_PROTOCOLS}
+            orientation={RadioGroupOrientation.HORIZONTAL}
+            isDisabled={isViewMode}
+            rules={{ required: t('otlp.validationProtocolRequired') }}
+          />
+        </Box>
+        <Box className={classes.mainFieldContainer} mt={3}>
+          <YBLabel>{t('authType')}</YBLabel>
+          <YBRadioGroupField
+            name="config.authType"
+            control={control}
+            options={OTLP_AUTH_TYPES}
+            orientation={RadioGroupOrientation.VERTICAL}
+            isDisabled={isViewMode}
+            rules={{ required: t('otlp.validationFieldRequired') }}
+          />
+          {authTypeValue === 'BasicAuth' && (
+            <>
+              <Box display="flex" flexDirection="column" width="100%" mt={2}>
+                <YBLabel>{t('lokiUsername')}</YBLabel>
+                <YBInputField
+                  control={control}
+                  name="config.basicAuth.username"
+                  fullWidth
+                  disabled={isViewMode}
+                  rules={{ required: t('otlp.validationFieldRequired') }}
+                />
+              </Box>
+              <Box display="flex" flexDirection="column" width="100%" mt={2}>
+                <YBLabel>{t('lokiPassword')}</YBLabel>
+                <YBPasswordField
+                  control={control}
+                  name="config.basicAuth.password"
+                  fullWidth
+                  disabled={isViewMode}
+                  hidePasswordButton={isViewMode}
+                  rules={{ required: t('otlp.validationFieldRequired') }}
+                />
+              </Box>
+            </>
+          )}
+          {authTypeValue === 'BearerToken' && (
+            <Box display="flex" flexDirection="column" width="100%" mt={2}>
+              <YBLabel>{t('otlp.bearerToken')}</YBLabel>
+              <YBPasswordField
+                control={control}
+                name="config.bearerToken.token"
+                fullWidth
+                disabled={isViewMode}
+                hidePasswordButton={isViewMode}
+                rules={{ required: t('otlp.validationFieldRequired') }}
+              />
+            </Box>
+          )}
+        </Box>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel className={classes.ybLabel}>
+            {t('otlp.headers')}
+            <YBTooltip title={t('otlp.headersTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          {headerFields.map((headerField, headerIndex) => (
+            <Box key={headerField.id} className={classes.headerRow}>
+              <Box className={classes.headerInput}>
+                <YBInputField
+                  control={control}
+                  name={`config.headerItems.${headerIndex}.key`}
+                  fullWidth
+                  disabled={isViewMode}
+                  placeholder={t('otlp.headerKeyPlaceholder')}
+                  inputProps={{
+                    'data-testid': `OtlpForm-HeaderKey-${headerIndex}`
+                  }}
+                  rules={{
+                    validate: (headerKeyValue) => {
+                      const headerValue = getValues(`config.headerItems.${headerIndex}.value`);
+                      if (headerValue && !String(headerKeyValue ?? '').trim()) {
+                        return t('otlp.validationHeaderKeyRequired');
+                      }
+                      return true;
+                    }
+                  }}
+                />
+              </Box>
+              <Box className={classes.headerInput}>
+                <YBInputField
+                  control={control}
+                  name={`config.headerItems.${headerIndex}.value`}
+                  fullWidth
+                  disabled={isViewMode}
+                  placeholder={t('otlp.headerValuePlaceholder')}
+                  inputProps={{
+                    'data-testid': `OtlpForm-HeaderValue-${headerIndex}`
+                  }}
+                />
+              </Box>
+              {!isViewMode && (
+                <IconButton
+                  color="default"
+                  size="medium"
+                  data-testid={`OtlpForm-RemoveHeader-${headerIndex}`}
+                  onClick={() => removeHeader(headerIndex)}
+                >
+                  <CloseSharp />
+                </IconButton>
+              )}
+            </Box>
+          ))}
+          {!isViewMode && (
+            <Box mt={1}>
+              <YBButton
+                variant="secondary"
+                data-testid="OtlpForm-AddHeader"
+                onClick={() => appendHeader({ key: '', value: '' })}
+                size="medium"
+              >
+                <span className="fa fa-plus" />
+                &nbsp;{t('otlp.addHeader')}
+              </YBButton>
+            </Box>
+          )}
+          {isViewMode && headerFields.length === 0 && (
+            <Typography variant="body2" color="textSecondary">
+              —
+            </Typography>
+          )}
+        </Box>
+        <Box mt={3}>
+          <Divider />
+        </Box>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel>
+            {t('otlp.logsEndpoint')}
+            <YBTooltip title={t('otlp.logsEndpointTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            name="config.logsEndpoint"
+            fullWidth
+            placeholder={t('otlp.logsEndpointPlaceholder')}
+            disabled={isViewMode}
+            inputProps={{ 'data-testid': 'OtlpForm-LogsEndpoint' }}
+          />
+        </Box>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel>
+            {t('otlp.metricsEndpoint')}
+            <YBTooltip title={t('otlp.metricsEndpointTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            name="config.metricsEndpoint"
+            fullWidth
+            placeholder={t('otlp.metricsEndpointPlaceholder')}
+            disabled={isViewMode}
+            inputProps={{ 'data-testid': 'OtlpForm-MetricsEndpoint' }}
+          />
+        </Box>
+        <Box display="flex" flexDirection="column" width="100%" mt={3}>
+          <YBLabel>{t('otlp.timeoutSeconds')}</YBLabel>
+          <YBInputField
+            control={control}
+            name="config.timeoutSeconds"
+            fullWidth
+            type="number"
+            disabled={isViewMode}
+            placeholder={t('otlp.timeoutSecondsPlaceholder')}
+            inputProps={{ 'data-testid': 'OtlpForm-Timeout', min: 1 }}
+          />
+        </Box>
+      </>
+    );
+  };
+
+  const renderS3Form = () => {
+    const partitionValue = watch('config.partition') ?? 'minute';
+    const marshalerValue = watch('config.marshaler') ?? 'OTLP_JSON';
+    return (
+      <>
+        <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+          <YBLabel>
+            {t('s3.bucket')} &nbsp;
+            <YBTooltip title={t('s3.bucketTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            rules={{ required: t('s3.validationFieldRequired') }}
+            name="config.bucket"
+            placeholder={t('s3.bucketPlaceholder')}
+            fullWidth
+            disabled={isViewMode}
+            inputProps={{
+              'data-testid': 'S3Form-Bucket'
+            }}
+          />
+        </Box>
+        <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+          <YBLabel>
+            {t('s3.region')} &nbsp;
+            <YBTooltip title={t('s3.regionTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            rules={{ required: t('s3.validationFieldRequired') }}
+            name="config.region"
+            placeholder={t('s3.regionPlaceholder')}
+            fullWidth
+            disabled={isViewMode}
+            inputProps={{
+              'data-testid': 'S3Form-Region'
+            }}
+          />
+        </Box>
+        <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+          <YBLabel>
+            {t('s3.accessKey')} &nbsp;
+            <YBTooltip title={t('s3.accessKeyTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBInputField
+            control={control}
+            rules={{ required: t('s3.validationFieldRequired') }}
+            name="config.accessKey"
+            fullWidth
+            disabled={isViewMode}
+            inputProps={{
+              'data-testid': 'S3Form-AccessKey'
+            }}
+          />
+        </Box>
+        <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+          <YBLabel>
+            {t('s3.secretKey')} &nbsp;
+            <YBTooltip title={t('s3.secretKeyTooltip')}>
+              <img src={InfoIcon} />
+            </YBTooltip>
+          </YBLabel>
+          <YBPasswordField
+            control={control}
+            rules={{ required: t('s3.validationFieldRequired') }}
+            name="config.secretKey"
+            fullWidth
+            disabled={isViewMode}
+            hidePasswordButton={isViewMode}
+            inputProps={{
+              'data-testid': 'S3Form-SecretKey'
+            }}
+          />
+        </Box>
+        <Box className={classes.advancedSectionContainer} mt={3}>
+          <button
+            type="button"
+            className={classes.advancedToggle}
+            onClick={() => setIsS3AdvancedExpanded((isExpanded) => !isExpanded)}
+            data-testid="S3Form-AdvancedToggle"
+          >
+            <span
+              className={clsx(
+                classes.advancedToggleIcon,
+                !isS3AdvancedExpanded && classes.advancedToggleIconCollapsed
+              )}
+            >
+              <TriangleArrowDownIcon width={24} height={24} />
+            </span>
+            <Typography className={classes.advancedToggleLabel}>{t('s3.advanced')}</Typography>
+          </button>
+          <Collapse in={isS3AdvancedExpanded}>
+            <Box className={classes.advancedSection}>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.directoryPrefix')} &nbsp;
+                  <YBTooltip title={t('s3.directoryPrefixTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBInputField
+                  control={control}
+                  name="config.directoryPrefix"
+                  placeholder={t('s3.directoryPrefixPlaceholder')}
+                  fullWidth
+                  disabled={isViewMode}
+                  inputProps={{
+                    'data-testid': 'S3Form-DirectoryPrefix'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.filePrefix')} &nbsp;
+                  <YBTooltip title={t('s3.filePrefixTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBInputField
+                  control={control}
+                  name="config.filePrefix"
+                  placeholder={t('s3.filePrefixPlaceholder')}
+                  fullWidth
+                  disabled={isViewMode}
+                  inputProps={{
+                    'data-testid': 'S3Form-FilePrefix'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.partition')} &nbsp;
+                  <YBTooltip title={t('s3.partitionTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBSelect
+                  fullWidth
+                  value={partitionValue}
+                  onChange={(e) =>
+                    setValue('config.partition', e.target.value as 'hour' | 'minute')
+                  }
+                  disabled={isViewMode}
+                  inputProps={{
+                    'data-testid': 'S3Form-Partition'
+                  }}
+                >
+                  {S3_PARTITIONS.map((item) => (
+                    <MenuItem
+                      key={item.value}
+                      value={item.value}
+                      data-testid={`S3Form-Partition-${item.value}`}
+                    >
+                      {t(`s3.${item.labelKey}`)}
+                    </MenuItem>
+                  ))}
+                </YBSelect>
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.marshaler')} &nbsp;
+                  <YBTooltip title={t('s3.marshalerTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBSelect
+                  fullWidth
+                  value={marshalerValue}
+                  onChange={(e) =>
+                    setValue('config.marshaler', e.target.value as 'OTLP_JSON' | 'SUMO_IC')
+                  }
+                  disabled={isViewMode}
+                  inputProps={{
+                    'data-testid': 'S3Form-Marshaler'
+                  }}
+                >
+                  {S3_MARSHALERS.map((item) => (
+                    <MenuItem
+                      key={item.value}
+                      value={item.value}
+                      data-testid={`S3Form-Marshaler-${item.value}`}
+                    >
+                      {t(`s3.${item.labelKey}`)}
+                    </MenuItem>
+                  ))}
+                </YBSelect>
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.roleArn')} &nbsp;
+                  <YBTooltip title={t('s3.roleArnTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBInputField
+                  control={control}
+                  name="config.roleArn"
+                  placeholder={t('s3.roleArnPlaceholder')}
+                  fullWidth
+                  disabled={isViewMode}
+                  inputProps={{
+                    'data-testid': 'S3Form-RoleArn'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBLabel>
+                  {t('s3.endpoint')} &nbsp;
+                  <YBTooltip title={t('s3.endpointTooltip')}>
+                    <img src={InfoIcon} />
+                  </YBTooltip>
+                </YBLabel>
+                <YBInputField
+                  control={control}
+                  name="config.endpoint"
+                  placeholder={t('s3.endpointPlaceholder')}
+                  fullWidth
+                  disabled={isViewMode}
+                  shouldUnregister
+                  inputProps={{
+                    'data-testid': 'S3Form-Endpoint'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={3}>
+                <YBCheckboxField
+                  control={control}
+                  name="config.disableSSL"
+                  disabled={isViewMode}
+                  label={
+                    <>
+                      {t('s3.disableSSL')} &nbsp;
+                      <YBTooltip title={t('s3.disableSSLTooltip')}>
+                        <img src={InfoIcon} />
+                      </YBTooltip>
+                    </>
+                  }
+                  inputProps={{
+                    'data-testid': 'S3Form-DisableSSL'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={1}>
+                <YBCheckboxField
+                  control={control}
+                  name="config.forcePathStyle"
+                  disabled={isViewMode}
+                  label={
+                    <>
+                      {t('s3.forcePathStyle')} &nbsp;
+                      <YBTooltip title={t('s3.forcePathStyleTooltip')}>
+                        <img src={InfoIcon} />
+                      </YBTooltip>
+                    </>
+                  }
+                  inputProps={{
+                    'data-testid': 'S3Form-ForcePathStyle'
+                  }}
+                />
+              </Box>
+              <Box display={'flex'} flexDirection={'column'} width={'100%'} mt={1}>
+                <YBCheckboxField
+                  control={control}
+                  name="config.includeUniverseAndNodeInPrefix"
+                  disabled={isViewMode}
+                  label={
+                    <>
+                      {t('s3.includeUniverseAndNodeInPrefix')} &nbsp;
+                      <YBTooltip title={t('s3.includeUniverseAndNodeInPrefixTooltip')}>
+                        <img src={InfoIcon} />
+                      </YBTooltip>
+                    </>
+                  }
+                  inputProps={{
+                    'data-testid': 'S3Form-IncludeUniverseAndNodeInPrefix'
+                  }}
+                />
+              </Box>
+            </Box>
+          </Collapse>
         </Box>
       </>
     );
@@ -682,6 +1275,19 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
     {
       label: (
         <div className={classes.telemetryRadioOptionLabel}>
+          <Typography variant="body2">{t('telemetryProviderOption.label.s3')}</Typography>
+          <div className={classes.pillContainer}>
+            <div className={clsx(pillClasses.pill, classes.exportSupportPill)}>
+              {t('telemetryProviderOption.exportSupport.logs')}
+            </div>
+          </div>
+        </div>
+      ),
+      value: TelemetryProviderType.S3
+    },
+    {
+      label: (
+        <div className={classes.telemetryRadioOptionLabel}>
           <Typography variant="body2">
             {t('telemetryProviderOption.label.gcpCloudMonitoring')}
           </Typography>
@@ -719,8 +1325,35 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
         </div>
       ),
       value: TelemetryProviderType.DYNATRACE
+    },
+    {
+      label: (
+        <div className={classes.telemetryRadioOptionLabel}>
+          <Typography variant="body2">{t('telemetryProviderOption.label.otlp')}</Typography>
+          <div className={classes.pillContainer}>
+            <div className={clsx(pillClasses.pill, classes.exportSupportPill)}>
+              {t('telemetryProviderOption.exportSupport.metrics')}
+            </div>
+            <div className={clsx(pillClasses.pill, classes.exportSupportPill)}>
+              {t('telemetryProviderOption.exportSupport.logs')}
+            </div>
+          </div>
+        </div>
+      ),
+      value: TelemetryProviderType.OTLP
     }
-  ];
+  ].filter((option) => {
+    if (isViewMode) {
+      return true;
+    }
+    if (option.value === TelemetryProviderType.S3) {
+      return isS3TelemetryEnabled;
+    }
+    if (option.value === TelemetryProviderType.LOKI) {
+      return isLokiTelemetryEnabled;
+    }
+    return true;
+  });
   return (
     <YBSidePanel
       open={open}
@@ -774,6 +1407,7 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
               options={TELEMETRY_PROVIDER_OPTIONS}
               orientation={RadioGroupOrientation.VERTICAL}
               isDisabled={isViewMode}
+              onRadioChange={handleProviderTypeChange}
             />
             {providerTypeValue === TelemetryProviderType.DATA_DOG && renderDatadogForm()}
             {providerTypeValue === TelemetryProviderType.SPLUNK && renderSplunkForm()}
@@ -781,9 +1415,15 @@ export const CreateTelemetryProviderConfigSidePanel: FC<CreateTelemetryProviderC
             {providerTypeValue === TelemetryProviderType.GCP_CLOUD_MONITORING &&
               renderGCPCloudForm()}
             {providerTypeValue === TelemetryProviderType.LOKI &&
-              isLokiTelemetryEnabled &&
+              (isLokiTelemetryEnabled || isViewMode) &&
               renderLokiForm()}
             {providerTypeValue === TelemetryProviderType.DYNATRACE && renderDynatraceForm()}
+            {providerTypeValue === TelemetryProviderType.S3 &&
+              (isS3TelemetryEnabled || isViewMode) &&
+              renderS3Form()}
+            {providerTypeValue === TelemetryProviderType.OTLP &&
+              (isOtlpTelemetryEnabled || isViewMode) &&
+              renderOtlpForm()}
           </Box>
         </Box>
       </FormProvider>

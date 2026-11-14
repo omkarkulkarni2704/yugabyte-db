@@ -18,7 +18,6 @@ import com.yugabyte.yw.models.InstanceType;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
-import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.ColumnDetails;
 import com.yugabyte.yw.models.helpers.DeviceInfo;
@@ -39,6 +38,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.yb.ColumnSchema.SortOrder;
 
 public class ApiUtils {
@@ -64,11 +65,14 @@ public class ApiUtils {
       public void run(Universe universe) {
         UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
         UserIntent userIntent = universeDetails.getPrimaryCluster().userIntent;
-        userIntent.providerType = cloudType;
-        userIntent.accessKeyCode = DEFAULT_ACCESS_KEY_CODE;
+        ProviderInitializer pi = TestUtils.existingProviderInitializer(userIntent);
+        if (cloudType != null) {
+          pi.setProviderType(cloudType);
+        }
+        pi.setAccessCode(DEFAULT_ACCESS_KEY_CODE);
         // Add a desired number of nodes.
         userIntent.numNodes = userIntent.replicationFactor;
-        universeDetails.upsertPrimaryCluster(userIntent, null);
+        universeDetails.upsertPrimaryCluster(userIntent, null, null);
         universeDetails.nodeDetailsSet = new HashSet<>();
         for (int idx = 1; idx <= userIntent.numNodes; idx++) {
           // TODO: This state needs to be ToBeAdded as Create(k8s)Univ runtime sets it to Live
@@ -167,9 +171,14 @@ public class ApiUtils {
       @Override
       public void run(Universe universe) {
         UniverseDefinitionTaskParams universeDetails = new UniverseDefinitionTaskParams();
-        universeDetails.upsertPrimaryCluster(userIntent, placementInfo);
+        universeDetails.upsertPrimaryCluster(userIntent, null, placementInfo);
         universeDetails.nodeDetailsSet = new HashSet<>();
         universeDetails.updateInProgress = updateInProgress;
+        // Test universes are treated as fully created ones for legacy behavior parity - health
+        // checks and alert definitions should cover them just like they did before the
+        // creationSucceeded flag existed. Tests that specifically exercise the "creation failed"
+        // path should override this on the resulting universe.
+        universeDetails.creationSucceeded = true;
         universeDetails.setEnableYbc(enableYbc);
         universeDetails.setYbcInstalled(enableYbc);
         List<UUID> azUUIDList = null;
@@ -196,6 +205,9 @@ public class ApiUtils {
           if (azUUIDList != null) {
             int azIndex = (idx - 1) % azUUIDList.size();
             node.azUuid = azUUIDList.get(azIndex);
+            AvailabilityZone az = AvailabilityZone.getOrBadRequest(node.azUuid);
+            node.cloudInfo.region = az.getRegion().getCode();
+            node.cloudInfo.az = az.getName();
           }
           if (userIntent.dedicatedNodes) {
             node.dedicatedTo = UniverseTaskBase.ServerType.TSERVER;
@@ -213,6 +225,9 @@ public class ApiUtils {
             if (azUUIDList != null) {
               int azIndex = (idx - 1) % azUUIDList.size();
               node.azUuid = azUUIDList.get(azIndex);
+              AvailabilityZone az = AvailabilityZone.getOrBadRequest(node.azUuid);
+              node.cloudInfo.region = az.getRegion().getCode();
+              node.cloudInfo.az = az.getName();
             }
             universeDetails.nodeDetailsSet.add(node);
           }
@@ -256,9 +271,12 @@ public class ApiUtils {
       @Override
       public void run(Universe universe) {
         UniverseDefinitionTaskParams universeDetails = new UniverseDefinitionTaskParams();
-        universeDetails.upsertPrimaryCluster(userIntent, placementInfo);
+        universeDetails.upsertPrimaryCluster(userIntent, null, placementInfo);
         universeDetails.nodeDetailsSet = new HashSet<>();
         universeDetails.updateInProgress = updateInProgress;
+        // See the note on mockUniverseUpdater about creationSucceeded - k8s helper follows
+        // the same convention.
+        universeDetails.creationSucceeded = true;
         PlacementCloud placementCloud = placementInfo.cloudList.get(0);
         for (PlacementRegion rp : placementCloud.regionList) {
           for (PlacementAZ az : rp.azList) {
@@ -330,7 +348,7 @@ public class ApiUtils {
     return universe -> {
       UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
       UniverseDefinitionTaskParams.Cluster readReplica =
-          universeDetails.upsertCluster(userIntent, placementInfo, UUID.randomUUID());
+          universeDetails.upsertCluster(userIntent, null, placementInfo, UUID.randomUUID());
       int currentNodes = universeDetails.nodeDetailsSet.size();
       for (int idx = currentNodes + 1; idx <= currentNodes + userIntent.numNodes; idx++) {
         NodeDetails node = getDummyNodeDetails(idx, NodeState.Live, false);
@@ -349,15 +367,6 @@ public class ApiUtils {
 
   public static Universe.UniverseUpdater mockUniverseUpdaterWithInactiveNodes() {
     return mockUniverseUpdaterWithInactiveNodes(false);
-  }
-
-  public static Universe insertInstanceTags(UUID univUUID) {
-    UniverseUpdater updater =
-        universe -> {
-          UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-          userIntent.instanceTags.put("Cust", "Test");
-        };
-    return Universe.saveDetails(univUUID, updater);
   }
 
   public static Universe.UniverseUpdater mockUniverseUpdaterWithInactiveNodes(
@@ -381,7 +390,7 @@ public class ApiUtils {
           node.placementUuid = primaryCluster.uuid;
           universeDetails.nodeDetailsSet.add(node);
         }
-        universeDetails.upsertPrimaryCluster(userIntent, null);
+        universeDetails.upsertPrimaryCluster(userIntent, null, null);
 
         NodeDetails node =
             getDummyNodeDetails(userIntent.numNodes + 1, NodeDetails.NodeState.Removed);
@@ -408,7 +417,7 @@ public class ApiUtils {
           NodeDetails node = getDummyNodeDetails(idx, NodeDetails.NodeState.Live, true, enableYSQL);
           universeDetails.nodeDetailsSet.add(node);
         }
-        universeDetails.upsertPrimaryCluster(userIntent, null);
+        universeDetails.upsertPrimaryCluster(userIntent, null, null);
 
         NodeDetails node =
             getDummyNodeDetails(userIntent.numNodes + 1, NodeDetails.NodeState.Removed);
@@ -419,13 +428,19 @@ public class ApiUtils {
     };
   }
 
+  public static void configureDedicatedMasterFields(UserIntent userIntent) {
+    userIntent.dedicatedNodes = true;
+    UUID providerUUID = userIntent.maybeGetSingleProviderUUID().get();
+    TestUtils.existingProviderInitializer(userIntent)
+        .setMasterInstanceType(userIntent.getBaseInstanceType(providerUUID))
+        .setMasterDeviceInfo(userIntent.getBaseDeviceInfo(providerUUID).clone());
+  }
+
   public static Universe.UniverseUpdater mockUniverseUpdaterSetDedicated() {
     return universe -> {
       UniverseDefinitionTaskParams universeDetails = universe.getUniverseDetails();
       UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-      userIntent.dedicatedNodes = true;
-      userIntent.masterInstanceType = userIntent.instanceType;
-      userIntent.masterDeviceInfo = userIntent.deviceInfo.clone();
+      configureDedicatedMasterFields(userIntent);
       universe
           .getUniverseDetails()
           .nodeDetailsSet
@@ -435,7 +450,7 @@ public class ApiUtils {
               });
       PlacementInfoUtil.SelectMastersResult selectMastersResult =
           PlacementInfoUtil.selectMasters(
-              null, universe.getNodes(), null, true, universe.getUniverseDetails().clusters);
+              null, universe.getNodes(), n -> true, true, universe.getUniverseDetails().clusters);
       AtomicInteger nodeIdx = new AtomicInteger(universe.getNodes().size());
       AtomicInteger cnt = new AtomicInteger();
       selectMastersResult.addedMasters.forEach(
@@ -463,7 +478,7 @@ public class ApiUtils {
             getDummyNodeDetailsWithPlacement(universeDetails.getPrimaryCluster().uuid);
         node.azUuid = azUUID;
         universeDetails.nodeDetailsSet.add(node);
-        universeDetails.upsertPrimaryCluster(userIntent, pi);
+        universeDetails.upsertPrimaryCluster(userIntent, null, pi);
         universe.setUniverseDetails(universeDetails);
       }
     };
@@ -483,7 +498,7 @@ public class ApiUtils {
         universeDetails.nodeDetailsSet.addAll(
             getDummyNodeDetailSet(
                 universeDetails.getPrimaryCluster().uuid, numMasters, numTservers));
-        universeDetails.upsertPrimaryCluster(userIntent, pi);
+        universeDetails.upsertPrimaryCluster(userIntent, null, pi);
         universe.setUniverseDetails(universeDetails);
       }
     };
@@ -500,6 +515,16 @@ public class ApiUtils {
         universeDetails.nodeDetailsSet = new HashSet<>();
         userIntent.numNodes = userIntent.replicationFactor;
         UUID primaryClusterUUID = universeDetails.getPrimaryCluster().uuid;
+        List<UUID> azUuids =
+            userIntent.regionList == null
+                ? Collections.emptyList()
+                : userIntent.regionList.stream()
+                    .flatMap(
+                        uuid ->
+                            Region.getOrBadRequest(uuid).getAllZones().stream()
+                                .filter(AvailabilityZone::isActive))
+                    .map(az -> az.getUuid())
+                    .toList();
         for (int idx = 1; idx <= userIntent.numNodes; idx++) {
           NodeDetails node =
               getDummyNodeDetails(
@@ -509,11 +534,11 @@ public class ApiUtils {
           node.placementUuid = primaryClusterUUID;
           universeDetails.nodeDetailsSet.add(node);
         }
-        universeDetails.upsertPrimaryCluster(userIntent, null);
-
+        universeDetails.upsertPrimaryCluster(userIntent, null, null);
         NodeDetails node =
             getDummyNodeDetails(userIntent.numNodes + 1, NodeDetails.NodeState.Removed);
         node.placementUuid = primaryClusterUUID;
+
         universeDetails.nodeDetailsSet.add(node);
         universeDetails.nodePrefix = "host";
 
@@ -522,11 +547,18 @@ public class ApiUtils {
             getDummyNodeDetailSet(readonlyClusterUUID, 0, readOnlyNodes);
         for (NodeDetails roNode : readReplicaNodesSet) {
           roNode.state = NodeState.Live;
+          roNode.cloudInfo.cloud = userIntent.getAllCloudTypes().iterator().next().name();
         }
 
         universeDetails.nodeDetailsSet.addAll(readReplicaNodesSet);
-        universeDetails.upsertCluster(userIntent, null, readonlyClusterUUID);
-
+        universeDetails.upsertCluster(userIntent, null, null, readonlyClusterUUID);
+        int azIdx = 0;
+        for (NodeDetails nodeDetails : universeDetails.nodeDetailsSet) {
+          if (azUuids.size() > azIdx) {
+            nodeDetails.azUuid = azUuids.get(azIdx);
+            azIdx = (azIdx + 1) % azUuids.size();
+          }
+        }
         universe.setUniverseDetails(universeDetails);
       }
     };
@@ -551,7 +583,7 @@ public class ApiUtils {
           }
           universeDetails.nodeDetailsSet.add(node);
         }
-        universeDetails.upsertPrimaryCluster(userIntent, null);
+        universeDetails.upsertPrimaryCluster(userIntent, null, null);
         universeDetails.nodePrefix = "host";
         universe.setUniverseDetails(universeDetails);
       }
@@ -603,22 +635,24 @@ public class ApiUtils {
   }
 
   public static UserIntent getTestUserIntent(Region r, Provider p, InstanceType i, int numNodes) {
-    return getTestUserIntent(r, p, i, numNodes, 100, 50);
+    return getTestUserIntent(r, p, i, numNodes, 100, 0);
   }
 
   public static UserIntent getTestUserIntent(
       Region r, Provider p, InstanceType i, int numNodes, int tserverDiskSize, int masterDiskSize) {
     UserIntent ui = new UserIntent();
     ui.regionList = ImmutableList.of(r.getUuid());
-    ui.provider = p.getUuid().toString();
-    ui.providerType = Common.CloudType.valueOf(p.getCode());
     ui.numNodes = numNodes;
-    if (!ui.providerType.equals(CloudType.kubernetes)) {
-      ui.instanceType = i.getInstanceTypeCode();
+    ProviderInitializer initializer = TestUtils.getProviderInitializerForTests(ui, p.getUuid());
+    CloudType cloudType = Common.CloudType.valueOf(p.getCode());
+    initializer.setProviderType(cloudType);
+    if (!cloudType.equals(CloudType.kubernetes)) {
+      initializer.setInstanceType(i.getInstanceTypeCode());
     }
-    ui.deviceInfo = getDummyDeviceInfo(1, tserverDiskSize);
+    initializer.setDeviceInfo(getDummyDeviceInfo(1, tserverDiskSize));
+    // masterDeviceInfo can only be set when dedicatedNodes is true.
     if (masterDiskSize > 0) {
-      ui.masterDeviceInfo = getDummyDeviceInfo(1, masterDiskSize);
+      initializer.setMasterDeviceInfo(getDummyDeviceInfo(1, masterDiskSize));
     }
     ui.tserverK8SNodeResourceSpec = new K8SNodeResourceSpec();
     ui.masterK8SNodeResourceSpec = new K8SNodeResourceSpec();
@@ -711,7 +745,12 @@ public class ApiUtils {
       boolean isMultiAz) {
     NodeDetails node =
         KubernetesUtil.getKubernetesNodeName(
-            partition, zone, isMaster ? ServerType.MASTER : ServerType.TSERVER, isMultiAz, false);
+            partition,
+            zone,
+            isMaster ? ServerType.MASTER : ServerType.TSERVER,
+            isMultiAz,
+            false,
+            0);
     node.nodeUuid = UUID.randomUUID();
     node.cloudInfo = new CloudSpecificInfo();
     node.cloudInfo.cloud = cloud;
@@ -817,11 +856,18 @@ public class ApiUtils {
     return table;
   }
 
+  /** One mount point per volume, in the same CSV form the API accepts. */
+  public static String getDummyMountPoints(int numVolumes) {
+    return IntStream.range(0, numVolumes)
+        .mapToObj(i -> "/mnt/d" + i)
+        .collect(Collectors.joining(","));
+  }
+
   public static DeviceInfo getDummyDeviceInfo(int numVolumes, int volumeSize) {
     DeviceInfo deviceInfo = new DeviceInfo();
     deviceInfo.numVolumes = numVolumes;
     deviceInfo.volumeSize = volumeSize;
-    deviceInfo.mountPoints = "/mnt/d0";
+    deviceInfo.mountPoints = getDummyMountPoints(numVolumes);
     deviceInfo.storageType = PublicCloudConstants.StorageType.GP2;
     return deviceInfo;
   }
@@ -829,10 +875,10 @@ public class ApiUtils {
   public static UserIntent getDummyUserIntent(
       DeviceInfo deviceInfo, Provider provider, String instanceType) {
     UserIntent userIntent = new UserIntent();
-    userIntent.provider = provider.getUuid().toString();
-    userIntent.providerType = Common.CloudType.valueOf(provider.getCode());
-    userIntent.instanceType = instanceType;
-    userIntent.deviceInfo = deviceInfo;
+    TestUtils.getProviderInitializerForTests(userIntent, provider.getUuid())
+        .setProviderType(Common.CloudType.valueOf(provider.getCode()))
+        .setInstanceType(instanceType)
+        .setDeviceInfo(deviceInfo);
     return userIntent;
   }
 }

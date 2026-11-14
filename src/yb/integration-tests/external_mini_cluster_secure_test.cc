@@ -24,6 +24,8 @@
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/file_util.h"
 #include "yb/util/env_util.h"
+#include "yb/util/format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/string_util.h"
 #include "yb/util/subprocess.h"
 #include "yb/util/tostring.h"
@@ -113,7 +115,7 @@ class ExternalMiniClusterSecureTest :
     auto command = ToStringVector(
         GetToolPath("yb-admin"), "--master_addresses", cluster_->GetMasterAddresses(),
         "--certs_dir_name", ToolCertDirectory(), "--timeout_ms", "5000",
-        strings::Substitute("--client_node_name=$0", client_node), what);
+        Format("--client_node_name=$0", client_node), what);
     LOG(INFO) << "Running " << ToString(command);
     return Subprocess::Call(command);
   }
@@ -123,7 +125,7 @@ class ExternalMiniClusterSecureTest :
     auto command = yb::ToStringVector(
         GetToolPath("yb-ts-cli"), "--server_address", server,
         "--certs_dir_name", ToolCertDirectory(),
-        strings::Substitute("--client_node_name=$0", client_node), what);
+        Format("--client_node_name=$0", client_node), what);
     LOG(INFO) << "Running " << ToString(command);
     return Subprocess::Call(command);
   }
@@ -217,13 +219,12 @@ TEST_F_EX(ExternalMiniClusterSecureTest, InsecureCql, ExternalMiniClusterSecureA
 class ExternalMiniClusterSecureWithClientCertsTest : public ExternalMiniClusterSecureTest {
   void SetUp() override {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_node_to_node_encryption_use_client_certificates) = true;
-    // TODO: enable ysql after #26138 is fixed
     ExternalMiniClusterSecureTest::SetUp();
   }
 
   ExternalMiniClusterOptions CreateExternalMiniClusterOptions() override {
     auto opts = ExternalMiniClusterSecureTest::CreateExternalMiniClusterOptions();
-    opts.enable_ysql = false;
+    opts.enable_ysql = true;
     return opts;
   }
 };

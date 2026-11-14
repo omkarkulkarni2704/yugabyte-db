@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1255
+aliases:
+  - /stable/api/cassandra/ddl_drop_index
+  - /stable/api/ycql/ddl_drop_index
 type: docs
 ---
 
@@ -51,5 +54,5 @@ ycqlsh:example> DROP INDEX users_by_name;
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
-- [`CREATE INDEX`](../ddl_create_index/)
+- [CREATE TABLE](../ddl_create_table)
+- [CREATE INDEX](../ddl_create_index/)

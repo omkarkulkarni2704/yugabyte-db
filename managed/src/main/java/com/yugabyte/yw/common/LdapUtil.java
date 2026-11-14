@@ -54,6 +54,9 @@ import org.apache.directory.ldap.client.api.exception.LdapConnectionTimeOutExcep
 public class LdapUtil {
   public static final String windowsAdUserDoesNotExistErrorCode = "data 2030";
   public static final String USERNAME_KEYWORD = "{username}";
+  // Alternate username placeholder, kept in sync with the "$username" convention used by
+  // the YSQL/YCQL LDAP search filters (ysql_hba_conf_csv, ycql_ldap_search_filter).
+  public static final String ALT_USERNAME_KEYWORD = "$username";
 
   @Inject private RuntimeConfGetter confGetter;
 
@@ -201,6 +204,34 @@ public class LdapUtil {
     throw new PlatformServiceException(UNAUTHORIZED, errorMessage);
   }
 
+  public static String substituteUsername(String searchFilter, String username) {
+    if (StringUtils.isEmpty(searchFilter)) {
+      return searchFilter;
+    }
+    String escapedUsername = escapeFilterValue(username);
+    return searchFilter
+        .replace(USERNAME_KEYWORD, escapedUsername)
+        .replace(ALT_USERNAME_KEYWORD, escapedUsername);
+  }
+
+  /**
+   * Escapes the special characters of an assertion value as per RFC 4515 section 3, so that a value
+   * supplied by the user cannot alter the structure of the search filter it is embedded in. Without
+   * this, a login name such as {@code bob))(|(sAMAccountName=bob} truncates the configured filter
+   * to its first clause, dropping any group restriction it applies.
+   */
+  private static String escapeFilterValue(String value) {
+    if (StringUtils.isEmpty(value)) {
+      return "";
+    }
+    return value
+        .replace("\\", "\\5c")
+        .replace("*", "\\2a")
+        .replace("(", "\\28")
+        .replace(")", "\\29")
+        .replace("\0", "\\00");
+  }
+
   public LdapNetworkConnection createNewLdapConnection(LdapConnectionConfig ldapConnectionConfig) {
     return new LdapNetworkConnection(ldapConnectionConfig);
   }
@@ -224,8 +255,7 @@ public class LdapUtil {
 
     String searchFilter = "";
     try {
-      searchFilter =
-          ldapConfiguration.getLdapGroupSearchFilter().replace(USERNAME_KEYWORD, ybaUsername);
+      searchFilter = substituteUsername(ldapConfiguration.getLdapGroupSearchFilter(), ybaUsername);
       EntryCursor cursor =
           connection.search(
               ldapConfiguration.getLdapGroupSearchBaseDn(),
@@ -304,7 +334,13 @@ public class LdapUtil {
     try {
       String searchFilter = ldapConfiguration.getLdapSearchFilter();
       if (StringUtils.isEmpty(searchFilter)) {
-        searchFilter = "(" + ldapConfiguration.getLdapSearchAttribute() + "=" + email + ")";
+        searchFilter =
+            "(" + ldapConfiguration.getLdapSearchAttribute() + "=" + escapeFilterValue(email) + ")";
+      } else {
+        // The configured filter can refer to the user logging in via a username placeholder, which
+        // lets the filter both identify the user and restrict the login to specific groups, e.g.
+        // (&(sAMAccountName={username})(|(memberOf=<group1Dn>)(memberOf=<group2Dn>))).
+        searchFilter = substituteUsername(searchFilter, email);
       }
       log.debug("Performing LDAP search with filter: {}", searchFilter);
       EntryCursor cursor =
@@ -629,6 +665,7 @@ public class LdapUtil {
       }
 
       Users oldUser = Users.find.query().where().eq("email", email).findOne();
+      boolean shouldUpdateRoleBindings = true;
 
       if (oldUser != null) {
         /* If we find a valid role from LDAP then assign that to this user and disallow further
@@ -643,7 +680,7 @@ public class LdapUtil {
             log.debug(
                 "Assigning LDAP-specified role {} to existing user {}",
                 roleToAssign,
-                oldUser.getEmail());
+                oldUser.getUuid());
           }
           oldUser.setRole(roleToAssign);
           oldUser.setLdapSpecifiedRole(true);
@@ -651,6 +688,10 @@ public class LdapUtil {
           log.warn("No valid role could be ascertained, defaulting to {}.", roleToAssign);
           oldUser.setRole(roleToAssign);
           oldUser.setLdapSpecifiedRole(false);
+        } else {
+          // Preserve the existing admin-set role, no need to update role bindings
+          log.debug("Using existing role: {}", oldUser.getRole().name());
+          shouldUpdateRoleBindings = false;
         }
         users = oldUser;
       } else {
@@ -674,14 +715,15 @@ public class LdapUtil {
       users.setGroupMemberships(groupMemberships);
       users.save();
 
-      if (ldapConfiguration.isUseNewRbacAuthz()) {
+      if (ldapConfiguration.isUseNewRbacAuthz() && shouldUpdateRoleBindings) {
         log.debug("Using new RBAC authorization...");
+        String roleName = users.getRole().name();
         List<RoleBinding> currentRoleBindings = RoleBinding.getAll(users.getUuid());
         currentRoleBindings.stream().forEach(rB -> rB.delete());
         com.yugabyte.yw.models.rbac.Role newRbacRole =
-            com.yugabyte.yw.models.rbac.Role.get(users.getCustomerUUID(), roleToAssign.name());
+            com.yugabyte.yw.models.rbac.Role.get(users.getCustomerUUID(), roleName);
         if (newRbacRole != null) {
-          log.debug("Found role with name: {}", roleToAssign.name());
+          log.debug("Found role with name: {}", roleName);
           ResourceGroup rG =
               ResourceGroup.getSystemDefaultResourceGroup(users.getCustomerUUID(), users);
           RoleBinding createdRoleBinding =
@@ -690,7 +732,7 @@ public class LdapUtil {
             log.debug("Created role binding: {}", createdRoleBinding);
           }
         } else {
-          throw new RuntimeException(String.format("No role with the name: %s found", role));
+          throw new RuntimeException(String.format("No role with the name: %s found", roleName));
         }
       }
       DB.commitTransaction();

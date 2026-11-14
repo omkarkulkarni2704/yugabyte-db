@@ -14,16 +14,22 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "yb/client/client-test-util.h"
+#include "yb/client/table_info.h"
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/common/pg_types.h"
 #include "yb/common/wire_protocol.h"
 #include "yb/master/master_admin.proxy.h"
 #include "yb/rpc/rpc_controller.h"
+#include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
 #include "yb/util/countdown_latch.h"
 #include "yb/util/curl_util.h"
 #include "yb/util/faststring.h"
 #include "yb/util/logging.h"
 #include "yb/util/random_util.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/status_log.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tsan_util.h"
 #include "yb/yql/pgwrapper/libpq_test_base.h"
@@ -60,23 +66,20 @@ class PgBackendsTest : public LibPqTestBase {
   }
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    options->replication_factor = 1;
     options->extra_master_flags.insert(
         options->extra_master_flags.end(),
         {
-          "--allowed_preview_flags_csv=master_ts_ysql_catalog_lease_ms",
-          Format("--master_ts_ysql_catalog_lease_ms=$0", kCatalogLeaseSec * 1000),
+          Format("--master_ysql_operation_lease_ttl_ms=$0", kYsqlLeaseSec * 1000),
           Format("--catalog_manager_bg_task_wait_ms=$0", kCatalogManagerBgTaskWaitMs),
           Format("--wait_for_ysql_backends_catalog_version_master_tserver_rpc_timeout_ms=$0",
                  kMasterTserverRpcTimeoutSec * 1000),
-          "--replication_factor=1",
           "--TEST_master_ui_redirect_to_leader=false",
         });
     // Disable auto analyze because it introduces flakiness in catalog version-related tests.
     options->extra_tserver_flags.insert(
         options->extra_tserver_flags.end(),
         {
-          "--allowed_preview_flags_csv=master_ts_ysql_catalog_lease_ms,ysql_enable_auto_analyze",
-          Format("--master_ts_ysql_catalog_lease_ms=$0", kCatalogLeaseSec * 1000),
           "--ysql_yb_disable_wait_for_backends_catalog_version=false",
           "--ysql_enable_auto_analyze=false"
         });
@@ -100,7 +103,7 @@ class PgBackendsTest : public LibPqTestBase {
  protected:
   void WaitOutInitialCatalogLeasePeriod() {
     const auto sleep_time =
-        MonoDelta::FromSeconds(kCatalogLeaseSec) - (MonoTime::Now() - start_time_);
+        MonoDelta::FromSeconds(kYsqlLeaseSec) - (MonoTime::Now() - start_time_);
     LOG(INFO) << "Sleep " << sleep_time << " to wait out lease period of master in fresh cluster";
     SleepFor(sleep_time);
   }
@@ -160,7 +163,7 @@ class PgBackendsTest : public LibPqTestBase {
   std::unique_ptr<client::YBClient> client_;
   std::unique_ptr<PGConn> conn_;
   PgOid catalog_version_db_oid_ = kPgInvalidOid;
-  static constexpr int kCatalogLeaseSec = 10;
+  static constexpr int kYsqlLeaseSec = 10;
   static constexpr int kCatalogManagerBgTaskWaitMs = 1000;
   static constexpr int kMasterTserverRpcTimeoutSec = 30;
 };
@@ -317,6 +320,59 @@ TEST_F(PgBackendsTest, WaitOnlySameDatabase) {
   }
 }
 
+// A backend whose catalog is pinned to yb_read_time never catches up and can't write, so it must
+// not be counted as lagging, even while it is idle in a transaction (as ysql_dump --read-time is).
+TEST_F(PgBackendsTest, IgnoreBackendPinnedToYbReadTime) {
+  const auto read_time = ASSERT_RESULT(conn_->FetchRow<int64_t>(
+      "SELECT (EXTRACT (EPOCH FROM clock_timestamp()) * 1000000)::bigint"));
+
+  auto pinned_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(pinned_conn.ExecuteFormat("SET yb_read_time TO $0", read_time));
+  // The first statement after the SET loads the catalog as of yb_read_time and pins it.
+  ASSERT_OK(pinned_conn.Fetch("SELECT 1"));
+  ASSERT_OK(pinned_conn.Execute("BEGIN"));
+
+  auto normal_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(normal_conn.Execute("BEGIN"));
+
+  ASSERT_OK(BumpCatalogVersion(1));
+  const uint64_t cat_ver = ASSERT_RESULT(GetCatalogVersion());
+
+  ASSERT_EQ(1, ASSERT_RESULT(client_->WaitForYsqlBackendsCatalogVersion("yugabyte", cat_ver)));
+  ASSERT_OK(normal_conn.Execute("COMMIT"));
+  ASSERT_EQ(0, ASSERT_RESULT(client_->WaitForYsqlBackendsCatalogVersion("yugabyte", cat_ver)));
+  ASSERT_OK(pinned_conn.Execute("COMMIT"));
+}
+
+// A real DDL that waits for backends to catch up doesn't wait on a backend pinned to yb_read_time.
+TEST_F(PgBackendsTest, CreateIndexDoesNotWaitOnPointInTimeSession) {
+  ASSERT_OK(conn_->Execute("CREATE TABLE t (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(conn_->Execute("INSERT INTO t SELECT g, g FROM generate_series(1, 100) g"));
+  const auto read_time = ASSERT_RESULT(conn_->FetchRow<int64_t>(
+      "SELECT (EXTRACT (EPOCH FROM clock_timestamp()) * 1000000)::bigint"));
+
+  auto pit_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(pit_conn.ExecuteFormat("SET yb_read_time TO $0", read_time));
+  ASSERT_OK(pit_conn.Fetch("SELECT 1"));
+  ASSERT_OK(pit_conn.Execute("BEGIN"));
+  ASSERT_EQ(ASSERT_RESULT(pit_conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 100);
+
+  const auto start = CoarseMonoClock::Now();
+  ASSERT_OK(conn_->Execute("CREATE INDEX ON t (v)"));
+  ASSERT_LT(CoarseMonoClock::Now() - start, 60s);
+  // The block's next read of t sends t's old DocDB schema version and can't be retried.
+  ASSERT_NOK_STR_CONTAINS(pit_conn.Fetch("SELECT count(*) FROM t"), "schema version mismatch");
+  ASSERT_OK(pit_conn.Execute("ROLLBACK"));
+  // TODO(#37408): the mismatch invalidated pggate's table descriptor for t, so this read sends t's
+  // current DocDB schema version and passes, though the session's catalog is still as of
+  // yb_read_time. It should keep failing until yb_read_time is reset.
+  ASSERT_EQ(ASSERT_RESULT(pit_conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 100);
+
+  // TODO(#37408): same outside a transaction block, where the mismatch is retried right away.
+  ASSERT_OK(conn_->Execute("CREATE INDEX ON t (k, v)"));
+  ASSERT_EQ(ASSERT_RESULT(pit_conn.FetchRow<PGUint64>("SELECT count(*) FROM t")), 100);
+}
+
 // Test that multiple waiters immediately resolve.  This tests the condition variable broadcast in
 // the implementation.
 TEST_F(PgBackendsTest, MultipleWaiters) {
@@ -434,6 +490,51 @@ TEST_F_EX(PgBackendsTest, ConnectionLimit, PgBackendsTestConnLimit) {
   ASSERT_EQ(0, num_backends);
 }
 
+// Test for #31978: Verifies that CREATE INDEX succeeds when the new YSQL operation lease
+// is disabled. Previously, disabling the YSQL lease caused GetAllTSDescriptorsWithALiveLease()
+// to return an empty list, which made CREATE INDEX wait indefinitely for backends to catch up
+// and eventually time out.
+class PgBackendsTestYsqlLeaseDisabled : public PgBackendsTest {
+ public:
+  void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
+    PgBackendsTest::UpdateMiniClusterOptions(options);
+    options->extra_master_flags.push_back("--enable_ysql_operation_lease=false");
+    options->extra_tserver_flags.push_back("--enable_ysql_operation_lease=false");
+    // When table locks are enabled, the ysql lease is implicitly enabled internally via
+    // IsYsqlLeaseEnabled() in ysql_operation_lease.cc. We disable it here so that the test
+    // actually exercises the old catalog lease logic.
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    options->extra_master_flags.push_back(
+        Format("--master_ts_ysql_catalog_lease_ms=$0", kYsqlLeaseSec * 1000));
+    // Set a short timeout so that if the test fails (e.g. on a build without the fix),
+    // it fails quickly rather than hanging for the default 15 minutes.
+    options->extra_tserver_flags.push_back(
+        "--ysql_yb_wait_for_backends_catalog_version_timeout=15000");
+  }
+};
+
+TEST_F_EX(PgBackendsTest,
+          CreateIndexYsqlLeaseDisabled,
+          PgBackendsTestYsqlLeaseDisabled) {
+  LOG(INFO) << "Start create index connection";
+  PGConn conn_index = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn_index.Execute("CREATE TABLE t (i int)"));
+
+  WaitOutInitialCatalogLeasePeriod();
+
+  LOG(INFO) << "Do create index";
+  const auto start = MonoTime::Now();
+  Status s = conn_index.Execute("CREATE INDEX ON t (i)");
+  const auto end = MonoTime::Now();
+  ASSERT_OK(s);
+
+  const auto time_spent = end - start;
+  LOG(INFO) << "Time spent: " << time_spent;
+  constexpr auto kMargin = 15s * kTimeMultiplier;
+  ASSERT_LT(time_spent, kMargin);
+}
+
 class PgBackendsTestPgTimeout : public PgBackendsTest {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
@@ -445,6 +546,13 @@ class PgBackendsTestPgTimeout : public PgBackendsTest {
                  kRpcTimeout.ToMilliseconds()),
           Format("--ysql_yb_wait_for_backends_catalog_version_timeout=$0",
                  kTimeout.ToMilliseconds()),
+          // The tests expects create index to fail because of lagging backends, which
+          // isn't the case with object locking enabled. Hence disable it.
+          "--enable_object_locking_for_table_locks=false",
+          "--ysql_yb_ddl_transaction_block_enabled=false",
+          "--ysql_yb_enable_ddl_savepoint_support=false",
+          "--ysql_yb_enable_new_relation_fastpath_write_in_txn_blocks=false",
+          "--ysql_enable_concurrent_ddl=false"
         });
   }
 
@@ -497,7 +605,7 @@ class PgBackendsTestRf3 : public PgBackendsTest {
 
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgBackendsTest::UpdateMiniClusterOptions(options);
-    options->extra_master_flags.push_back("--replication_factor=3");
+    options->replication_factor = 3;
   }
 
  protected:
@@ -891,12 +999,8 @@ class PgBackendsTestRf3TableLocksDisabled : public PgBackendsTestRf3 {
  public:
   void UpdateMiniClusterOptions(ExternalMiniClusterOptions* options) override {
     PgBackendsTestRf3::UpdateMiniClusterOptions(options);
-    options->extra_tserver_flags.push_back("--enable_object_locking_for_table_locks=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_tserver_flags, "enable_object_locking_for_table_locks");
-    options->extra_master_flags.push_back("--enable_object_locking_for_table_locks=false");
-    AppendFlagToAllowedPreviewFlagsCsv(
-        options->extra_master_flags, "enable_object_locking_for_table_locks");
+    ToggleDDLMode(options->extra_tserver_flags, /* use_legacy = */ true);
+    ToggleDDLMode(options->extra_master_flags, /* use_legacy = */ true);
   }
 };
 
@@ -926,7 +1030,7 @@ TEST_F_EX(PgBackendsTest, LostHeartbeats, PgBackendsTestRf3TableLocksDisabled) {
   // version.
   LOG(INFO) << "Ensure that that tserver is not considered resolved";
   auto num_backends = ASSERT_RESULT(client_->WaitForYsqlBackendsCatalogVersion(
-      "yugabyte", cat_ver + 1, MonoDelta::FromSeconds(kCatalogLeaseSec / 2) /* timeout */));
+      "yugabyte", cat_ver + 1, MonoDelta::FromSeconds(kYsqlLeaseSec / 2) /* timeout */));
   ASSERT_EQ(-1, num_backends);
 
   PGConn conn_user = ASSERT_RESULT(PGConnBuilder({
@@ -936,13 +1040,97 @@ TEST_F_EX(PgBackendsTest, LostHeartbeats, PgBackendsTestRf3TableLocksDisabled) {
       }).Connect());
 
   // TODO(#13369): check that conn_user becomes blocked when ts lease expires, and check that that
-  // happens after kCatalogLeaseSec time has passed since disabling heartbeat.
+  // happens after kYsqlLeaseSec time has passed since disabling heartbeat.
+}
+
+// A writer whose retry refresh waits across CREATE INDEX's indislive commit must see the index.
+TEST_F_EX(PgBackendsTest, RetryRefreshAcrossIndexCreate, PgBackendsTestRf3TableLocksDisabled) {
+  static constexpr auto kTable = "table_3";
+  static constexpr auto kIndex = "index_3";
+  constexpr int kRowsAfterBackfill = 10;
+  const auto kWaitTimeout = 60s * kTimeMultiplier;
+  ExternalTabletServer* writer_ts = cluster_->tablet_server(0);
+  ExternalTabletServer* builder_ts = cluster_->tablet_server(1);
+
+  ASSERT_OK(conn_->ExecuteFormat("CREATE TABLE $0 (id bigint PRIMARY KEY, value int)", kTable));
+  ASSERT_OK(conn_->ExecuteFormat(
+      "INSERT INTO $0 SELECT g, g % 97 FROM generate_series(1, 100) g", kTable));
+  const auto table_id = ASSERT_RESULT(GetTableIdByTableName(client_.get(), "yugabyte", kTable));
+
+  auto writer = ASSERT_RESULT(ConnectToTs(*writer_ts));
+  auto builder = ASSERT_RESULT(ConnectToTs(*builder_ts));
+  WaitForCatalogVersionToPropagate();
+  ASSERT_OK(writer.ExecuteFormat("INSERT INTO $0 VALUES (101, 1)", kTable));
+
+  LOG(INFO) << "Freeze the writer's tserver catalog version, then raise the master's";
+  ASSERT_OK(cluster_->SetFlag(writer_ts, "TEST_tserver_disable_catalog_refresh_on_heartbeat",
+                              "true"));
+  // Declared before cleanup, so cleanup unblocks the threads before the destructor joins them.
+  TestThreadHolder thread_holder;
+  auto cleanup = ScopeExit([this, writer_ts] {
+    WARN_NOT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"),
+                "unblock index phase");
+    WARN_NOT_OK(cluster_->SetFlag(writer_ts, "TEST_tserver_disable_catalog_refresh_on_heartbeat",
+                                  "false"),
+                "unfreeze tserver");
+  });
+  const auto version_before = ASSERT_RESULT(GetCatalogVersion(&builder));
+  ASSERT_OK(builder.Execute("CREATE TABLE other (k int)"));
+  const auto version_raised = ASSERT_RESULT(GetCatalogVersion(&builder));
+  ASSERT_GT(version_raised, version_before);
+
+  LOG(INFO) << "Start CREATE INDEX and block it before the indislive commit";
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "indislive"));
+  LogWaiter indislive_waiter(builder_ts, "blocking index state change indislive=true");
+  thread_holder.AddThreadFunctor([&builder] {
+    ASSERT_OK(builder.ExecuteFormat("CREATE INDEX $0 ON $1 (value)", kIndex, kTable));
+  });
+  ASSERT_OK(indislive_waiter.WaitFor(kWaitTimeout));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    auto info = std::make_shared<client::YBTableInfo>();
+    Synchronizer sync;
+    RETURN_NOT_OK(client_->GetTableSchemaById(table_id, info, sync.AsStatusCallback()));
+    RETURN_NOT_OK(sync.Wait());
+    return !info->index_map.empty();
+  }, kWaitTimeout, "Wait for the index to reach the indexed table's schema"));
+
+  LOG(INFO) << "Writer's INSERT hits the schema change and waits in the retry refresh";
+  LogWaiter retry_waiter(writer_ts, "waiting for shared catalog version to reach");
+  thread_holder.AddThreadFunctor([&writer] {
+    ASSERT_OK(writer.ExecuteFormat("INSERT INTO $0 VALUES (102, 2)", kTable));
+  });
+  ASSERT_OK(retry_waiter.WaitFor(kWaitTimeout));
+
+  LOG(INFO) << "Let the indislive commit happen while the writer waits";
+  LogWaiter postbackfill_waiter(builder_ts, "blocking operations after concurrent index backfill");
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "postbackfill"));
+  ASSERT_OK(WaitFor([&]() -> Result<bool> {
+    return VERIFY_RESULT(GetCatalogVersion(conn_.get())) > version_raised;
+  }, kWaitTimeout, "Wait for the indislive commit"));
+
+  LOG(INFO) << "Unfreeze the writer's tserver so the retry applies both versions";
+  ASSERT_OK(cluster_->SetFlag(writer_ts, "TEST_tserver_disable_catalog_refresh_on_heartbeat",
+                              "false"));
+  ASSERT_OK(postbackfill_waiter.WaitFor(kWaitTimeout));
+
+  LOG(INFO) << "Insert rows after the backfill read time";
+  for (int i = 0; i < kRowsAfterBackfill; ++i) {
+    ASSERT_OK(writer.ExecuteFormat("INSERT INTO $0 VALUES ($1, $2)", kTable, 1000 + i, 900 + i));
+  }
+  ASSERT_OK(cluster_->SetFlagOnTServers("ysql_yb_test_block_index_phase", "none"));
+  thread_holder.JoinAll();
+
+  ASSERT_OK(conn_->FetchFormat("SELECT yb_index_check('$0'::regclass)", kIndex));
+  ASSERT_OK(conn_->Execute("SET enable_seqscan = off"));
+  const auto rows_via_index = ASSERT_RESULT(conn_->FetchRow<PGUint64>(
+      Format("SELECT count(*) FROM $0 WHERE value >= 900", kTable)));
+  ASSERT_EQ(rows_via_index, kRowsAfterBackfill);
 }
 
 // An unresponsive tserver that expires lease should be considered resolved.
 // TODO(#13369): a lease expiration should cause that tserver to block its backends, but that is
 // currently not done, so the test asserts the opposite of correctness (the user whose permission
-// was revoked is able to select).
+// was revoked sees permission denied error).
 Status PgBackendsTestRf3::TestTserverUnresponsive(bool keep_alive) {
   constexpr auto kUser = "eve";
   RETURN_NOT_OK(conn_->ExecuteFormat("CREATE USER $0", kUser));
@@ -954,6 +1142,18 @@ Status PgBackendsTestRf3::TestTserverUnresponsive(bool keep_alive) {
   LOG(INFO) << "Selected ts index " << ts_idx << " (zero-indexed)";
 
   ExternalTabletServer* ts = cluster_->tserver_daemons()[ts_idx];
+
+  auto value = VERIFY_RESULT(ts->GetFlag("ysql_enable_relcache_init_optimization"));
+  if (value == "false") {
+    // Make an initial connection to DB "yugabyte" so that the next connection
+    // conn_user is not the first connection after the above ALTER TABLE statement
+    // which would have the side effect of preloading the catalog cache and docdb
+    // (table) cache entry for the newly created table before the first query is
+    // executed on conn_user.
+    LOG(INFO) << "Making the first connection after DDL to ts index " << ts_idx;
+    auto conn_after_alter = VERIFY_RESULT(ConnectToTs(*ts));
+  }
+
   PGConn conn_user = VERIFY_RESULT(PGConnBuilder({
         .host = ts->bind_host(),
         .port = ts->ysql_port(),
@@ -993,8 +1193,8 @@ Status PgBackendsTestRf3::TestTserverUnresponsive(bool keep_alive) {
 
   WaitOutInitialCatalogLeasePeriod();
   if (keep_alive) {
-    LOG(INFO) << "Stop heartbeating for that ts";
-    RETURN_NOT_OK(cluster_->SetFlag(ts, "TEST_tserver_disable_heartbeat", "true"));
+    LOG(INFO) << "Stop YSQL lease refresh for that ts";
+    RETURN_NOT_OK(cluster_->SetFlag(ts, "TEST_tserver_enable_ysql_lease_refresh", "false"));
   } else {
     LOG(INFO) << "Shutdown that ts";
     ts->Shutdown();
@@ -1002,7 +1202,7 @@ Status PgBackendsTestRf3::TestTserverUnresponsive(bool keep_alive) {
 
   LOG(INFO) << "Verify that the disconnect does not immediately result in resolution for that ts";
   num_backends = VERIFY_RESULT(client_->WaitForYsqlBackendsCatalogVersion(
-      "yugabyte", cat_ver, MonoDelta::FromSeconds(kCatalogLeaseSec / 2) /* timeout */));
+      "yugabyte", cat_ver, MonoDelta::FromSeconds(kYsqlLeaseSec / 2) /* timeout */));
   // Still waiting on the "BEGIN" backend.
   SCHECK_EQ(1, num_backends, IllegalState, "unexpected num backends");
 
@@ -1012,18 +1212,20 @@ Status PgBackendsTestRf3::TestTserverUnresponsive(bool keep_alive) {
       client_->WaitForYsqlBackendsCatalogVersion(
         "yugabyte",
         cat_ver,
-        MonoDelta::FromSeconds(kCatalogLeaseSec / 2 + kMarginSec
-                               + kMasterTserverRpcTimeoutSec) /* timeout */));
+        MonoDelta::FromSeconds(kYsqlLeaseSec / 2 + kMarginSec +
+                               kMasterTserverRpcTimeoutSec) /* timeout */));
   SCHECK_EQ(0, num_backends, IllegalState, "unexpected num backends");
 
   if (keep_alive) {
-    LOG(INFO) << "Check that old connection on unresponsive tserver is blocked";
-    auto res = conn_user.FetchFormat("SELECT * FROM $0tab", kUser);
-    LOG(INFO) << "Actually, old connection should not be blocked yet.  See first task of"
-              << " issue #13369.  Also, it works because ALTER TABLE is not a breaking catalog"
-              << " change.";
-    // TODO(#13369): change to SCHECK(!status.ok()), check status type, status msg.
-    RETURN_NOT_OK(res);
+    // Confirm that the connection is dead because on a lease expiration all PG backends
+    // on ts are killed.
+    auto res = conn_user.Fetch("SELECT oid FROM pg_class");
+
+    // We EXPECT this to fail if the lease logic is working
+    SCHECK(!res.ok(), IllegalState, "Connection should be dead, but it succeeded!");
+    Status s = res.status();
+    SCHECK(s.IsNetworkError(), IllegalState,
+           Format("Expected network error but got: $0", s.ToString()));
   }
 
   LOG(INFO) << "Make new connection in case conn_'s node was selected to be unresponsive";

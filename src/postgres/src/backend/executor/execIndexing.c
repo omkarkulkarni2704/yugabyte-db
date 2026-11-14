@@ -588,6 +588,7 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
 						 IndexInfo *indexInfo,
 						 TupleTableSlot *slot,
 						 Datum ybctid,
+						 bool persist_missing_row,
 						 EState *estate)
 {
 	Datum		values[INDEX_MAX_KEYS];
@@ -611,7 +612,8 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
 						isnull, /* null flags */
 						ybctid, /* ybctid */
 						heapRelation,	/* heap relation */
-						indexInfo); /* index AM may need this */
+						indexInfo,	/* index AM may need this */
+						persist_missing_row);
 		MemoryContextSwitchTo(oldContext);
 	}
 }
@@ -626,7 +628,8 @@ YbExecDoDeleteIndexTuple(ResultRelInfo *resultRelInfo,
  * ----------------------------------------------------------------
  */
 void
-ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tuple, EState *estate)
+ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tuple,
+					  bool persist_missing_row, EState *estate)
 {
 	int			i;
 	int			numIndices;
@@ -706,7 +709,7 @@ ExecDeleteIndexTuples(ResultRelInfo *resultRelInfo, Datum ybctid, HeapTuple tupl
 		}
 
 		YbExecDoDeleteIndexTuple(resultRelInfo, indexRelation, indexInfo,
-								 slot, ybctid, estate);
+								 slot, ybctid, persist_missing_row, estate);
 	}
 
 	/* Drop the temporary slot */
@@ -756,6 +759,53 @@ YbExecDoUpdateIndexTuple(ResultRelInfo *resultRelInfo,
 	MemoryContextSwitchTo(oldContext);
 }
 
+static bool
+YbIndexKeyColumnsModifiedByPkeyUpdate(Relation indexRelation,
+									 TupleTableSlot *slot,
+									 bool is_pk_updated)
+{
+	Form_pg_index indexData = indexRelation->rd_index;
+
+	if (!is_pk_updated)
+		return false;
+
+	/*
+	 * In non-unique indexes, ybidxbasectid is part of the index row key and
+	 * changes whenever the base table primary key changes.
+	 */
+	if (!indexData->indisunique)
+		return true;
+
+	/*
+	 * In unique indexes with NULLS NOT DISTINCT, ybuniqueidxkeysuffix is
+	 * always NULL, so a base table primary key update does not change the
+	 * index row key.
+	 */
+	if (indexData->indnullsnotdistinct)
+		return false;
+
+	for (int i = 0; i < indexData->indnkeyatts; i++)
+	{
+		AttrNumber	attnum = indexData->indkey.values[i];
+
+		/*
+		 * Expression key columns have attnum 0. Avoid evaluating the
+		 * expression here; conservatively assume that it can be NULL.
+		 * This consequently leads to a less optimized scenario where
+		 * we do a DELETE+INSERT unnecessarily, but this favors safety
+		 * over speed. It would be possible to use something like
+		 * FormIndexDatum to look up the actual values, but that's an
+		 * expensive operation since it needs to compute the actual expression
+		 * that would need to be optimized itself if we were to call it
+		 * very frequently.
+		 */
+		if (attnum <= 0 || slot_attisnull(slot, attnum))
+			return true;
+	}
+
+	return false;
+}
+
 List *
 YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 						TupleTableSlot *slot,
@@ -771,6 +821,7 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 	int			numIndices;
 	RelationPtr relationDescs;
 	IndexInfo **indexInfoArray;
+	MemoryContext oldContext;
 	ExprContext *econtext;
 	TupleTableSlot *deleteSlot;
 	List	   *insertIndexes = NIL;	/* A list of indexes whose tuples need
@@ -811,6 +862,7 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		Relation	indexRelation = relationDescs[i];
 		IndexInfo  *indexInfo;
 		const AttrNumber offset = YBGetFirstLowInvalidAttributeNumber(resultRelInfo->ri_RelationDesc);
+		bool		hasExpressionOrPredicateIndex = false;
 
 		/*
 		 * For an update command check if we need to skip index.
@@ -834,19 +886,6 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		indexInfo = indexInfoArray[i];
 
 		/*
-		 * If the index is not yet ready for insert we shouldn't attempt to
-		 * add new entries, but should delete the old entry from a live index,
-		 * because newer transaction may have seen it ready, and inserted the
-		 * record into the index.
-		 */
-		if (!indexInfo->ii_ReadyForInserts)
-		{
-			if (indexRelation->rd_index->indislive)
-				deleteIndexes = lappend_int(deleteIndexes, i);
-			continue;
-		}
-
-		/*
 		 * Check for partial index -
 		 * There are four different update scenarios for an index with a predicate:
 		 * 1. Both the old and new tuples satisfy the predicate - In this case, the index tuple
@@ -868,12 +907,14 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 			/*
 			 * If predicate state not set up yet, create it (in the estate's
 			 * per-query context)
+			 * If the partial index is being built or backfilled, validate that it is at the stage
+			 * where it accepts deletes and inserts.
 			 */
 			econtext->ecxt_scantuple = deleteSlot;
-			deleteApplicable = ExecQual(predicate, econtext);
+			deleteApplicable = ExecQual(predicate, econtext) && indexRelation->rd_index->indislive;
 
 			econtext->ecxt_scantuple = slot;
-			insertApplicable = ExecQual(predicate, econtext);
+			insertApplicable = ExecQual(predicate, econtext) && indexRelation->rd_index->indisready;
 
 			if (deleteApplicable != insertApplicable)
 			{
@@ -899,12 +940,33 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 				continue;
 			}
 
+			oldContext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 			if (CheckUpdateExprOrPred(updatedCols, indexRelation, Anum_pg_index_indpred, offset))
 			{
 				deleteIndexes = lappend_int(deleteIndexes, i);
 				insertIndexes = lappend_int(insertIndexes, i);
-				continue;
+				hasExpressionOrPredicateIndex = true;
 			}
+
+			MemoryContextSwitchTo(oldContext);
+			if (hasExpressionOrPredicateIndex)
+				continue;
+		}
+
+		/*
+		 * YB: Disable in-place updates for invalid indexes. Fallback to using
+		 * DELETE + (re-)INSERT of the index row.
+		 */
+		if (!indexRelation->rd_index->indisvalid)
+		{
+			if (indexRelation->rd_index->indislive) /* YB */
+				deleteIndexes = lappend_int(deleteIndexes, i);
+			if (indexRelation->rd_index->indisready)
+			{
+				Assert(indexInfo->ii_ReadyForInserts);
+				insertIndexes = lappend_int(insertIndexes, i);
+			}
+			continue;
 		}
 
 		/*
@@ -920,12 +982,16 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		 */
 		if (indexInfo->ii_Expressions != NIL)
 		{
+			oldContext = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 			if (CheckUpdateExprOrPred(updatedCols, indexRelation, Anum_pg_index_indexprs, offset))
 			{
 				deleteIndexes = lappend_int(deleteIndexes, i);
 				insertIndexes = lappend_int(insertIndexes, i);
-				continue;
+				hasExpressionOrPredicateIndex = true;
 			}
+			MemoryContextSwitchTo(oldContext);
+			if (hasExpressionOrPredicateIndex)
+				continue;
 		}
 
 		if (!(is_inplace_update_enabled &&
@@ -937,15 +1003,13 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		}
 
 		/*
-		 * In the following scenarios, the index tuple can be modified (updated)
-		 * in-place, without the need to delete and reinsert the tuple:
-		 * - The index is a covering index (number of key columns < number of columns in the index),
-		 *   only the non-key columns need to be updated, and the primary key is not updated.
-		 * - The index is a unique index and only the non-key columns of the index need to be
-		 *   updated (irrespective of whether the primary key is updated).
+		 * In-place index tuple updates are possible only when the index tuple has
+		 * non-key columns to update, or when a unique index needs only its
+		 * ybbasectid value updated. Non-unique indexes without non-key columns
+		 * have no value columns to update in-place.
 		 */
-		if ((indexData->indnkeyatts == indexData->indnatts || is_pk_updated) &&
-			(!indexData->indisunique))
+		if (indexData->indnkeyatts == indexData->indnatts &&
+			!indexData->indisunique)
 		{
 			deleteIndexes = lappend_int(deleteIndexes, i);
 			insertIndexes = lappend_int(insertIndexes, i);
@@ -1003,6 +1067,21 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		}
 
 		/*
+		 * A base table primary key update can modify system-defined index key columns
+		 * even when the user-defined index key columns are unchanged. Non-unique
+		 * indexes use ybidxbasectid as part of the index row key. Unique indexes
+		 * that use NULLS DISTINCT semantics store ybuniqueidxkeysuffix as the base
+		 * table ybctid whenever any key column is NULL.
+		 */
+		if (YbIndexKeyColumnsModifiedByPkeyUpdate(indexRelation, slot,
+												 is_pk_updated))
+		{
+			deleteIndexes = lappend_int(deleteIndexes, i);
+			insertIndexes = lappend_int(insertIndexes, i);
+			continue;
+		}
+
+		/*
 		 * This tuple updates only non-key columns of the index. This implies
 		 * that the tuple will continue to satisfy all uniqueness and exclusion
 		 * constraints on the index after the update. The index need not be
@@ -1022,7 +1101,7 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 		index = lfirst_int(lc);
 		YbExecDoDeleteIndexTuple(resultRelInfo, relationDescs[index],
 								 indexInfoArray[index], deleteSlot, ybctid,
-								 estate);
+								 false /* persist_missing_row */ , estate);
 	}
 
 	econtext->ecxt_scantuple = slot;
@@ -1041,6 +1120,10 @@ YbExecUpdateIndexTuples(ResultRelInfo *resultRelInfo,
 
 	/* Drop the temporary slots */
 	ExecDropSingleTupleTableSlot(deleteSlot);
+
+	/* Drop the indexes marked for deletion and insertion */
+	list_free(deleteIndexes);
+	list_free(insertIndexes);
 
 	return result;
 }
@@ -2022,12 +2105,21 @@ yb_fetch_conflicting_index_rowids(Relation heap,
 								  EState *estate,
 								  YbInsertOnConflictBatchState *yb_ioc_state)
 {
-	IndexScanDesc index_only_scan = index_beginscan(heap, index, estate->es_snapshot, 1, 0);
+	/*
+	 * The number of scan keys depends on which mode this function is invoked in.
+	 *  - For batched INSERT ... ON CONFLICT, we will always have exactly one scan key.
+	 *    Indexes with one key column use SAOP, while indexes with multiple key columns
+	 *    use row array comparison. See note in yb_batch_fetch_conflicting_rows.
+	 *  - For non-batched INSERT ... ON CONFLICT, the number of scan keys will always
+	 *    be equal to the number of key columns in the index.
+	 */
+	int nkeys = yb_ioc_state ? 1 : IndexRelationGetNumberOfKeyAttributes(index);
+	IndexScanDesc index_only_scan = index_beginscan(heap, index, estate->es_snapshot, nkeys, 0);
 	ItemPointer tid;
 	bool row_found = false;
 
 	index_only_scan->xs_want_itup = true;
-	index_rescan(index_only_scan, scan_key, 1, NULL, 0);
+	index_rescan(index_only_scan, scan_key, nkeys, NULL, 0);
 
 	while ((tid = index_getnext_tid(index_only_scan, NoMovementScanDirection)) != NULL)
 	{

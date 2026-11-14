@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1410
+aliases:
+  - /stable/api/cassandra/type_inet
+  - /stable/api/ycql/type_inet
 type: docs
 ---
 
@@ -60,4 +63,4 @@ example> SELECT * FROM dns_table;
 
 ## See also
 
-- [Data types](..#data-types)
+- [Data types](../#data-types)

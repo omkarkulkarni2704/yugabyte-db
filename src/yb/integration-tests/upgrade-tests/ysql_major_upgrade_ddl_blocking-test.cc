@@ -34,14 +34,6 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
 
   void SetUp() override {
     TEST_SETUP_SUPER(YsqlMajorUpgradeTestBase);
-
-    auto conn = ASSERT_RESULT(CreateConnToTs(std::nullopt));
-    ASSERT_OK(conn.ExecuteFormat("CREATE TABLE $0(a int)", kCommentTable));
-  }
-
-  bool IsTransactionalDdlEnabled(pgwrapper::PGConn& conn) const {
-    auto txn_ddl_enabled = conn.FetchRow<std::string>("SHOW yb_ddl_transaction_block_enabled;");
-    return txn_ddl_enabled.ok() && *txn_ddl_enabled == "on";
   }
 
  protected:
@@ -54,8 +46,7 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
 
   Status RunDdlFunctions(std::optional<size_t> node_index, bool error_expected = false) {
     static const auto func_list = std::vector<std::function<Status(std::optional<size_t>)>>{
-        RUN_DDL_FUNC(RunTempTableDdls), RUN_DDL_FUNC(RunRegularTableDdls),
-        RUN_DDL_FUNC(RunForceSetComment)};
+        RUN_DDL_FUNC(RunTempTableDdls), RUN_DDL_FUNC(RunRegularTableDdls)};
 
     for (const auto& ddl_func : func_list) {
       auto status = ddl_func(node_index);
@@ -72,27 +63,29 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
   }
 
   Status RunTempTableDdls(std::optional<size_t> node_index) {
-    // Run twice to force drop of the temporary table.
-    for (int i = 0; i < 2; i++) {
-      auto conn = VERIFY_RESULT(CreateConnToTs(node_index));
-      // Needed to prevent read restart errors.
-      SleepFor(550ms);
+    const auto check_temp_tbl_stmts = {
+        "CREATE TEMP TABLE tmp_tbl (a int PRIMARY KEY)", "INSERT INTO tmp_tbl VALUES (1)",
+        "ALTER TABLE tmp_tbl ADD COLUMN b TEXT", "CREATE INDEX temp_idx ON tmp_tbl (b)",
+        "DROP INDEX temp_idx", "DROP TABLE tmp_tbl"};
 
-      RETURN_NOT_OK(conn.Execute("CREATE TEMP TABLE tmp_tbl (a int PRIMARY KEY)"));
+    // No DDLs allowed during the catalog upgrade and monitoring phases.
+    const bool expect_error = upgrade_state_ == UpgradeState::kDuringUpgrade;
 
-      RETURN_NOT_OK(conn.Execute("INSERT INTO tmp_tbl VALUES (1)"));
-      auto count = VERIFY_RESULT(conn.FetchRow<int64_t>("SELECT count(*) FROM tmp_tbl"));
-      SCHECK_EQ(count, 1, IllegalState, "Unexpected count");
+    auto conn = VERIFY_RESULT(CreateConnToTs(node_index));
+    // Needed to prevent read restart errors.
+    SleepFor(550ms);
 
-      RETURN_NOT_OK(conn.Execute("ALTER TABLE tmp_tbl ADD COLUMN b TEXT"));
-      RETURN_NOT_OK(conn.Execute("CREATE INDEX temp_idx ON tmp_tbl (b)"));
-      RETURN_NOT_OK(conn.Execute("DROP INDEX temp_idx"));
-
-      if (i % 2) {
-        RETURN_NOT_OK(conn.Execute("DROP TABLE tmp_tbl"));
+    for (const auto& stmt : check_temp_tbl_stmts) {
+      auto status = conn.Execute(stmt);
+      if (!status.ok()) {
+        LOG(INFO) << "Statement: " << stmt << ", Status: " << status;
+        if (!expect_error ||
+            status.message().ToString().find(kExpectedDdlError) == std::string::npos) {
+          return status;
+        }
+        break;
       }
     }
-
     return Status::OK();
   }
 
@@ -123,36 +116,49 @@ class YsqlMajorUpgradeDdlBlockingTest : public YsqlMajorUpgradeTestBase {
     return Status::OK();
   }
 
-  static constexpr auto kCommentTable = "comment_tbl1";
+  static constexpr auto kMatviewTable = "matview_tbl";
+  static constexpr auto kNormalMatview = "mv_normal";
+  static constexpr auto kConcurrentMatview = "mv_concurrent";
 
-  Status RunForceSetComment(std::optional<size_t> node_index) {
-    static int count = 0;
+  Status RunRefreshMatviewDdls(std::optional<size_t> node_index) {
     auto conn = VERIFY_RESULT(CreateConnToTs(node_index));
-    // TODO(#28045): Transactional DDL doesn't work with yb_force_catalog_update_on_next_ddl yet.
-    // This is fine because yb_force_catalog_update_on_next_ddl is only relevant for major version
-    // upgrade and transactional ddl can only be used after PG15 upgrade.
-    // This should eventually be fixed though for future major version upgrades. For now, we just
-    // skip using yb_force_catalog_update_on_next_ddl when txn ddl is enabled.
-    if (IsTransactionalDdlEnabled(conn)) {
-      return Status::OK();
+
+    if (!matviews_created_) {
+      RETURN_NOT_OK(conn.ExecuteFormat("CREATE TABLE $0(a int, b int)", kMatviewTable));
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "INSERT INTO $0 VALUES (100, 100), (200, 200), (300, 300)", kMatviewTable));
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "CREATE MATERIALIZED VIEW $0 AS SELECT a FROM $1", kNormalMatview, kMatviewTable));
+      // CONCURRENTLY requires a unique index on the materialized view.
+      RETURN_NOT_OK(conn.ExecuteFormat(
+          "CREATE MATERIALIZED VIEW $0 AS SELECT a FROM $1", kConcurrentMatview, kMatviewTable));
+      RETURN_NOT_OK(conn.ExecuteFormat("CREATE UNIQUE INDEX ON $0(a)", kConcurrentMatview));
+      matviews_created_ = true;
     }
 
-    const auto new_comment = Format("comment $0", count++);
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "INSERT INTO $0 VALUES ($1, $1)", kMatviewTable, ++matview_rows_));
 
-    RETURN_NOT_OK(conn.Execute("SET yb_force_catalog_update_on_next_ddl = true"));
-    RETURN_NOT_OK(conn.ExecuteFormat("COMMENT ON TABLE $0 IS '$1'", kCommentTable, new_comment));
+    RETURN_NOT_OK(conn.ExecuteFormat("REFRESH MATERIALIZED VIEW $0", kNormalMatview));
+    RETURN_NOT_OK(conn.ExecuteFormat(
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY $0", kConcurrentMatview));
 
-    const auto kSelectTableComment = Format(
-        "SELECT description from pg_description JOIN pg_class on pg_description.objoid = "
-        "pg_class.oid WHERE relname = '$0'",
-        kCommentTable);
-    const auto selected_comment = VERIFY_RESULT(conn.FetchRow<std::string>(kSelectTableComment));
-    SCHECK_EQ(selected_comment, new_comment, IllegalState, "Unexpected comment after DDL ran");
+    // Validate the data was refreshed correctly.
+    auto normal_count = VERIFY_RESULT(conn.FetchRow<pgwrapper::PGUint64>(
+        Format("SELECT COUNT(*) FROM $0", kNormalMatview)));
+    auto concurrent_count = VERIFY_RESULT(conn.FetchRow<pgwrapper::PGUint64>(
+        Format("SELECT COUNT(*) FROM $0", kConcurrentMatview)));
+    auto expected_count = 3 + matview_rows_;  // Initial 3 rows + inserted rows.
+    SCHECK_EQ(normal_count, expected_count, IllegalState, "Normal matview row count mismatch");
+    SCHECK_EQ(
+        concurrent_count, expected_count, IllegalState, "Concurrent matview row count mismatch");
 
     return Status::OK();
   }
 
   UpgradeState upgrade_state_ = UpgradeState::kBeforeUpgrade;
+  bool matviews_created_ = false;
+  int matview_rows_ = 0;
 };
 
 TEST_F(YsqlMajorUpgradeDdlBlockingTest, TestDdlsDuringUpgrade) {
@@ -254,6 +260,33 @@ TEST_F(YsqlMajorUpgradeDdlBlockingTest, CreateAndDropDBs) {
   ASSERT_OK(ExecuteStatement("DROP DATABASE new_db1"));
 
   ASSERT_OK(InsertRowInSimpleTableAndValidate());
+}
+
+// REFRESH MATERIALIZED VIEW (both normal and CONCURRENTLY) should be allowed during upgrade.
+TEST_F(YsqlMajorUpgradeDdlBlockingTest, RefreshMatviewDuringUpgrade) {
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
+
+  // Start upgrade.
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  // During catalog upgrade phase.
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
+
+  ASSERT_OK(StartYsqlMajorCatalogUpgrade());
+
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
+
+  ASSERT_OK(WaitForYsqlMajorCatalogUpgradeToFinish());
+
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
+
+  ASSERT_OK(RestartAllTServersInCurrentVersion(kNoDelayBetweenNodes));
+
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
+
+  ASSERT_OK(FinalizeUpgrade());
+
+  ASSERT_OK(RunRefreshMatviewDdls(std::nullopt));
 }
 
 // Make sure in-flight DDL transactions are killed by the upgrade.

@@ -8,22 +8,28 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yugabyte.yw.commissioner.tasks.CommissionerBaseTest;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleClusterServerCtl;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
+import com.yugabyte.yw.commissioner.tasks.subtasks.CreateTableSpaces;
 import com.yugabyte.yw.common.LocalNodeManager;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.ReleaseManager;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TableSpaceStructures;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.gflags.GFlagGroup;
 import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
-import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.controllers.UniverseControllerRequestBinder;
 import com.yugabyte.yw.forms.GFlagsUpgradeParams;
 import com.yugabyte.yw.forms.ResizeNodeParams;
@@ -32,11 +38,15 @@ import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseResp;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.models.CustomerTask;
-import com.yugabyte.yw.models.RuntimeConfigEntry;
+import com.yugabyte.yw.models.ProviderDetails;
+import com.yugabyte.yw.models.ScopedRuntimeConfig;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.YugawareProperty;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.models.helpers.provider.LocalCloudInfo;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -44,7 +54,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.Test;
@@ -52,10 +64,127 @@ import org.junit.Test;
 @Slf4j
 public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
 
-  @Override
-  protected Pair<Integer, Integer> getIpRange() {
-    return new Pair(30, 60);
+  private static final String CLI_VALIDATION_DB_VERSION = "2025.2.3.0-b149";
+
+  private static final String CLI_VALIDATION_DB_VERSION_URL =
+      "https://s3.us-west-2.amazonaws.com/uploads.dev.yugabyte.com/"
+          + "local-provider-test/2025.2.3.0-b149/yugabyte-2025.2.3.0-b149-%s-%s.tar.gz";
+
+  private static final String BATCH_RPC_VALIDATION_DB_VERSION = "2.31.0.0-b54";
+
+  private static final String BATCH_RPC_VALIDATION_DB_VERSION_URL =
+      "https://s3.us-west-2.amazonaws.com/uploads.dev.yugabyte.com/"
+          + "local-provider-test/2.31.0.0-b54/yugabyte-2.31.0.0-b54-%s-%s.tar.gz";
+
+  private static final String INVALID_PG_CONF_CSV_MALFORMED = "a,,,,b=1";
+  private static final String INVALID_PG_CONF_CSV_GUC = "enable_seqscan=onn";
+  private static final String VALID_PG_CONF_CSV_GUC = "enable_seqscan=on";
+
+  private static final String YSQL_HBA_CONF_CSV_FLAG = "ysql_hba_conf_csv";
+  private static final String YSQL_PG_CONF_CSV_FLAG = "ysql_pg_conf_csv";
+  private static final String YSQL_IDENT_CONF_CSV_FLAG = "ysql_ident_conf_csv";
+
+  private static final String INVALID_VMODULE = "invalid_vmodule_setting_for_test";
+  private static final String MALFORMED_CSV_ERROR_STRING = "Malformed CSV";
+
+  private static final List<String> MASTER_INVALID_GFLAGS_CAUGHT =
+      List.of("vector_index_backend", "limit_auto_flag_promote_for_new_universe");
+  private static final List<String> TSERVER_INVALID_GFLAGS_CAUGHT_BOTH_PATHS =
+      List.of("rpc_throttle_threshold_bytes", "vmodule");
+  // CLI uses old DB version, so these flag validations not caught.
+  private static final List<String> TSERVER_INVALID_GFLAGS_CAUGHT_RPC_ONLY =
+      List.of("enable_object_locking_for_table_locks", "ysql_yb_ddl_transaction_block_enabled");
+
+  // ConfValidationCase structure:
+  // (hba_content, guc_content, ident_content, hba_error_expected, guc_error_expected,
+  // ident_error_expected)
+  // Empty content means "skip this config type". Empty error means "expect success".
+  private record ConfValidationCase(
+      String hba, String guc, String ident, String hbaErr, String gucErr, String identErr) {
+    boolean expectSuccess() {
+      return hbaErr.isEmpty() && gucErr.isEmpty() && identErr.isEmpty();
+    }
   }
+
+  private static final List<ConfValidationCase> CONF_VALIDATION_CASES =
+      List.of(
+          new ConfValidationCase("", "enable_seqscan=on", "", "", "", ""),
+          new ConfValidationCase(
+              "", "enable_seqscan=onn", "", "", "enable_seqscan.*requires a boolean value", ""),
+          new ConfValidationCase(
+              "", "work_mem='not_a_number'", "", "", "invalid value.*work_mem", ""),
+          new ConfValidationCase("", "= bad_syntax", "", "", "syntax error", ""),
+          new ConfValidationCase("", "nonexistent_param=42", "", "", "nonexistent_param", ""),
+          new ConfValidationCase(
+              "",
+              "log_min_messages='foo'",
+              "",
+              "",
+              "invalid value.*log_min_messages.*"
+                  + "Available values:.* "
+                  + "info, notice, warning, error, log, fatal, panic",
+              ""),
+          new ConfValidationCase("host all all 0.0.0.0/0 trust", "", "", "", "", ""),
+          new ConfValidationCase(
+              "host all all 0.0.0.0/0 bogus_method",
+              "",
+              "",
+              "invalid authentication method \"bogus_method\"",
+              "",
+              ""),
+          new ConfValidationCase(
+              "host all all 999.999.999.999/32 trust",
+              "",
+              "",
+              "specifying both host name and CIDR mask is invalid",
+              "",
+              ""),
+          new ConfValidationCase(
+              "host all all 0.0.0.0/0", "", "", "end-of-line before authentication method", "", ""),
+          new ConfValidationCase("", "", "mymap system_user pg_user", "", "", ""),
+          new ConfValidationCase("", "", "only_one_field", "", "", "missing entry"),
+          new ConfValidationCase(
+              "", "", "mymap /[invalid pg_user", "", "", "invalid regular expression"),
+          new ConfValidationCase(
+              "host all all 0.0.0.0/0 bad_auth",
+              "work_mem='not_a_number'",
+              "",
+              "invalid authentication method",
+              "work_mem",
+              ""));
+
+  @Test
+  public void testGFlagsValidationPrecheckCliBinary() throws InterruptedException {
+    setupGFlagsValidationPrecheckReleases();
+    Universe universe = createUniverseForGFlagsValidationPrecheck(CLI_VALIDATION_DB_VERSION);
+    runInvalidGFlagsPrecheckOnUniverse(
+        universe,
+        CLI_VALIDATION_DB_VERSION,
+        true /* expectUseCLIBinary */,
+        false /* expectPgConfCsvGucCaught */,
+        true /* expectPgConfCsvMalformedCaught */);
+  }
+
+  @Test
+  public void testGFlagsValidationPrecheckBatchRpc() throws InterruptedException {
+    setupGFlagsValidationPrecheckReleases();
+    Universe universe = createUniverseForGFlagsValidationPrecheck(BATCH_RPC_VALIDATION_DB_VERSION);
+    runInvalidGFlagsPrecheckOnUniverse(
+        universe,
+        BATCH_RPC_VALIDATION_DB_VERSION,
+        false /* expectUseCLIBinary */,
+        true /* expectPgConfCsvGucCaught */,
+        // Passing a proper CSV with invalid fields in it. Hence false
+        false /* expectPgConfCsvMalformedCaught */);
+    runValidGFlagsPrecheckOnUniverse(universe);
+    runConfValidationPrecheckOnUniverse(universe);
+  }
+
+  // A real released version >= 2024.2.0.0/2.25.0.0, the threshold below which
+  // use_memory_defaults_optimized_for_ysql is not defaulted to true for new universes.
+  private static final String ELIGIBLE_DB_VERSION = "2024.2.3.0-b116";
+  private static final String ELIGIBLE_DB_VERSION_URL =
+      "https://software.yugabyte.com/releases/2024.2.3.0/yugabyte-2024.2.3.0-b116-%s-%s.tar.gz";
 
   @Test
   public void testNonRestartAndNonRollingUpgrade() throws InterruptedException {
@@ -89,6 +218,33 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     compareGFlags(universe);
     verifyYSQL(universe);
+  }
+
+  // PLAT-21736: Master and TServer must agree on use_memory_defaults_optimized_for_ysql, since
+  // they use it to negotiate available memory on a node. This gflag is only defaulted to true
+  // for new universes on DB versions >= 2024.2.0.0/2.25.0.0, so pin an eligible version here
+  // rather than relying on whichever build the local test harness happens to run.
+  @Test
+  public void testNewUniverseSetsMemoryDefaultsOptimizedForYsql() throws InterruptedException {
+    addRelease(ELIGIBLE_DB_VERSION, ELIGIBLE_DB_VERSION_URL);
+    localNodeManager.addVersionBinPath(
+        ELIGIBLE_DB_VERSION, baseDir + "/yugabyte/yugabyte-" + ELIGIBLE_DB_VERSION + "/bin");
+
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.ybSoftwareVersion = ELIGIBLE_DB_VERSION;
+    Universe universe = createUniverse(userIntent);
+    UniverseDefinitionTaskParams.Cluster primaryCluster =
+        universe.getUniverseDetails().getPrimaryCluster();
+    NodeDetails node = universe.getNodesByCluster(primaryCluster.uuid).get(0);
+
+    assertEquals(
+        "true",
+        getVarz(node, universe, UniverseTaskBase.ServerType.MASTER)
+            .get("use_memory_defaults_optimized_for_ysql"));
+    assertEquals(
+        "true",
+        getVarz(node, universe, UniverseTaskBase.ServerType.TSERVER)
+            .get("use_memory_defaults_optimized_for_ysql"));
   }
 
   @Test
@@ -153,7 +309,8 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
         getUpgradeParams(
             universe, UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE, ResizeNodeParams.class);
     resizeParams.clusters = Collections.singletonList(rrCluster);
-    rrCluster.userIntent.instanceType = instanceType2.getInstanceTypeCode();
+    TestUtils.existingProviderInitializer(rrCluster.userIntent)
+        .setInstanceType(instanceType2.getInstanceTypeCode());
     GFlagsUtil.removeGFlag(
         rrCluster.userIntent, "log_max_seconds_to_retain", UniverseTaskBase.ServerType.TSERVER);
 
@@ -168,6 +325,106 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
         getDiskFlags(rrNode, universe, UniverseTaskBase.ServerType.TSERVER);
     assertTrue(newValues.containsKey("yb_enable_read_committed_isolation"));
     assertFalse(newValues.containsKey("log_max_seconds_to_retain"));
+  }
+
+  @Test
+  public void testResizeRollbackRevertsGFlags() throws InterruptedException {
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue("yb.task.allow_resize_node_rollback", "true");
+
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    Map<String, String> masterBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.MASTER));
+    Map<String, String> tserverBefore =
+        new HashMap<>(
+            userIntent.specificGFlags.getGFlags(null, UniverseTaskBase.ServerType.TSERVER));
+    masterBefore.put("max_log_size", "1805");
+    tserverBefore.put("log_max_seconds_to_retain", "86333");
+    userIntent.specificGFlags = SpecificGFlags.construct(masterBefore, tserverBefore);
+    Universe universe = createUniverse(userIntent);
+    String beforeInstanceType =
+        universe.getUniverseDetails().getPrimaryCluster().userIntent.instanceType;
+
+    Map<String, String> masterTarget = new HashMap<>(masterBefore);
+    masterTarget.put("max_log_size", "2205");
+    Map<String, String> tserverTarget = new HashMap<>(tserverBefore);
+    tserverTarget.put("max_log_size", "1806");
+    tserverTarget.remove("log_max_seconds_to_retain");
+    SpecificGFlags targetFlags = SpecificGFlags.construct(masterTarget, tserverTarget);
+
+    AtomicReference<String> firstResizedNode = new AtomicReference<>();
+    localNodeManager.setFailureInjection(
+        pair -> {
+          if (pair.getFirst() == NodeManager.NodeCommandType.Change_Instance_Type) {
+            firstResizedNode.compareAndSet(null, pair.getSecond().nodeName);
+            return false;
+          }
+          if (pair.getFirst() != NodeManager.NodeCommandType.Control) {
+            return false;
+          }
+          AnsibleClusterServerCtl.Params params = (AnsibleClusterServerCtl.Params) pair.getSecond();
+          if (!"stop".equals(params.command)) {
+            return false;
+          }
+          String first = firstResizedNode.get();
+          return first != null && !first.equals(params.nodeName);
+        });
+
+    ResizeNodeParams resizeParams =
+        getUpgradeParams(
+            universe, UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE, ResizeNodeParams.class);
+    resizeParams.getPrimaryCluster().userIntent.instanceType = instanceType2.getInstanceTypeCode();
+    resizeParams.getPrimaryCluster().userIntent.specificGFlags = targetFlags;
+    TaskInfo failed =
+        waitForTask(
+            upgradeUniverseHandler.resizeNode(
+                resizeParams, customer, Universe.getOrBadRequest(universe.getUniverseUUID())),
+            universe);
+    assertEquals(TaskInfo.State.Failure, failed.getTaskState());
+    assertNotNull(firstResizedNode.get());
+    assertTrue(commissioner.canTaskRollbackDetailed(failed));
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    assertNotNull(universe.getStateTransitionDetails());
+    assertTrue(universe.getStateTransitionDetails().isRollbackSafe());
+
+    NodeDetails resized = universe.getNode(firstResizedNode.get());
+    assertEquals(
+        "2205",
+        getDiskFlags(resized, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+    Map<String, String> resizedTserverDisk =
+        getDiskFlags(resized, universe, UniverseTaskBase.ServerType.TSERVER);
+    assertEquals("1806", resizedTserverDisk.get("max_log_size"));
+    assertFalse(resizedTserverDisk.containsKey("log_max_seconds_to_retain"));
+
+    localNodeManager.setFailureInjection(null);
+    CustomerTask rollbackTask =
+        customerTaskManager.rollbackCustomerTask(customer.getUuid(), failed.getUuid());
+    TaskInfo rollbackInfo = waitForTask(rollbackTask.getTaskUUID(), universe);
+    assertEquals(TaskInfo.State.Success, rollbackInfo.getTaskState());
+
+    universe = Universe.getOrBadRequest(universe.getUniverseUUID());
+    for (NodeDetails node : universe.getNodes()) {
+      assertEquals(beforeInstanceType, node.cloudInfo.instance_type);
+      assertEquals(
+          "1805",
+          getDiskFlags(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      Map<String, String> tserverDisk =
+          getDiskFlags(node, universe, UniverseTaskBase.ServerType.TSERVER);
+      assertEquals("86333", tserverDisk.get("log_max_seconds_to_retain"));
+      // extra_gflags always sets max_log_size=256; the forward-added 1806 must be gone.
+      assertEquals("256", tserverDisk.get("max_log_size"));
+      assertEquals(
+          "1805", getVarz(node, universe, UniverseTaskBase.ServerType.MASTER).get("max_log_size"));
+      Map<String, String> tserverVarz =
+          getVarz(node, universe, UniverseTaskBase.ServerType.TSERVER);
+      assertEquals("86333", tserverVarz.get("log_max_seconds_to_retain"));
+      assertEquals("256", tserverVarz.get("max_log_size"));
+    }
+    compareGFlags(universe);
+    assertNull(universe.getStateTransitionDetails());
+    verifyUniverseState(universe);
   }
 
   @Test
@@ -287,7 +544,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     userIntent.numNodes = 6;
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     taskParams.nodePrefix = "univConfCreate";
-    taskParams.upsertPrimaryCluster(userIntent, null);
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
     PlacementInfoUtil.updateUniverseDefinition(
         taskParams, customer.getId(), taskParams.getPrimaryCluster().uuid, CREATE);
 
@@ -297,9 +554,12 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     Universe universe = Universe.getOrBadRequest(universeResp.universeUUID);
     verifyUniverseTaskSuccess(taskInfo);
 
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
-    RuntimeConfigEntry.upsertGlobal(
-        UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
 
     SpecificGFlags specificGFlags =
         SpecificGFlags.construct(
@@ -338,8 +598,9 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
 
   @Test
   public void testRetryPartlyUpdated() throws InterruptedException {
-    RuntimeConfigEntry.upsertGlobal(
-        GlobalConfKeys.verifyGFlagsOnNodeDuringUpgrade.getKey(), "true");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(GlobalConfKeys.verifyGFlagsOnNodeDuringUpgrade.getKey(), "true");
     Universe universe = createUniverse(getDefaultUserIntent());
     initYSQL(universe);
     SpecificGFlags specificGFlags =
@@ -411,7 +672,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     userIntent.numNodes = 6;
     UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
     taskParams.nodePrefix = "univConfCreate";
-    taskParams.upsertPrimaryCluster(userIntent, null);
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
     PlacementInfoUtil.updateUniverseDefinition(
         taskParams, customer.getId(), taskParams.getPrimaryCluster().uuid, CREATE);
 
@@ -421,15 +682,20 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     Universe universe = Universe.getOrBadRequest(universeResp.universeUUID);
     verifyUniverseTaskSuccess(taskInfo);
 
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
-    RuntimeConfigEntry.upsertGlobal(
-        UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
 
     SpecificGFlags specificGFlags =
         SpecificGFlags.construct(
             Collections.singletonMap("max_log_size", "1805"),
             Collections.singletonMap("log_max_seconds_to_retain", "86333"));
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.upgradeBatchRollAutoNumber.getKey(), "2");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.upgradeBatchRollAutoNumber.getKey(), "2");
     taskInfo =
         doGflagsUpgrade(
             universe,
@@ -466,14 +732,10 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
 
     NodeDetails nodeDetails = universe.getNodes().iterator().next();
 
-    String createTblSpace =
-        "CREATE TABLESPACE two_zone_tablespace\n"
-            + "  WITH (replica_placement='{ \"num_replicas\": 3, \"placement_blocks\": [\n"
-            + "    {\"cloud\":\"local\",\"region\":\"region-1\","
-            + "\"zone\":\"az-1\",\"min_num_replicas\":1},\n"
-            + "    {\"cloud\":\"local\",\"region\":\"region-1\","
-            + "\"zone\":\"az-2\",\"min_num_replicas\":2}\n"
-            + "]}')";
+    TableSpaceStructures.TableSpaceInfo twoZoneTablespace =
+        initTablespace("two_zone_tablespace", az1.getUuid(), 1, az2.getUuid(), 2);
+
+    String createTblSpace = CreateTableSpaces.getTablespaceCreationQuery(twoZoneTablespace);
 
     ShellResponse response =
         localNodeUniverseManager.runYsqlCommand(
@@ -483,8 +745,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
             createTblSpace,
             20,
             userIntent.isYSQLAuthEnabled(),
-            false,
-            true);
+            false);
     assertTrue("Message is " + response.getMessage(), response.isSuccess());
 
     response =
@@ -508,9 +769,12 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
             userIntent.isYSQLAuthEnabled());
     assertTrue(response.isSuccess());
 
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
-    RuntimeConfigEntry.upsertGlobal(
-        UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.upgradeBatchRollEnabled.getKey(), "true");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "30s");
 
     SpecificGFlags specificGFlags =
         SpecificGFlags.construct(
@@ -557,8 +821,9 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
   @Test
   public void testNodesAreSafeToTakeDownFails() throws InterruptedException, IOException {
     // So that we will do only one check.
-    RuntimeConfigEntry.upsertGlobal(
-        UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "65s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "65s");
     UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
     userIntent.specificGFlags = getGFlags("TEST_set_tablet_follower_lag_ms", "20000");
     Universe universe = createUniverse(userIntent);
@@ -578,8 +843,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
         specificGFlags,
         null,
         TaskInfo.State.Failure,
-        "Aborting because this operation can potentially "
-            + "take down a majority of copies of some tablets",
+        "Service(s) MASTER are not alive on node",
         null);
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     // Verify that it failed before locking
@@ -596,8 +860,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
         specificGFlags,
         null,
         TaskInfo.State.Failure,
-        "Aborting because this operation can potentially "
-            + "take down a majority of copies of some tablets",
+        "Service(s) TSERVER are not alive on node",
         null);
     universe = Universe.getOrBadRequest(universe.getUniverseUUID());
     // Verify that it failed before locking
@@ -606,7 +869,9 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     localNodeManager.startProcessForNode(userIntent, UniverseTaskBase.ServerType.TSERVER, nodeInfo);
 
     // Too small max follower lag - might fail
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.followerLagMaxThreshold.getKey(), "10s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.followerLagMaxThreshold.getKey(), "10s");
     doGflagsUpgrade(
         universe,
         UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE,
@@ -622,7 +887,9 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
     assertNull(universe.getUniverseDetails().placementModificationTaskUuid);
 
     // Revert setting
-    RuntimeConfigEntry.upsertGlobal(UniverseConfKeys.followerLagMaxThreshold.getKey(), "60s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.followerLagMaxThreshold.getKey(), "60s");
 
     // Now it should be successful
     doGflagsUpgrade(
@@ -635,8 +902,9 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
   @Test
   public void testUpgradeFailsDuringExecution() throws InterruptedException, IOException {
     // So that we will do only one check.
-    RuntimeConfigEntry.upsertGlobal(
-        UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "65s");
+    settableRuntimeConfigFactory
+        .globalRuntimeConf()
+        .setValue(UniverseConfKeys.nodesAreSafeToTakeDownCheckTimeout.getKey(), "65s");
     UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
     userIntent.specificGFlags = SpecificGFlags.construct(new HashMap<>(), new HashMap<>());
     Universe universe = createUniverse(userIntent);
@@ -647,7 +915,7 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
             new HashMap<>(), Collections.singletonMap("log_max_seconds_to_retain", "86333"));
     universe.getUniverseDetails().getPrimaryCluster().userIntent.specificGFlags = specificGFlags;
 
-    CommissionerBaseTest.setPausePosition(20);
+    CommissionerBaseTest.setPausePosition(25);
     GFlagsUpgradeParams gFlagsUpgradeParams =
         getUpgradeParams(
             universe, UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE, GFlagsUpgradeParams.class);
@@ -710,6 +978,236 @@ public class GFlagsUpgradeLocalTest extends LocalProviderUniverseTestBase {
       throws InterruptedException {
     return doGflagsUpgrade(
         universe, upgradeOption, specificGFlags, rrGflags, TaskInfo.State.Success, null, null);
+  }
+
+  private void setupGFlagsValidationPrecheckReleases() {
+    addRelease(CLI_VALIDATION_DB_VERSION, CLI_VALIDATION_DB_VERSION_URL);
+    addRelease(BATCH_RPC_VALIDATION_DB_VERSION, BATCH_RPC_VALIDATION_DB_VERSION_URL);
+    localNodeManager.addVersionBinPath(
+        CLI_VALIDATION_DB_VERSION, deriveYBBinPath(CLI_VALIDATION_DB_VERSION));
+    localNodeManager.addVersionBinPath(
+        BATCH_RPC_VALIDATION_DB_VERSION, deriveYBBinPath(BATCH_RPC_VALIDATION_DB_VERSION));
+    runtimeConfService.setKey(
+        customer.getUuid(),
+        ScopedRuntimeConfig.GLOBAL_SCOPE_UUID,
+        GlobalConfKeys.skipVersionChecks.getKey(),
+        "true",
+        true);
+  }
+
+  private Universe createUniverseForGFlagsValidationPrecheck(String dbVersion)
+      throws InterruptedException {
+    updateProviderDetailsForCreateUniverse(dbVersion);
+    UniverseDefinitionTaskParams.UserIntent userIntent = getDefaultUserIntent();
+    userIntent.ybSoftwareVersion = dbVersion;
+    userIntent.enableYSQL = true;
+    userIntent.enableYSQLAuth = true;
+    userIntent.ysqlPassword = "qqWER123!!";
+    userIntent.specificGFlags =
+        SpecificGFlags.construct(
+            buildMasterGFlagsForValidation(false /* includeInvalidGFlags */),
+            buildTserverGFlagsForValidation(
+                false /* includeInvalidGFlags */, false /* usePgConfCsvGucInvalidValue */));
+    return createUniverse(userIntent);
+  }
+
+  private void runInvalidGFlagsPrecheckOnUniverse(
+      Universe universe,
+      String dbVersion,
+      boolean expectUseCLIBinary,
+      boolean expectPgConfCsvGucCaught,
+      boolean expectPgConfCsvMalformedCaught)
+      throws InterruptedException {
+    TaskInfo taskInfo =
+        runGFlagsPrecheck(
+            universe,
+            buildMasterGFlagsForValidation(true /* includeInvalidGFlags */),
+            buildTserverGFlagsForValidation(
+                true /* includeInvalidGFlags */, expectPgConfCsvGucCaught),
+            TaskInfo.State.Failure,
+            expectUseCLIBinary);
+
+    String errors = getAllErrorsStr(taskInfo);
+    for (String flagName : MASTER_INVALID_GFLAGS_CAUGHT) {
+      assertThat(
+          "Expected master validation error for " + flagName + " on version " + dbVersion,
+          errors,
+          containsString(flagName));
+    }
+    for (String flagName : TSERVER_INVALID_GFLAGS_CAUGHT_BOTH_PATHS) {
+      assertThat(
+          "Expected tserver validation error for " + flagName + " on version " + dbVersion,
+          errors,
+          containsString(flagName));
+    }
+    if (!expectUseCLIBinary) {
+      for (String flagName : TSERVER_INVALID_GFLAGS_CAUGHT_RPC_ONLY) {
+        assertThat(
+            "Expected tserver validation error for "
+                + flagName
+                + " via batch RPC on version "
+                + dbVersion,
+            errors,
+            containsString(flagName));
+      }
+    }
+    if (expectPgConfCsvGucCaught) {
+      assertThat(
+          "Expected ysql_pg_conf_csv GUC validation via batch RPC on version " + dbVersion,
+          errors,
+          containsString(YSQL_PG_CONF_CSV_FLAG));
+    }
+    if (expectPgConfCsvMalformedCaught) {
+      assertThat(
+          "Expected ysql_pg_conf_csv malformed CSV validation on version " + dbVersion,
+          errors,
+          containsString(MALFORMED_CSV_ERROR_STRING));
+    }
+  }
+
+  private void runValidGFlagsPrecheckOnUniverse(Universe universe) throws InterruptedException {
+    runGFlagsPrecheck(
+        universe,
+        buildMasterGFlagsForValidation(false /* includeInvalidGFlags */),
+        buildTserverConfGFlags("", VALID_PG_CONF_CSV_GUC, ""),
+        TaskInfo.State.Success,
+        false /* expectUseCLIBinary */);
+  }
+
+  private void runConfValidationPrecheckOnUniverse(Universe universe) throws InterruptedException {
+    for (ConfValidationCase testCase : CONF_VALIDATION_CASES) {
+      TaskInfo taskInfo =
+          runGFlagsPrecheck(
+              universe,
+              buildMasterGFlagsForValidation(false /* includeInvalidGFlags */),
+              buildTserverConfGFlags(testCase.hba(), testCase.guc(), testCase.ident()),
+              testCase.expectSuccess() ? TaskInfo.State.Success : TaskInfo.State.Failure,
+              false /* expectUseCLIBinary */);
+      if (!testCase.expectSuccess()) {
+        assertConfErrors(getAllErrorsStr(taskInfo), testCase);
+      }
+    }
+  }
+
+  private TaskInfo runGFlagsPrecheck(
+      Universe universe,
+      Map<String, String> masterGFlags,
+      Map<String, String> tserverGFlags,
+      TaskInfo.State expectedState,
+      boolean expectUseCLIBinary)
+      throws InterruptedException {
+    TaskInfo taskInfo =
+        doGflagsUpgrade(
+            universe,
+            UpgradeTaskParams.UpgradeOption.ROLLING_UPGRADE,
+            SpecificGFlags.construct(masterGFlags, tserverGFlags),
+            null,
+            expectedState,
+            expectedState == TaskInfo.State.Success ? null : "GFlags validation failed",
+            params -> params.runOnlyPrechecks = true);
+    assertValidateGFlags(taskInfo, expectUseCLIBinary);
+    return taskInfo;
+  }
+
+  private static void assertValidateGFlags(
+      TaskInfo gFlagsUpgradeTask, boolean expectedUseCLIBinary) {
+    TaskInfo validateGFlags =
+        gFlagsUpgradeTask.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ValidateGFlags)
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("ValidateGFlags subtask missing"));
+    assertEquals(
+        "ValidateGFlags.useCLIBinary",
+        expectedUseCLIBinary,
+        validateGFlags.getTaskParams().get("useCLIBinary").asBoolean());
+  }
+
+  private static Map<String, String> buildMasterGFlagsForValidation(boolean includeInvalidGFlags) {
+    Map<String, String> masterGFlags = new HashMap<>();
+    masterGFlags.put("transaction_table_num_tablets", "3");
+    if (includeInvalidGFlags) {
+      masterGFlags.put("vector_index_backend", "invalid_backend");
+      masterGFlags.put("limit_auto_flag_promote_for_new_universe", "99");
+    }
+    return masterGFlags;
+  }
+
+  private static Map<String, String> buildTserverGFlagsForValidation(
+      boolean includeInvalidGFlags, boolean usePgConfCsvGucInvalidValue) {
+    Map<String, String> tserverGFlags = new HashMap<>();
+    if (includeInvalidGFlags) {
+      tserverGFlags.put("rpc_throttle_threshold_bytes", "11");
+      tserverGFlags.put("vmodule", INVALID_VMODULE);
+      tserverGFlags.put("enable_object_locking_for_table_locks", "true");
+      tserverGFlags.put("ysql_yb_ddl_transaction_block_enabled", "false");
+      tserverGFlags.put(
+          YSQL_PG_CONF_CSV_FLAG,
+          usePgConfCsvGucInvalidValue ? INVALID_PG_CONF_CSV_GUC : INVALID_PG_CONF_CSV_MALFORMED);
+    }
+    return tserverGFlags;
+  }
+
+  private static Map<String, String> buildTserverConfGFlags(
+      String hbaContent, String gucContent, String identContent) {
+    Map<String, String> tserverGFlags = new HashMap<>();
+    if (!hbaContent.isEmpty()) {
+      tserverGFlags.put(YSQL_HBA_CONF_CSV_FLAG, hbaContent);
+    }
+    if (!gucContent.isEmpty()) {
+      tserverGFlags.put(YSQL_PG_CONF_CSV_FLAG, gucContent);
+    }
+    if (!identContent.isEmpty()) {
+      tserverGFlags.put(YSQL_IDENT_CONF_CSV_FLAG, identContent);
+    }
+    assertFalse("At least one conf flag must be set", tserverGFlags.isEmpty());
+    return tserverGFlags;
+  }
+
+  private static void assertConfErrors(String errors, ConfValidationCase testCase) {
+    checkConfErrorInPrecheck(errors, YSQL_HBA_CONF_CSV_FLAG, testCase.hba(), testCase.hbaErr());
+    checkConfErrorInPrecheck(errors, YSQL_PG_CONF_CSV_FLAG, testCase.guc(), testCase.gucErr());
+    checkConfErrorInPrecheck(
+        errors, YSQL_IDENT_CONF_CSV_FLAG, /*testCase.ident()*/ testCase.guc(), testCase.identErr());
+  }
+
+  private static void checkConfErrorInPrecheck(
+      String errors, String flagName, String content, String expectedError) {
+    if (content.isEmpty() || expectedError.isEmpty()) {
+      return;
+    }
+    assertThat(
+        "Expected validation error for " + flagName + " on content [" + content + "]",
+        errors,
+        containsString(flagName));
+    assertTrue(
+        flagName + " error did not match pattern [" + expectedError + "] in: " + errors,
+        Pattern.compile(expectedError, Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
+            .matcher(errors)
+            .find());
+  }
+
+  private void addRelease(String dbVersion, String dbVersionUrl) {
+    String downloadURL = String.format(dbVersionUrl, os, arch);
+    downloadAndSetUpYBSoftware(os, arch, downloadURL, dbVersion);
+    ObjectNode releases =
+        (ObjectNode) YugawareProperty.get(ReleaseManager.CONFIG_TYPE.name()).getValue();
+    releases.set(dbVersion, getMetadataJson(dbVersion, false).get(dbVersion));
+    YugawareProperty.addConfigProperty(ReleaseManager.CONFIG_TYPE.name(), releases, "release");
+  }
+
+  private void updateProviderDetailsForCreateUniverse(String dbVersion) {
+    String binPath = deriveYBBinPath(dbVersion);
+    LocalCloudInfo localCloudInfo = new LocalCloudInfo();
+    localCloudInfo.setDataHomeDir(
+        ((LocalCloudInfo) CloudInfoInterface.get(provider)).getDataHomeDir());
+    localCloudInfo.setYugabyteBinDir(binPath);
+    localCloudInfo.setYbcBinDir(ybcBinPath);
+    ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
+    cloudInfo.setLocal(localCloudInfo);
+    ProviderDetails providerDetails = new ProviderDetails();
+    providerDetails.setCloudInfo(cloudInfo);
+    provider.setDetails(providerDetails);
+    provider.update();
   }
 
   protected TaskInfo doGflagsUpgrade(

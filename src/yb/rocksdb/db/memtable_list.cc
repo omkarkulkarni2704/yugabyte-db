@@ -41,7 +41,6 @@
 #include "yb/util/result.h"
 
 using yb::Result;
-using std::ostringstream;
 
 namespace rocksdb {
 
@@ -134,7 +133,8 @@ int MemTableList::NumNotFlushed() const {
 
 // Usually immutable mem table list is empty, and frontier could be taken from active mem table.
 // So we implement logic to avoid doing clone when there is just one frontier source.
-UserFrontierPtr MemTableList::GetFrontier(UserFrontierPtr frontier, UpdateUserValueType type) {
+yb::storage::UserFrontierPtr MemTableList::GetFrontier(
+    yb::storage::UserFrontierPtr frontier, yb::storage::UpdateUserValueType type) {
   for (const auto& mem : current_->memlist_) {
     auto current = mem->GetFrontier(type);
     if (!current) {
@@ -147,6 +147,18 @@ UserFrontierPtr MemTableList::GetFrontier(UserFrontierPtr frontier, UpdateUserVa
     frontier->Update(*current, type);
   }
   return frontier;
+}
+
+UserFrontierRange MemTableList::MergeFrontiersWith(UserFrontierRange result) {
+  using yb::storage::UserFrontier;
+  using yb::storage::UpdateUserValueType;
+  for (const auto& mem : current_->memlist_) {
+    auto current = mem->GetFrontiers();
+    UserFrontier::Update(
+        current.smallest.get(), UpdateUserValueType::kSmallest, &result.smallest);
+    UserFrontier::Update(current.largest.get(), UpdateUserValueType::kLargest, &result.largest);
+  }
+  return result;
 }
 
 int MemTableList::NumFlushed() const {
@@ -295,11 +307,10 @@ bool MemTableList::IsFlushPending() const {
 }
 
 // Returns the memtables that need to be flushed.
-void MemTableList::PickMemtablesToFlush(
+Status MemTableList::PickMemtablesToFlush(
     autovector<MemTable*>* ret, const MemTableFilter& filter,
     const MutableCFOptions* mutable_cf_options) {
   const auto& memlist = current_->memlist_;
-  bool all_memtables_logged = false;
   bool write_blocked =
       mutable_cf_options &&
       yb::make_signed(current_->memlist_.size()) >= mutable_cf_options->max_write_buffer_number;
@@ -316,20 +327,15 @@ void MemTableList::PickMemtablesToFlush(
           break;
         }
       } else {
-        // This failure usually means that there is an empty immutable memtable. We need to output
-        // additional diagnostics in that case.
-        ostringstream ss;
-        if (!all_memtables_logged) {
-          ss << ". All memtables:\n";
-          for (const MemTable* memtable_for_logging : memlist) {
-            ss << "  " << memtable_for_logging->ToString() << "\n";
-          }
-          all_memtables_logged = true;
+        // A dependency failure must not bypass the filter's durability ordering. Undo any earlier
+        // selections; this job will fail without writing or installing a manifest entry.
+        LOG(ERROR) << "Failed when checking if memtable can be flushed: "
+                   << filter_result.status() << ". Memtable: " << m->ToString();
+        if (!ret->empty()) {
+          RollbackMemtableFlush(*ret, 0);
+          ret->clear();
         }
-        LOG(DFATAL) << "Failed when checking if memtable can be flushed (will still flush it): "
-                    << filter_result.status() << ". Memtable: " << m->ToString()
-                    << ss.str();
-        // Still flush the memtable so that this error does not keep occurring.
+        return filter_result.status();
       }
     }
     assert(!m->flush_completed_);
@@ -342,6 +348,7 @@ void MemTableList::PickMemtablesToFlush(
   }
 
   flush_requested_ = false;  // start-flush request is complete
+  return Status::OK();
 }
 
 void MemTableList::RollbackMemtableFlush(const autovector<MemTable*>& mems,
@@ -371,7 +378,7 @@ Status MemTableList::InstallMemtableFlushResults(
   mu->AssertHeld();
 
   // flush was successful
-  UserFrontiersPtr frontiers;
+  yb::storage::UserFrontiersPtr frontiers;
   for (size_t i = 0; i < mems.size(); ++i) {
     // All the edits are associated with the first memtable of this batch.
     DCHECK(i == 0 || mems[i]->GetEdits()->NumEntries() == 0);
@@ -406,8 +413,8 @@ Status MemTableList::InstallMemtableFlushResults(
       break;
     }
 
-    LOG_TO_BUFFER(log_buffer, "[%s] Level-0 commit table #%" PRIu64 " started",
-                cfd->GetName().c_str(), m->file_number_);
+    LOG_TO_BUFFER_DETAIL(log_buffer, "[%s] Level-0 commit table #%" PRIu64 " started",
+                         cfd->GetName().c_str(), m->file_number_);
 
     // this can release and reacquire the mutex.
     s = vset->LogAndApply(cfd, mutable_cf_options, &m->edit_, mu, db_directory);
@@ -421,9 +428,9 @@ Status MemTableList::InstallMemtableFlushResults(
     uint64_t mem_id = 1;  // how many memtables have been flushed.
     do {
       if (s.ok()) { // commit new state
-        LOG_TO_BUFFER(log_buffer, "[%s] Level-0 commit table #%" PRIu64
-                                ": memtable #%" PRIu64 " done",
-                    cfd->GetName().c_str(), m->file_number_, mem_id);
+        LOG_TO_BUFFER_DETAIL(log_buffer, "[%s] Level-0 commit table #%" PRIu64
+                                         ": memtable #%" PRIu64 " done",
+                             cfd->GetName().c_str(), m->file_number_, mem_id);
         assert(m->file_number_ > 0);
         current_->Remove(m, to_delete);
       } else {

@@ -39,14 +39,18 @@
 
 #include "yb/rpc/rpc.h"
 #include "yb/rpc/rpc_fwd.h"
+
+#include "yb/tserver/tserver.messages.h"
 #include "yb/tserver/xcluster_consumer.h"
 #include "yb/tserver/xcluster_poller.h"
 #include "yb/tserver/xcluster_write_interface.h"
+
 #include "yb/util/flags.h"
 #include "yb/util/logging.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/result.h"
 #include "yb/util/status.h"
+#include "yb/util/status_format.h"
 #include "yb/util/stopwatch.h"
 
 DECLARE_int32(cdc_write_rpc_timeout_ms);
@@ -58,10 +62,19 @@ DEFINE_RUNTIME_bool(xcluster_enable_packed_rows_support, true,
     "Enables rewriting of packed rows with xcluster consumer schema version");
 TAG_FLAG(xcluster_enable_packed_rows_support, advanced);
 
+DEFINE_RUNTIME_AUTO_bool(xcluster_automatic_mode_schema_handling_v2, kExternal, false, true,
+    "When enabled, xCluster pollers will notify master about all new schema versions instead of "
+    "checking their local tablet for compatible schema versions.  Master will ensure that all "
+    "tablets have a compatible schema before updating the schema mappings.");
+
 DECLARE_int32(cdc_read_rpc_timeout_ms);
 
 DEFINE_test_flag(bool, xcluster_consumer_fail_after_process_split_op, false,
     "Whether or not to fail after processing a replicated split_op on the consumer.");
+
+DEFINE_test_flag(bool, xcluster_increment_logical_commit_time, false,
+    "When set, increments the logical component of commit_hybrid_time in xCluster records to "
+    "ensure it is non-zero.");
 
 DECLARE_bool(TEST_running_test);
 
@@ -102,6 +115,22 @@ namespace yb {
 namespace tserver {
 
 namespace {
+
+std::optional<cdc::CDCRecordPB> TEST_MaybeModifyLogicalCommitTime(
+    const cdc::CDCRecordPB& record) {
+  if (!FLAGS_TEST_xcluster_increment_logical_commit_time || !record.has_transaction_state() ||
+      !record.transaction_state().has_commit_hybrid_time()) {
+    return std::nullopt;
+  }
+  // Increment the logical component of the commit hybrid time by 1 to ensure that it is non-zero.
+  HybridTime commit_ht(record.transaction_state().commit_hybrid_time());
+  commit_ht = HybridTime::FromMicrosecondsAndLogicalValue(
+      commit_ht.GetPhysicalValueMicros(), commit_ht.GetLogicalValue() + 1);
+  auto modified_record = record;
+  modified_record.mutable_transaction_state()->set_commit_hybrid_time(commit_ht.ToUint64());
+  return modified_record;
+}
+
 Result<ColocationId> DecodeColocationId(const cdc::CDCRecordPB& record) {
   if (record.changes().empty()) {
     return kColocationIdNotSet;
@@ -371,7 +400,7 @@ Result<cdc::CDCRecordPB> XClusterOutputClient::TransformSequencesDataRecord(
 
 Status XClusterOutputClient::SendUserTableWrites() {
   // Send out the buffered writes.
-  std::unique_ptr<WriteRequestPB> write_request;
+  std::shared_ptr<WriteRequestMsg> write_request;
   {
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN_STATUS;
     write_request = write_strategy_->FetchNextRequest();
@@ -422,19 +451,24 @@ Result<cdc::XClusterSchemaVersionMap> XClusterOutputClient::GetSchemaVersionMap(
 Status XClusterOutputClient::ProcessRecord(
     const std::vector<std::string>& tablet_ids, const cdc::CDCRecordPB& record) {
   ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN_STATUS;
-  if (is_ddl_queue_client_ && record.operation() == cdc::CDCRecordPB::APPLY) {
-    ddl_queue_commit_times_.insert(HybridTime(record.transaction_state().commit_hybrid_time()));
+
+  auto modified_record = TEST_MaybeModifyLogicalCommitTime(record);
+  const auto& record_to_process = modified_record ? *modified_record : record;
+
+  if (is_ddl_queue_client_ && record_to_process.operation() == cdc::CDCRecordPB::APPLY) {
+    ddl_queue_commit_times_.insert(
+        HybridTime(record_to_process.transaction_state().commit_hybrid_time()));
   }
   for (const auto& tablet_id : tablet_ids) {
     SCHECK(!IsOffline(), Aborted, "$0$1", LogPrefix(), "xCluster output client went offline");
 
     cdc::XClusterSchemaVersionMap schema_versions_map;
-    auto colocation_id = VERIFY_RESULT(DecodeColocationId(record));
+    auto colocation_id = VERIFY_RESULT(DecodeColocationId(record_to_process));
     if (PREDICT_TRUE(FLAGS_xcluster_enable_packed_rows_support) &&
-        !record.changes().empty() &&
-        (record.operation() == cdc::CDCRecordPB::WRITE ||
-         record.operation() == cdc::CDCRecordPB::DELETE)) {
-      schema_versions_map = VERIFY_RESULT(GetSchemaVersionMap(record, colocation_id));
+        !record_to_process.changes().empty() &&
+        (record_to_process.operation() == cdc::CDCRecordPB::WRITE ||
+         record_to_process.operation() == cdc::CDCRecordPB::DELETE)) {
+      schema_versions_map = VERIFY_RESULT(GetSchemaVersionMap(record_to_process, colocation_id));
     }
 
     auto status = write_strategy_->ProcessRecord(
@@ -442,7 +476,7 @@ Status XClusterOutputClient::ProcessRecord(
             .tablet_id = tablet_id,
             .schema_versions_map = schema_versions_map,
             .colocation_id = colocation_id},
-        record);
+        record_to_process);
     if (!status.ok()) {
       error_status_ = status;
       return status;
@@ -492,8 +526,9 @@ Result<bool> XClusterOutputClient::ProcessChangeMetadataOp(const cdc::CDCRecordP
     processed_change_metadata_op_ = true;
   }
 
-  if (record.change_metadata_request().has_remove_table_id() ||
-      !record.change_metadata_request().add_multiple_tables().empty()) {
+  const auto& cm_request = record.change_metadata_request();
+
+  if (cm_request.has_remove_table_id() || !cm_request.add_multiple_tables().empty()) {
     // TODO (#16557): Support remove_table_id() for colocated tables / tablegroups.
     LOG_WITH_PREFIX(INFO)
         << "Ignoring change metadata request to add multiple/remove tables to tablet : "
@@ -501,24 +536,45 @@ Result<bool> XClusterOutputClient::ProcessChangeMetadataOp(const cdc::CDCRecordP
     return true;
   }
 
-  if (!record.change_metadata_request().has_schema() &&
-      !record.change_metadata_request().has_add_table()) {
+  // Ignore CHANGE_METADATA add_table for vector indexes on the target: DDL replication creates the
+  // index, and apply-external-intent maintains it. Target backfill covers pre-index rows; applying
+  // this CM op through the poller would be redundant.
+  if (cm_request.has_add_table() && cm_request.add_table().has_index_info() &&
+      cm_request.add_table().index_info().has_vector_idx_options()) {
+    LOG_WITH_PREFIX(INFO) << "Ignoring change metadata add_table with vector index for tablet "
+                          << producer_tablet_info_.tablet_id;
+    return true;
+  }
+
+  // Also ignore schema changes (e.g. ALTER INDEX RENAME) of a vector index.
+  // It has no rows of its own on this stream, so its schema version is never needed.
+  // These are the only tables with a colocation id in a non-colocated tablet, so check for that.
+  const auto& colocated_table_id = cm_request.schema().colocated_table_id();
+  if (colocated_table_id.has_colocation_id() &&
+      colocated_table_id.colocation_id() != kColocationIdNotSet && !IsColocatedTableStream()) {
+    LOG_WITH_PREFIX(INFO) << "Ignoring change metadata request for vector index "
+                          << cm_request.alter_table_id() << " with colocation id "
+                          << colocated_table_id.colocation_id() << " on tablet "
+                          << producer_tablet_info_.tablet_id;
+    return true;
+  }
+
+  if (!cm_request.has_schema() && !cm_request.has_add_table()) {
     LOG_WITH_PREFIX(INFO) << "Ignoring change metadata request for tablet : "
                           << producer_tablet_info_.tablet_id
                           << " as it does not contain any schema. ";
     return true;
   }
 
-  auto schema = record.change_metadata_request().has_add_table() ?
-                record.change_metadata_request().add_table().schema() :
-                record.change_metadata_request().schema();
+  auto schema = cm_request.has_add_table() ? cm_request.add_table().schema() : cm_request.schema();
+  SchemaVersion producer_schema_version;
   {
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN_STATUS;
 
     // If this is a request to add a table and we have already have a mapping for the producer
     // schema version, we can safely ignore the add table as the table and mapping was present at
     // setup_replication and we are just receiving the change metadata op for the new table
-    if (record.change_metadata_request().has_add_table()) {
+    if (cm_request.has_add_table()) {
       cdc::XClusterSchemaVersionMap* cached_schema_versions = &schema_versions_;
       if (schema.has_colocated_table_id()) {
         cached_schema_versions =
@@ -526,9 +582,9 @@ Result<bool> XClusterOutputClient::ProcessChangeMetadataOp(const cdc::CDCRecordP
       }
 
       if (cached_schema_versions &&
-          cached_schema_versions->contains(record.change_metadata_request().schema_version())) {
+          cached_schema_versions->contains(cm_request.schema_version())) {
         LOG_WITH_PREFIX(INFO) << Format(
-            "Ignoring change metadata request with schema $0 for tablet $1 as mapping from"
+            "Ignoring change metadata request with schema $0 for tablet $1 as mapping from "
             "producer-consumer schema version already exists",
             schema.DebugString(), producer_tablet_info_.tablet_id);
         return true;
@@ -536,13 +592,38 @@ Result<bool> XClusterOutputClient::ProcessChangeMetadataOp(const cdc::CDCRecordP
     }
 
     // Cache the producer schema version and colocation id if present
-    producer_schema_version_ = record.change_metadata_request().schema_version();
+    producer_schema_version_ = cm_request.schema_version();
+    producer_schema_version = producer_schema_version_;
     if (schema.has_colocated_table_id()) {
       colocation_id_ = schema.colocated_table_id().colocation_id();
     }
   }
 
-  // Find the compatible consumer schema version for the incoming change metadata record.
+  // For automatic mode, we need to ensure all tablets have the same compatible schema version.
+  if (is_automatic_mode_ && FLAGS_xcluster_automatic_mode_schema_handling_v2) {
+    // Check if we have this producer schema version in our cache already (that means the master has
+    // already processed this schema version and we can use it).
+    auto compatible_schema_version =
+        VERIFY_RESULT(GetCompatibleSchemaVersionForProducerSchemaVersion(producer_schema_version));
+    if (compatible_schema_version == cdc::kInvalidSchemaVersion) {
+      // No compatible schema version found, so go tell the master about the new schema.
+      // Master will update the producer->consumer schema versions mapping, this will get sent to us
+      // via UpdateSchemaVersionMappings, which we can then use to continue processing records.
+      RETURN_NOT_OK(HandleNewSchemaForAutomaticMode(schema, producer_schema_version));
+      // Return a failure to stop processing and to reprocess from this ChangeMetadataOp again.
+      return STATUS_FORMAT(
+          TryAgain, "No compatible schema version found for producer schema version: $0",
+          producer_schema_version);
+    }
+
+    // Found a compatible schema version in our cache, so we can continue.
+    LOG_WITH_PREFIX(INFO) << Format(
+        "Found compatible schema version: $0 for producer schema version: $1",
+        compatible_schema_version, producer_schema_version);
+    return true;
+  }
+
+  // Non-automatic mode / old automatic mode: Check the local tablet for a compatible schema.
   tserver::GetCompatibleSchemaVersionRequestPB req;
   req.set_tablet_id(consumer_tablet_info_.tablet_id);
   req.mutable_schema()->CopyFrom(schema);
@@ -553,15 +634,43 @@ Result<bool> XClusterOutputClient::ProcessChangeMetadataOp(const cdc::CDCRecordP
   return false;
 }
 
+Result<SchemaVersion> XClusterOutputClient::GetCompatibleSchemaVersionForProducerSchemaVersion(
+    SchemaVersion producer_schema_version) {
+  ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN_STATUS;
+  cdc::XClusterSchemaVersionMap* schema_version_map;
+  if (colocation_id_ != kColocationIdNotSet) {
+    schema_version_map = &colocated_schema_version_map_[colocation_id_];
+  } else {
+    schema_version_map = &schema_versions_;
+  }
+  auto it = schema_version_map->find(producer_schema_version);
+  if (it == schema_version_map->end()) {
+    return cdc::kInvalidSchemaVersion;
+  }
+  return it->second;
+}
+
 Result<bool> XClusterOutputClient::ProcessMetaOp(const cdc::CDCRecordPB& record) {
   if (record.operation() == cdc::CDCRecordPB::SPLIT_OP) {
     // Construct and send the update request.
     master::ProducerSplitTabletInfoPB split_info;
-    split_info.set_tablet_id(record.split_tablet_request().tablet_id());
-    split_info.set_new_tablet1_id(record.split_tablet_request().new_tablet1_id());
-    split_info.set_new_tablet2_id(record.split_tablet_request().new_tablet2_id());
-    split_info.set_split_encoded_key(record.split_tablet_request().split_encoded_key());
-    split_info.set_split_partition_key(record.split_tablet_request().split_partition_key());
+    const auto& split_req = record.split_tablet_request();
+    split_info.set_tablet_id(split_req.tablet_id());
+    split_info.set_deprecated_new_tablet1_id(split_req.deprecated_new_tablet1_id());
+    split_info.set_deprecated_new_tablet2_id(split_req.deprecated_new_tablet2_id());
+    split_info.set_deprecated_split_encoded_key(split_req.deprecated_split_encoded_key());
+    split_info.set_deprecated_split_partition_key(split_req.deprecated_split_partition_key());
+    if (split_req.new_tablet_ids_size() > 0) {
+      SCHECK_EQ(
+          split_req.new_tablet_ids_size() - 1, split_req.split_encoded_keys_size(), IllegalState,
+          "Unexpected number of encoded keys");
+      SCHECK_EQ(
+          split_req.new_tablet_ids_size() - 1, split_req.split_partition_keys_size(), IllegalState,
+          "Unexpected number of partition keys");
+      *split_info.mutable_new_tablet_ids() = split_req.new_tablet_ids();
+      *split_info.mutable_split_encoded_keys() = split_req.split_encoded_keys();
+      *split_info.mutable_split_partition_keys() = split_req.split_partition_keys();
+    }
 
     if (PREDICT_FALSE(FLAGS_TEST_xcluster_consumer_fail_after_process_split_op)) {
       return STATUS(
@@ -586,10 +695,11 @@ Result<bool> XClusterOutputClient::ProcessMetaOp(const cdc::CDCRecordPB& record)
   return done;
 }
 
-void XClusterOutputClient::SendNextCDCWriteToTablet(std::unique_ptr<WriteRequestPB> write_request) {
+void XClusterOutputClient::SendNextCDCWriteToTablet(
+    const std::shared_ptr<WriteRequestMsg>& write_request) {
   LOG_SLOW_EXECUTION_EVERY_N_SECS(INFO, 1 /* n_secs */, 100 /* max_expected_millis */,
       Format("Rate limiting write request for tablet $0", write_request->tablet_id())) {
-    rate_limiter_->Request(write_request->ByteSizeLong(), IOPriority::kHigh);
+    rate_limiter_->Request(write_request->SerializedSize(), IOPriority::kHigh);
   };
   // TODO: This should be parallelized for better performance with M:N setups.
   auto deadline =
@@ -604,11 +714,11 @@ void XClusterOutputClient::SendNextCDCWriteToTablet(std::unique_ptr<WriteRequest
     return;
   }
 
-  // Send in nullptr for RemoteTablet since cdc rpc now gets the tablet_id from the write request.
+  // Send in nullptr for RemoteTablet since CDC RPC now gets the tablet_id from the write request.
   *handle = rpc::xcluster::CreateXClusterWriteRpc(
-      deadline, nullptr /* RemoteTablet */, table_, &local_client_, write_request.get(),
-      [weak_ptr = weak_from_this(), this, handle, rpcs = rpcs_](
-          const Status& status, WriteResponsePB&& resp) {
+      deadline, nullptr /* RemoteTablet */, table_, &local_client_, write_request,
+      [weak_ptr = weak_from_this(), this, handle, rpcs = rpcs_, write_request](
+          const Status& status, std::shared_ptr<WriteResponseMsg> resp) {
         RpcCallback(
             weak_ptr, handle, rpcs,
             BIND_FUNCTION_AND_ARGS(
@@ -640,8 +750,7 @@ void XClusterOutputClient::UpdateSchemaVersionMapping(
     return;
   }
 
-  // Send in nullptr for RemoteTablet since cdc rpc now gets the tablet_id from the write
-  // request.
+  // Send in nullptr for RemoteTablet since cdc rpc now gets the tablet_id from the write request.
   *handle = rpc::xcluster::CreateGetCompatibleSchemaVersionRpc(
       deadline, nullptr, &local_client_, req,
       [weak_ptr = weak_from_this(), this, handle, rpcs = rpcs_](
@@ -811,8 +920,7 @@ void XClusterOutputClient::HandleNewSchemaPacking(
                .InsertPackedSchemaForXClusterTarget(
                    consumer_tablet_info_.table_id, req.schema(), resp.latest_schema_version(),
                    colocation_id_opt);
-  // TODO(#28326): We could pass the producer schema version here to check if a matching schema
-  // version already exists.
+
   if (s.ok()) {
     VLOG_WITH_PREFIX(2) << "Inserted schema for automatic DDL replication: "
                         << req.schema().ShortDebugString();
@@ -827,8 +935,17 @@ void XClusterOutputClient::HandleNewSchemaPacking(
   return;
 }
 
+Status XClusterOutputClient::HandleNewSchemaForAutomaticMode(
+    const SchemaPB& schema, SchemaVersion producer_schema_version) {
+  DCHECK(is_automatic_mode_);
+  return client::XClusterClient(local_client_)
+      .HandleNewSchemaForAutomaticXClusterTarget(
+          consumer_tablet_info_.table_id, producer_tablet_info_.replication_group_id.ToString(),
+          producer_tablet_info_.stream_id.ToString(), producer_schema_version, schema);
+}
+
 void XClusterOutputClient::DoWriteCDCRecordDone(
-    const Status& status, const WriteResponsePB& response) {
+    const Status& status, std::shared_ptr<WriteResponseMsg> response) {
   ash::WaitStateInfoPtr wait_state;
   {
     std::lock_guard l(lock_);
@@ -839,13 +956,13 @@ void XClusterOutputClient::DoWriteCDCRecordDone(
   if (!status.ok()) {
     HandleError(status);
     return;
-  } else if (response.has_error()) {
-    HandleError(StatusFromPB(response.error().status()));
+  } else if (response->has_error()) {
+    HandleError(StatusFromPB(response->error().status()));
     return;
   }
 
   // See if we need to handle any more writes.
-  std::unique_ptr<WriteRequestPB> write_request;
+  std::shared_ptr<WriteRequestMsg> write_request;
   {
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
     if (FLAGS_TEST_running_test) {

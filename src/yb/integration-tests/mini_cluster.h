@@ -46,22 +46,18 @@
 #include "yb/gutil/macros.h"
 
 #include "yb/gutil/ref_counted.h"
-#include "yb/integration-tests/external_yb_controller.h"
 #include "yb/integration-tests/mini_cluster_base.h"
 
 #include "yb/master/master_client.fwd.h"
-#include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_fwd.h"
-#include "yb/master/mini_master.h"
-#include "yb/master/ts_descriptor.h"
+
+#include "yb/rocksdb/rocksdb_fwd.h"
 
 #include "yb/tablet/tablet_fwd.h"
 
-#include "yb/tserver/tablet_server_options.h"
 #include "yb/tserver/tserver_fwd.h"
-#include "yb/tserver/ts_tablet_manager.h"
 
-#include "yb/util/env.h"
+#include "yb/util/net/net_util.h"
 #include "yb/util/port_picker.h"
 #include "yb/util/tsan_util.h"
 
@@ -69,8 +65,17 @@ using namespace std::literals;
 
 namespace yb {
 
+class Env;
+
+// Returns Env::Default(). Avoids pulling the full definition of yb::Env.
+Env* DefaultMiniClusterEnv();
+
 namespace server {
 class SkewedClockDeltaChanger;
+}
+
+namespace master {
+class MiniMaster;
 }
 
 namespace tserver {
@@ -80,6 +85,7 @@ class MiniTabletServer;
 YB_DEFINE_ENUM(ListPeersFilter, (kAll)(kLeaders)(kNonLeaders));
 YB_STRONGLY_TYPED_BOOL(ForceStepDown);
 YB_STRONGLY_TYPED_BOOL(RequireLeaderIsReady)
+YB_STRONGLY_TYPED_BOOL(WaitForApplied);
 
 struct MiniClusterOptions {
   // Number of master servers.
@@ -91,7 +97,7 @@ struct MiniClusterOptions {
   // Number of drives to use on TS.
   int num_drives = 1;
 
-  Env* master_env = Env::Default();
+  Env* master_env = DefaultMiniClusterEnv();
 
   // Custom Env and rocksdb::Env to be used by MiniTabletServer,
   // otherwise MiniTabletServer will use own Env and rocksdb::Env.
@@ -109,9 +115,6 @@ struct MiniClusterOptions {
   // By default, we create max(2, num_tablet_servers) tablets per transaction table. If this is
   // set to a non-zero value, this value is used instead.
   int transaction_table_num_tablets = 0;
-
-  // Whether to wait for the cluster to accept pg connections in the Start and Restart methods.
-  bool wait_for_pg = true;
 };
 
 // An in-process cluster with a MiniMaster and a configurable
@@ -128,16 +131,19 @@ class MiniCluster : public MiniClusterBase {
 
   // Start a cluster with a Master and 'num_tablet_servers' TabletServers.
   // All servers run on the loopback interface with ephemeral ports.
-  Status StartAsync(
-      const std::vector<tserver::TabletServerOptions>& extra_tserver_options =
-          std::vector<tserver::TabletServerOptions>());
+  //
+  // Note: the no-arg overloads are defined out-of-line so that mini_cluster.h
+  // does not need the full definition of tserver::TabletServerOptions (the
+  // default-arg form would require std::vector<TabletServerOptions>{} which
+  // instantiates std::vector ops on an incomplete T).
+  Status StartAsync(const std::vector<tserver::TabletServerOptions>& extra_tserver_options);
+  Status StartAsync();
 
-  // Like the previous method but performs initialization synchronously, i.e.
-  // this will wait for all TS's to be started and initialized. Tests should
-  // use this if they interact with tablets immediately after Start();
-  Status Start(
-      const std::vector<tserver::TabletServerOptions>& extra_tserver_options =
-      std::vector<tserver::TabletServerOptions>());
+  // Like StartAsync but performs initialization synchronously, i.e. this will
+  // wait for all TS's to be started and initialized. Tests should use this if
+  // they interact with tablets immediately after Start();
+  Status Start(const std::vector<tserver::TabletServerOptions>& extra_tserver_options);
+  Status Start();
 
   // Deprecated. Use Start() instead.
   Status StartSync() { return Start(); }
@@ -180,13 +186,10 @@ class MiniCluster : public MiniClusterBase {
   Status AddTServerToLeaderBlacklist(const tserver::MiniTabletServer& ts);
   Status ClearBlacklist();
 
-  Status AddTServerToBlacklist(size_t idx) {
-    return AddTServerToBlacklist(*mini_tablet_server(idx));
-  }
-
-  Status AddTServerToLeaderBlacklist(size_t idx) {
-    return AddTServerToLeaderBlacklist(*mini_tablet_server(idx));
-  }
+  // Defined out-of-line so that mini_cluster.h does not need the full
+  // definition of tserver::MiniTabletServer.
+  Status AddTServerToBlacklist(size_t idx);
+  Status AddTServerToLeaderBlacklist(size_t idx);
 
   // If this cluster is configured for a single non-distributed
   // master, return the single master. Exits with a CHECK failure if
@@ -201,6 +204,13 @@ class MiniCluster : public MiniClusterBase {
   Result<master::MiniMaster*> GetLeaderMiniMaster();
 
   Result<TabletServerId> StepDownMasterLeader(const std::string& new_leader_uuid = "");
+
+  // Repeats master leader step down until new_leader_uuid is the leader, or, if it is empty, until
+  // any other master is the leader. Retrying is needed because the protege's election may fail and
+  // let another master win.
+  Status StepDownMasterLeaderAndWaitForNewLeader(
+      const TabletServerId& new_leader_uuid = "",
+      MonoDelta timeout = MonoDelta::FromSeconds(60) * kTimeMultiplier);
 
   ssize_t LeaderMasterIdx();
 
@@ -240,10 +250,12 @@ class MiniCluster : public MiniClusterBase {
 
   std::vector<std::shared_ptr<tablet::TabletPeer>> GetTabletPeers(size_t idx);
 
+  Result<size_t> GetTabletLeaderIndex(const TabletId& tablet_id);
+
+  Result<std::vector<size_t>> GetTabletFollowerIndexes(const TabletId& tablet_id);
+
   // Return all YBController servers.
-  std::vector<scoped_refptr<ExternalYbController>> yb_controller_daemons() const override {
-    return yb_controller_servers_;
-  }
+  std::vector<scoped_refptr<ExternalYbController>> yb_controller_daemons() const override;
 
   tserver::TSTabletManager* GetTabletManager(size_t idx);
 
@@ -280,9 +292,24 @@ class MiniCluster : public MiniClusterBase {
     return T(proxy_cache_.get(), VERIFY_RESULT(DoGetLeaderMasterBoundRpcAddr()));
   }
 
+  // Returns the bound RPC address of the single master. CHECKs that there is
+  // exactly one master. Defined out-of-line so that mini_cluster.h does not
+  // need the full definition of master::MiniMaster.
+  HostPort GetMasterBoundRpcAddr();
+
   template <typename T>
   T GetMasterProxy() {
-    return T(proxy_cache_.get(), mini_master()->bound_rpc_addr());
+    return T(proxy_cache_.get(), GetMasterBoundRpcAddr());
+  }
+
+  // Returns the bound RPC address of the i-th tablet server. Defined
+  // out-of-line so that mini_cluster.h does not need the full definition
+  // of tserver::MiniTabletServer.
+  HostPort GetTServerBoundRpcAddr(size_t i);
+
+  template <typename T>
+  T GetTServerProxy(size_t i) {
+    return T(&proxy_cache(), GetTServerBoundRpcAddr(i));
   }
 
   std::string GetClusterId() { return options_.cluster_id; }
@@ -301,6 +328,10 @@ class MiniCluster : public MiniClusterBase {
   std::string GetTabletServerHTTPAddresses() const override;
 
   rpc::ProxyCache& proxy_cache() override { return *proxy_cache_; }
+
+  void SetPgTServerSelected(size_t pg_ts_idx, const HostPort& pgsql_proxy_bind_address) {
+     pg_ts_selected_ = std::make_pair(pg_ts_idx, pgsql_proxy_bind_address);
+  }
 
  private:
 
@@ -339,6 +370,7 @@ class MiniCluster : public MiniClusterBase {
   std::unique_ptr<rpc::Messenger> messenger_;
   std::unique_ptr<rpc::ProxyCache> proxy_cache_;
   HostPort ysql_hostport_;
+  std::optional<std::pair<size_t, HostPort>> pg_ts_selected_;
 };
 
 // Requires that skewed clock is registered as physical clock.
@@ -381,6 +413,10 @@ Result<std::vector<tablet::TabletPeerPtr>> ListTabletPeers(
 Result<std::vector<tablet::TabletPeerPtr>> ListTabletActivePeers(
     MiniCluster* cluster, const TabletId& tablet_id);
 
+// Returns all vector indexes hosted by tablet peers matching the given filter.
+std::vector<docdb::DocVectorIndexPtr> ListVectorIndexes(
+    MiniCluster* cluster, ListPeersFilter filter = ListPeersFilter::kAll);
+
 std::vector<tablet::TabletPeerPtr> ListTableTabletPeers(
     MiniCluster* cluster, const TableId& table_id, ListPeersFilter filter = ListPeersFilter::kAll);
 
@@ -388,9 +424,19 @@ Result<std::vector<tablet::TabletPeerPtr>> ListTabletPeersForTableName(
     MiniCluster* cluster, const std::string& table_name,
     ListPeersFilter filter = ListPeersFilter::kAll);
 
+// Waits until ListTabletPeersForTableName returns num_peers peers and returns them.
+// A replica is listed only after it applies the table's creation, so followers may lag.
+Result<std::vector<tablet::TabletPeerPtr>> WaitForTableNumPeers(
+    MiniCluster* cluster, const std::string& table_name, size_t num_peers, MonoDelta timeout,
+    ListPeersFilter filter = ListPeersFilter::kAll);
+
 Result<std::vector<tablet::TabletPtr>> ListTabletsForTableName(
     MiniCluster* cluster, const std::string& table_name,
     ListPeersFilter filter = ListPeersFilter::kAll);
+
+Result<std::string> DumpTableLeadersDocDB(MiniCluster* cluster, const std::string& table_name);
+Result<std::vector<std::string>> DumpTableLeadersDocDBToVector(
+    MiniCluster* cluster, const std::string& table_name);
 
 std::vector<tablet::TabletPtr> PeersToTablets(const std::vector<tablet::TabletPeerPtr>& peers);
 
@@ -424,6 +470,10 @@ Status WaitForLeaderOfSingleTablet(
     MiniCluster* cluster, tablet::TabletPeerPtr leader, MonoDelta duration,
     const std::string& description);
 
+Status WaitForLeaderOfSingleTablet(
+    MiniCluster* cluster, const TabletId& leader, MonoDelta duration,
+    const std::string& description);
+
 Status WaitForTableLeaders(
     MiniCluster* cluster, const TableId& table_id, CoarseTimePoint deadline,
     RequireLeaderIsReady require_leader_is_ready = RequireLeaderIsReady::kFalse);
@@ -437,6 +487,10 @@ Status WaitUntilMasterHasLeader(MiniCluster* cluster, MonoDelta timeout);
 Status StepDown(
     tablet::TabletPeerPtr leader, const std::string& new_leader_uuid,
     ForceStepDown force_step_down, MonoDelta timeout = 10s);
+
+Status TransferLeadership(
+    MiniCluster* cluster, const TabletId& tablet_id, const TabletServerId& new_leader_uuid,
+    MonoDelta timeout = 10s);
 
 // Waits until all tablet peers of the specified cluster are in the Running state.
 // And total number of those peers equals to the number of tablet servers for each known tablet.
@@ -467,8 +521,6 @@ Result<TableId> FindTableId(MiniCluster* cluster, const std::string& table_name)
 Status WaitForInitDb(MiniCluster* cluster);
 
 size_t CountIntents(MiniCluster* cluster, const TabletPeerFilter& filter = TabletPeerFilter());
-
-tserver::MiniTabletServer* FindTabletLeader(MiniCluster* cluster, const TabletId& tablet_id);
 
 void ShutdownAllTServers(MiniCluster* cluster);
 Status StartAllTServers(MiniCluster* cluster);
@@ -503,9 +555,19 @@ Status InvokeSplitTabletRpcAndWaitForDataCompacted(
     MiniCluster* cluster, const TabletId& tablet_id,
     MonoDelta rpc_timeout = MonoDelta::FromSeconds(60) * kTimeMultiplier);
 
-Status WaitAllReplicasSynchronizedWithLeader(MiniCluster* cluster, CoarseTimePoint deadline);
+// Waits until every replica of each tablet has committed the leader's committed op id, or applied
+// it if wait_for_applied is set. A LEADER_NOT_READY leader's committed op id may not cover every
+// write acknowledged to clients, so pass require_leader_is_ready to wait for a LEADER_AND_READY
+// leader instead.
+Status WaitAllReplicasSynchronizedWithLeader(
+    MiniCluster* cluster, CoarseTimePoint deadline,
+    RequireLeaderIsReady require_leader_is_ready,
+    WaitForApplied wait_for_applied = WaitForApplied::kFalse);
 
-Status WaitAllReplicasSynchronizedWithLeader(MiniCluster* cluster, CoarseDuration timeout);
+Status WaitAllReplicasSynchronizedWithLeader(
+    MiniCluster* cluster, CoarseDuration timeout,
+    RequireLeaderIsReady require_leader_is_ready,
+    WaitForApplied wait_for_applied = WaitForApplied::kFalse);
 
 Status WaitForAnySstFiles(
     tablet::TabletPeerPtr peer, MonoDelta timeout = MonoDelta::FromSeconds(5) * kTimeMultiplier);
@@ -532,6 +594,23 @@ void DumpDocDB(MiniCluster* cluster, ListPeersFilter filter = ListPeersFilter::k
 std::vector<std::string> DumpDocDBToStrings(
     MiniCluster* cluster, ListPeersFilter filter = ListPeersFilter::kLeaders);
 
+void ClearAllMetaCachesOnTServers(MiniCluster* cluster);
+
+Status WaitForTabletHidden(
+    MiniCluster* cluster, const TabletId& tablet_id,
+    MonoDelta timeout = MonoDelta::FromSeconds(60) * kTimeMultiplier);
+
 void DisableFlushOnShutdown(MiniCluster& cluster, bool disable);
+
+// Helper to check if a row exists in a tablet using tserver proxy directly
+// This allows reading from a specific tablet peer (which may not be the leader)
+// Assumes the table is a PGSQL table
+Result<bool> RowExistsInTablet(MiniCluster* cluster,
+                               client::YBClient* client,
+                               const TableId& table_id,
+                               const TabletId& tablet_id,
+                               int32_t key,
+                               size_t tserver_idx,
+                               const MonoDelta& timeout = 30s);
 
 }  // namespace yb

@@ -67,7 +67,6 @@
 #include "utils/syscache.h"
 
 /* YB includes */
-#include "access/yb_scan.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_opfamily.h"
 #include "pg_yb_utils.h"
@@ -349,14 +348,15 @@ yb_index_delete(Relation indexRelation,
 				bool *isnull,
 				Datum ybctid,
 				Relation heapRelation,
-				IndexInfo *indexInfo)
+				IndexInfo *indexInfo,
+				bool persist_missing_row)
 {
 	RELATION_CHECKS;
 	CHECK_REL_PROCEDURE(yb_amdelete);
 
 	indexRelation->rd_indam->yb_amdelete(indexRelation, values, isnull,
 										 ybctid, heapRelation,
-										 indexInfo);
+										 indexInfo, persist_missing_row);
 }
 
 void
@@ -1237,13 +1237,15 @@ index_opclass_options(Relation indrel, AttrNumber attnum, Datum attoptions,
 }
 
 bool
-yb_index_might_recheck(Relation heapRelation, Relation indexRelation,
+yb_index_might_recheck(Scan *scan,
+					   Relation heapRelation, Relation indexRelation,
 					   bool xs_want_itup, ScanKey keys, int nkeys)
 {
 	RELATION_CHECKS;
 	CHECK_REL_PROCEDURE(yb_ammightrecheck);
 
-	return indexRelation->rd_indam->yb_ammightrecheck(heapRelation,
+	return indexRelation->rd_indam->yb_ammightrecheck(scan,
+													  heapRelation,
 													  indexRelation,
 													  xs_want_itup, keys,
 													  nkeys);

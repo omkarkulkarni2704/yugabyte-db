@@ -26,27 +26,40 @@ YugabyteDB uses [role-based access control](../../../secure/authorization/) (RBA
 
 (For information on managing access to your YugabyteDB Anywhere instance, refer to [Manage account users](../../administer-yugabyte-platform/anywhere-rbac/).)
 
-## Enable database authorization
+{{< note title="Use YugabyteDB Anywhere to make changes" >}}
 
-You enable the YSQL and YCQL endpoints and database authentication when deploying a universe.
+For universes deployed using YugabyteDB Anywhere, you can't exclusively [enable authentication using flags](../../../secure/enable-authentication/authentication-ysql/). You must enable and disable authentication using the YugabyteDB Anywhere UI.
 
-On the **Create Universe > Primary Cluster** page, under **Security Configurations > Authentication Settings**, enable the endpoints and authorization for the APIs you want to use, as shown in the following illustration.
+{{< /note >}}
 
-![Enable YSQL and YCQL endpoints](/images/yp/security/enable-endpoints.png)
+## Enable database endpoints and authorization
 
-Enter a password for the default database admin user (`yugabyte` for YSQL, and `cassandra` for YCQL).
+You can enable the YSQL and YCQL endpoints and database authentication when [deploying a universe](../../create-deployments/create-universes-wizard/). You can also enable and disable the endpoints and authorization, as well as rotate your database admin user password, after deployment.
 
 {{< warning title="Important" >}}
-Save your password in a secure location. Your password is not stored in YugabyteDB Anywhere, and if you lose it, you won't be able to access the database.
+When entering a password for the default database admin user (`yugabyte` for YSQL, and `cassandra` for YCQL), be sure to save your password in a secure location. Your password is not stored in YugabyteDB Anywhere, and if you lose it, you won't be able to access the database.
 {{< /warning >}}
 
-You can also enable and disable the endpoints and authorization, as well as rotate your admin user password, after deployment. Navigate to your universe, click **Actions**, and choose **More** and **Edit YSQL Configuration** or **Edit YCQL Configuration**.
+### Modify endpoint configuration
 
 To disable YSQL or YCQL authorization or rotate the password, you will need your `yugabyte` or `cassandra` database user password.
 
-For YCQL, you can modify the YCQL API and admin UI endpoint ports by selecting the **Override YCQL Default Ports** option.
+To modify the endpoint configuration on a running universe, navigate to the universe and do the following:
 
-Note that for universes deployed using YugabyteDB Anywhere, you can't exclusively [enable authentication using flags](../../../secure/enable-authentication/authentication-ysql/). You must enable and disable authentication using the YugabyteDB Anywhere UI.
+- {{<tags/ui/new>}} Click **Settings > Database** and under **Interface** click **Edit>Edit YSQL Settings** or **Edit>Edit YCQL Settings**.
+- {{<tags/ui/classic>}} Click **Actions > More** and **Edit YSQL Configuration** or **Edit YCQL Configuration**.
+
+You can change the following settings:
+
+- Enable or disable the API endpoint.
+- Enable or disable the API authorization.
+
+    - If you are enabling for the first time, provide a password for the `yugabyte` or `cassandra` user.
+    - To rotate the database admin password, select the **Rotate password** option and provide the current and new password.
+
+- For YCQL, you can also modify the YCQL API and admin UI endpoint ports by selecting the **Override YCQL Default Ports** option.
+
+Click **Apply Changes** when you are done.
 
 ## Default roles and users
 

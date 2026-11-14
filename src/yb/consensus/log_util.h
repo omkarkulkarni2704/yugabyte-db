@@ -50,8 +50,11 @@
 #include "yb/gutil/macros.h"
 #include "yb/gutil/ref_counted.h"
 
+#include <gflags/gflags_declare.h>
+
 #include "yb/util/compare_util.h"
 #include "yb/util/env.h"
+#include "yb/util/logging.h"
 #include "yb/util/monotime.h"
 #include "yb/util/restart_safe_clock.h"
 #include "yb/util/status.h"
@@ -129,7 +132,7 @@ struct LogEntryMetadata {
   }
 };
 
-// A sequence of segments, ordered by increasing sequence number.
+// A sequence of log entries, ordered by increasing sequence number.
 using LogEntries = std::vector<std::shared_ptr<LWLogEntryPB>>;
 
 struct ReadEntriesResult {
@@ -355,7 +358,10 @@ class ReadableLogSegment : public RefCountedThreadSafe<ReadableLogSegment> {
       size_t batch_number, int64_t batch_offset, std::vector<int64_t>* recent_offsets,
       const LogEntries& entries, const Status& status) const;
 
-  Result<std::shared_ptr<LWLogEntryBatchPB>> ReadEntryHeaderAndBatch(int64_t* offset);
+  // Returns status Busy if obey_memory_limit is set and there is insufficient memory to hold the
+  // batch.
+  Result<std::shared_ptr<LWLogEntryBatchPB>> ReadEntryHeaderAndBatch(
+      ObeyMemoryLimit obey_memory_limit, int64_t* offset);
 
   // Reads a log entry header from the segment.
   // Also increments the passed offset* by the length of the entry.
@@ -370,8 +376,11 @@ class ReadableLogSegment : public RefCountedThreadSafe<ReadableLogSegment> {
 
   // Reads a log entry batch from the provided readable segment, which gets decoded
   // into 'entry_batch' and increments 'offset' by the batch's length.
+  //
+  // Returns status Busy if obey_memory_limit is set and there is insufficient memory to hold the
+  // batch.
   Result<std::shared_ptr<LWLogEntryBatchPB>> ReadEntryBatch(
-      int64_t *offset, const EntryHeader& header);
+      ObeyMemoryLimit obey_memory_limit, int64_t* offset, const EntryHeader& header);
 
   void UpdateReadableToOffset(int64_t readable_to_offset);
 

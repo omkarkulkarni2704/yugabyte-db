@@ -2,8 +2,11 @@
 title: Get started with CDC in YugabyteDB
 headerTitle: Get started
 linkTitle: Get started
-description: Get started with Change Data Capture in YugabyteDB.
+description: Start using CDC with gRPC replication in YugabyteDB.
 headcontent: Get set up for using CDC in YugabyteDB
+aliases:
+  - /stable/explore/change-data-capture/cdc-get-started/
+  - /stable/explore/change-data-capture/using-yugabytedb-grpc-replication/cdc-get-started/
 menu:
   stable:
     parent: explore-change-data-capture-grpc-replication
@@ -18,7 +21,13 @@ To set up YugabyteDB for use with the YugabyteDB gRPC connector, do the followin
 
 - Create a database stream ID.
 
-    Before you use the YugabyteDB connector to retrieve data change events from YugabyteDB, create a stream ID using the `create_change_data_stream` yb-admin CLI command. Refer to the [yb-admin](../../../../admin/yb-admin/#change-data-capture-cdc-commands) CDC command reference for more details.
+    Before you use the YugabyteDB connector to retrieve data change events from YugabyteDB, create a CDC stream.
+    
+    {{<tags/feature/ea idea="2762">}}Create and manage the stream using PostgreSQL replication slot commands (v2026.1.2.0 and later).
+
+    You can also create a stream using the [yb-admin](../../../../admin/yb-admin/#create-change-data-stream) `create_change_data_stream` command.
+
+    See [Create a gRPC CDC stream](#create-a-grpc-cdc-stream).
 
     Note that CDC currently only supports YSQL tables.
 
@@ -31,6 +40,65 @@ To set up YugabyteDB for use with the YugabyteDB gRPC connector, do the followin
     The change records for CDC are read from the WAL. YugabyteDB CDC maintains checkpoints internally for each DB stream ID and garbage collects the WAL entries if those have been streamed to the CDC clients.
 
     If CDC lags or is away for some time, the disk usage may grow and cause instability. To avoid this scenario, if a stream is inactive for a configured amount of time, the WAL is garbage collected. For more information, see [Important configuration settings](#important-configuration-settings).
+
+## Create a gRPC CDC stream
+
+Create streams using one of the following methods:
+
+- PostgreSQL replication slot interface (recommended for v2026.1.2.0 and later)
+- yb-admin
+
+### Using PostgreSQL replication slot syntax
+
+{{<tags/feature/ea idea="2762">}}Create, list, and drop gRPC CDC streams using standard PostgreSQL replication slot commands and the special output plugin `yb_grpc` (available in v2026.1.2.0 and later). The stream is still consumed by the YugabyteDB gRPC connector, but the lifecycle (create, list, drop) uses familiar PostgreSQL tooling.
+
+This capability is enabled automatically after you finalize a cluster upgrade to a supported version (v2026.1.2.0 and later). Creating a gRPC stream via PostgreSQL syntax is rejected until upgrade finalization completes.
+
+Streams created this way omit the stream-level `record_type` option that older gRPC connectors expect. Before-image format is driven by each table's [replica identity](../../using-logical-replication/key-concepts/#replica-identity) instead. Use a gRPC connector version that supports replica-identity-driven streams when consuming a stream created via PostgreSQL syntax.
+
+Connect to the database with ysqlsh (or any PostgreSQL client) and create a logical replication slot with the `yb_grpc` plugin as follows:
+
+```sql
+-- Create a gRPC CDC stream (after upgrade finalization)
+SELECT * FROM pg_create_logical_replication_slot('my_grpc_slot', 'yb_grpc');
+```
+
+List the slot and obtain the stream ID to use in the connector's `database.streamid` property:
+
+```sql
+SELECT slot_name, plugin, yb_stream_id
+FROM pg_replication_slots
+WHERE slot_name = 'my_grpc_slot';
+```
+
+Drop the stream like any other replication slot:
+
+```sql
+SELECT pg_drop_replication_slot('my_grpc_slot');
+```
+
+You can also create the slot using the streaming replication protocol:
+
+```sql
+CREATE_REPLICATION_SLOT my_grpc_slot LOGICAL yb_grpc;
+```
+
+### Using yb-admin
+
+{{< note title="Legacy workflow" >}}
+
+Use `yb-admin create_change_data_stream` to create streams in versions earlier than v2026.1.2.0. For v2026.1.2.0 and later, PostgreSQL replication slot syntax is recommended for creating streams.
+
+{{< /note >}}
+
+You can use the [yb-admin](../../../../admin/yb-admin/#create-change-data-stream) `create_change_data_stream` command as follows:
+
+```sh
+yb-admin --master_addresses <master-addresses> \
+  create_change_data_stream ysql.<database_name>
+```
+
+Streams created using yb-admin (and pre-existing streams backfilled after upgrade finalization) continue to use the `record_type` supplied at creation time for before-image format. They receive a replication slot name of the form `grpc_<stream_id>` and the `yb_grpc` plugin name, but they do not get a `replica_identity_map`.
 
 ## Deploy the YugabyteDB gRPC Connector
 
@@ -111,11 +179,16 @@ To use the [protobuf](http://protobuf.dev) format for the serialization/de-seria
 
 ## Before image
 
-Before image refers to the state of the row _before_ the change event occurred. The YugabyteDB connector sends the before image of the row when it will be configured using a stream ID enabled with before image. It is populated for UPDATE and DELETE events. For INSERT events, before image doesn't make sense as the change record itself is in the context of new row insertion.
+Before image refers to the state of the row _before_ the change event occurred. The YugabyteDB connector sends the before image of the row when the stream is configured for it. It is populated for UPDATE and DELETE events. For INSERT events, before image doesn't make sense as the change record itself is in the context of new row insertion.
+
+How you enable before image depends on how the [stream was created](#create-a-grpc-cdc-stream):
+
+- **PostgreSQL replication slot syntax (`yb_grpc`)**: Before-image format is driven by each table's [replica identity](../../using-logical-replication/key-concepts/#replica-identity) at stream creation time (captured in the stream's `replica_identity_map`). Set the desired replica identity on tables before you create the slot (for example, `ALTER TABLE ... REPLICA IDENTITY FULL`).
+- **yb-admin `create_change_data_stream`**: Before image is controlled by the stream-level `record_type` (before-image mode) you pass when creating the stream. See [Before image modes](#before-image-modes) and [Enabling before image](../../../../admin/yb-admin/#enabling-before-image).
 
 Yugabyte uses multi-version concurrency control (MVCC) mechanism, and compacts data at regular intervals. The compaction or the history retention is controlled by the [history retention interval flag](../../../../reference/configuration/yb-tserver/#timestamp-history-retention-interval-sec). However, when before image is enabled for a database, YugabyteDB adjusts the history retention for that database based on the most lagging active CDC stream so that the previous row state is retained, and available. Consequently, in the case of a lagging CDC stream, the amount of space required for the database grows as more data is retained. On the other hand, older rows that are not needed for any of the active CDC streams are identified and garbage collected.
 
-Schema version that is currently being used by a CDC stream will be used to frame before and current row images. The before image functionality is disabled by default unless it is specifically turned on during the CDC stream creation. The [yb-admin](../../../../admin/yb-admin/#enabling-before-image) `create_change_data_stream` command can be used to create a CDC stream with before image enabled.
+Schema version that is currently being used by a CDC stream will be used to frame before and current row images.
 
 {{< tip title="Use transformers" >}}
 
@@ -157,7 +230,7 @@ UPDATE customers SET email = 'service@example.com' WHERE id = 1;
       "version": "1.9.5.y.11",
       "connector": "yugabytedb",
       "name": "dbserver1",
-      "ts_ms": -8881476960074,
+      "ts_ms": 1775704408457,
       "snapshot": "false",
       "db": "yugabyte",
       "sequence": "[null,\"1:5::0:0\"]",
@@ -168,7 +241,7 @@ UPDATE customers SET email = 'service@example.com' WHERE id = 1;
       "xmin": null
     },
     "op": "u", --> 4
-    "ts_ms": 1646149134341,
+    "ts_ms": 1775704408463,
     "transaction": null
   }
 }
@@ -184,6 +257,8 @@ The highlighted fields in the update event are:
 | 4 | op | In an update event, this field's value is `u`, signifying that this row changed because of an update. |
 
 ### Before image modes
+
+The following record types apply to streams created using [yb-admin](../../../../admin/yb-admin/#enabling-before-image) `create_change_data_stream`. For streams created using the `yb_grpc` replication slot plugin, use [replica identity](../../using-logical-replication/key-concepts/#replica-identity) instead.
 
 YugabyteDB supports the following record types in the context of before image:
 
@@ -435,9 +510,37 @@ For record type `MODIFIED_COLUMNS_OLD_AND_NEW_IMAGES`, the update and delete rec
 
 ### Updating or deleting a row inserted in the same transaction
 
-If a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event. If the before image record type is not CHANGE, then CDC will throw an error while processing such events.
+By default, if a row is updated or deleted in the same transaction in which it was inserted, CDC cannot retrieve the before-image values for the UPDATE / DELETE event, because the before-image is derived only from the row's last committed state (the value before the transaction began), and no such state exists yet. If the before image record type is not CHANGE, then CDC will throw an error while processing such events.
 
-To handle such updates/deletes with a non-CHANGE before-image record type, set the YB-TServer flag [cdc_send_null_before_image_if_not_exists](../../../../reference/configuration/yb-tserver/#cdc-send-null-before-image-if-not-exists) to true. With this flag enabled, CDC will send a null before-image instead of failing with an error.
+You can handle this scenario in one of two ways:
+
+- **Populate the actual intra-transactional before-image (recommended).** Set the YB-TServer flag [cdc_enable_intra_transactional_before_image](../../../../reference/configuration/yb-tserver/#cdc-enable-intra-transactional-before-image) to true. CDC then reads the row's effective value immediately before the operation, including changes made earlier in the same transaction, so the UPDATE / DELETE no longer errors and its before-image reports the real value instead of being unavailable. This also applies when a row is modified multiple times in one transaction: each UPDATE / DELETE reports the value written by the preceding operation as its before-image.
+
+  For example:
+
+  ```sql
+  BEGIN;
+    INSERT INTO t (id, v) VALUES (1, 10);
+    UPDATE t SET v = 20 WHERE id = 1;   -- before-image of v: 10
+    UPDATE t SET v = 30 WHERE id = 1;   -- before-image of v: 20
+    DELETE FROM t WHERE id = 1;         -- before-image of v: 30
+  COMMIT;
+  ```
+
+- **Emit a null before-image (fallback).** Set the YB-TServer flag [cdc_send_null_before_image_if_not_exists](../../../../reference/configuration/yb-tserver/#cdc-send-null-before-image-if-not-exists) to true. With this flag enabled, CDC sends a null before-image for such events instead of failing with an error. The before-image is not populated with the intra-transactional value. This is a runtime flag, so it can be changed without a YB-TServer restart.
+
+  For example:
+
+  ```sql
+  BEGIN;
+    INSERT INTO t (id, v) VALUES (1, 10);
+    UPDATE t SET v = 20 WHERE id = 1;   -- before-image of v: null
+    UPDATE t SET v = 30 WHERE id = 1;   -- before-image of v: null
+    DELETE FROM t WHERE id = 1;         -- before-image of v: null
+  COMMIT;
+  ```
+
+The two flags are complementary and can be set together; they are not mutually exclusive. `cdc_enable_intra_transactional_before_image` takes precedence: CDC first attempts to read the intra-transactional before-image, and for a row inserted and then updated or deleted in the same transaction this read succeeds, so the actual value is used. `cdc_send_null_before_image_if_not_exists` acts only as a fallback, sending a null before-image if CDC still cannot find one after that read.
 
 ## Schema evolution
 
@@ -510,7 +613,7 @@ CDC record for UPDATE (using schema version 1):
 
 ## Colocated tables
 
-YugabyteDB supports streaming of changes from [colocated tables](../../../../additional-features/colocation). The connector can be configured with regular configuration properties and deployed for streaming.
+YugabyteDB supports streaming of changes from [colocated tables](../../../../additional-features/colocation/). The connector can be configured with regular configuration properties and deployed for streaming.
 
 {{< note title="Note" >}}
 
@@ -524,9 +627,9 @@ To stream the changes for the new table, delete the existing connector and deplo
 
 You can use several flags to fine-tune YugabyteDB's CDC behavior. These flags are documented in the [Change data capture flags](../../../../reference/configuration/yb-tserver/#change-data-capture-cdc-flags) section of the YB-TServer reference and [Change data capture flags](../../../../reference/configuration/yb-master/#change-data-capture-cdc-flags) section of the YB-Master reference. The following flags are particularly important for configuring CDC:
 
-- [cdc_intent_retention_ms](../../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) - Controls retention of intents, in ms. If a request for change records is not received for this interval, un-streamed intents are garbage collected and the CDC stream is considered expired. This expiry is not reversible, and the only course of action would be to create a new CDC stream. The default value of this flag is 4 hours (4 x 3600 x 1000 ms).
+- [cdc_intent_retention_ms](../../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) - Controls retention of intents, in ms. If a request for change records is not received for this interval, un-streamed intents are garbage collected and the CDC stream is considered expired. This expiry is not reversible, and the only course of action would be to create a new CDC stream. The default value of this flag is 8 hours (8 x 3600 x 1000 ms).
 
-- [cdc_wal_retention_time_secs](../../../../reference/configuration/yb-master/#cdc-wal-retention-time-secs) - Controls how long WAL is retained, in seconds. This is irrespective of whether a request for change records is received or not. The default value of this flag is 4 hours (14400 seconds).
+- [cdc_wal_retention_time_secs](../../../../reference/configuration/yb-master/#cdc-wal-retention-time-secs) - Controls how long WAL is retained, in seconds. This is irrespective of whether a request for change records is received or not. The default value of this flag is 8 hours (28800 seconds).
 
 - [cdc_snapshot_batch_size](../../../../reference/configuration/yb-tserver/#cdc-snapshot-batch-size) - This flag's default value is 250 records included per batch in response to an internal call to get the snapshot. If the table contains a very large amount of data, you may need to increase this value to reduce the amount of time it takes to stream the complete snapshot. You can also choose not to take a snapshot by modifying the [Debezium](../debezium-connector-yugabytedb/) configuration.
 
@@ -542,7 +645,7 @@ The following flags control the retention of data required by CDC:
 Starting from v2024.2.1, the default data retention for CDC is 8 hours, with support for maximum retention up to 24 hours. Prior to v2024.2.1, the default retention for CDC is 4 hours.
 
 {{< warning title="Important" >}}
-When using ALL, FULL_ROW_NEW_IMAGE, or MODIFIED_COLUMNS_OLD_AND_NEW_IMAGES before image modes, CDC preserves previous row values for UPDATE and DELETE operations. This is done by retaining history for each row in the database through a suspension of the compaction process. Compaction is halted by setting retention barriers to prevent cleanup of history for those rows that are yet to be streamed to the CDC client. These retention barriers are dynamically managed and advanced only after the CDC events are streamed and explicitly acknowledged by the client, thus allowing compaction of streamed rows. 
+When using ALL, FULL_ROW_NEW_IMAGE, or MODIFIED_COLUMNS_OLD_AND_NEW_IMAGES before image modes, CDC preserves previous row values for UPDATE and DELETE operations. This is done by retaining history for each row in the database through a suspension of the compaction process. Compaction is halted by setting retention barriers to prevent cleanup of history for those rows that are yet to be streamed to the CDC client. These retention barriers are dynamically managed and advanced only after the CDC events are streamed and explicitly acknowledged by the client, thus allowing compaction of streamed rows.
 
 The [cdc_intent_retention_ms](../../../../reference/configuration/yb-tserver/#cdc-intent-retention-ms) flag governs the maximum retention period (default 8 hours). Be aware that any interruption in CDC consumption for extended periods using these before image modes may degrade read performance. This happens because compaction activities are halted in the database when these before image modes are used, leading to inefficient key lookups as reads must traverse multiple SST files.
 {{< /warning >}}
@@ -591,4 +694,4 @@ For more advanced routing configuration, refer to the [Debezium documentation](h
 
 ## CDC with point-in-time recovery
 
-[Point-in-time recovery](../../../../manage/backup-restore/point-in-time-recovery/) (PITR) provides the ability to restore the data to a specific point in time, reflecting the state of the database at an earlier time. For databases and tables with CDC configured, you need to create new streams after the restore is complete, and start streaming from that point. Creating new streams ensures that you start streaming from the correct checkpoints.
+[Point-in-time recovery](../../../../manage/backup-restore/point-in-time-recovery/) (PITR) provides the ability to recover data to a specific point in time. For databases and tables with CDC configured, you need to create new streams after a [Rewind](../../../../manage/backup-restore/point-in-time-recovery/rewind/) is complete, and start streaming from that point. Creating new streams ensures that you start streaming from the correct checkpoints.

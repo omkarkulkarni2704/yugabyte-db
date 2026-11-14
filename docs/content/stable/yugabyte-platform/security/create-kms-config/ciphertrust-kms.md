@@ -6,7 +6,7 @@ description: Use YugabyteDB Anywhere to create a KMS configuration for CipherTru
 menu:
   stable_yugabyte-platform:
     parent: security
-    identifier: create-kms-config-5-ciphertrust-kms
+    identifier: create-kms-config-6-ciphertrust-kms
     weight: 50
 type: docs
 ---
@@ -35,6 +35,13 @@ Encryption at rest uses a master key to encrypt and decrypt universe keys. The m
   </li>
 
   <li >
+    <a href="../oci-kms/" class="nav-link">
+      <i class="icon-oracle" aria-hidden="true"></i>
+      OCI
+    </a>
+  </li>
+
+  <li >
     <a href="../hashicorp-kms/" class="nav-link">
       HashiCorp
     </a>
@@ -50,13 +57,11 @@ Encryption at rest uses a master key to encrypt and decrypt universe keys. The m
 
 Encryption at rest in YugabyteDB Anywhere supports the use of [CipherTrust KMS](https://thalesdocs.com/ctp/cm/latest/).
 
-{{<tags/feature/ea idea="1227">}}CipherTrust support is Early Access. To enable the feature in YugabyteDB Anywhere, set the **Allow CipherTrust KMS** Global Runtime Configuration option (config key `yb.kms.allow_ciphertrust`) to true. Refer to [Manage runtime configuration settings](../../../administer-yugabyte-platform/manage-runtime-config/). Note that only a Super Admin user can modify Global configuration settings.
-
 ## CipherTrust Manager prerequisites
 
 You must have a running CipherTrust Manager installation, and it must be accessible to YugabyteDB Anywhere.
 
-To create a KMS configuration, you need either the credenials of a CipherTrust user, or an authentication token.
+To create a KMS configuration, you need either the credentials of a CipherTrust user, or an authentication token.
 
 - You can use a normal local user, or an LDAP-based user.
 
@@ -64,7 +69,7 @@ To create a KMS configuration, you need either the credenials of a CipherTrust u
   - Read
   - Use
   - Encrypt
-  - Decypt
+  - Decrypt
 
   For more information on managing users, refer to the [CipherTrust Administration](https://thalesdocs.com/ctp/cm/latest/admin/cm_admin/authentication/users/index.html) documentation.
 
@@ -97,7 +102,7 @@ You can create a KMS configuration that uses CipherTrust, as follows:
     - **Key Algorithm** — Choose the encryption algorithm to use to create a new key.
     - **Key Size** — Choose the key size for a new key.
 
-    ![Ciphertrust KMS](/images/yp/security/kms-ciphertrust-config.png)
+    ![CipherTrust KMS](/images/yp/security/kms-ciphertrust-config.png)
 
 1. Click **Save**.
 
@@ -122,7 +127,7 @@ You can modify the credentials to use to access your CipherTrust Manager as foll
 ## Delete a KMS configuration
 
 {{<note title="Note">}}
-Without a KMS configuration, you would longer be able to decrypt universe keys that were encrypted using the master key in the KMS configuration. Even after a key is rotated out of service, it may still be needed to decrypt data in backups and snapshots that were created while it was active. For this reason, you can only delete a KMS configuration if it has never been used by any universes.
+Without a KMS configuration, you would no longer be able to decrypt universe keys that were encrypted using the master key in the KMS configuration. Even after a key is rotated out of service, it may still be needed to decrypt data in backups and snapshots that were created while it was active. You can't delete a KMS configuration while any existing universe has used it. If you delete a universe, keep its KMS configuration for as long as you need to restore that universe's backups.
 {{</note>}}
 
 To delete a KMS configuration, click its corresponding **Actions > Delete Configuration**.

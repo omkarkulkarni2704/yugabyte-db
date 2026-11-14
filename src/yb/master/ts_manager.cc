@@ -49,7 +49,8 @@
 
 #include "yb/server/clock.h"
 
-#include "yb/util/atomic.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 
 DEFINE_NON_RUNTIME_bool(master_register_ts_check_desired_host_port, true,
     "When set to true, master will only do duplicate address checks on the used host/port instead "
@@ -68,6 +69,8 @@ DEFINE_RUNTIME_AUTO_bool(persist_tserver_registry, kLocalPersisted, false, true,
     "the sys catalog.");
 
 DEFINE_RUNTIME_bool(skip_tserver_version_checks, false, "Skip all tserver version checks");
+
+DECLARE_uint32(initial_tserver_registration_duration_secs);
 
 namespace yb::master {
 namespace {
@@ -90,13 +93,13 @@ bool HasSameHostPort(
 // Returns a function to determine whether a registered ts matches the host port of the registering
 // ts.
 std::function<bool(const ServerRegistrationPB&)> GetHostPortCheckerFunction(
-    const TSRegistrationPB& registration, const CloudInfoPB& local_cloud_info);
+    const TSRegistrationPB& registration, const CloudInfoPB& local_master_cloud_info);
 
 class TSDescriptorLoader : public Visitor<PersistentTServerInfo> {
  public:
   explicit TSDescriptorLoader(
-      const CloudInfoPB& local_cloud_info, rpc::ProxyCache* proxy_cache) noexcept
-      : local_cloud_info_(local_cloud_info),
+      const CloudInfoPB& local_master_cloud_info, rpc::ProxyCache* proxy_cache) noexcept
+      : local_master_cloud_info_(local_master_cloud_info),
         proxy_cache_(proxy_cache),
         load_time_(MonoTime::Now()) {}
 
@@ -107,7 +110,7 @@ class TSDescriptorLoader : public Visitor<PersistentTServerInfo> {
 
  private:
   TSDescriptorMap map_;
-  const CloudInfoPB& local_cloud_info_;
+  const CloudInfoPB& local_master_cloud_info_;
   rpc::ProxyCache* proxy_cache_;
   MonoTime load_time_;
 };
@@ -168,11 +171,11 @@ std::optional<TSDescriptorPtr> TSManager::LookupTSInternalUnlocked(
 
 Result<TSManager::RegistrationMutationData> TSManager::ComputeRegistrationMutationData(
     const NodeInstancePB& instance, const TSRegistrationPB& registration,
-    CloudInfoPB&& local_cloud_info, rpc::ProxyCache* proxy_cache,
+    CloudInfoPB&& local_master_cloud_info, rpc::ProxyCache* proxy_cache,
     RegisteredThroughHeartbeat registered_through_heartbeat) {
   TSManager::RegistrationMutationData reg_data;
   {
-    auto hostport_checker = GetHostPortCheckerFunction(registration, local_cloud_info);
+    auto hostport_checker = GetHostPortCheckerFunction(registration, local_master_cloud_info);
     SharedLock<decltype(map_lock_)> map_l(map_lock_);
     const std::string& uuid = instance.permanent_uuid();
 
@@ -190,7 +193,7 @@ Result<TSManager::RegistrationMutationData> TSManager::ComputeRegistrationMutati
           // to the registry.
           std::tie(reg_data.desc, reg_data.registered_desc_lock) =
               VERIFY_RESULT(TSDescriptor::CreateNew(
-                  instance, registration, std::move(local_cloud_info), proxy_cache,
+                  instance, registration, std::move(local_master_cloud_info), proxy_cache,
                   registered_through_heartbeat));
           reg_data.insert_into_map = true;
         }
@@ -222,11 +225,12 @@ Result<TSManager::RegistrationMutationData> TSManager::ComputeRegistrationMutati
 
 Status TSManager::RegisterFromRaftConfig(
     const NodeInstancePB& instance, const TSRegistrationPB& registration,
-    CloudInfoPB&& local_cloud_info, const LeaderEpoch& epoch, rpc::ProxyCache* proxy_cache) {
+    CloudInfoPB&& local_master_cloud_info, const LeaderEpoch& epoch,
+    rpc::ProxyCache* proxy_cache) {
   // todo(zdrudi): what happens if the registration through raft config is blocked because of a host
   // port collision? add a test.
   VERIFY_RESULT(RegisterInternal(
-      instance, registration, {}, std::move(local_cloud_info), epoch, proxy_cache));
+      instance, registration, {}, std::move(local_master_cloud_info), epoch, proxy_cache));
   return Status::OK();
 }
 
@@ -242,22 +246,23 @@ Result<TSDescriptorPtr> TSManager::LookupAndUpdateTSFromHeartbeat(
 
 Result<TSDescriptorPtr> TSManager::RegisterFromHeartbeat(
     const TSHeartbeatRequestPB& heartbeat_request, const LeaderEpoch& epoch,
-    CloudInfoPB&& local_cloud_info, rpc::ProxyCache* proxy_cache) {
+    CloudInfoPB&& local_master_cloud_info, rpc::ProxyCache* proxy_cache) {
   return RegisterInternal(
       heartbeat_request.common().ts_instance(), heartbeat_request.registration(),
-      std::cref(heartbeat_request), std::move(local_cloud_info), epoch, proxy_cache);
+      std::cref(heartbeat_request), std::move(local_master_cloud_info), epoch, proxy_cache);
 }
 
 Result<TSDescriptorPtr> TSManager::RegisterInternal(
     const NodeInstancePB& instance, const TSRegistrationPB& registration,
     std::optional<std::reference_wrapper<const TSHeartbeatRequestPB>> request,
-    CloudInfoPB&& local_cloud_info, const LeaderEpoch& epoch, rpc::ProxyCache* proxy_cache) {
+    CloudInfoPB&& local_master_cloud_info, const LeaderEpoch& epoch,
+    rpc::ProxyCache* proxy_cache) {
   TSCountCallback callback;
   TSDescriptorPtr ts_desc = nullptr;
   {
     MutexLock l(registration_lock_);
     auto reg_data = VERIFY_RESULT(ComputeRegistrationMutationData(
-        instance, registration, std::move(local_cloud_info), proxy_cache,
+        instance, registration, std::move(local_master_cloud_info), proxy_cache,
         RegisteredThroughHeartbeat(request.has_value())));
     if (request.has_value()) {
       RETURN_NOT_OK(reg_data.desc->UpdateFromHeartbeat(*request, reg_data.registered_desc_lock));
@@ -407,6 +412,49 @@ size_t TSManager::NumLiveDescriptors() const {
       [](const auto& entry) -> bool { return entry.second->IsLive(); });
 }
 
+DbOidToHybridTimeMap AggregateYsqlDbOldestPinnedReadTimes(const TSDescriptorVector& descs) {
+  DbOidToHybridTimeMap pins;
+  for (const auto& desc : descs) {
+    for (const auto& [db_oid, pin] : desc->GetYsqlDbOldestPinnedReadTimes()) {
+      auto [it, inserted] = pins.emplace(db_oid, pin);
+      if (!inserted && pin < it->second) {
+        it->second = pin;
+      }
+    }
+  }
+  return pins;
+}
+
+DbOidToHybridTimeMap TSManager::GetClusterYsqlDbOldestPinnedReadTimes() const {
+  TSDescriptorVector descs;
+  GetAllLiveDescriptors(&descs);
+  return AggregateYsqlDbOldestPinnedReadTimes(descs);
+}
+
+ClusterYsqlDbPins TSManager::GetClusterYsqlDbPinsForPublishing(
+    MonoDelta time_since_elected_leader) const {
+  TSDescriptorVector descs;
+  GetAllLiveDescriptors(&descs);
+
+  bool all_pins_ready = true;
+  for (const auto& desc : descs) {
+    all_pins_ready = all_pins_ready && desc->has_ysql_db_pins();
+  }
+  auto pins = AggregateYsqlDbOldestPinnedReadTimes(descs);
+
+  // If persist_tserver_registry is disabled the new leader cannot load the previous leader's live
+  // TSDescriptors, so a tserver that has not heartbeated this leader yet is completely unknown
+  // and missing its pins. all_pins_ready is therefore not accurate, so wait out the post-failover
+  // registration window to best-effort register all live tservers.
+  return ClusterYsqlDbPins{
+      .pins = std::move(pins),
+      .ready = all_pins_ready &&
+               (FLAGS_persist_tserver_registry ||
+                time_since_elected_leader >=
+                    MonoDelta::FromSeconds(FLAGS_initial_tserver_registration_duration_secs)),
+  };
+}
+
 Status TSManager::MarkUnresponsiveTServers(const LeaderEpoch& epoch) {
   auto current_time = MonoTime::Now();
   {
@@ -430,7 +478,7 @@ Status TSManager::MarkUnresponsiveTServers(const LeaderEpoch& epoch) {
 
 Status TSManager::RunLoader(
     const CloudInfoPB& cloud_info, rpc::ProxyCache* proxy_cache, SysCatalogLoadingState& state) {
-  if (!GetAtomicFlag(&FLAGS_persist_tserver_registry)) {
+  if (!FLAGS_persist_tserver_registry) {
     return Status::OK();
   }
   auto loader = std::make_unique<TSDescriptorLoader>(cloud_info, proxy_cache);
@@ -478,6 +526,9 @@ Status TSManager::RemoveTabletServer(
     for (const auto& table : tables) {
       for (const auto& tablet : VERIFY_RESULT(
                table->GetTabletsIncludeInactive())) {
+        if (tablet->LockForRead()->is_deleted()) {
+          continue;
+        }
         auto replicas_map = tablet->GetReplicaLocations();
         if (replicas_map->contains(desc->id())) {
           return STATUS_FORMAT(
@@ -486,12 +537,21 @@ Status TSManager::RemoveTabletServer(
         }
       }
     }
+    // Once removed, PropagateXClusterGuardedInfo cannot see this TServer, so it must not be able
+    // to hold a xCluster-guarded information lease.
+    if (desc_lock->MaybeHasXClusterGuardedLease()) {
+      return STATUS_FORMAT(
+          InvalidArgument,
+          "Cannot remove tablet server $0 because it may still hold a xCluster-guarded information "
+          "lease",
+          desc->permanent_uuid());
+    }
     write_lock = std::move(desc_lock);
   }
   // Update the TS to REMOVED to signal to code that still has a copy of the shared pointer that
   // this TS has been removed from the universe.
   write_lock.mutable_data()->pb.set_state(SysTabletServerEntryPB::REMOVED);
-  if (GetAtomicFlag(&FLAGS_persist_tserver_registry)) {
+  if (FLAGS_persist_tserver_registry) {
     auto status = sys_catalog_.Delete(epoch, desc);
     WARN_NOT_OK(status, Format("Failed to remove tablet server $0 from sys catalog", desc->id()));
     RETURN_NOT_OK(status);
@@ -502,6 +562,15 @@ Status TSManager::RemoveTabletServer(
     servers_by_id_.erase(desc->id());
   }
   return Status::OK();
+}
+
+void TSManager::MarkTServersForLeaderBlacklistNotification() {
+  SharedLock<decltype(map_lock_)> l(map_lock_);
+  for (const auto& [id, desc] : servers_by_id_) {
+    if (desc->IsLive()) {
+      desc->inc_pending_leader_drain_notification();
+    }
+  }
 }
 
 Status TSManager::ValidateAllTserverVersions(ValidateVersionInfoOp op) const {
@@ -574,17 +643,18 @@ bool HasSameHostPort(
 }
 
 std::function<bool(const ServerRegistrationPB&)> GetHostPortCheckerFunction(
-    const TSRegistrationPB& registration, const CloudInfoPB& local_cloud_info) {
+    const TSRegistrationPB& registration, const CloudInfoPB& local_master_cloud_info) {
   // This pivots on a runtime flag so we cannot return a static function.
-  if (PREDICT_TRUE(GetAtomicFlag(&FLAGS_master_register_ts_check_desired_host_port))) {
+  if (PREDICT_TRUE(FLAGS_master_register_ts_check_desired_host_port)) {
     // When desired host-port check is enabled, we do the following checks:
     // 1. For master, the host-port for existing and registering tservers are different.
     // 2. The existing and registering tservers have distinct host-port from each others
     // perspective.
     return
-        [&registration, &local_cloud_info](const ServerRegistrationPB& existing_ts_registration) {
+        [&registration,
+         &local_master_cloud_info](const ServerRegistrationPB& existing_ts_registration) {
           auto cloud_info_perspectives = {
-              local_cloud_info,                       // master's perspective
+              local_master_cloud_info,                // master's perspective
               existing_ts_registration.cloud_info(),  // existing ts' perspective
               registration.common().cloud_info()};    // registering ts' perspective
           return HasSameHostPort(
@@ -611,7 +681,7 @@ Status TSDescriptorLoader::Visit(const std::string& id, const SysTabletServerEnt
   DCHECK(metadata.persisted())
       << "All TS descriptors written to the sys catalog should have their persisted bit set.";
   auto desc = TSDescriptor::LoadFromEntry(
-      id, metadata, CloudInfoPB(local_cloud_info_), proxy_cache_, load_time_);
+      id, metadata, CloudInfoPB(local_master_cloud_info_), proxy_cache_, load_time_);
   auto [it, inserted] = map_.insert({id, std::move(desc)});
   if (!inserted) {
     return STATUS(
@@ -658,7 +728,7 @@ void SetPersisted(const Item& item, Items&&... items) {
 
 template <typename... Items>
 Status UpsertIfRequired(const LeaderEpoch& epoch, SysCatalogTable& sys_catalog, Items&&... items) {
-  if (!GetAtomicFlag(&FLAGS_persist_tserver_registry)) {
+  if (!FLAGS_persist_tserver_registry) {
     return Status::OK();
   }
   SetPersisted(items...);

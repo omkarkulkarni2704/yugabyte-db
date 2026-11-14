@@ -18,15 +18,20 @@ import static org.yb.AssertionWrappers.assertEquals;
 import static org.yb.AssertionWrappers.assertFalse;
 import static org.yb.AssertionWrappers.assertTrue;
 import static org.yb.AssertionWrappers.assertNotNull;
-import static org.yb.AssertionWrappers.assertTrue;
+import static org.yb.AssertionWrappers.fail;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.URL;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -40,14 +45,17 @@ import org.slf4j.LoggerFactory;
 import org.yb.client.IsInitDbDoneResponse;
 import org.yb.client.TestUtils;
 import org.yb.minicluster.*;
-import org.yb.pgsql.BasePgSQLTest;
 import org.yb.pgsql.ConnectionBuilder;
+import org.yb.pgsql.ConnectionEndpoint;
+import org.yb.util.BuildTypeUtil;
+import org.yb.util.ProcessUtil;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import com.yugabyte.jdbc.PgArray;
 import com.yugabyte.util.PGobject;
+import com.google.common.net.HostAndPort;
 import com.google.gson.JsonArray;
 
 public class BaseYsqlConnMgr extends BaseMiniClusterTest {
@@ -56,12 +64,38 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
   private static final String DEFAULT_PG_USER = "yugabyte";
   protected static final int STATS_UPDATE_INTERVAL = 2;
   protected static final int TSERVER_IDX = 0;
+  private static final long QUEUED_CLIENT_BLOCKED_MS = 2000;
+  private static final long QUEUED_CLIENT_SERVED_TIMEOUT_MS = 30000;
+  protected static final String EXCLUSIONS_FLAG =
+      "ysql_yb_conn_mgr_reversible_stickiness_exclusions";
+  private static final String[] STICKY_SOURCES = {"replication_origin"};
+  private static final long WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS =
+      30000 * BuildTypeUtil.nonSanitizerVsSanitizer(1, 3);
   private boolean warmup_random_mode = true;
-  private static boolean ysql_conn_mgr_superuser_sticky = false;
-  private static boolean ysql_conn_mgr_optimized_extended_query_protocol = true;
+  private boolean ysql_conn_mgr_superuser_sticky = false;
 
   protected static final String DISABLE_TEST_WITH_ASAN =
         "Test is not working correctly with asan build";
+
+  protected static final Map<String, String> NO_WARMUP_FLAGS =
+      Collections.unmodifiableMap(new HashMap<String, String>() {{
+        put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "none");
+        put("ysql_conn_mgr_log_settings", "log_query,log_debug");
+      }});
+
+  protected static final Map<String, String> ROUND_ROBIN_FLAGS =
+      Collections.unmodifiableMap(new HashMap<String, String>() {{
+        put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "round_robin");
+        put("ysql_conn_mgr_enable_multi_route_pool", "true");
+        put("ysql_conn_mgr_log_settings", "log_query,log_debug");
+      }});
+
+  protected static final Map<String, String> SINGLE_BACKEND_FLAGS =
+      Collections.unmodifiableMap(new HashMap<String, String>() {{
+        put("TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "none");
+        put("ysql_conn_mgr_max_conns_per_db", "1");
+        put("ysql_conn_mgr_enable_multi_route_pool", "false");
+      }});
 
   @Override
   protected void customizeMiniClusterBuilder(MiniYBClusterBuilder builder) {
@@ -73,12 +107,11 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     builder.addCommonTServerFlag("ysql_conn_mgr_dowarmup", "false");
     builder.addCommonTServerFlag("ysql_conn_mgr_superuser_sticky",
       Boolean.toString(ysql_conn_mgr_superuser_sticky));
+    builder.addCommonTServerFlag("ysql_conn_mgr_reserve_internal_conns", "0");
     if (warmup_random_mode) {
       builder.addCommonTServerFlag(
       "TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "random");
     }
-    builder.addCommonTServerFlag("ysql_conn_mgr_optimized_extended_query_protocol",
-      Boolean.toString(ysql_conn_mgr_optimized_extended_query_protocol));
   }
 
   @Override
@@ -99,6 +132,20 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     return new ConnectionBuilder(miniCluster).withUser(DEFAULT_PG_USER);
   }
 
+  protected WireConn.Builder rawConnBuilder() {
+    return WireConn.builder(miniCluster);
+  }
+
+  /**
+   * Absolute path to the shared test_certs directory used by every SSL-related test in this
+   * package (ysql.crt/key/der, ca.crt, crl files, ...). Rooted next to the build's bin directory,
+   * so it works both under the source tree and in the packaged test layout.
+   */
+  protected static String certsDir() {
+    FileSystem fs = FileSystems.getDefault();
+    return fs.getPath(TestUtils.getBinDir()).resolve(fs.getPath("../test_certs")).toString();
+  }
+
   protected void disableWarmupRandomMode(MiniYBClusterBuilder builder) {
     builder.addCommonTServerFlag(
         "TEST_ysql_conn_mgr_dowarmup_all_pools_mode", "none");
@@ -114,23 +161,23 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     return warmup_random_mode;
   }
 
-  private void restartClusterWithAdditionalFlags(
+  protected void restartClusterWithAdditionalFlags(
       Map<String, String> additionalMasterFlags,
       Map<String, String> additionalTserverFlags) throws Exception {
-    Map<String, String> tserverFlags = getTServerFlags();
-    Map<String, String> masterFlags = getMasterFlags();
-    tserverFlags.putAll(additionalTserverFlags);
-    masterFlags.putAll(additionalMasterFlags);
-
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
-    createMiniCluster(masterFlags, tserverFlags);
+    createMiniCluster(-1, -1, builder -> {
+      builder.addMasterFlags(additionalMasterFlags);
+      builder.addCommonTServerFlags(additionalTserverFlags);
+    });
     waitForDatabaseToStart();
   }
 
   protected void enableStickySuperuserConnsAndRestartCluster() throws Exception {
     ysql_conn_mgr_superuser_sticky = true;
     restartClusterWithAdditionalFlags(Collections.emptyMap(), Collections.emptyMap());
+    markClusterNeedsRecreation();
   }
 
   protected void reduceQuerySizePacketAndRestartCluster(int query_sz) throws Exception {
@@ -145,24 +192,20 @@ public class BaseYsqlConnMgr extends BaseMiniClusterTest {
     restartClusterWithAdditionalFlags(Collections.emptyMap(), myMap);
   }
 
-protected void enableVersionMatchingAndRestartCluster(boolean higher_version_matching)
-        throws Exception {
+  protected void enableVersionMatchingAndRestartCluster(boolean higher_version_matching)
+      throws Exception {
     Map<String, String> tsFlagMap = new HashMap<>();
-    tsFlagMap.put("allowed_preview_flags_csv",
-            "ysql_conn_mgr_version_matching");
     tsFlagMap.put("enable_ysql_conn_mgr", "true");
-    tsFlagMap.put("ysql_conn_mgr_version_matching", "true");
 
+    // Keeping sane value for TTL based on GUC Adoption strategy, old backends to expire in 1 second
+    // if old connections can move to new backend and old backends to never expire in case old
+    // connections require the exact backends
     if (higher_version_matching) {
-        tsFlagMap.put("allowed_preview_flags_csv",
-                "ysql_conn_mgr_version_matching,"
-                + "ysql_conn_mgr_version_matching_connect_higher_version");
-        tsFlagMap.put("ysql_conn_mgr_version_matching_connect_higher_version", "true");
+      tsFlagMap.put("ysql_conn_mgr_alter_guc_adoption_strategy", "gradual");
+      tsFlagMap.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "1000");
     } else {
-       tsFlagMap.put("allowed_preview_flags_csv",
-                "ysql_conn_mgr_version_matching,"
-                + "ysql_conn_mgr_version_matching_connect_higher_version");
-        tsFlagMap.put("ysql_conn_mgr_version_matching_connect_higher_version", "false");
+      tsFlagMap.put("ysql_conn_mgr_alter_guc_adoption_strategy", "connection_static");
+      tsFlagMap.put("ysql_conn_mgr_alter_guc_stale_backend_ttl_ms", "-1");
     }
 
     restartClusterWithAdditionalFlags(Collections.emptyMap(), tsFlagMap);
@@ -172,14 +215,9 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
     enableVersionMatchingAndRestartCluster(true);
   }
 
-  protected void modifyExtendedQueryProtocolAndRestartCluster(
-      boolean optimized_extended_query_protocol) throws Exception {
-    ysql_conn_mgr_optimized_extended_query_protocol = optimized_extended_query_protocol;
-    restartClusterWithAdditionalFlags(Collections.emptyMap(), Collections.emptyMap());
-  }
-
   protected void disableWarmupModeAndRestartCluster() throws Exception {
     warmup_random_mode = false;
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
     createMiniCluster();
@@ -187,7 +225,11 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
   }
 
   protected JsonObject getConnectionStats() throws IOException {
-    String host_name = getPgHost(TSERVER_IDX);
+    return getConnectionStats(TSERVER_IDX);
+  }
+
+  protected JsonObject getConnectionStats(int tserverIndex) throws IOException {
+    String host_name = getPgHost(tserverIndex);
     MiniYBDaemon[] ts_list = miniCluster.getTabletServers()
                                         .values()
                                         .toArray(new MiniYBDaemon[0]);
@@ -216,19 +258,53 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
     }
   }
 
+  // /connections is served by the YSQL webserver, which the postmaster on that node starts after
+  // the node's connection manager is already listening. waitForDatabaseToStart only verifies
+  // TSERVER_IDX, and nodes come up serially, so a test reading stats off any other node can beat
+  // that node's webserver to the port.
+  protected void waitForConnectionStats(int tserverIndex) throws Exception {
+    TestUtils.waitFor(() -> getConnectionStats(tserverIndex) != null, 30000);
+  }
+
   protected JsonObject getPool(String db_name, String user_name) throws Exception {
-    JsonObject obj = getConnectionStats();
-    assertNotNull("Got a null response from the connections endpoint",
-        obj);
+    return getPool(db_name, user_name, TSERVER_IDX);
+  }
+
+  protected JsonObject getPool(String db_name, String user_name, int tserverIndex)
+      throws Exception {
+    // Specifically fetches a non logical replication pool. Use `getRepPool()` for replication pool.
+    JsonObject obj = getConnectionStats(tserverIndex);
+    assertNotNull("Got a null response from the connections endpoint", obj);
     JsonArray pools = obj.getAsJsonArray("pools");
     assertNotNull("Got empty pool", pools);
     for (int i = 0; i < pools.size(); ++i) {
       JsonObject pool = pools.get(i).getAsJsonObject();
       String databaseName = pool.get("database_name").getAsString();
       String userName = pool.get("user_name").getAsString();
+      Boolean logicalRep = pool.get("logical_rep").getAsBoolean();
 
-      if (db_name.equals(databaseName) && user_name.equals(userName)) {
-          return pool;
+      if (db_name.equals(databaseName) && user_name.equals(userName) && !logicalRep) {
+        return pool;
+      }
+    }
+
+    return null;
+  }
+
+  protected JsonObject getRepPool(String db_name, String user_name) throws Exception {
+    // Specifically fetches a logical replication pool. Use `getPool()` for non-rep pool.
+    JsonObject obj = getConnectionStats();
+    assertNotNull("Got a null response from the connections endpoint", obj);
+    JsonArray pools = obj.getAsJsonArray("pools");
+    assertNotNull("Got empty pool", pools);
+    for (int i = 0; i < pools.size(); ++i) {
+      JsonObject pool = pools.get(i).getAsJsonObject();
+      String databaseName = pool.get("database_name").getAsString();
+      String userName = pool.get("user_name").getAsString();
+      Boolean logicalRep = pool.get("logical_rep").getAsBoolean();
+
+      if (db_name.equals(databaseName) && user_name.equals(userName) && logicalRep) {
+        return pool;
       }
     }
 
@@ -539,6 +615,34 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
         },
         600000);
     LOG.info("initdb has completed successfully on master");
+    // Wait for PG on every node, not just tserver 0 as the check below does, as BasePgSQLTest.
+    waitForAllTServerPgWebservers(WAIT_FOR_PG_AFTER_CLUSTER_START_TIMEOUT_MS);
+    verifyClusterAcceptsConnMgrConnections();
+  }
+
+  protected void waitForAllTServerPgWebservers(long timeoutMs) throws Exception {
+    for (MiniYBDaemon ts : miniCluster.getTabletServers().values()) {
+      TestUtils.waitForServer(ts.getLocalhostIP(), ts.getPgsqlWebPort(), timeoutMs);
+    }
+  }
+
+  public ConnectionBuilder connectionBuilderForVerification(ConnectionBuilder builder) {
+    return builder;
+  }
+
+  public void verifyClusterAcceptsConnMgrConnections() throws Exception {
+    LOG.info("Waiting for the cluster to accept pg connections");
+    TestUtils.waitFor(() -> {
+        try {
+          connectionBuilderForVerification(
+            getConnectionBuilder().withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR))
+                .connect().close();
+          return true;
+        } catch (Exception e) {
+          return false;
+        }
+      },
+      10000);
   }
 
   @AfterClass
@@ -570,6 +674,20 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
     return true;
   }
 
+  protected static Connection connectWithRetries(ConnectionBuilder builder, int numRetries)
+      throws Exception {
+    for (int retry = 1; retry <= numRetries; ++retry) {
+      try {
+        return builder.connect();
+      } catch (SQLException e) {
+        LOG.info("Connection attempt " + retry + " failed", e);
+        Thread.sleep(retry * 1000);
+      }
+    }
+    fail("Unable to connect after " + numRetries + " attempts");
+    return null;
+  }
+
   protected static void executeQuery(Connection conn, String query, boolean shouldSucceed) {
     try (Statement stmt = conn.createStatement()) {
       ResultSet rs = stmt.executeQuery(query);
@@ -596,7 +714,9 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
                                            throws Exception {
     HashSet<Integer> pids = new HashSet<>();
     ResultSet rs;
-    for (int i = 0; i < 10; i++) {
+    // Right after startup few idle backends may exist, so for the non-sticky
+    // case keep sampling (bounded) until a second backend shows up.
+    for (int i = 0; i < 10 || (!expectedSticky && pids.size() < 2 && i < 200); i++) {
       rs = stmt.executeQuery("SELECT pg_backend_pid()");
       assertTrue(rs.next());
       pids.add(rs.getInt(1));
@@ -607,13 +727,225 @@ protected void enableVersionMatchingAndRestartCluster(boolean higher_version_mat
     assertTrue(pids.size() > 1);
   }
 
+  protected void waitForStickyConnections(int expected) throws Exception {
+    TestUtils.waitFor(() -> {
+      JsonObject pool = getPool("yugabyte", "yugabyte");
+      if (pool == null) {
+        return false;
+      }
+      return pool.get("sticky_connections").getAsInt() == expected;
+    }, 30000);
+  }
+
+  // A client that connects through the connection manager and runs one query in the background.
+  protected class QueuedClient {
+    private final Thread thread;
+    private volatile Exception error;
+
+    private QueuedClient() {
+      thread = new Thread(() -> {
+        try (Connection conn = getConnectionBuilder()
+                .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+                .connect();
+             Statement stmt = conn.createStatement()) {
+          stmt.execute("SELECT 1");
+        } catch (Exception e) {
+          error = e;
+        }
+      });
+      thread.setDaemon(true);
+      thread.start();
+    }
+
+    public void assertBlocked() throws Exception {
+      thread.join(BuildTypeUtil.adjustTimeout(QUEUED_CLIENT_BLOCKED_MS));
+      assertTrue("Queued client was served", thread.isAlive());
+    }
+
+    public void assertServed() throws Exception {
+      thread.join(BuildTypeUtil.adjustTimeout(QUEUED_CLIENT_SERVED_TIMEOUT_MS));
+      assertFalse("Queued client was not served", thread.isAlive());
+      if (error != null) {
+        throw error;
+      }
+    }
+  }
+
+  protected QueuedClient startQueuedClient() {
+    return new QueuedClient();
+  }
+
+  protected void assertQueuedClientServed() throws Exception {
+    startQueuedClient().assertServed();
+  }
+
+  protected Connection connectToConnMgr() throws Exception {
+    return getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.YSQL_CONN_MGR)
+        .connect();
+  }
+
+  protected Connection connectToPostgres() throws Exception {
+    return getConnectionBuilder()
+        .withConnectionEndpoint(ConnectionEndpoint.POSTGRES)
+        .connect();
+  }
+
+  protected int queryInt(Statement stmt, String query) throws Exception {
+    try (ResultSet rs = stmt.executeQuery(query)) {
+      assertTrue(rs.next());
+      return rs.getInt(1);
+    }
+  }
+
+  protected void setServerFlagOnAll(String flag, String value) throws Exception {
+    for (HostAndPort tserver : miniCluster.getTabletServers().keySet()) {
+      setServerFlag(tserver, flag, value);
+    }
+  }
+
+  protected void setReversibleStickinessExclusions(Statement stmt, String exclusions)
+      throws Exception {
+    setServerFlagOnAll(EXCLUSIONS_FLAG, exclusions);
+    List<String> listed = new ArrayList<>();
+    for (String token : exclusions.split(",")) {
+      listed.add(token.trim().toLowerCase());
+    }
+    TestUtils.waitFor(() -> {
+      for (String source : STICKY_SOURCES) {
+        String expected = listed.contains(source) ? "on" : "off";
+        if (!verifySessionParameterValue(
+                stmt, "yb_conn_mgr_" + source + "_permanent_sticky", expected)) {
+          return false;
+        }
+      }
+      return true;
+    }, 30000);
+  }
+
+  protected static String otherStickySources(String source) {
+    List<String> others = new ArrayList<>();
+    for (String s : STICKY_SOURCES) {
+      if (!s.equals(source)) {
+        others.add(s);
+      }
+    }
+    return String.join(",", others);
+  }
+
+  protected void clearReversibleStickinessExclusions() throws Exception {
+    try (Connection conn = connectToPostgres();
+         Statement stmt = conn.createStatement()) {
+      setReversibleStickinessExclusions(stmt, "");
+    }
+  }
+
   protected void restartClusterWithFlags(
       Map<String, String> additionalMasterFlags,
       Map<String, String> additionalTserverFlags) throws Exception {
+    markClusterNeedsRecreation();
     destroyMiniCluster();
     waitForProperShutdown();
 
     createMiniCluster(additionalMasterFlags, additionalTserverFlags);
     waitForDatabaseToStart();
+  }
+
+  protected void setServerFlag(HostAndPort server, String flag, String value) throws Exception {
+    List<String> args = Arrays.asList(
+        TestUtils.findBinary("yb-ts-cli"), "--server_address", server.toString(),
+        "set_flag", flag, value);
+    ProcessUtil.runProcess(args, 60 /* timeoutSeconds */);
+  }
+
+  protected static long getRssForPid(int pid) throws Exception {
+    Process process = Runtime.getRuntime().exec(
+        String.format("ps -p %d -o rss=", pid));
+    try (Scanner scanner = new Scanner(process.getInputStream())) {
+      return scanner.nextLong();
+    }
+  }
+
+  protected static int getOdysseyPid() throws Exception {
+    // Exec pgrep directly (no shell). Pattern is scoped to this test run's actual base tmp dir
+    // (via TestUtils.getBaseTmpDir()) so it searches for correct host on which test is running.
+    String pattern = "odyssey.*" + quoteBracketsForEre(TestUtils.getBaseTmpDir());
+    return pgrepFirstPid(new String[]{"pgrep", "-f", pattern}, "odyssey");
+  }
+
+  /*
+   * Same shape as getOdysseyPid, but for the miniCluster's YSQL postmaster. Pattern is scoped
+   * to this test run's actual base tmp dir (via TestUtils.getBaseTmpDir()) so it searches for
+   * matches correct host on which test is running.
+   */
+  protected static int getPostmasterPid() throws Exception {
+    String pattern = "postgres -D " + quoteBracketsForEre(TestUtils.getBaseTmpDir());
+    return pgrepFirstPid(new String[]{"pgrep", "-f", pattern}, "postmaster");
+  }
+
+  /*
+   * pgrep -f matches an ERE, so brackets in the tmp dir have to be escaped before it is spliced
+   * into one: a parameterized test's TEST_TMPDIR carries the parameter index
+   * (.../<method>[0]_attempt_...), and "[0]" would otherwise be read as a bracket expression
+   * matching the character 0, so the pattern matches no real process.
+   */
+  private static String quoteBracketsForEre(String path) {
+    return path.replace("[", "\\[").replace("]", "\\]");
+  }
+
+  private static int pgrepFirstPid(String[] pgrepCmd, String name) throws Exception {
+    Process p = Runtime.getRuntime().exec(pgrepCmd);
+    try (BufferedReader reader =
+             new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+      String line = reader.readLine();
+      if (line == null || line.trim().isEmpty()) {
+        throw new RuntimeException("Could not find " + name + " process via pgrep");
+      }
+      return Integer.parseInt(line.trim());
+    }
+  }
+
+  protected static int getOdysseyPidForHost(String host) throws Exception {
+    // Defensive: this value is spliced into a shell command below. Test code
+    // always passes an IPv4 literal or a hostname, but reject anything that
+    // could escape the single-quoted awk string.
+    if (host == null || !host.matches("[a-zA-Z0-9._-]+")) {
+      throw new IllegalArgumentException("Invalid host for odyssey lookup: " + host);
+    }
+
+    // For every odyssey PID pgrep finds, ask `ss` whether that PID owns a
+    // listening TCP socket whose local address starts with "<host>:". First
+    // match wins. The trailing comma in the awk match anchors "pid=<pid>"
+    // against the format `users:(("odyssey",pid=12345,fd=7))` so pid=12 does
+    // not accidentally match pid=1234.
+    String script =
+        "for pid in $(pgrep -f odyssey); do "
+        + "  if ss -H -lntp 2>/dev/null "
+        + "       | awk -v pid=\"$pid\" -v ip='" + host + "' "
+        + "             '$4 ~ (\"^\"ip\":\") && $0 ~ (\"pid=\"pid\",\") {f=1} "
+        + "              END { exit !f }'; "
+        + "  then echo \"$pid\"; exit 0; fi; "
+        + "done; "
+        + "exit 1";
+    // After a cluster restart the odyssey process can be up (visible to pgrep)
+    // before it has finished binding its listening socket, so a single ss pass
+    // may miss it. Poll until the socket becomes visible rather than failing on
+    // the first miss.
+    final long deadlineMs = System.currentTimeMillis() + 30000;
+    for (;;) {
+      Process p = Runtime.getRuntime().exec(new String[]{"/bin/sh", "-c", script});
+      try (BufferedReader reader =
+               new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+        String line = reader.readLine();
+        if (line != null && !line.trim().isEmpty()) {
+          return Integer.parseInt(line.trim());
+        }
+      }
+      if (System.currentTimeMillis() >= deadlineMs) {
+        throw new RuntimeException(
+            "Could not find Odyssey process listening on host " + host);
+      }
+      Thread.sleep(200);
+    }
   }
 }

@@ -30,9 +30,6 @@ public class TestPgRegressThirdPartyExtensionsPgHintPlan extends BasePgRegressTe
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    // TODO(28543): Remove once transactional ddl is enabled by default.
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("allowed_preview_flags_csv", "ysql_yb_ddl_transaction_block_enabled");
     // (Auto-Analyze #28057) Query plans change after enabling auto analyze.
     flagMap.put("ysql_enable_auto_analyze", "false");
     return flagMap;
@@ -40,6 +37,9 @@ public class TestPgRegressThirdPartyExtensionsPgHintPlan extends BasePgRegressTe
 
   @Test
   public void schedule() throws Exception {
+    // Connection Manager backend routing needs to be deterministic since the query_id warnings
+    // depend on the order in which backends get attached
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.ROUND_ROBIN);
     runPgRegressTest(new File(TestUtils.getBuildRootDir(),
                               "postgres_build/third-party-extensions/pg_hint_plan"),
                      "yb_schedule");

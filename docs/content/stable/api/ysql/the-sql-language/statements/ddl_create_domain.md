@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_create_domain
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_create_domain/
 type: docs
 ---
 
@@ -69,5 +71,5 @@ yugabyte=# CREATE TABLE person(first_name TEXT, last_name TEXT, phone_number pho
 
 ## See also
 
-- [`DROP DOMAIN`](../ddl_drop_domain)
-- [`ALTER DOMAIN`](../ddl_alter_domain)
+- [DROP DOMAIN](../ddl_drop_domain)
+- [ALTER DOMAIN](../ddl_alter_domain)

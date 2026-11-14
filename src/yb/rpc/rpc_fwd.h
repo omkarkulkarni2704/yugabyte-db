@@ -38,6 +38,7 @@ class Strand;
 class StrandTask;
 class ThreadPoolTask;
 class YBThreadPool;
+class YBTaggedThreadPools;
 
 namespace rpc {
 
@@ -111,6 +112,9 @@ class InboundCall;
 using InboundCallPtr = std::shared_ptr<InboundCall>;
 using InboundCallWeakPtr = std::weak_ptr<InboundCall>;
 
+using LocalYBInboundCallPtr = std::shared_ptr<LocalYBInboundCall>;
+using LocalYBInboundCallWeakPtr = std::weak_ptr<LocalYBInboundCall>;
+
 class Messenger;
 
 class OutboundCall;
@@ -128,7 +132,10 @@ using ServiceIfPtr = std::shared_ptr<ServiceIf>;
 
 using Strand = yb::Strand;
 using StrandTask = yb::StrandTask;
+using TaggedThreadPools = YBTaggedThreadPools;
 using ThreadPool = YBThreadPool;
+using ThreadPoolPtr = std::shared_ptr<ThreadPool>;
+using ThreadPoolTag = uint64_t;
 using ThreadPoolTask = yb::ThreadPoolTask;
 
 using Publisher = std::function<int(const std::string&, const std::string&)>;

@@ -9,8 +9,6 @@
 #include <machinarium.h>
 #include <odyssey.h>
 
-bool version_matching = false;
-bool version_matching_connect_higher_version = false;
 /*
  * YB TODO(mkumar): GH#24724 Implement a solution to process the quries
  * in batches rather than only increasing the size of query array.
@@ -39,7 +37,7 @@ int od_frontend_info(od_client_t *client, char *fmt, ...)
 	if (msg == NULL) {
 		return -1;
 	}
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 int od_frontend_error(od_client_t *client, char *code, char *fmt, ...)
@@ -52,7 +50,7 @@ int od_frontend_error(od_client_t *client, char *code, char *fmt, ...)
 	if (msg == NULL) {
 		return -1;
 	}
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 int od_frontend_fatal(od_client_t *client, char *code, char *fmt, ...)
@@ -64,7 +62,7 @@ int od_frontend_fatal(od_client_t *client, char *code, char *fmt, ...)
 	va_end(args);
 	if (msg == NULL)
 		return -1;
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 int od_frontend_fatal_forward(od_client_t *client, char *code, char *fmt, ...)
@@ -76,7 +74,7 @@ int od_frontend_fatal_forward(od_client_t *client, char *code, char *fmt, ...)
 	va_end(args);
 	if (msg == NULL)
 		return -1;
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 static inline int od_frontend_error_fwd(od_client_t *client)
@@ -106,7 +104,7 @@ static inline int od_frontend_error_fwd(od_client_t *client)
 				     hint_len, text, text_len);
 	if (msg == NULL)
 		return -1;
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 static inline bool
@@ -168,6 +166,83 @@ yb_frontend_error_is_role_does_not_exist(od_client_t *client)
 	return strcmp(error.code, KIWI_INVALID_AUTHORIZATION_SPECIFICATION) == 0;
 }
 
+/*
+ * Startup parameters starting with YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX 
+ * name as prefix are reserved to be used by conn mgr. External clients are
+ * not allowed to supply them because Postgres uses them to decide whether 
+ * authentication metadata came from a trusted connection manager.
+ */
+static inline bool
+yb_is_conn_mgr_reserved_startup_parameter(const char *name)
+{
+	/*
+	 * YB: The legacy guc names as well as reserved prefix names can't
+	 * be set by external clients.
+	 */
+	return strncasecmp(name, YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX,
+			   sizeof(YB_YCM_INTERNAL_STARTUP_PARAMETER_PREFIX) - 1) == 0 ||
+		   strcasecmp(name, "yb_is_client_ysqlconnmgr") == 0 ||
+		   strcasecmp(name, "yb_use_tserver_key_auth") == 0 ||
+		   /* Reported by pg_stat_activity. */
+		   strcasecmp(name, "yb_conn_mgr_client_hostname") == 0;
+}
+
+static inline int
+yb_frontend_validate_startup_parameters(od_client_t *client)
+{
+	kiwi_vars_t *startup_settings = &client->yb_startup_settings;
+
+	for (int i = 0; i < startup_settings->size; ++i) {
+		kiwi_var_t *startup_parameter = &startup_settings->vars[i];
+		const char *name = startup_parameter->name;
+
+		if (yb_is_conn_mgr_reserved_startup_parameter(name)) {
+			od_frontend_fatal(client, KIWI_PROTOCOL_VIOLATION,
+					  "startup parameter \"%s\" is reserved for "
+					  "the connection manager",
+					  name);
+			return -1;
+		}
+
+		/*
+		 * YB: The options could also contain startup parameters that are
+		 * reserved for the connection manager. So parse --options string
+		 * and validate the startup parameters.
+		 */
+		if (strcmp(name, "options") == 0) {
+			char *options = malloc(startup_parameter->value_len);
+			kiwi_vars_t option_vars;
+
+			if (options == NULL)
+				return -1;
+			memcpy(options, startup_parameter->value,
+			       startup_parameter->value_len);
+			kiwi_vars_init(&option_vars, false);
+			kiwi_parse_options_and_update_vars(
+				&option_vars, options, startup_parameter->value_len);
+			free(options);
+
+			for (int j = 0; j < option_vars.size; ++j) {
+				name = option_vars.vars[j].name;
+				if (yb_is_conn_mgr_reserved_startup_parameter(
+					    name)) {
+					od_frontend_fatal(
+						client, KIWI_PROTOCOL_VIOLATION,
+						"startup parameter \"%s\" is "
+						"reserved for the connection "
+						"manager",
+						name);
+					yb_kiwi_vars_free(&option_vars);
+					return -1;
+				}
+			}
+			yb_kiwi_vars_free(&option_vars);
+		}
+	}
+
+	return 0;
+}
+
 static int od_frontend_startup(od_client_t *client)
 {
 	od_instance_t *instance = client->global->instance;
@@ -181,11 +256,13 @@ static int od_frontend_startup(od_client_t *client)
 		if (msg == NULL)
 			goto error;
 
-		int rc = kiwi_be_read_startup(machine_msg_data(msg),
-					      machine_msg_size(msg),
-					      &client->startup, &client->vars);
+		int rc = kiwi_be_read_startup(
+			machine_msg_data(msg), machine_msg_size(msg),
+			&client->startup, &client->yb_startup_settings);
 		machine_msg_free(msg);
 		if (rc == -1)
+			goto error;
+		if (yb_frontend_validate_startup_parameters(client) == -1)
 			goto error;
 
 		if (!client->startup.unsupported_request)
@@ -196,7 +273,7 @@ static int od_frontend_startup(od_client_t *client)
 			return -1;
 		uint8_t *type = machine_msg_data(msg);
 		*type = 'N';
-		rc = od_write(&client->io, msg);
+		rc = od_write(&client->io, &msg);
 		if (rc == -1) {
 			od_error(&instance->logger,
 				 "unsupported protocol (gssapi)", client, NULL,
@@ -229,9 +306,12 @@ static int od_frontend_startup(od_client_t *client)
 	if (msg == NULL)
 		return -1;
 	rc = kiwi_be_read_startup(machine_msg_data(msg), machine_msg_size(msg),
-				  &client->startup, &client->vars);
+				  &client->startup,
+				  &client->yb_startup_settings);
 	machine_msg_free(msg);
 	if (rc == -1)
+		goto error;
+	if (yb_frontend_validate_startup_parameters(client) == -1)
 		goto error;
 
 	rc = od_compression_frontend_setup(client, client->config_listen,
@@ -260,9 +340,6 @@ od_frontend_attach(od_client_t *client, char *context,
 
 	bool wait_for_idle = false;
 	for (;;) {
-		if (yb_is_route_invalid(route))
-			return OD_EATTACH;
-
 		od_router_status_t status;
 		status = od_router_attach(router, client, wait_for_idle, client);
 		if (status != OD_ROUTER_OK) {
@@ -276,11 +353,25 @@ od_frontend_attach(od_client_t *client, char *context,
 		}
 
 		od_server_t *server = client->server;
-		if (server->io.io && !machine_connected(server->io.io)) {
-			od_log(&instance->logger, context, client, server,
-			       "server disconnected, close connection and retry attach");
-			od_router_close(router, client);
-			continue;
+		if (server->io.io &&
+		    ((od_route_t *)server->route)->rule->pool->attach_check) {
+			int rc = od_io_poll(&server->io);
+			if (rc != 0) {
+				od_error(&instance->logger, context, client,
+					 server,
+					 "server fd poll failed, errno=%d (%s)",
+					 machine_errno(),
+					 strerror(machine_errno()));
+			}
+
+			if (!machine_connected(server->io.io)) {
+				od_log(&instance->logger, context, client,
+				       server,
+				       "server disconnected (%s), close connection and retry attach",
+				       od_io_error(&server->io));
+				od_router_close(router, client);
+				continue;
+			}
 		}
 		od_debug(&instance->logger, context, client, server,
 			 "client %s%.*s attached to %s%.*s",
@@ -291,6 +382,12 @@ od_frontend_attach(od_client_t *client, char *context,
 
 		/* connect to server, if necessary */
 		if (server->io.io) {
+			od_debug(&instance->logger, "frontend-attach", client,
+				 server, "updating client lcv from %" PRId64 " to %" PRId64,
+				 client->yb_logical_client_version,
+				 server->yb_logical_client_version);
+			client->yb_logical_client_version =
+				server->yb_logical_client_version;
 			return OD_OK;
 		}
 
@@ -325,41 +422,34 @@ od_frontend_attach(od_client_t *client, char *context,
 			return OD_ESERVER_CONNECT;
 		}
 
-		/* In case we create a new server but the logical client version of
+		/* YB: In case we create a new server but the logical client version of
 		 * transactional backend is greater than the client's version then disconnect
 		 * the client. This can happen for existing logical connections that are
 		 * authenticated but during issuing the query, some ALTER ROLE SET or
 		 * ALTER DATABASE set command has been executed that bumped up the
 		 * current_version in pg_yb_logical_client_version.
 		*/
-		if (version_matching &&
-			!version_matching_connect_higher_version &&
-			 client->logical_client_version < server->logical_client_version) {
+		if (instance->config.yb_alter_guc_adoption_strategy ==
+			    YB_GUC_ADOPTION_CONNECTION_STATIC &&
+		    client->yb_logical_client_version <
+			    server->yb_logical_client_version) {
 			od_log(&instance->logger, context, client, server,
-			       "no matching server version found for client as client's logical version = %d "
-				    "and server's logical version = %d",
-			       client->logical_client_version,
-			       server->logical_client_version);
+			       "no matching server version found for client as client's logical version = %" PRId64 " "
+			       "and server's logical version = %" PRId64,
+			       client->yb_logical_client_version,
+			       server->yb_logical_client_version);
 			return OD_ESERVER_CONNECT;
 		}
 
-		/* In case we create a new server but the logical client version of
-		 * transactional backend is greater than the client's version then disconnect
-		 * the client. This can happen for existing logical connections that are
-		 * authenticated but during issuing the query, some ALTER ROLE SET or
-		 * ALTER DATABASE set command has been executed that bumped up the
-		 * current_version in pg_yb_logical_client_version.
-		*/
-		if (version_matching &&
-			!version_matching_connect_higher_version &&
-			 client->logical_client_version < server->logical_client_version) {
-			od_log(&instance->logger, context, client, server,
-			       "no matching server version found for client as client's logical version = %d "
-				    "and server's logical version = %d",
-			       client->logical_client_version,
-			       server->logical_client_version);
-			return OD_ESERVER_CONNECT;
+		if (client->yb_logical_client_version !=
+		    server->yb_logical_client_version) {
+			od_debug(&instance->logger, "frontend-attach", client,
+				 server, "updating client lcv from %" PRId64 " to %" PRId64,
+				 client->yb_logical_client_version,
+				 server->yb_logical_client_version);
 		}
+		client->yb_logical_client_version =
+			server->yb_logical_client_version;
 
 		return OD_OK;
 	}
@@ -391,145 +481,10 @@ od_frontend_attach_and_deploy(od_client_t *client, char *context)
 	return OD_OK;
 }
 
-static inline od_frontend_status_t od_frontend_setup_params(od_client_t *client)
-{
-	od_instance_t *instance = client->global->instance;
-	od_router_t *router = client->global->router;
-	od_route_t *route = client->route;
-
-	/* ensure route has cached server parameters */
-	int rc;
-	/*
-	 * YB NOTE: use the cached server parameters if we are using
-	 * auth-passthrough.
-	 */
-	if (!instance->config.yb_use_auth_backend)
-	{
-		rc = kiwi_params_lock_count(&route->params);
-		if (rc == 0) {
-			kiwi_params_t route_params;
-			kiwi_params_init(&route_params);
-
-			od_frontend_status_t status;
-			status = od_frontend_attach(client, "setup", &route_params);
-			if (status != OD_OK) {
-				kiwi_params_free(&route_params);
-				return status;
-			}
-
-			// close backend connection
-			od_router_close(router, client);
-
-			/* There is possible race here, so we will discard our
-			 * attempt if params are already set */
-			rc = kiwi_params_lock_set_once(&route->params, &route_params);
-			if (!rc)
-				kiwi_params_free(&route_params);
-		}
-	}
-
-	od_debug(&instance->logger, "setup", client, NULL, "sending params:");
-
-	/* send parameters set by client or cached by the route */
-	kiwi_param_t *param = route->params.params.list;
-
-	machine_msg_t *stream = machine_msg_create(0);
-	if (stream == NULL)
-		return OD_EOOM;
-
-	if (!instance->config.yb_use_auth_backend) {
-		while (param) {
-#ifndef YB_GUC_SUPPORT_VIA_SHMEM
-			kiwi_var_t *var;
-			var = yb_kiwi_vars_get(&client->vars, kiwi_param_name(param));
-#else
-			kiwi_var_type_t type;
-			type = kiwi_vars_find(&client->vars, kiwi_param_name(param),
-								  param->name_len);
-			kiwi_var_t *var;
-			var = kiwi_vars_get(&client->vars, type);
-#endif
-
-			machine_msg_t *msg;
-			if (var) {
-				msg = kiwi_be_write_parameter_status(stream, var->name,
-									var->name_len,
-									var->value,
-									var->value_len);
-
-				od_debug(&instance->logger, "setup", client, NULL,
-					" %.*s = %.*s", var->name_len, var->name,
-					var->value_len, var->value);
-			} else {
-				msg = kiwi_be_write_parameter_status(
-					stream, kiwi_param_name(param), param->name_len,
-					kiwi_param_value(param), param->value_len);
-
-				od_debug(&instance->logger, "setup", client, NULL,
-					" %.*s = %.*s", param->name_len,
-					kiwi_param_name(param), param->value_len,
-					kiwi_param_value(param));
-			}
-			if (msg == NULL) {
-				machine_msg_free(stream);
-				return OD_EOOM;
-			}
-
-			param = param->next;
-		}
-	} else {
-		/*
-		 * Send the client vars which also includes the values received from the
-		 * auth-backend to the client.
-		 */
-		kiwi_var_t *var = NULL;
-		size_t num_vars = client->vars.size, i = 0;
-		while (i < num_vars)
-		{
-			machine_msg_t *msg;
-
-			var = &client->vars.vars[i];
-			if (var == NULL) {
-				od_debug(&instance->logger, "setup", client, NULL,
-					"unexpected NULL value in client->vars");
-
-				i++;
-				continue;
-			}
-
-			msg = kiwi_be_write_parameter_status(stream, var->name,
-								var->name_len, var->value,
-								var->value_len);
-			if (msg == NULL) {
-				machine_msg_free(stream);
-				return OD_EOOM;
-			}
-
-			od_debug(&instance->logger, "setup", client, NULL,
-				" %.*s = %.*s", var->name_len, var->name,
-				var->value_len, var->value);
-
-			i++;
-		}
-	}
-
-	rc = od_write(&client->io, stream);
-	if (rc == -1)
-		return OD_ECLIENT_WRITE;
-
-	return OD_OK;
-}
-
 static inline od_frontend_status_t od_frontend_setup(od_client_t *client)
 {
 	od_instance_t *instance = client->global->instance;
 	od_route_t *route = client->route;
-
-	/* set paremeters */
-	od_frontend_status_t status;
-	status = od_frontend_setup_params(client);
-	if (status != OD_OK)
-		return status;
 
 	if (route->rule->pool->reserve_prepared_statement) {
 		if (od_client_init_hm(client) != OK_RESPONSE) {
@@ -556,16 +511,16 @@ static inline od_frontend_status_t od_frontend_setup(od_client_t *client)
 	}
 
 	int rc;
-	rc = od_write(&client->io, stream);
+	rc = od_write(&client->io, &stream);
 	if (rc == -1)
 		return OD_ECLIENT_WRITE;
 
 	if (instance->config.log_session) {
 		client->time_setup = machine_time_us();
-		od_log(&instance->logger, "setup", client, NULL,
-		       "login time: %d microseconds",
+		yb_od_session(&instance->logger, "setup", client, NULL,
+		       "login time: %" PRIu64 " microseconds",
 		       (client->time_setup - client->time_accept));
-		od_log(&instance->logger, "setup", client, NULL,
+		yb_od_session(&instance->logger, "setup", client, NULL,
 		       "client connection from %s to route %s.%s accepted",
 		       client->peer, route->rule->db_name,
 		       route->rule->user_name);
@@ -606,7 +561,7 @@ static inline od_frontend_status_t od_frontend_local_setup(od_client_t *client)
 	if (msg == NULL)
 		goto error;
 	int rc;
-	rc = od_write(&client->io, stream);
+	rc = od_write(&client->io, &stream);
 	if (rc == -1)
 		return OD_ECLIENT_WRITE;
 	return OD_OK;
@@ -643,14 +598,14 @@ static inline bool od_eject_conn_with_rate(od_client_t *client,
 	{
 		if (info->last_conn_drop_ts + /* 1 sec */ 1 > tv.tv_sec) {
 			od_log(&instance->logger, "shutdown", client, server,
-			       "delay drop client connection on restart, last drop was too recent (wid %d, last drop %d, curr time %d)",
+			       "delay drop client connection on restart, last drop was too recent (wid %d, last drop %d, curr time %ld)",
 			       (*gl)->wid, info->last_conn_drop_ts, tv.tv_sec);
 		} else {
 			info->last_conn_drop_ts = tv.tv_sec;
 			res = true;
 
 			od_log(&instance->logger, "shutdown", client, server,
-			       "drop client connection on restart (wid %d, last eject %d, curr time %d)",
+			       "drop client connection on restart (wid %d, last eject %d, curr time %ld)",
 			       (*gl)->wid, info->last_conn_drop_ts, tv.tv_sec);
 		}
 	}
@@ -665,7 +620,9 @@ static inline bool od_eject_conn_with_timeout(od_client_t *client,
 					      uint64_t timeout)
 {
 	assert(server != NULL);
-	od_dbg_printf_on_dvl_lvl(1, "current time %lld, drop horizon %lld\n",
+	od_dbg_printf_on_dvl_lvl(1,
+				 "current time %" PRIu64 ", drop horizon %" PRIu64
+				 "\n",
 				 machine_time_us(),
 				 client->time_last_active + timeout);
 
@@ -699,7 +656,7 @@ static inline bool od_should_drop_connection(od_client_t *client,
 						    ->client_idle_timeout)) {
 					od_log(&instance->logger, "shutdown",
 					       client, server,
-					       "drop idle client connection on due timeout %d sec",
+					       "drop idle client connection on due timeout %" PRIu64 " sec",
 					       client->rule->pool
 						       ->client_idle_timeout);
 
@@ -720,7 +677,7 @@ static inline bool od_should_drop_connection(od_client_t *client,
 						    ->idle_in_transaction_timeout)) {
 					od_log(&instance->logger, "shutdown",
 					       client, server,
-					       "drop idle in transaction connection on due timeout %d sec",
+					       "drop idle in transaction connection on due timeout %" PRIu64 " sec",
 					       client->rule->pool
 						       ->idle_in_transaction_timeout);
 
@@ -730,6 +687,7 @@ static inline bool od_should_drop_connection(od_client_t *client,
 		}
 	}
 		/* fall through */
+		yb_od_attribute_fallthrough;
 	case OD_RULE_POOL_STATEMENT:
 	case OD_RULE_POOL_TRANSACTION: {
 		//TODO:: drop no more than X connection per sec/min/whatever
@@ -869,13 +827,159 @@ static od_frontend_status_t od_frontend_local(od_client_t *client)
 			return OD_EOOM;
 		}
 
-		rc = od_write(&client->io, stream);
+		rc = od_write(&client->io, &stream);
 		if (rc == -1) {
 			return OD_ECLIENT_WRITE;
 		}
 	}
 
 	return OD_OK;
+}
+
+static void yb_undo_parse_queue_entry(od_server_t *server,
+				      yb_od_parse_queue_entry_t *entry)
+{
+	od_client_t *client = server->client;
+
+	switch (entry->kind) {
+	case YB_PARSE_QUEUE_SYNC:
+	case YB_PARSE_QUEUE_NAMED_REDEPLOY:
+	case YB_PARSE_QUEUE_PORTAL_CLOSE:
+		break;
+	case YB_PARSE_QUEUE_NAMED_PARSE:
+	case YB_PARSE_QUEUE_NAMED_CLOSE: {
+		if (client == NULL || client->prep_stmt_ids == NULL ||
+		    entry->stmt_name == NULL)
+			break;
+		od_hashmap_elt_t key = { entry->stmt_name,
+					 strlen(entry->stmt_name) + 1 };
+		yb_od_hash_64_t keyhash =
+			yb_od_murmur_hash_64(key.data, key.len);
+		if (entry->desc == NULL) {
+			yb_od_hashmap_remove_key(client->prep_stmt_ids, keyhash,
+						 &key);
+			break;
+		}
+		od_hashmap_elt_t value = { entry->desc, entry->desc_len };
+		od_hashmap_elt_t *value_ptr = &value;
+		od_hashmap_insert(client->prep_stmt_ids, keyhash, &key,
+				  &value_ptr);
+		break;
+	}
+	case YB_PARSE_QUEUE_QUERY:
+		if (server->sync_request > server->sync_reply) {
+			server->sync_request--;
+		} else {
+			od_instance_t *instance = server->global->instance;
+			od_error(&instance->logger, "parse queue cleanup",
+				 client, server,
+				 "discarded Query with no pending sync request");
+		}
+		server->yb_unnamed_prep_stmt_client_id =
+			entry->prev_unnamed_client_id;
+		break;
+	case YB_PARSE_QUEUE_UNNAMED_PARSE:
+	case YB_PARSE_QUEUE_UNNAMED_CLOSE:
+		server->yb_unnamed_prep_stmt_client_id =
+			entry->prev_unnamed_client_id;
+		break;
+	}
+}
+
+/*
+ * YB: Invoked when the backend sends YB_BE_SYNC_ACK ('Y'). Postgres emits this
+ * while handling the client's extended-query Sync message (FE type 'S').
+ */
+int yb_drain_parse_queue_till_sync(od_server_t *server, od_client_t *client)
+{
+	od_instance_t *instance = server->global->instance;
+	yb_od_parse_queue_t *parse_queue = &server->parse_queue;
+
+	if (yb_od_parse_queue_empty(parse_queue))
+		return OK_RESPONSE;
+
+	/*
+	 * We have undo records for state transitions S1 -> S2 -> ... -> Sn stored
+	 * as U1, U2, ..., U{n-1} respectively. We're at state Sn currently and need to
+	 * apply U{n-1} to get to state S{n-1} and so on. Thus, the undo records need
+	 * to be applied in reverse.
+	 * For that, first collect them in an array and then iterate on it in reverse.
+	 */
+	int cap = yb_od_parse_queue_count(parse_queue);
+	yb_od_parse_queue_entry_t *entries =
+		malloc(cap * sizeof(yb_od_parse_queue_entry_t));
+	if (entries == NULL) {
+		od_error(&instance->logger, "parse queue cleanup", client,
+			 server,
+			 "failed to allocate undo buffer, skipping drain");
+		return NOT_OK_RESPONSE;
+	}
+
+	int count = 0;
+	while (count < cap && !yb_od_parse_queue_empty(parse_queue)) {
+		if (yb_od_parse_queue_dequeue_take(parse_queue,
+						   &entries[count]) != 0) {
+			od_error(&instance->logger, "parse queue cleanup",
+				 client, server,
+				 "failed to dequeue parse queue");
+			break;
+		}
+		yb_od_parse_queue_kind_t kind = entries[count].kind;
+		count++;
+		if (kind == YB_PARSE_QUEUE_SYNC)
+			break;
+	}
+
+	for (int i = count - 1; i >= 0; i--)
+		yb_undo_parse_queue_entry(server, &entries[i]);
+
+	for (int i = 0; i < count; i++)
+		yb_od_parse_queue_entry_release(&entries[i]);
+
+	free(entries);
+	return OK_RESPONSE;
+}
+
+static bool yb_is_relay_paused(od_relay_t *relay)
+{
+	return relay->yb_paused;
+}
+
+/*
+ * YB: Resume the client->server relay that was paused by OD_WAIT_SYNC when
+ * od_frontend_remote_client processed a Sync packet. Re-arms the client FD
+ * on epoll and, if bytes pipelined after the Sync are already buffered in
+ * readahead, signals on_read so od_relay_step drains them on the next
+ * iteration without waiting for a new kernel event.
+ */
+static int yb_resume_client_relay(od_client_t *client)
+{
+	od_relay_t *client_relay = &client->relay;
+	if (!client_relay->yb_paused)
+		return 0;
+	client_relay->yb_paused = false;
+	if (client_relay->src && client_relay->src->io)
+	{
+		int rc = od_io_read_start(client_relay->src);
+		if (rc == -1) {
+			od_instance_t *instance = client->global->instance;
+			od_error(&instance->logger, "main", client, client->server,
+				 "failed to start client read after Sync: %s",
+				 od_io_error(client_relay->src));
+			return rc;
+		}
+	}
+	/*
+	 * Only signal on_read when the readahead already holds bytes that the
+	 * paused pipeline did not get to process (e.g. queries pipelined after
+	 * the Sync). If readahead is empty, level-triggered epoll will deliver
+	 * the wakeup naturally once new bytes arrive from the client, avoiding
+	 * a spurious OD_ATTACH that would hold a backend connection idle.
+	 */
+	if (client_relay->src && client_relay->src->on_read &&
+	    od_relay_data_pending(client_relay))
+		machine_cond_signal(client_relay->src->on_read);
+	return 0;
 }
 
 static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
@@ -897,11 +1001,33 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 	int rc;
 	bool skip_forward_to_client = false;
 	switch (type) {
-	case YB_BE_PARSE_PREPARE_ERROR_RESPONSE:
+	case YB_BE_CLOSE_COMPLETE_PREP_STMT_NAME:
 		// YB: Custom packet not required to be forwarded to client.
-		od_backend_evict_server_hashmap(server, "parse prepare error", data, size);
+		od_backend_evict_server_hashmap(server, "close prepared statement", data, size);
 		skip_forward_to_client = true;
 		break;
+	case YB_BE_YB_PARSE_COMPLETE: {
+		// YB: Custom parse complete packet not required to be forwarded to client.
+		skip_forward_to_client = true;
+		YbParseType yb_parse_type;
+		if (yb_backend_update_prep_stmt(server, "yb parse complete", data,
+						size, &yb_parse_type) == -1)
+			return relay->error_read;
+		if (yb_parse_type == YB_PARSE_NORMAL ||
+		    yb_parse_type == YB_PARSE_FORCE) {
+			machine_msg_t *pmsg = kiwi_be_write_parse_complete(NULL);
+			if (pmsg == NULL)
+				return relay->error_read;
+			rc = machine_iov_add(relay->iov, pmsg);
+			if (rc == -1) {
+				machine_msg_free(pmsg);
+				od_error(&instance->logger, "yb parse complete",
+					 client, server, "out of memory");
+				return relay->error_read;
+			}
+		}
+		break;
+	}
 	case KIWI_BE_ERROR_RESPONSE:
 		od_backend_error(server, "main", data, size);
 		break;
@@ -911,19 +1037,68 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 			"Refusing to parse unexpected 'S' ParameterStatus message from Postgres");
 		break;
 	case YB_CONN_MGR_PARAMETER_STATUS:
-		rc = od_backend_update_parameter(server, "main", data, size, 0);
+		rc = od_backend_update_parameter(server, "main", data, size,
+						 is_deploy);
 		if (rc == -1)
 			return relay->error_read;
 		break;
 	case KIWI_BE_COPY_IN_RESPONSE:
+		server->yb_in_response_received++;
+		/*
+		 * YB: Resume the client relay so CopyDone, CopyData
+		 * packets can be forwarded to the backend if not already
+		 * forwarded.
+		 */
+		if (yb_is_server_in_copy_in_mode(server) &&
+			yb_is_relay_paused(&client->relay))
+		{
+			assert(instance->config.yb_wait_for_rfq_on_sync);
+			/*
+				* YB: Copy command has been sent via extended query
+				* protocol, so don't expect a ReadyForQuery nor YB_BE_SYNC_ACK
+				* packet for the sync already forwarded.
+				*/
+			od_server_sync_reply(server);
+			/*
+				* YB: A Sync was enqueued into the parse queue (see KIWI_FE_SYNC
+				* handling) for which no RFQ nor YB_SYNC_ACK would be returned
+				* by backend, therefore dequeue it.
+				* The last entry of the parse queue must be a SYNC.
+				*/
+			yb_od_parse_queue_entry_t tail_entry;
+			if (yb_od_parse_queue_peek_last(&server->parse_queue,
+							&tail_entry) != 0) {
+				od_error(&instance->logger, "copy in response resume relay", client,
+						server, "failed to peek last entry in parse queue");
+				return relay->error_read;
+			}
+			if (tail_entry.kind != YB_PARSE_QUEUE_SYNC) {
+				od_error(&instance->logger, "copy in response resume relay", client,
+						server, "last entry in parse queue is not a SYNC");
+				return relay->error_read;
+			}
+			yb_od_parse_queue_remove_last(&server->parse_queue);
+
+			/* Resume the client relay */
+			rc = yb_resume_client_relay(client);
+			if (rc != 0) {
+				od_error(&instance->logger, "copy in response resume relay", client,
+						server,
+						"failed to resume client read on "
+						"CopyInResponse: %s",
+						od_io_error(client->relay.src));
+				return relay->error_read;
+			}
+		}
+		break;
 	case KIWI_BE_COPY_OUT_RESPONSE:
-		server->in_out_response_received++;
+		server->yb_out_response_received++;
 		break;
 	case KIWI_BE_COPY_DONE:
 		/* should go after copy out
 		* states that backend copy ended
 		*/
-		server->done_fail_response_received++;
+		server->yb_done_fail_for_copy_out_response++;
 		break;
 	case KIWI_BE_COPY_FAIL:
 		/*
@@ -953,12 +1128,33 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 
 		break;
 	}
+	case YB_BE_SYNC_ACK:
+		if (yb_drain_parse_queue_till_sync(server, client) ==
+		    NOT_OK_RESPONSE)
+			return relay->error_read;
+		skip_forward_to_client = true;
+		break;
+	case KIWI_BE_CLOSE_COMPLETE:
+		yb_backend_handle_close_complete(server, "close complete");
+		break;
+	case YB_BE_YB_QUERY_ACK:
+		skip_forward_to_client = true;
+		if (!is_deploy)
+			yb_backend_handle_query_ack(server, "yb query ack");
+		break;
 #ifndef YB_SUPPORT_FOUND
 	case KIWI_BE_PARSE_COMPLETE:
 		if (route->rule->pool->reserve_prepared_statement) {
 			// skip msg
 			is_deploy = 1;
 		}
+#else
+	case KIWI_BE_PARSE_COMPLETE:
+		if (route->rule->pool->reserve_prepared_statement) {
+			od_error(&instance->logger, "main", client, server,
+				 "unexpected ParseComplete packet from server");
+		}
+		break;
 #endif
 	default:
 		break;
@@ -987,6 +1183,13 @@ static od_frontend_status_t od_frontend_remote_server(od_relay_t *relay,
 		}
 	} else {
 		if (is_ready_for_query && od_server_synchronized(server)) {
+			int rc = yb_resume_client_relay(client);
+			if (rc != 0) {
+				od_error(&instance->logger, "wait sync", client, server,
+					"failed to resume client read after Sync: %s",
+					od_io_error(client->relay.src));
+				return OD_ECLIENT_READ;
+			}
 			switch (route->rule->pool->pool) {
 			case OD_RULE_POOL_STATEMENT:
 				return OD_DETACH;
@@ -1024,7 +1227,7 @@ static inline od_retcode_t od_frontend_log_query(od_instance_t *instance,
 	if (rc == -1)
 		return NOT_OK_RESPONSE;
 
-	od_log(&instance->logger, "query", client, NULL, "%.*s", query_len,
+	yb_od_query(&instance->logger, "query", client, NULL, "%.*s", query_len,
 	       query);
 	return OK_RESPONSE;
 }
@@ -1059,7 +1262,7 @@ static inline od_retcode_t od_frontend_log_execute(od_instance_t *instance,
 	if (rc == -1)
 		return NOT_OK_RESPONSE;
 
-	od_log(&instance->logger, "execute", client, client->server,
+	yb_od_query(&instance->logger, "execute", client, client->server,
 	       "name: %.*s", name_len, name);
 	return OK_RESPONSE;
 }
@@ -1083,15 +1286,15 @@ static inline od_retcode_t od_frontend_log_close(od_instance_t *instance,
 {
 	switch (type) {
 	case KIWI_FE_CLOSE_PORTAL:
-		od_log(&instance->logger, "close", client, client->server,
+		yb_od_query(&instance->logger, "close", client, client->server,
 		       "portal, name: %.*s", name_len, name);
 		return OK_RESPONSE;
 	case KIWI_FE_CLOSE_PREPARED_STATEMENT:
-		od_log(&instance->logger, "close", client, client->server,
+		yb_od_query(&instance->logger, "close", client, client->server,
 		       "prepared statement, name: %.*s", name_len, name);
 		return OK_RESPONSE;
 	default:
-		od_log(&instance->logger, "close", client, client->server,
+		yb_od_query(&instance->logger, "close", client, client->server,
 		       "unknown close type, name: %.*s", name_len, name);
 		return NOT_OK_RESPONSE;
 	}
@@ -1112,7 +1315,7 @@ static inline od_retcode_t od_frontend_log_parse(od_instance_t *instance,
 	if (rc == -1)
 		return NOT_OK_RESPONSE;
 
-	od_log(&instance->logger, context, client, client->server, "%.*s %.*s",
+	yb_od_query(&instance->logger, context, client, client->server, "%.*s %.*s",
 	       name_len, name, query_len, query);
 	return OK_RESPONSE;
 }
@@ -1128,48 +1331,67 @@ static inline od_retcode_t od_frontend_log_bind(od_instance_t *instance,
 	if (rc == -1)
 		return NOT_OK_RESPONSE;
 
-	od_log(&instance->logger, ctx, client, client->server, "bind %.*s",
+	yb_od_query(&instance->logger, ctx, client, client->server, "bind %.*s",
 	       name_len, name);
 	return OK_RESPONSE;
 }
 
-// 8 hex
-#define OD_HASH_LEN 9
+void yb_lru_on_new_insert(od_server_t *server,
+					yb_od_hash_64_t yb_stmt_hash,
+					od_hashmap_elt_t *server_key_desc)
+{
+	od_hashmap_list_item_t *item = yb_od_hashmap_find_item(
+		server->prep_stmts, yb_stmt_hash, server_key_desc);
+	if (item) {
+		od_list_append(&server->yb_prep_stmt_lru, &item->yb_lru_link);
+		server->yb_prep_stmt_count++;
+	}
+}
+
+void yb_lru_on_cache_hit(od_server_t *server,
+				       yb_od_hash_64_t yb_stmt_hash,
+				       od_hashmap_elt_t *server_key_desc)
+{
+	od_hashmap_list_item_t *item = yb_od_hashmap_find_item(
+		server->prep_stmts, yb_stmt_hash, server_key_desc);
+	if (item) {
+		od_list_unlink(&item->yb_lru_link);
+		od_list_append(&server->yb_prep_stmt_lru, &item->yb_lru_link);
+	}
+}
 
 static inline machine_msg_t *od_frontend_rewrite_msg(char *data, int size,
 						     int opname_start_offset,
 						     int operator_name_len,
-						     od_hash_t body_hash)
+						     yb_od_hash_64_t body_hash)
 {
-	machine_msg_t *msg =
-		machine_msg_create(size - operator_name_len + OD_HASH_LEN);
+	machine_msg_t *msg = machine_msg_create(size - operator_name_len +
+						YB_OD_HASH_64_LEN);
 	char *rewrite_data = machine_msg_data(msg);
 
 	// packet header
 	memcpy(rewrite_data, data, opname_start_offset);
 	// prefix for opname
-	od_snprintf(rewrite_data + opname_start_offset, OD_HASH_LEN, "%08x",
-		    body_hash);
+	od_snprintf(rewrite_data + opname_start_offset, YB_OD_HASH_64_LEN,
+		    "%016" PRIx64, body_hash);
 	// rest of msg
-	memcpy(rewrite_data + opname_start_offset + OD_HASH_LEN,
+	memcpy(rewrite_data + opname_start_offset + YB_OD_HASH_64_LEN,
 	       data + opname_start_offset + operator_name_len,
 	       size - opname_start_offset - operator_name_len);
 	// set proper size to package
 	kiwi_header_set_size((kiwi_header_t *)rewrite_data,
-			     size - operator_name_len + OD_HASH_LEN);
+			     size - operator_name_len + YB_OD_HASH_64_LEN);
 
 	return msg;
 }
 
 /*
  * YB: Prepare the key using which we identify the index of the server hashmap to search.
- * For optimized mode, the client_id_len parameter is set to 0.
  */
-static char *yb_prepare_server_key(char *stmt_name, int stmt_name_len, char *query_string,
-								 int query_string_len, char *client_id, int client_id_len,
-								 int *server_key_len)
+char *yb_prepare_server_key(char *stmt_name, int stmt_name_len, char *query_string,
+								 int query_string_len, int *server_key_len)
 {
-	*server_key_len = (stmt_name_len - 1) + query_string_len + client_id_len;
+	*server_key_len = (stmt_name_len - 1) + query_string_len;
 	char *server_key = (char *)malloc(*server_key_len + 1);
 	if (server_key == NULL) {
 		return NULL;
@@ -1178,20 +1400,54 @@ static char *yb_prepare_server_key(char *stmt_name, int stmt_name_len, char *que
 	/*
 	 * Prune \0 at the end of only stmt_name. It is possible that
 	 * the query_string contains information about parameters being used, so do
-	 * not prune it. Client ID length is sent via strlen(), so no need for
-	 * pruning it.
+	 * not prune it.
 	 */
 	memcpy(server_key, stmt_name, stmt_name_len - 1);
 	memcpy(server_key + stmt_name_len - 1 , query_string, query_string_len);
-	memcpy(server_key + stmt_name_len + query_string_len - 1, client_id, client_id_len);
 	server_key[*server_key_len] = '\0';
 
 	return server_key;
 }
 
+__attribute__((format(printf, 5, 6)))
+static od_frontend_status_t
+yb_frontend_throw_error(od_relay_t *relay, od_client_t *client,
+			od_server_t *server, char *sqlstate, char *fmt, ...)
+{
+	od_instance_t *instance = client->global->instance;
+
+	char message[512];
+	va_list args;
+	va_start(args, fmt);
+	od_vsnprintf(message, sizeof(message), fmt, args);
+	va_end(args);
+
+	od_log(&instance->logger, "throw error", client, server, "%s: %s",
+	       sqlstate, message);
+
+	machine_msg_t *msg =
+		kiwi_fe_write_yb_throw_error(NULL, sqlstate, message);
+	if (msg == NULL)
+		return OD_EOOM;
+
+	if (machine_iov_add(relay->iov, msg) == -1) {
+		machine_msg_free(msg);
+		od_error(&instance->logger, "throw error", client, server,
+			 "out of memory");
+		return OD_EOOM;
+	}
+
+	return OD_SKIP;
+}
+
 static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 						      char *data, int size)
 {
+	/*
+	 * YB: This is called during relay processing, so any message to be forwarded
+	 * needs to be added to the relay->iov buffer and not written using od_write.
+	 * The latter can cause a TCP deadlock in case the TCP write buffer is full
+	 */
 	od_client_t *client = relay->on_packet_arg;
 	od_instance_t *instance = client->global->instance;
 	(void)size;
@@ -1201,6 +1457,14 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 	kiwi_fe_type_t type = *data;
 	if (type == KIWI_FE_TERMINATE)
 		return OD_STOP;
+
+	if (yb_kiwi_fe_is_internal_type(type)) {
+		od_error(&instance->logger, "remote client", client,
+			 client->server,
+			 "unexpected internal packet type '%c' from client",
+			 type);
+		return OD_ECLIENT_READ;
+	}
 
 	/* get server connection from the route pool and write
 	   configuration */
@@ -1212,24 +1476,61 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			 "%s", kiwi_fe_type_to_string(type));
 
 	od_frontend_status_t retstatus = OD_OK;
-	machine_msg_t *msg = NULL;
-	bool forwarded = 0;
+	/*
+	 * YB: This will be set to false if the packet produces a
+	 * ReadyForQuery response
+	 */
+	server->yb_has_unsynced_pending_packets = true;
 	switch (type) {
 	case KIWI_FE_COPY_DONE:
 	case KIWI_FE_COPY_FAIL:
 		/* client finished copy */
-		server->done_fail_response_received++;
+		server->yb_done_fail_for_copy_in_response++;
+		/*
+		 * YB: CopyDone/CopyFail packets work like Sync, as the
+		 * backend will exit Copy sub-protocol and then revert to
+		 * simple query/extended query protocol. Then it sends a
+		 * ReadyForQuery packet
+		 */
+		server->yb_has_unsynced_pending_packets = false;
 		break;
 	case KIWI_FE_QUERY:
 		if (instance->config.log_query || route->rule->log_query)
 			od_frontend_log_query(instance, client, data, size);
+		if (route->rule->pool->reserve_prepared_statement) {
+			if (yb_od_parse_queue_enqueue_query(
+				    &server->parse_queue,
+				    &server->yb_unnamed_prep_stmt_client_id) ==
+			    -1)
+				return OD_EOOM;
+			server->yb_unnamed_prep_stmt_client_id = client->id;
+		}
 		/* update server sync state */
 		od_server_sync_request(server, 1);
 		break;
 	case KIWI_FE_FUNCTION_CALL:
+		od_server_sync_request(server, 1);
+		break;
 	case KIWI_FE_SYNC:
+		if (yb_is_server_in_copy_in_mode(server)) {
+			/* YB: User has executed COPY From, forward the packet as it is */
+			break;
+		}
 		/* update server sync state */
 		od_server_sync_request(server, 1);
+		if (route->rule->pool->reserve_prepared_statement) {
+			if (yb_od_parse_queue_enqueue_sync(&server->parse_queue) == -1)
+				return OD_EOOM;
+		}
+		/*
+		 * YB: When yb_wait_for_rfq_on_sync is enabled, pause the
+		 * client->server relay after the Sync until the backend's
+		 * matching ReadyForQuery is forwarded back to the client.
+		 * This preserves extended-query batch ordering across pool
+		 * boundaries.
+		 */
+		if (instance->config.yb_wait_for_rfq_on_sync)
+			retstatus = OD_WAIT_SYNC;
 		break;
 	case KIWI_FE_DESCRIBE:
 		if (instance->config.log_query || route->rule->log_query)
@@ -1251,10 +1552,18 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			/* YB: unnamed prepared statement, check if re-parse needed */
 			if (operator_name[0] == '\0') {
-				assert(client->yb_unnamed_prep_stmt.description);
-
-				if (od_id_cmp(&client->id, &server->yb_unnamed_prep_stmt_client_id))
+				if (od_id_cmp(
+					    &client->id,
+					    &server->yb_unnamed_prep_stmt_client_id))
 					break;
+
+				if (client->yb_unnamed_prep_stmt.description ==
+				    NULL) {
+					retstatus = yb_frontend_throw_error(
+						relay, client, server, "26000",
+						"unnamed prepared statement does not exist");
+					break;
+				}
 
 				machine_msg_t *msg_new = NULL;
 				msg_new = kiwi_fe_write_parse_description(
@@ -1262,7 +1571,7 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 					client->yb_unnamed_prep_stmt.operator_name_len,
 					client->yb_unnamed_prep_stmt.description,
 					client->yb_unnamed_prep_stmt.description_len,
-					YB_KIWI_FE_PARSE_NO_PARSE_COMPLETE);
+					YB_PARSE_REDEPLOY, "", 1);
 
 				if (instance->config.log_query ||
 					route->rule->log_query) {
@@ -1274,19 +1583,28 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				}
 
 				od_stat_parse(&route->stats);
-				rc = od_write(&server->io, msg_new);
+
+				if (yb_od_parse_queue_enqueue_unnamed_parse(
+					    &server->parse_queue,
+					    &server->yb_unnamed_prep_stmt_client_id) ==
+				    -1)
+					return OD_EOOM;
+
+				server->yb_unnamed_prep_stmt_client_id =
+					client->id;
+
+				rc = machine_iov_add(relay->iov, msg_new);
 				if (rc == -1) {
 					od_error(&instance->logger,
-						"rewrite parse", NULL, server,
-						"write error: %s",
-						od_io_error(&server->io));
-					return OD_ESERVER_WRITE;
+						 "rewrite parse", NULL, server,
+						 "out of memory");
+					return OD_EOOM;
 				}
+
 				break;
 			}
 
 			assert(client->prep_stmt_ids);
-			retstatus = OD_SKIP;
 			int opname_start_offset =
 				kiwi_be_describe_opname_offset(data, size);
 			if (opname_start_offset < 0) {
@@ -1297,7 +1615,8 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			key.len = operator_name_len;
 			key.data = operator_name;
 
-			od_hash_t keyhash = od_murmur_hash(key.data, key.len);
+			yb_od_hash_64_t keyhash =
+				yb_od_murmur_hash_64(key.data, key.len);
 			od_hashmap_elt_t *desc = od_hashmap_find(
 				client->prep_stmt_ids, keyhash, &key);
 
@@ -1305,23 +1624,19 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				od_debug(
 					&instance->logger, "remote client",
 					client, server,
-					"%.*s (len %d) (%u) operator was not prepared by this client",
+					"%.*s (len %d) (%" PRIu64 ") operator was not prepared by this client",
 					operator_name_len, operator_name,
 					operator_name_len, keyhash);
-				return OD_ESERVER_WRITE;
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "26000",
+					"prepared statement \"%s\" does not exist",
+					operator_name);
+				break;
 			}
-
-			od_hash_t body_hash =
-				od_murmur_hash(desc->data, desc->len);
-
-			od_hash_t client_hash = od_murmur_hash(
-				client->id.id, strlen(client->id.id));
 
 			int server_key_len = 0;
 			char *server_key = yb_prepare_server_key(operator_name, operator_name_len,
 						desc->data, desc->len,
-						client->id.id,
-						instance->config.yb_optimized_extended_query_protocol ? 0 : strlen(client->id.id),
 						&server_key_len);
 
 			if (!server_key) {
@@ -1332,38 +1647,39 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			od_hashmap_elt_t server_key_desc = {server_key, server_key_len};
 
-			od_hash_t yb_stmt_hash = od_murmur_hash(
+			yb_od_hash_64_t yb_stmt_hash = yb_od_murmur_hash_64(
 				server_key_desc.data, server_key_desc.len);
 
 			od_debug(&instance->logger, "rewrite describe", client,
-				 server, "statement: %.*s, hash: %08x",
-				 desc->len, desc->data, yb_stmt_hash);
+				 server, "statement: %.*s, hash: %016" PRIx64,
+				 (int)desc->len, (char *)desc->data, yb_stmt_hash);
 
-			char opname[OD_HASH_LEN];
-			od_snprintf(opname, OD_HASH_LEN, "%08x", yb_stmt_hash);
+			char opname[YB_OD_HASH_64_LEN];
+			od_snprintf(opname, YB_OD_HASH_64_LEN, "%016" PRIx64,
+				    yb_stmt_hash);
 
-			int refcnt = 0;
-			od_hashmap_elt_t value;
-			value.data = &refcnt;
-			value.len = sizeof(int);
-			od_hashmap_elt_t *value_ptr = &value;
-
-			// send parse msg if needed
-			if (od_hashmap_insert(server->prep_stmts, yb_stmt_hash,
-					      &server_key_desc, &value_ptr) == 0) {
+			od_hashmap_elt_t *value_ptr = od_hashmap_find(
+				server->prep_stmts, yb_stmt_hash,
+				&server_key_desc);
+			if (value_ptr == NULL) {
 				od_debug(
 					&instance->logger,
-					"rewrite parse before describe", client,
-					server,
-					"deploy %.*s operator hash %u to server",
-					server_key_desc.len, server_key_desc.data, keyhash);
+					 "rewrite parse before describe", client,
+					 server,
+					 "deploy %.*s operator hash %016" PRIx64
+					 " to server",
+					 (int)server_key_desc.len,
+					 (char *)server_key_desc.data, keyhash);
 				free(server_key_desc.data);
 				// rewrite msg
 				// allocate prepered statement under name equal to yb_stmt_hash
 
+				machine_msg_t *msg;
 				msg = kiwi_fe_write_parse_description(
-					NULL, opname, OD_HASH_LEN, desc->data,
-					desc->len, YB_KIWI_FE_PARSE_NO_PARSE_COMPLETE);
+					NULL, opname, YB_OD_HASH_64_LEN,
+					desc->data, desc->len,
+					YB_PARSE_REDEPLOY,
+					operator_name, operator_name_len);
 				if (msg == NULL) {
 					return OD_ESERVER_WRITE;
 				}
@@ -1378,23 +1694,28 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				}
 
 				od_stat_parse(&route->stats);
-				rc = od_write(&server->io, msg);
+				rc = machine_iov_add(relay->iov, msg);
+				retstatus = OD_SKIP;
 				if (rc == -1) {
 					od_error(&instance->logger, "describe",
-						 NULL, server,
-						 "write error: %s",
-						 od_io_error(&server->io));
-					return OD_ESERVER_WRITE;
+						 NULL, server, "out of memory");
+					return OD_EOOM;
 				}
+				if (yb_od_parse_queue_enqueue_named_redeploy(
+					    &server->parse_queue) == -1)
+					return OD_EOOM;
 			} else {
+				yb_lru_on_cache_hit(server, yb_stmt_hash,
+						    &server_key_desc);
 				int *refcnt;
 				refcnt = value_ptr->data;
 				*refcnt = 1 + *refcnt;
 				free(server_key_desc.data);
 			}
 
+			machine_msg_t *msg;
 			msg = kiwi_fe_write_describe(NULL, 'S', opname,
-						     OD_HASH_LEN);
+						     YB_OD_HASH_64_LEN);
 
 			if (msg == NULL) {
 				return OD_ESERVER_WRITE;
@@ -1408,13 +1729,12 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			}
 
 			// msg if deallocated automaictly
-			rc = od_write(&server->io, msg);
-			forwarded = 1;
+			rc = machine_iov_add(relay->iov, msg);
+			retstatus = OD_SKIP;
 			if (rc == -1) {
 				od_error(&instance->logger, "describe", NULL,
-					 server, "write error: %s",
-					 od_io_error(&server->io));
-				return OD_ESERVER_WRITE;
+					 server, "out of memory");
+				return OD_EOOM;
 			}
 		}
 		break;
@@ -1425,7 +1745,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 		if (route->rule->pool->reserve_prepared_statement) {
 			/* skip client parse msg */
-			retstatus = OD_SKIP;
 			kiwi_prepared_statement_t desc;
 			int rc;
 			rc = kiwi_be_read_parse_dest(data, size, &desc);
@@ -1435,25 +1754,40 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			/* YB: unnamed prepared statement, separately track */
 			if (desc.operator_name[0] == '\0') {
-				yb_prepared_statement_free(&client->yb_unnamed_prep_stmt);
-
-				rc = yb_prepared_statement_alloc(&client->yb_unnamed_prep_stmt,
-								desc.operator_name, desc.operator_name_len,
-								desc.description, desc.description_len);
-				if (rc == -1) {
+				if (yb_od_parse_queue_enqueue_unnamed_parse(
+					    &server->parse_queue,
+					    &server->yb_unnamed_prep_stmt_client_id) ==
+				    -1)
 					return OD_EOOM;
-				}
 
 				server->yb_unnamed_prep_stmt_client_id = client->id;
 
+				machine_msg_t *msg;
+				msg = kiwi_fe_write_parse_description(
+					NULL, desc.operator_name,
+					desc.operator_name_len,
+					desc.description,
+					desc.description_len,
+					YB_PARSE_NORMAL, "", 1);
+				if (msg == NULL) {
+					return OD_ESERVER_WRITE;
+				}
+
+				rc = machine_iov_add(relay->iov, msg);
+				retstatus = OD_SKIP;
+				if (rc == -1) {
+					od_error(&instance->logger, "parse",
+						 NULL, server, "out of memory");
+					return OD_EOOM;
+				}
 				break;
 			}
 
-			od_hash_t keyhash = od_murmur_hash(
+			yb_od_hash_64_t keyhash = yb_od_murmur_hash_64(
 				desc.operator_name, desc.operator_name_len);
 			od_debug(&instance->logger, "parse", client, server,
-				 "saving %.*s operator hash %u",
-				 desc.operator_name_len, desc.operator_name,
+				 "saving %.*s operator hash %016" PRIx64,
+				 (int)desc.operator_name_len, desc.operator_name,
 				 keyhash);
 
 			od_hashmap_elt_t key;
@@ -1466,23 +1800,21 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			od_hashmap_elt_t *value_ptr = &value;
 
+			assert(client->prep_stmt_ids);
+
+#ifndef YB_SUPPORT_FOUND
 			int opname_start_offset =
 				kiwi_be_parse_opname_offset(data, size);
 			if (opname_start_offset < 0) {
 				return OD_ECLIENT_READ;
 			}
 
-			od_hash_t body_hash =
-				od_murmur_hash(data + opname_start_offset +
-						       desc.operator_name_len,
-					       size - opname_start_offset -
-						       desc.operator_name_len);
+			yb_od_hash_64_t body_hash = yb_od_murmur_hash_64(
+				data + opname_start_offset +
+					desc.operator_name_len,
+				size - opname_start_offset -
+					desc.operator_name_len);
 
-			od_hash_t client_hash = od_murmur_hash(
-				client->id.id, strlen(client->id.id));
-
-			assert(client->prep_stmt_ids);
-#ifndef YB_SUPPORT_FOUND
 			if (od_hashmap_insert(client->prep_stmt_ids, keyhash,
 					      &key, &value_ptr)) {
 				if (value_ptr->len != desc.description_len ||
@@ -1495,16 +1827,17 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 					* previous
 					* client allocated prepared stmt with same name
 					*/
-					char buf[OD_HASH_LEN];
-					od_snprintf(buf, OD_HASH_LEN, "%08x",
-						    body_hash);
+					char buf[YB_OD_HASH_64_LEN];
+					od_snprintf(buf, YB_OD_HASH_64_LEN,
+						    "%016" PRIx64, body_hash);
 
 					msg = kiwi_fe_write_close(
-						NULL, 'S', buf, OD_HASH_LEN);
+						NULL, 'S', buf,
+						YB_OD_HASH_64_LEN);
 					if (msg == NULL) {
 						return OD_ESERVER_WRITE;
 					}
-					rc = od_write(&server->io, msg);
+					rc = od_write(&server->io, &msg);
 					if (rc == -1) {
 						od_error(&instance->logger,
 							 "parse", NULL, server,
@@ -1514,18 +1847,18 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 						return OD_ESERVER_WRITE;
 					}
 					msg = kiwi_fe_write_parse_description(
-						NULL, buf, OD_HASH_LEN,
+						NULL, buf, YB_OD_HASH_64_LEN,
 						desc.description,
 						desc.description_len);
 					if (msg == NULL) {
 						return OD_ESERVER_WRITE;
 					}
 				} else {
-					char buf[OD_HASH_LEN];
-					od_snprintf(buf, OD_HASH_LEN, "%08x",
-						    body_hash);
+					char buf[YB_OD_HASH_64_LEN];
+					od_snprintf(buf, YB_OD_HASH_64_LEN,
+						    "%016" PRIx64, body_hash);
 					msg = kiwi_fe_write_parse_description(
-						NULL, buf, OD_HASH_LEN,
+						NULL, buf, YB_OD_HASH_64_LEN,
 						desc.description,
 						desc.description_len);
 					if (msg == NULL) {
@@ -1533,11 +1866,11 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 					}
 				}
 			} else {
-				char buf[OD_HASH_LEN];
-				od_snprintf(buf, OD_HASH_LEN, "%08x",
-					    body_hash);
+				char buf[YB_OD_HASH_64_LEN];
+				od_snprintf(buf, YB_OD_HASH_64_LEN,
+					    "%016" PRIx64, body_hash);
 				msg = kiwi_fe_write_parse_description(
-					NULL, buf, OD_HASH_LEN,
+					NULL, buf, YB_OD_HASH_64_LEN,
 					desc.description, desc.description_len);
 				if (msg == NULL) {
 					return OD_ESERVER_WRITE;
@@ -1545,22 +1878,19 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			}
 #endif
 
-			/*
-			 * YB: it should not matter if stmt exists in client hashmap,
-			 * unconditionally send Parse and deal with any potential errors
-			 * as provided by server.
-			 *
-			 * The only exception is when we are in optimized extended query
-			 * protocol mode, in which case we send a special no-op Parse
-			 * to the server if the query was already parsed on it.
-			 */
+			od_hashmap_elt_t *prev_desc = od_hashmap_find(
+				client->prep_stmt_ids, keyhash, &key);
+			if (yb_od_parse_queue_enqueue_named_parse(
+				    &server->parse_queue, desc.operator_name,
+				    prev_desc ? prev_desc->data : NULL,
+				    prev_desc ? prev_desc->len : 0) == -1)
+				return OD_EOOM;
+
 			od_hashmap_insert(client->prep_stmt_ids, keyhash, &key, &value_ptr);
 
 			int server_key_len = 0;
 			char *server_key = yb_prepare_server_key(desc.operator_name, desc.operator_name_len,
 						desc.description, desc.description_len,
-						client->id.id,
-						instance->config.yb_optimized_extended_query_protocol ? 0 : strlen(client->id.id),
 						&server_key_len);
 
 			if (!server_key) {
@@ -1569,91 +1899,44 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				return OD_EOOM;
 			}
 
-			od_hashmap_elt_t server_key_desc = {server_key, server_key_len};
+			yb_od_hash_64_t yb_stmt_hash = yb_od_murmur_hash_64(
+				server_key, server_key_len);
+			free(server_key);
 
-			od_hash_t yb_stmt_hash = od_murmur_hash(server_key_desc.data, server_key_desc.len);
+			char buf[YB_OD_HASH_64_LEN];
+			od_snprintf(buf, YB_OD_HASH_64_LEN, "%016" PRIx64,
+				    yb_stmt_hash);
 
-			char buf[OD_HASH_LEN];
-			od_snprintf(buf, OD_HASH_LEN, "%08x", yb_stmt_hash);
+			/*
+			 * YB: Always send a ForceParse, it is a no-op on the
+			 * backend if the prep stmt already exists.
+			 */
+			machine_msg_t *msg;
+			msg = kiwi_fe_write_parse_description(
+				NULL, buf, YB_OD_HASH_64_LEN, desc.description,
+				desc.description_len, YB_PARSE_FORCE,
+				desc.operator_name, desc.operator_name_len);
+			if (msg == NULL) {
+				return OD_ESERVER_WRITE;
+			}
 
-			key.len = desc.description_len;
-			key.data = desc.description;
+			if (instance->config.log_query ||
+			    route->rule->log_query) {
+				od_frontend_log_parse(instance, client,
+						      "rewrite parse",
+						      machine_msg_data(msg),
+						      machine_msg_size(msg));
+			}
 
-			int refcnt = 0;
-			value.data = &refcnt;
-			value.len = sizeof(int);
+			// stat backend parse msg
+			od_stat_parse(&route->stats);
 
-			value_ptr = &value;
-
-			if (od_hashmap_insert(server->prep_stmts, yb_stmt_hash,
-					      &server_key_desc, &value_ptr) == 0) {
-				od_debug(
-					&instance->logger,
-					"rewrite parse initial deploy", client,
-					server,
-					"deploy %.*s operator hash %u to server",
-					server_key_desc.len, server_key_desc.data, keyhash);
-				free(server_key_desc.data);
-				// rewrite msg
-				// allocate prepered statement under name equal to yb_stmt_hash
-
-				msg = kiwi_fe_write_parse_description(NULL, buf, OD_HASH_LEN,
-					desc.description, desc.description_len, KIWI_FE_PARSE);
-				if (msg == NULL) {
-					return OD_ESERVER_WRITE;
-				}
-
-				if (instance->config.log_query ||
-				    route->rule->log_query) {
-					od_frontend_log_parse(
-						instance, client,
-						"rewrite parse",
-						machine_msg_data(msg),
-						machine_msg_size(msg));
-				}
-
-				// stat backend parse msg
-				od_stat_parse(&route->stats);
-
-				rc = od_write(&server->io, msg);
-				if (rc == -1) {
-					od_error(&instance->logger, "parse",
-						 NULL, server,
-						 "write error: %s",
-						 od_io_error(&server->io));
-					return OD_ESERVER_WRITE;
-				}
-			} else {
-				int *refcnt = value_ptr->data;
-				*refcnt = 1 + *refcnt;
-				free(server_key_desc.data);
-
-				if (!instance->config.yb_optimized_extended_query_protocol) {
-					od_debug(&instance->logger, "parse",
-						 client, server,
-						 "unoptimized parse, send packet to server");
-					msg = kiwi_fe_write_parse_description(NULL, buf, OD_HASH_LEN,
-						desc.description, desc.description_len, KIWI_FE_PARSE);
-				}
-				else { // no-op parse
-					od_debug(&instance->logger, "parse",
-						 client, server,
-						 "optimized parse, send no-op to server");
-					msg = kiwi_fe_write_parse_description(NULL, buf, OD_HASH_LEN, desc.description,
-						desc.description_len, YB_KIWI_FE_NO_PARSE_PARSE_COMPLETE);
-				}
-				if (msg == NULL) {
-					return OD_ESERVER_WRITE;
-				}
-
-				rc = od_write(&server->io, msg);
-				if (rc == -1) {
-					od_error(&instance->logger, "parse",
-						 NULL, server,
-						 "write error: %s",
-						 od_io_error(&server->io));
-					return OD_ESERVER_WRITE;
-				}
+			rc = machine_iov_add(relay->iov, msg);
+			retstatus = OD_SKIP;
+			if (rc == -1) {
+				od_error(&instance->logger, "parse", NULL,
+					 server, "out of memory");
+				return OD_EOOM;
 			}
 #ifndef YB_SUPPORT_FOUND
 			machine_msg_t *pmsg;
@@ -1661,7 +1944,7 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			if (pmsg == NULL) {
 				return OD_ESERVER_WRITE;
 			}
-			rc = od_write(&client->io, pmsg);
+			rc = od_write(&client->io, &pmsg);
 			forwarded = 1;
 
 			if (rc == -1) {
@@ -1671,7 +1954,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				return OD_ESERVER_WRITE;
 			}
 #endif
-			forwarded = 1;
 		}
 		break;
 	case KIWI_FE_BIND:
@@ -1680,7 +1962,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 					     size);
 
 		if (route->rule->pool->reserve_prepared_statement) {
-			retstatus = OD_SKIP;
 			uint32_t operator_name_len;
 			char *operator_name;
 
@@ -1694,10 +1975,18 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			/* YB: unnamed prepared statement, check if re-parse needed */
 			if (operator_name[0] == '\0') {
-				assert(client->yb_unnamed_prep_stmt.description);
-
-				if (od_id_cmp(&client->id, &server->yb_unnamed_prep_stmt_client_id))
+				if (od_id_cmp(
+					    &client->id,
+					    &server->yb_unnamed_prep_stmt_client_id))
 					break;
+
+				if (client->yb_unnamed_prep_stmt.description ==
+				    NULL) {
+					retstatus = yb_frontend_throw_error(
+						relay, client, server, "26000",
+						"unnamed prepared statement does not exist");
+					break;
+				}
 
 				machine_msg_t *msg_new = NULL;
 				msg_new = kiwi_fe_write_parse_description(
@@ -1705,7 +1994,7 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 					client->yb_unnamed_prep_stmt.operator_name_len,
 					client->yb_unnamed_prep_stmt.description,
 					client->yb_unnamed_prep_stmt.description_len,
-					YB_KIWI_FE_PARSE_NO_PARSE_COMPLETE);
+					YB_PARSE_REDEPLOY, "", 1);
 
 				if (instance->config.log_query ||
 					route->rule->log_query) {
@@ -1717,14 +2006,25 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				}
 
 				od_stat_parse(&route->stats);
-				rc = od_write(&server->io, msg_new);
+
+				if (yb_od_parse_queue_enqueue_unnamed_parse(
+					    &server->parse_queue,
+					    &server->yb_unnamed_prep_stmt_client_id) ==
+				    -1)
+					return OD_EOOM;
+
+				server->yb_unnamed_prep_stmt_client_id =
+					client->id;
+
+				rc = machine_iov_add(relay->iov, msg_new);
 				if (rc == -1) {
 					od_error(&instance->logger,
-						"rewrite parse", NULL, server,
-						"write error: %s",
-						od_io_error(&server->io));
+						 "rewrite parse", NULL, server,
+						 "out of memory: %s",
+						 od_io_error(&server->io));
 					return OD_ESERVER_WRITE;
 				}
+
 				break;
 			}
 
@@ -1738,7 +2038,8 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			key.len = operator_name_len;
 			key.data = operator_name;
 
-			od_hash_t keyhash = od_murmur_hash(key.data, key.len);
+			yb_od_hash_64_t keyhash =
+				yb_od_murmur_hash_64(key.data, key.len);
 
 			od_hashmap_elt_t *desc =
 				(od_hashmap_elt_t *)od_hashmap_find(
@@ -1747,23 +2048,19 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				od_debug(
 					&instance->logger, "remote client",
 					client, server,
-					"%.*s (%u) operator was not prepared by this client",
+					"%.*s (%" PRIu64 ") operator was not prepared by this client",
 					operator_name_len, operator_name,
 					keyhash);
-				return OD_ESERVER_WRITE;
+				retstatus = yb_frontend_throw_error(
+					relay, client, server, "26000",
+					"prepared statement \"%s\" does not exist",
+					operator_name);
+				break;
 			}
-
-			od_hash_t body_hash =
-				od_murmur_hash(desc->data, desc->len);
-			od_hash_t client_hash =
-				od_murmur_hash(client->id.id,
-					       strlen(client->id.id));
 
 			int server_key_len = 0;
 			char *server_key = yb_prepare_server_key(operator_name, operator_name_len,
 						desc->data, desc->len,
-						client->id.id,
-						instance->config.yb_optimized_extended_query_protocol ? 0 : strlen(client->id.id),
 						&server_key_len);
 
 			if (!server_key) {
@@ -1774,36 +2071,37 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 
 			od_hashmap_elt_t server_key_desc = {server_key, server_key_len};
 
-			od_hash_t yb_stmt_hash = od_murmur_hash(server_key_desc.data, server_key_desc.len);
+			yb_od_hash_64_t yb_stmt_hash = yb_od_murmur_hash_64(
+				server_key_desc.data, server_key_desc.len);
 
 			od_debug(&instance->logger, "rewrite bind", client,
-				 server, "statement: %.*s, hash: %08x",
-				 desc->len, desc->data, yb_stmt_hash);
+				 server, "statement: %.*s, hash: %016" PRIx64,
+				 (int)desc->len, (char *)desc->data, yb_stmt_hash);
 
-			od_hashmap_elt_t value;
-			int refcnt = 1;
-			value.data = &refcnt;
-			value.len = sizeof(int);
-			od_hashmap_elt_t *value_ptr = &value;
+			char opname[YB_OD_HASH_64_LEN];
+			od_snprintf(opname, YB_OD_HASH_64_LEN, "%016" PRIx64,
+				    yb_stmt_hash);
 
-			char opname[OD_HASH_LEN];
-			od_snprintf(opname, OD_HASH_LEN, "%08x", yb_stmt_hash);
-
-			if (od_hashmap_insert(server->prep_stmts, yb_stmt_hash,
-					      &server_key_desc, &value_ptr) == 0) {
+			od_hashmap_elt_t *value_ptr = od_hashmap_find(
+				server->prep_stmts, yb_stmt_hash,
+				&server_key_desc);
+			if (value_ptr == NULL) {
 				od_debug(
 					&instance->logger,
 					"rewrite parse before bind", client,
 					server,
-					"deploy %.*s operator hash %u to server",
-					server_key_desc.len, server_key_desc.data, keyhash);
+					"deploy %.*s operator hash %016" PRIx64 " to server",
+					(int)server_key_desc.len, (char *)server_key_desc.data, keyhash);
 				free(server_key_desc.data);
 				// rewrite msg
 				// allocate prepered statement under name equal to yb_stmt_hash
 
+				machine_msg_t *msg;
 				msg = kiwi_fe_write_parse_description(
-					NULL, opname, OD_HASH_LEN, desc->data,
-					desc->len, YB_KIWI_FE_PARSE_NO_PARSE_COMPLETE);
+					NULL, opname, YB_OD_HASH_64_LEN,
+					desc->data, desc->len,
+					YB_PARSE_REDEPLOY,
+					operator_name, operator_name_len);
 
 				if (msg == NULL) {
 					return OD_ESERVER_WRITE;
@@ -1819,20 +2117,26 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				}
 
 				od_stat_parse(&route->stats);
-				rc = od_write(&server->io, msg);
+				rc = machine_iov_add(relay->iov, msg);
+				retstatus = OD_SKIP;
 				if (rc == -1) {
 					od_error(&instance->logger,
 						 "rewrite parse", NULL, server,
-						 "write error: %s",
-						 od_io_error(&server->io));
-					return OD_ESERVER_WRITE;
+						 "out of memory");
+					return OD_EOOM;
 				}
+				if (yb_od_parse_queue_enqueue_named_redeploy(
+					    &server->parse_queue) == -1)
+					return OD_EOOM;
 			} else {
+				yb_lru_on_cache_hit(server, yb_stmt_hash,
+						    &server_key_desc);
 				int *refcnt = value_ptr->data;
 				*refcnt = 1 + *refcnt;
 				free(server_key_desc.data);
 			}
 
+			machine_msg_t *msg;
 			msg = od_frontend_rewrite_msg(data, size,
 						      opname_start_offset,
 						      operator_name_len,
@@ -1850,14 +2154,13 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 						     machine_msg_size(msg));
 			}
 
-			rc = od_write(&server->io, msg);
-			forwarded = 1;
+			rc = machine_iov_add(relay->iov, msg);
+			retstatus = OD_SKIP;
 
 			if (rc == -1) {
 				od_error(&instance->logger, "rewrite bind",
-					 NULL, server, "write error: %s",
-					 od_io_error(&server->io));
-				return OD_ESERVER_WRITE;
+					 NULL, server, "out of memory");
+				return OD_EOOM;
 			}
 		}
 		break;
@@ -1871,7 +2174,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 			uint32_t name_len;
 			kiwi_fe_close_type_t type;
 			int rc;
-			forwarded = 1;
 
 			if (od_frontend_parse_close(data, size, &name,
 						    &name_len,
@@ -1879,25 +2181,66 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 				return OD_ESERVER_WRITE;
 			}
 
-			if (type == KIWI_FE_CLOSE_PREPARED_STATEMENT) {
+			if (type == KIWI_FE_CLOSE_PREPARED_STATEMENT &&
+			    name[0] == '\0') {
+				if (yb_od_parse_queue_enqueue_unnamed_close(
+					    &server->parse_queue,
+					    &server->yb_unnamed_prep_stmt_client_id) ==
+				    -1)
+					return OD_EOOM;
+
+				server->yb_unnamed_prep_stmt_client_id =
+					client->id;
+			} else if (type == KIWI_FE_CLOSE_PREPARED_STATEMENT) {
+				od_hashmap_elt_t key;
+				key.len = name_len;
+				key.data = name;
+
+				yb_od_hash_64_t keyhash =
+					yb_od_murmur_hash_64(key.data, key.len);
+				od_hashmap_elt_t *desc = od_hashmap_find(
+					client->prep_stmt_ids, keyhash, &key);
+
+				if (desc != NULL) {
+					if (yb_od_parse_queue_enqueue_named_close(
+						    &server->parse_queue, name,
+						    desc->data,
+						    desc->len) == -1)
+						return OD_EOOM;
+					yb_od_hashmap_remove_key(
+						client->prep_stmt_ids, keyhash,
+						&key);
+				} else {
+					if (yb_od_parse_queue_enqueue_named_close(
+						    &server->parse_queue, NULL,
+						    NULL, 0) == -1)
+						return OD_EOOM;
+				}
+
+				machine_msg_t *msg;
+				msg = kiwi_fe_write_close(
+					NULL,
+					YB_KIWI_FE_CLOSE_ONLY_CLOSE_COMPLETE,
+					"", 1);
+
+				if (msg == NULL) {
+					return OD_ESERVER_WRITE;
+				}
+
+				rc = machine_iov_add(relay->iov, msg);
 				retstatus = OD_SKIP;
-				od_debug(
-					&instance->logger,
-					"ingore closing prepared statement, report its closed",
-					client, server, "statement: %.*s",
-					name_len, name);
 
-				machine_msg_t *pmsg;
-				pmsg = kiwi_be_write_close_complete(NULL);
-
-				rc = od_write(&client->io, pmsg);
 				if (rc == -1) {
 					od_error(&instance->logger,
-						 "close report", NULL, server,
-						 "write error: %s",
-						 od_io_error(&server->io));
-					return OD_ECLIENT_WRITE;
+						 "rewrite close", client,
+						 server, "out of memory");
+					machine_msg_free(msg);
+					return OD_EOOM;
 				}
+			} else if (type == KIWI_FE_CLOSE_PORTAL) {
+				if (yb_od_parse_queue_enqueue_portal_close(
+					    &server->parse_queue) == -1)
+					return OD_EOOM;
 			}
 
 			if (instance->config.log_query ||
@@ -1924,19 +2267,6 @@ static od_frontend_status_t od_frontend_remote_client(od_relay_t *relay,
 		break;
 	default:
 		break;
-	}
-
-	/* If the retstatus is not SKIP */
-	if (route->rule->pool->reserve_prepared_statement && forwarded != 1) {
-		msg = kiwi_fe_copy_msg(msg, data, size);
-		int rc = od_write(&server->io, msg);
-		if (rc == -1) {
-			od_error(&instance->logger, "error while forwarding",
-				client, server, "Got error while forwarding the packet");
-			return OD_ESERVER_WRITE;
-		}
-
-		retstatus = OD_SKIP;
 	}
 
 	/* update server stats */
@@ -2113,8 +2443,10 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 		if (status == OD_ATTACH) {
 			uint32_t catchup_timeout = route->rule->catchup_timeout;
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
-			kiwi_var_t *timeout_var =
-				yb_kiwi_vars_get(&client->vars, "odyssey_catchup_timeout");
+			/* YB: This is never expected to get a variable */
+			kiwi_var_t *timeout_var = yb_kiwi_vars_get(
+				&client->yb_vars_session,
+				"odyssey_catchup_timeout");
 #else
 			kiwi_var_t *timeout_var =
 				kiwi_vars_get(&client->vars,
@@ -2231,6 +2563,20 @@ static od_frontend_status_t od_frontend_remote(od_client_t *client)
 
 			/* retry read operation after attach */
 			continue;
+		} else if (status == OD_WAIT_SYNC) {
+			/*
+			 * YB: Park the client read by removing its FD from epoll
+			 * so co-routine doesn't get woken up for any bytes the client
+			 * pipelines after the Sync.
+			 */
+			int rc = od_io_read_stop(client->relay.src);
+			if (rc != 0) {
+				od_error(&instance->logger, "wait sync", client, server,
+					"failed to stop client read: %s",
+					od_io_error(client->relay.src));
+				return OD_ECLIENT_READ;
+			}
+			status = OD_OK;
 		} else if (status != OD_OK) {
 			break;
 		}
@@ -2291,7 +2637,7 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 	case OD_OK:
 		/* graceful disconnect or kill */
 		if (instance->config.log_session) {
-			od_log(&instance->logger, context, client, server,
+			yb_od_session(&instance->logger, context, client, server,
 			       "client disconnected (route %s.%s)",
 			       route->rule->db_name, route->rule->user_name);
 		}
@@ -2325,13 +2671,23 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 	case OD_EATTACH_TOO_MANY_CONNECTIONS:
 		assert(server == NULL);
 		assert(client->route != NULL);
-		od_frontend_fatal(
-			client, KIWI_TOO_MANY_CONNECTIONS,
-			"too many active clients for user (pool_size for "
-			"user %s.%s reached %d)",
-			client->startup.database.value,
-			client->startup.user.value,
-			client->rule != NULL ? client->rule->pool->size : -1);
+		if (instance->config.yb_enable_multi_route_pool) {
+			od_frontend_fatal(
+				client, KIWI_TOO_MANY_CONNECTIONS,
+				"too many active clients across all pools, so no space for "
+				"pool %s.%s reached max connections limit %d",
+				client->startup.database.value,
+				client->startup.user.value,
+				instance->config.yb_ysql_max_connections);
+		} else {
+			od_frontend_fatal(
+				client, KIWI_TOO_MANY_CONNECTIONS,
+				"too many active clients for user (pool_size for "
+				"user %s.%s reached %d)",
+				client->startup.database.value,
+				client->startup.user.value,
+				client->rule != NULL ? client->rule->pool->size : -1);
+		}
 		break;
 
 	case OD_ECLIENT_READ:
@@ -2347,13 +2703,36 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 		       od_frontend_status_to_str(status));
 		if (!client->server)
 			break;
-		rc = od_reset(server);
-		if (rc != 1) {
-			/* close backend connection */
-			od_log(&instance->logger, context, client, server,
-			       "reset unsuccessful, closing server connection");
-			od_router_close(router, client);
-			break;
+		/*
+		 * Since client has been disconnected, if IOV buffer has pending data, that means
+		 * write socket buffer got full at some point. So we want to avoid writing any new packet
+		 * on the server socket whether from od_reset or terminate packet to avoid TCP deadlock.
+		 * TODO(mkumar): GH#29417: Make conn mgr consume results from server socket even when
+		 * server is synchronized. Currently od_reset consumes the results but until only server is
+		 * not synchronized.
+		 */
+		if (server->relay.iov != NULL && machine_iov_pending(server->relay.iov)) {
+			od_debug(&instance->logger, context, client, server,
+					 "Client disconnected and server's IOV buffer has pending data on it. "
+					 "Directly closing the server socket without sending terminate packet.");
+			/*
+			 * TODO(mkumar): GH#29459: Sending 'terminate' packet causes deadlock. Sending 'Sync'
+			 * in order to reuse the connection can also cause deadlock. Need to investigate more.
+			 * Therefore directly closing the socket and marking the server offline will cleanup
+			 * the server in od_router_detach and thus killing the backend connection as well.
+			 */
+			od_io_close(&server->io);
+			server->offline = true;
+		}
+		else {
+			rc = od_reset(server);
+			if (rc != 1) {
+				/* close backend connection */
+				od_log(&instance->logger, context, client, server,
+					   "reset unsuccessful, closing server connection");
+				od_router_close(router, client);
+				break;
+			}
 		}
 		/* push server to router server pool */
 		od_router_detach(router, client);
@@ -2417,7 +2796,8 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 		od_error(&instance->logger, context, client, server,
 				"deploy error: %s, status %s", client->deploy_err->message,
 				od_frontend_status_to_str(status));
-		od_frontend_fatal(client, client->deploy_err->code, client->deploy_err->message);
+		od_frontend_fatal(client, client->deploy_err->code, "%s",
+				  client->deploy_err->message);
 		/* close backend connection */
 		od_router_close(router, client);
 		break;
@@ -2432,15 +2812,18 @@ static void od_frontend_cleanup(od_client_t *client, char *context,
 
 static void od_application_name_add_host(od_client_t *client)
 {
+	/* YB: This is expected to never get executed */
 	if (client == NULL || client->io.io == NULL)
 		return;
+	od_instance_t *instance = client->global->instance;
+
 	char app_name_with_host[KIWI_MAX_VAR_SIZE];
 	char peer_name[KIWI_MAX_VAR_SIZE];
 	int app_name_len = 7;
 	char *app_name = "unknown";
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
-	kiwi_var_t *app_name_var =
-		yb_kiwi_vars_get(&client->vars, "application_name");
+	kiwi_var_t *app_name_var = yb_kiwi_vars_get(
+		&client->yb_vars_session, "application_name");
 #else
 	kiwi_var_t *app_name_var =
 		kiwi_vars_get(&client->vars, KIWI_VAR_APPLICATION_NAME);
@@ -2455,9 +2838,12 @@ static void od_application_name_add_host(od_client_t *client)
 	int length =
 		od_snprintf(app_name_with_host, KIWI_MAX_VAR_SIZE, "%.*s - %s",
 			    app_name_len, app_name, peer_name);
+	if (length >= KIWI_MAX_VAR_SIZE) {
+		length = KIWI_MAX_VAR_SIZE - 1;
+	}
 #ifndef YB_GUC_SUPPORT_VIA_SHMEM
-	kiwi_vars_update(&client->vars, "application_name", 17,
-		      app_name_with_host, length + 1); // return code ignored
+	kiwi_vars_update(&client->yb_vars_session, "application_name", 17,
+			 app_name_with_host, length + 1); // return code ignored
 #else
 	kiwi_vars_set(&client->vars, KIWI_VAR_APPLICATION_NAME,
 		      app_name_with_host,
@@ -2480,7 +2866,7 @@ int yb_clean_shmem(od_client_t *client, od_server_t *server)
 	msg = kiwi_fe_write_set_client_id(NULL, -client->client_id);
 
 	/* Send `SET SESSION PARAMETER` packet. */
-	rc = od_write(&server->io, msg);
+	rc = od_write(&server->io, &msg);
 	if (rc == -1) {
 		od_debug(&instance->logger, "clean shared memory", client, server,
 			 "Unable to send `SET SESSION PARAMETER` packet");
@@ -2534,7 +2920,7 @@ void od_frontend(void *arg)
 	if (instance->config.log_session) {
 		od_getpeername(client->io.io, client->peer,
 			       OD_CLIENT_MAX_PEERLEN, 1, 1);
-		od_log(&instance->logger, "startup", client, NULL,
+		yb_od_session(&instance->logger, "startup", client, NULL,
 		       "new client connection %s", client->peer);
 	}
 
@@ -2627,6 +3013,35 @@ void od_frontend(void *arg)
 	char client_ip[64];
 	od_getpeername(client->io.io, client_ip, sizeof(client_ip), 1, 0);
 
+	/*
+	 * YB: Logical client's ip addr and port are set as GUC's in startup packet, so
+	 * that on every attach they remain updated on the backend. The GUC's are used
+	 * to update pg_stat_activity view.
+	 * Client hostname GUC is updated by doing DNS lookup on the client ip addr in postgres
+	 * during authentication and parameter status is returned to cache it client struct as
+	 * done for any other startup guc.
+	 */
+	if (client_ip[0] != '\0' && client_ip[0] != '<') {
+		char client_port[8];
+		od_getpeername(client->io.io, client_port,
+			       sizeof(client_port), 0, 1);
+
+		kiwi_vars_update(&client->yb_startup_settings,
+				 YB_YCM_CLIENT_ADDR,
+				 sizeof(YB_YCM_CLIENT_ADDR),
+				 client_ip,
+				 strlen(client_ip) + 1);
+
+		kiwi_vars_update(&client->yb_startup_settings,
+				 YB_YCM_CLIENT_PORT,
+				 sizeof(YB_YCM_CLIENT_PORT),
+				 client_port,
+				 strlen(client_port) + 1);
+		od_debug(&instance->logger, "startup", client, NULL,
+				 "injected " YB_YCM_CLIENT_ADDR " = %s, " YB_YCM_CLIENT_PORT " = %s",
+				 client_ip, client_port);
+	}
+
 	/* client authentication */
 	if (rc == OK_RESPONSE)
 		rc = od_auth_frontend(client);
@@ -2673,55 +3088,6 @@ void od_frontend(void *arg)
 	od_router_status_t router_status;
 	router_status = od_router_route(router, client);
 
-	od_route_t *route = (od_route_t *)client->route;
-	od_route_lock(route);
-
-	/* If the client's version is greater than existing maximum version
-	 * for pool,mark all existing idle and active backends for removal.
-	 */
-
-	const char *version_matching_flag =
-		getenv("YB_YSQL_CONN_MGR_VERSION_MATCHING");
-	version_matching = version_matching_flag != NULL &&
-			   strcmp(version_matching_flag, "true") == 0;
-
-	const char *version_matching_connect_higher_version_flag = getenv(
-		"YB_YSQL_CONN_MGR_VERSION_MATCHING_CONNECT_HIGHER_VERSION");
-	version_matching_connect_higher_version =
-		version_matching_connect_higher_version_flag &&
-		strcmp(version_matching_connect_higher_version_flag, "true") ==
-			0;
-
-	if (version_matching && client->logical_client_version >
-	    route->max_logical_client_version) {
-		od_debug(
-			&instance->logger, "auth backend", client, NULL,
-			"invalidate all existing active and idle backends of the route"
-			", with user = %s, db = %s, having %d idle backends and %d active backends",
-			(char *)route->yb_user_name,
-			(char *)route->yb_database_name,
-			route->server_pool.count_idle,
-			route->server_pool.count_active);
-		route->max_logical_client_version =
-			client->logical_client_version;
-		od_list_t *target = &route->server_pool.idle;
-		od_list_t *i, *n;
-		od_list_foreach_safe(target, i, n)
-		{
-			od_server_t *server_idle =
-				od_container_of(i, od_server_t, link);
-			server_idle->marked_for_close = true;
-		}
-		target = &route->server_pool.active;
-		od_list_foreach_safe(target, i, n)
-		{
-			od_server_t *server_active =
-				od_container_of(i, od_server_t, link);
-			server_active->marked_for_close = true;
-		}
-	}
-	od_route_unlock(route);
-
 	/* routing is over */
 	od_atomic_u32_dec(&router->clients_routing);
 
@@ -2731,14 +3097,19 @@ void od_frontend(void *arg)
 			od_application_name_add_host(client);
 		}
 
+		/*
+		 * YB: We never specify any variable in route->rule->vars,
+		 * so this code is not needed and is hence commented out
 		//override clients pg options if configured
-		rc = kiwi_vars_override(&client->vars, &route->rule->vars);
+		rc = kiwi_vars_override(&client->yb_vars_session,
+					&route->rule->vars);
 		if (rc == -1) {
 			goto cleanup;
 		}
+		 */
 
 		if (instance->config.log_session) {
-			od_log(&instance->logger, "startup", client, NULL,
+			yb_od_session(&instance->logger, "startup", client, NULL,
 			       "route '%s.%s' to '%s.%s'",
 			       client->startup.database.value,
 			       client->startup.user.value, route->rule->db_name,
@@ -2828,7 +3199,7 @@ void od_frontend(void *arg)
 	}
 
 	/* setup client and run main loop */
-	route = client->route;
+	od_route_t *route = client->route;
 
 	od_frontend_status_t status;
 	status = OD_UNDEF;
@@ -2898,6 +3269,12 @@ int yb_execute_on_control_connection(od_client_t *client,
 			control_conn_client, NULL,
 			"failed to allocate internal client for the control connection");
 		goto failed_to_acquire_control_connection;
+	}
+
+	if (client->startup.replication.value_len != 0) {
+		yb_kiwi_var_set(&control_conn_client->startup.replication,
+			client->startup.replication.value,
+			client->startup.replication.value_len);
 	}
 
 	/* set control connection route user and database */
@@ -3027,7 +3404,7 @@ static inline int yb_od_frontend_error_fwd(od_client_t *client)
 				     hint_len, error.message, strlen(error.message));
 	if (msg == NULL)
 		return -1;
-	return od_write(&client->io, msg);
+	return od_write(&client->io, &msg);
 }
 
 int yb_auth_via_auth_backend(od_client_t *client)
@@ -3054,6 +3431,12 @@ int yb_auth_via_auth_backend(od_client_t *client)
 			client, NULL,
 			"failed to allocate internal client for the auth backend");
 		goto failed_to_acquire_auth_backend;
+	}
+
+	if (client->startup.replication.value_len != 0) {
+		yb_kiwi_var_set(&control_conn_client->startup.replication,
+			client->startup.replication.value,
+			client->startup.replication.value_len);
 	}
 
 	/*
@@ -3152,9 +3535,10 @@ int yb_auth_via_auth_backend(od_client_t *client)
 	rc = od_backend_connect(server, "auth backend", NULL,
 							control_conn_client);
 	/*Store the client's logical_client_version as auth backend's logical_client_version*/
-	od_debug(&instance->logger, "auth backend", control_conn_client, server,
-		 "auth's backend logical client version = %d", server->logical_client_version);
-	client->logical_client_version = server->logical_client_version;
+	od_debug(&instance->logger, "auth backend", client, server,
+		 "setting client's logical client version to %" PRId64,
+		 server->yb_logical_client_version);
+	client->yb_logical_client_version = server->yb_logical_client_version;
 
 	control_conn_client->yb_is_authenticating = false;
 	if (rc == NOT_OK_RESPONSE) {

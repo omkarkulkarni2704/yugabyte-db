@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: savepoint_create
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/savepoint_create/
 type: docs
 ---
 
@@ -95,5 +97,5 @@ SELECT * FROM SAMPLE;
 
 ## See also
 
-- [`ROLLBACK TO`](../savepoint_rollback)
-- [`RELEASE`](../savepoint_release)
+- [ROLLBACK TO](../savepoint_rollback)
+- [RELEASE](../savepoint_release)

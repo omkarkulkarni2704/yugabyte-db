@@ -9,13 +9,16 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
+import com.yugabyte.yw.common.gflags.GFlagsUtil;
 import com.yugabyte.yw.common.gflags.SpecificGFlags;
 import com.yugabyte.yw.common.inject.StaticInjectorHolder;
 import com.yugabyte.yw.common.password.PasswordPolicyService;
 import com.yugabyte.yw.controllers.handlers.UniverseCRUDHandler;
 import com.yugabyte.yw.controllers.handlers.UniverseTableHandler;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent.MultiTenancyConfig;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.PitrConfig;
 import com.yugabyte.yw.models.Schedule;
@@ -25,6 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.StringUtils;
 import org.yb.CommonTypes.TableType;
 
@@ -46,9 +50,9 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
 
   public String ycqlPassword;
 
-  public CommunicationPorts communicationPorts = new CommunicationPorts();
-
   public ServerType configureServer;
+
+  @Nullable public MultiTenancyConfig multiTenancy;
 
   public Map<UUID, SpecificGFlags> connectionPoolingGflags = new HashMap<>();
 
@@ -95,7 +99,7 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
             BAD_REQUEST, "Cannot enable YSQL if it was disabled earlier.");
       } else if ((communicationPorts.ysqlServerHttpPort != universePorts.ysqlServerHttpPort
               || communicationPorts.ysqlServerRpcPort != universePorts.ysqlServerRpcPort)
-          && userIntent.providerType.equals(CloudType.kubernetes)) {
+          && Util.isKubernetesBased(userIntent)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot change YSQL ports on k8s universe.");
       } else if ((enableYSQLAuth != userIntent.enableYSQLAuth)
@@ -107,6 +111,17 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
           && !StringUtils.isEmpty(ysqlPassword)) {
         throw new PlatformServiceException(
             BAD_REQUEST, "Cannot set password while YSQL auth is disabled.");
+      } else if (isFirstTry
+          && enableYSQL
+          && userIntent.enableYSQLAuth
+          && !enableYSQLAuth
+          && (GFlagsUtil.hasYsqlHbaGFlags(universe.getUniverseDetails().clusters)
+              || !GFlagsUtil.getYsqlHbaHelmOverrides(
+                      userIntent.universeOverrides, userIntent.azOverrides)
+                  .isEmpty())) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Cannot disable YSQL auth while ysql_hba_conf_csv or ysql_hba_conf is set.");
       } else if (communicationPorts.ysqlServerHttpPort == communicationPorts.ysqlServerRpcPort
           || communicationPorts.ysqlServerRpcPort == communicationPorts.internalYsqlServerRpcPort
           || communicationPorts.internalYsqlServerRpcPort
@@ -148,6 +163,7 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
               BAD_REQUEST, "Cannot disable YSQL if connection pooling is enabled");
         }
       }
+      validateMultiTenancy(universe, enableYSQL, runtimeConfGetter);
     } else if (configureServer.equals(ServerType.YQLSERVER)) {
       if (changeInYsql) {
         throw new PlatformServiceException(
@@ -170,6 +186,15 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
             BAD_REQUEST, "Cannot set password while YCQL auth is disabled.");
       } else if (communicationPorts.yqlServerHttpPort == communicationPorts.yqlServerRpcPort) {
         throw new PlatformServiceException(BAD_REQUEST, "All YCQL ports must be different.");
+      } else if (!runtimeConfGetter.getConfForScope(
+              universe, UniverseConfKeys.multitenancySkipYcqlPrecheck)
+          && enableYCQL
+          && userIntent.isQosEnabled()) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Universe %s cannot enable YCQL endpoint as multi-tenancy is enabled.",
+                universe.getName()));
       } else if (!enableYCQL) {
         if (!runtimeConfGetter.getConfForScope(universe, UniverseConfKeys.allowDisableDBApis)) {
           throw new PlatformServiceException(
@@ -253,6 +278,76 @@ public class ConfigureDBApiParams extends UpgradeTaskParams {
     if (tables.stream().anyMatch(t -> t.tableType.equals(TableType.YQL_TABLE_TYPE))) {
       throw new PlatformServiceException(BAD_REQUEST, "Cannot disable YCQL if any tables exists");
     }
+  }
+
+  private void validateMultiTenancy(
+      Universe universe, boolean enableYSQL, RuntimeConfGetter runtimeConfGetter) {
+    if (multiTenancy == null) {
+      return;
+    }
+    if (multiTenancy.isEnableQos()) {
+      if (!runtimeConfGetter.getConfForScope(universe, UniverseConfKeys.allowMultiTenancy)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Multi-tenancy is not allowed. Please set runtime flag"
+                + " 'yb.universe.allow_multi_tenancy' to true.");
+      }
+      if (!enableYSQL) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Universe %s will undergo disable YSQL, cannot enable multi-tenancy",
+                universe.getName()));
+      }
+      boolean skipYcqlPrecheck =
+          runtimeConfGetter.getConfForScope(
+              universe, UniverseConfKeys.multitenancySkipYcqlPrecheck);
+      if (!skipYcqlPrecheck
+          && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYCQL) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            String.format(
+                "Universe %s has YCQL endpoint enabled, cannot enable multi-tenancy",
+                universe.getName()));
+      }
+      if (com.yugabyte.yw.common.Util.compareYBVersions(
+              universe.getUniverseDetails().getPrimaryCluster().userIntent.ybSoftwareVersion,
+              com.yugabyte.yw.common.Util.MULTITENANCY_SUPPORTED_DB_VERSION_STABLE,
+              com.yugabyte.yw.common.Util.MULTITENANCY_SUPPORTED_DB_VERSION_PREVIEW,
+              true)
+          < 0) {
+        throw new PlatformServiceException(
+            BAD_REQUEST,
+            "Current software version is below minimum supported DB version for multi-tenancy.");
+      }
+      for (Cluster cluster : universe.getUniverseDetails().clusters) {
+        if (Util.isKubernetesBased(cluster)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Multi-tenancy QoS is not supported for Kubernetes universes.");
+        }
+        if (Util.checkAnyProviderMatches(cluster, providerType -> providerType != CloudType.onprem)
+            && !cluster.userIntent.isCpuCgroupConfigured()) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              "CPU cgroup must be configured on the universe before enabling QoS. "
+                  + "Ensure cgroup provisioning is completed first.");
+        }
+      }
+      if (multiTenancy.getQosMaxDbCpuPercent() != null
+          && (multiTenancy.getQosMaxDbCpuPercent() <= 0.0
+              || multiTenancy.getQosMaxDbCpuPercent() > 100.0)) {
+        throw new PlatformServiceException(
+            BAD_REQUEST, "QoS max db cpu percent should be between 0 and 100( inclusive ).");
+      }
+    }
+  }
+
+  public boolean hasMultiTenancyChange(Universe universe) {
+    if (multiTenancy == null) {
+      return false;
+    }
+    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
+    return !multiTenancy.equals(userIntent.getMultiTenancy());
   }
 
   public static class Converter extends BaseConverter<ConfigureDBApiParams> {}

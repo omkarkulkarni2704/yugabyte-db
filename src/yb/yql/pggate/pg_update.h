@@ -25,15 +25,17 @@ namespace yb::pggate {
 class PgUpdate final : public PgStatementLeafBase<PgDmlWrite, StmtOp::kUpdate> {
  public:
   static Result<std::unique_ptr<PgUpdate>> Make(
-      const PgSession::ScopedRefPtr& pg_session, const PgObjectId& table_id, bool is_region_local,
-      YbcPgTransactionSetting transaction_setting) {
+      const PgSessionPtr& pg_session, const PgObjectId& table_id,
+      const YbcPgTableLocalityInfo& locality_info,
+      YbcPgTransactionSetting transaction_setting,
+      const YbcPgSkipIntentsOptimizationInfo& skip_intents_info) {
     std::unique_ptr<PgUpdate> result{new PgUpdate{pg_session, transaction_setting}};
-    RETURN_NOT_OK(result->Prepare(table_id, is_region_local));
+    RETURN_NOT_OK(result->Prepare(table_id, locality_info, skip_intents_info));
     return result;
   }
 
  private:
-  PgUpdate(const PgSession::ScopedRefPtr& pg_session, YbcPgTransactionSetting transaction_setting)
+  PgUpdate(const PgSessionPtr& pg_session, YbcPgTransactionSetting transaction_setting)
       : BaseType(pg_session, transaction_setting) {}
 
   PgsqlWriteRequestPB::PgsqlStmtType stmt_type() const override {

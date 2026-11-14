@@ -47,7 +47,6 @@
 /* YB includes */
 #include "access/sysattr.h"
 #include "access/xact.h"
-#include "access/yb_scan.h"
 #include "catalog/pg_opfamily.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -116,7 +115,7 @@ IndexNext(IndexScanState *node)
 
 	/*
 	 * YB relation scans are optimized for the "Don't care about order"
-	 * direction.
+	 * direction (see create_index_path).
 	 */
 	if (IsYBRelation(node->ss.ss_currentRelation) &&
 		ScanDirectionIsNoMovement(((IndexScan *) node->ss.ps.plan)->indexorderdir))
@@ -167,7 +166,7 @@ IndexNext(IndexScanState *node)
 		IndexScan  *plan;
 
 		scandesc->yb_exec_params = &estate->yb_exec_params;
-		scandesc->yb_exec_params->rowmark = -1;
+		scandesc->yb_exec_params->rowmark = YBC_NO_ROW_MARK;
 
 		/* Add row marks. */
 		plan = castNode(IndexScan, node->ss.ps.plan);
@@ -1134,7 +1133,8 @@ ExecInitIndexScan(IndexScan *node, EState *estate, int eflags)
 		(eflags & EXEC_FLAG_YB_AGG_PARENT))
 	{
 		indexstate->yb_iss_might_recheck =
-			yb_index_might_recheck(currentRelation,
+			yb_index_might_recheck((Scan *) node,
+								   currentRelation,
 								   indexstate->iss_RelationDesc,
 								   false /* xs_want_itup */ ,
 								   indexstate->iss_ScanKeys,
@@ -1392,16 +1392,16 @@ ExecIndexBuildScanKeys(PlanState *planstate, Relation index,
 			if (IsA(leftop, FuncExpr)
 				&& ((FuncExpr *) leftop)->funcid == F_YB_HASH_CODE)
 			{
-				flags |= YB_SK_IS_HASHED;
+				flags |= YB_SK_SEARCHHASHCODE;
 			}
 
 			if (!(IsA(leftop, Var) &&
 				  ((Var *) leftop)->varno == INDEX_VAR)
-				&& ((flags & YB_SK_IS_HASHED) == 0))
+				&& ((flags & YB_SK_SEARCHHASHCODE) == 0))
 				elog(ERROR, "indexqual doesn't have key on left side");
 
 
-			if ((flags & YB_SK_IS_HASHED) != 0)
+			if ((flags & YB_SK_SEARCHHASHCODE) != 0)
 			{
 				varattno = InvalidAttrNumber;
 				opfamily = INTEGER_LSM_FAM_OID;
@@ -1540,14 +1540,14 @@ ExecIndexBuildScanKeys(PlanState *planstate, Relation index,
 				 */
 				if (IsA(leftop, FuncExpr)
 					&& ((FuncExpr *) leftop)->funcid == F_YB_HASH_CODE)
-					flags |= YB_SK_IS_HASHED;
+					flags |= YB_SK_SEARCHHASHCODE;
 
 				if (!(IsA(leftop, Var) &&
 					  ((Var *) leftop)->varno == INDEX_VAR)
-					&& ((flags & YB_SK_IS_HASHED) == 0))
+					&& ((flags & YB_SK_SEARCHHASHCODE) == 0))
 					elog(ERROR, "indexqual doesn't have key on left side");
 
-				if ((flags & YB_SK_IS_HASHED) != 0)
+				if ((flags & YB_SK_SEARCHHASHCODE) != 0)
 				{
 					varattno = InvalidAttrNumber;
 					opfamily = INTEGER_LSM_FAM_OID;
@@ -2062,10 +2062,13 @@ yb_init_index_scandesc(IndexScanState *node)
 
 		scandesc->yb_exec_params = &estate->yb_exec_params;
 		scandesc->yb_scan_plan = (Scan *) plan;
+		YbResetScanPushdownCxt(node->yb_iss_pushdown_cxt);
 		scandesc->yb_rel_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_rel_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->yb_iss_pushdown_cxt, estate,
+										   &plan->yb_rel_pushdown);
 		scandesc->yb_idx_pushdown =
-			YbInstantiatePushdownExprs(&plan->yb_idx_pushdown, estate);
+			YbInstantiateScanPushdownExprs(&node->yb_iss_pushdown_cxt, estate,
+										   &plan->yb_idx_pushdown);
 		scandesc->yb_aggrefs = node->yb_iss_aggrefs;
 		scandesc->yb_distinct_prefixlen = plan->yb_distinct_prefixlen;
 		scandesc->fetch_ybctids_only = false;

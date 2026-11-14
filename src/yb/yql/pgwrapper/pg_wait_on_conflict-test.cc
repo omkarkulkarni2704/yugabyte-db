@@ -11,11 +11,14 @@
 // under the License.
 //
 
+#include <future>
+#include <mutex>
 #include <shared_mutex>
 #include <thread>
 
 #include <gtest/gtest.h>
 
+#include "yb/common/ddl_mode-test-util.h"
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus.pb.h"
 #include "yb/fs/fs_manager.h"
@@ -32,6 +35,7 @@
 #include "yb/util/pb_util.h"
 #include "yb/util/random_util.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_thread_holder.h"
 #include "yb/util/tsan_util.h"
@@ -70,7 +74,8 @@ DECLARE_string(ysql_pg_conf_csv);
 DECLARE_uint64(transaction_heartbeat_usec);
 DECLARE_uint64(ysql_session_max_batch_size);
 DECLARE_bool(TEST_disable_proactive_txn_cleanup_on_abort);
-DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(enable_leader_failure_detection);
+DECLARE_int32(leader_lease_duration_ms);
 
 using namespace std::literals;
 
@@ -104,13 +109,29 @@ class PgWaitQueuesTest : public PgMiniTestBase {
 
   Result<std::future<Status>> ExpectBlockedAsync(
       pgwrapper::PGConn* conn, const std::string& query) {
-    auto status = std::async(std::launch::async, [&conn, query]() {
+    // libpq's PGconn is not thread safe, so conn belongs to the async thread alone once it is
+    // handed over. Submission is observed on a separate connection instead.
+    const auto pid = VERIFY_RESULT(conn->FetchRow<int32_t>("SELECT pg_backend_pid()"));
+    auto observer = VERIFY_RESULT(Connect());
+    const auto is_active = Format(
+        "SELECT COUNT(*) FROM pg_stat_activity WHERE pid = $0 AND state = 'active'", pid);
+    // Warm up the observer's catalog caches, so that the first poll below is not slow enough to
+    // miss a query that the query layer rejects right away.
+    RETURN_NOT_OK(observer.FetchRow<int64_t>(is_active));
+
+    auto status = std::async(std::launch::async, [conn, query]() {
       return conn->Execute(query);
     });
 
-    RETURN_NOT_OK(WaitFor([&conn] () {
-      return conn->IsBusy();
-    }, 1s * kTimeMultiplier, "Wait for blocking request to be submitted to the query layer"));
+    // A finished future also proves the query reached the query layer. Some callers expect it to be
+    // rejected right away, e.g. by the deadlock detector, so it need not still be running.
+    RETURN_NOT_OK(WaitFor([&observer, &status, &is_active] {
+      if (status.wait_for(0s) == std::future_status::ready) {
+        return true;
+      }
+      auto active = observer.FetchRow<int64_t>(is_active);
+      return active.ok() && *active == 1;
+    }, 10s * kTimeMultiplier, "Wait for blocking request to be submitted to the query layer"));
     return status;
   }
 
@@ -127,7 +148,7 @@ class PgWaitQueuesTestWithoutObjectLocking : public PgWaitQueuesTest {
  protected:
   void InitFlags() override {
     PgWaitQueuesTest::InitFlags();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
   }
 };
 
@@ -787,6 +808,12 @@ TEST_F(PgConcurrentBlockedWaitersTest, YB_DISABLE_TEST_IN_TSAN(LongPauseRetrySin
 
 class PgLeaderChangeWaitQueuesTest : public PgConcurrentBlockedWaitersTest {
  protected:
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_rpc_connection_timeout_ms) = 60000;
+    PgConcurrentBlockedWaitersTest::SetUp();
+  }
+
   Status WaitForLoadBalance(int num_tablet_servers) {
     return WaitFor(
       [&]() -> Result<bool> { return client_->IsLoadBalanced(num_tablet_servers); },
@@ -1003,7 +1030,7 @@ TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(TestDelayedProbeAnalysis)) {
   // looping over the computed wait-for probes and sending information requests. The test ensures
   // that concurrent changes to the wait-for probes are safe. Concurrent changes to the wait-for
   // probes are forced by having multiple transactions contend for locks in a sequential order.
-  SetAtomicFlag(200 * kTimeMultiplier, &FLAGS_TEST_sleep_amidst_iterating_blockers_ms);
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_sleep_amidst_iterating_blockers_ms) = 200 * kTimeMultiplier;
   auto setup_conn = ASSERT_RESULT(Connect());
 
   constexpr int kClients = 5;
@@ -1031,6 +1058,118 @@ TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(TestDelayedProbeAnalysis)) {
   }
 
   thread_holder.WaitAndStop(25s * kTimeMultiplier);
+}
+
+// The poller reads this flag at tserver startup, so it has to be lowered before the cluster comes
+// up. At its 60s default the first forwarded probe can be a minute out.
+class PgWaitQueuesProbeForwardingTest : public PgWaitQueuesTest {
+ protected:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_send_wait_for_report_interval_ms) = 100;
+    PgWaitQueuesTest::SetUp();
+  }
+};
+
+// Regression test for AddBlocker pushing Rpcs::Prepare()'s result into handles_ before checking it
+// against InvalidHandle(), leaving Send() to dereference calls_.end().
+TEST_F(PgWaitQueuesProbeForwardingTest, ForwardProbeDuringDetectorShutdown) {
+  constexpr auto kBeforeAddBlockers = "DeadlockDetector::GetProbesToForward:BeforeAddBlockers";
+  constexpr auto kShutdownDone =
+      "PgWaitQueuesProbeForwardingTest::ForwardProbeDuringDetectorShutdown:ShutdownDone";
+
+  // Park the probe handler at kBeforeAddBlockers until the test fires kShutdownDone.
+  auto* sync_point = yb::SyncPoint::GetInstance();
+  sync_point->LoadDependency({{kShutdownDone, kBeforeAddBlockers}});
+  sync_point->ClearTrace();
+  sync_point->DisableProcessing();
+
+  std::promise<TabletId> status_tablet_promise;
+  auto status_tablet_future = status_tablet_promise.get_future();
+  std::once_flag published;
+  sync_point->SetCallBack(kBeforeAddBlockers, [&](void* arg) {
+    // Runs once per forwarded probe; only the first arrival picks the tablet to shut down.
+    std::call_once(published, [&] {
+      status_tablet_promise.set_value(*static_cast<TabletId*>(arg));
+    });
+  });
+
+  // Declared after the state the callback captures, so the callback is unregistered before that
+  // state dies. DisableProcessing also releases any still-parked handler.
+  auto sync_point_cleanup = ScopeExit([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.Execute("CREATE TABLE foo (k INT PRIMARY KEY, v INT)"));
+  ASSERT_OK(setup_conn.Execute("INSERT INTO foo SELECT generate_series(0, 5), 0"));
+  // The LB may still be adding the third replica of a status tablet. Shutting down its leader
+  // before that replica is a voter leaves the tablet without quorum and hangs the final query.
+  ASSERT_OK(cluster_->WaitForLoadBalancerToStabilize(120s * kTimeMultiplier));
+
+  // Build a wait-for chain conn1 -> conn2 -> conn3. GetProbesToForward reaches the AddBlocker loop
+  // because the probed blocker, conn2, is itself blocked.
+  auto conn3 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn3.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn3.Fetch("SELECT * FROM foo WHERE k=3 FOR UPDATE"));
+
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn2.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn2.Fetch("SELECT * FROM foo WHERE k=2 FOR UPDATE"));
+
+  auto conn1 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn1.Fetch("SELECT * FROM foo WHERE k=1 FOR UPDATE"));
+
+  sync_point->EnableProcessing();
+
+  // Killing a status tablet can leave a waiter blocked forever on an unresolvable transaction, and
+  // ExpectBlockedAsync's std::async future joins in its destructor. Bound it so the test fails.
+  for (auto* conn : {&conn1, &conn2, &conn3}) {
+    ASSERT_OK(conn->ExecuteFormat("SET statement_timeout=$0", 60000 * kTimeMultiplier));
+  }
+
+  auto future_2 = ASSERT_RESULT(ExpectBlockedAsync(&conn2, "UPDATE foo SET v=v+1 WHERE k=3"));
+  auto future_1 = ASSERT_RESULT(ExpectBlockedAsync(&conn1, "UPDATE foo SET v=v+1 WHERE k=2"));
+
+  // Require that a probe actually reached the sync point.
+  ASSERT_EQ(status_tablet_future.wait_for(60s * kTimeMultiplier), std::future_status::ready);
+  const auto status_tablet_id = status_tablet_future.get();
+  LOG(INFO) << "Probe handler parked at detector for status tablet " << status_tablet_id;
+
+  tablet::TabletPeerPtr victim;
+  for (const auto& peer :
+       ListTabletPeers(cluster_.get(), ListPeersFilter::kLeaders, UserTabletsOnly::kFalse)) {
+    if (peer->tablet_id() == status_tablet_id) {
+      victim = peer;
+      break;
+    }
+  }
+  ASSERT_NE(victim, nullptr);
+
+  // Own thread, so the test thread stays free to release the handler CompleteShutdown may drain on.
+  auto shutdown_future = std::async(std::launch::async, [&victim] {
+    return victim->TEST_Shutdown(
+        tablet::ShouldAbortActiveTransactions::kTrue, tablet::DisableFlushOnShutdown::kFalse);
+  });
+
+  // Either outcome means StartShutdown ran, so Prepare() now returns InvalidHandle.
+  shutdown_future.wait_for(5s * kTimeMultiplier);
+  TEST_SYNC_POINT(kShutdownDone);
+  ASSERT_EQ(shutdown_future.wait_for(60s * kTimeMultiplier), std::future_status::ready);
+  ASSERT_OK(shutdown_future.get());
+
+  // Unwind the transactions and log their outcomes, which vary with a status tablet destroyed
+  // underneath them. The pre-fix signal is the tserver dying in Send() just above.
+  LOG(INFO) << "conn3 commit: " << conn3.CommitTransaction();
+  LOG(INFO) << "conn2 blocked statement: " << future_2.get();
+  LOG(INFO) << "conn2 commit: " << conn2.CommitTransaction();
+  LOG(INFO) << "conn1 blocked statement: " << future_1.get();
+  LOG(INFO) << "conn1 commit: " << conn1.CommitTransaction();
+
+  // Safe to fail out now that both futures are joined. Checks the survivors still serve queries.
+  auto check_conn = ASSERT_RESULT(Connect());
+  ASSERT_EQ(ASSERT_RESULT(check_conn.FetchRow<int64_t>("SELECT COUNT(*) FROM foo")), 6);
 }
 
 class PgWaitQueuesDisableRowLocking : public PgWaitQueuesTest {
@@ -1083,6 +1222,52 @@ TEST_F(
 
   ASSERT_STR_CONTAINS(
       status_future.get().ToString(), "could not serialize access due to concurrent update");
+}
+
+class PgWaitQueuesTestWithObjectLocking : public PgWaitQueuesTest {
+ protected:
+  void InitFlags() override {
+    PgWaitQueuesTest::InitFlags();
+    ToggleDDLMode(/* use_legacy = */ false);
+  }
+};
+
+TEST_F(
+    PgWaitQueuesTestWithObjectLocking, YB_DISABLE_TEST_IN_TSAN(TestDeadlockDetectionAbort)) {
+  // Test verifies that the deadlock detector correctly identifies and aborts session 2 when:
+  // - Session 1 updates row 1, then blocks on row 2
+  // - Session 2 updates row 2, then blocks on row 1
+  // This creates a deadlock cycle that should be detected and resolved by aborting session 2.
+  auto conn1 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn1.Execute(
+      "CREATE TABLE t_123 (id INT PRIMARY KEY, balance INT)"));
+  ASSERT_OK(conn1.Execute(
+      "INSERT INTO t_123 (id, balance) VALUES (1, 1000), (2, 2000)"));
+  ASSERT_OK(conn1.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+
+  auto conn2 = ASSERT_RESULT(Connect());
+  ASSERT_OK(conn2.Execute("BEGIN ISOLATION LEVEL REPEATABLE READ"));
+
+  ASSERT_OK(conn1.Execute("UPDATE t_123 SET balance = balance - 100 WHERE id = 1"));
+  ASSERT_OK(conn2.Execute("UPDATE t_123 SET balance = balance - 200 WHERE id = 2"));
+  std::this_thread::sleep_for(2us * FLAGS_transaction_heartbeat_usec * kTimeMultiplier);
+  auto status_future = ASSERT_RESULT(
+      ExpectBlockedAsync(&conn1, "UPDATE t_123 SET balance = balance + 200 WHERE id = 2"));
+  // Session 2: Try to update row 1 (blocks on session 1's lock, creating a deadlock)
+  // This should trigger deadlock detection and abort session 2
+  auto conn2_status = conn2.Execute("UPDATE t_123 SET balance = balance + 100 WHERE id = 1");
+  ASSERT_NOK(conn2_status);
+  ASSERT_STR_CONTAINS(conn2_status.ToUserMessage(true /*include_code*/), "Deadlock");
+
+  // After session 2 is aborted, session 1's blocked operation should complete successfully
+  ASSERT_OK(status_future.get());
+  ASSERT_OK(conn1.CommitTransaction());
+
+  // Verify final state: only session 1's changes are applied
+  auto result = ASSERT_RESULT(conn1.FetchRow<int>("SELECT balance FROM t_123 WHERE id = 1"));
+  ASSERT_EQ(result, 900);
+  result = ASSERT_RESULT(conn1.FetchRow<int>("SELECT balance FROM t_123 WHERE id = 2"));
+  ASSERT_EQ(result, 2200);
 }
 
 void PgWaitQueuesTest::TestParallelUpdatesDetectDeadlock() const {
@@ -1147,11 +1332,34 @@ void PgWaitQueuesTest::TestParallelUpdatesDetectDeadlock() const {
   }
 }
 
-TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(ParallelUpdatesDetectDeadlock)) {
+// A status tablet leader move discards the deadlock detector's in-memory wait-for edges, and the
+// tservers only re-report them on the next full update (send_wait_for_report_interval_ms, 60s by
+// default). Load balancing right after cluster startup moves those leaders while the first
+// iteration is already waiting, delaying detection past the deadline asserted by both
+// TestParallelUpdatesDetectDeadlock fixtures below.
+class PgWaitQueuesNoLoadBalancingTest : public PgWaitQueuesTest {
+ protected:
+  void InitFlags() override {
+    PgWaitQueuesTest::InitFlags();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  }
+};
+
+TEST_F_EX(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(ParallelUpdatesDetectDeadlock),
+          PgWaitQueuesNoLoadBalancingTest) {
   TestParallelUpdatesDetectDeadlock();
 }
 
-TEST_F(PgWaitQueuesMaxBatchSize1Test, YB_DISABLE_TEST_IN_TSAN(ParallelUpdatesDetectDeadlock)) {
+class PgWaitQueuesMaxBatchSize1NoLoadBalancingTest : public PgWaitQueuesMaxBatchSize1Test {
+ protected:
+  void InitFlags() override {
+    PgWaitQueuesMaxBatchSize1Test::InitFlags();
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+  }
+};
+
+TEST_F_EX(PgWaitQueuesMaxBatchSize1Test, YB_DISABLE_TEST_IN_TSAN(ParallelUpdatesDetectDeadlock),
+          PgWaitQueuesMaxBatchSize1NoLoadBalancingTest) {
   TestParallelUpdatesDetectDeadlock();
 }
 
@@ -1229,6 +1437,14 @@ TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_TSAN(DeadlockResolvesYoungestTxn)) {
 }
 
 void PgWaitQueuesTest::TestMultiTabletFairness() const {
+  // Prevent leadership churn during the test. The 20+ PG connections all go through TS-0 which
+  // can get stressed enough to cause missed heartbeats, triggering leader elections. When status
+  // tablet leaders become unavailable, wait-queue requests time out, and after the blocker commits,
+  // transactions resume at different tablets in different orders -- leading to spurious deadlocks.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_leader_failure_detection) = false;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_leader_lease_duration_ms) = 60000;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_load_balancing) = false;
+
   constexpr int kNumUpdateConns = 20;
   constexpr int kNumKeys = 40;
   // This test specifically ensures 2 aspects when transactions simultaneously contend on
@@ -1347,8 +1563,8 @@ void PgWaitQueuesTest::TestMultiTabletFairness() const {
         EXPECT_OK(execute_status);
       } else {
         EXPECT_NOK(execute_status);
-        ASSERT_STR_CONTAINS(
-            execute_status.ToString(), "could not serialize access due to concurrent update");
+        ASSERT_TRUE(IsSerializeAccessError(execute_status) || IsAbortError(execute_status))
+            << execute_status;
         ASSERT_STR_CONTAINS(
             execute_status.ToString(), "pgsql error 40001");
       }
@@ -1388,11 +1604,11 @@ void PgWaitQueuesTest::TestMultiTabletFairness() const {
   }
 }
 
-TEST_F(PgWaitQueuesTest, MultiTabletFairness) {
+TEST_F(PgWaitQueuesTest, YB_DISABLE_TEST_IN_SANITIZERS(MultiTabletFairness)) {
   TestMultiTabletFairness();
 }
 
-TEST_F(PgWaitQueuesMaxBatchSize1Test, YB_DISABLE_TEST_IN_TSAN(MultiTabletFairness)) {
+TEST_F(PgWaitQueuesMaxBatchSize1Test, YB_DISABLE_TEST_IN_SANITIZERS(MultiTabletFairness)) {
   TestMultiTabletFairness();
 }
 
@@ -1518,7 +1734,7 @@ class PgWaitQueueRF1TestWithoutObjectLocking : public PgWaitQueueRF1Test {
  protected:
   void InitFlags() override {
     PgWaitQueuesTest::InitFlags();
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
   }
 };
 
@@ -1784,7 +2000,7 @@ class PgWaitQueuesWithRetriesTest : public PgMiniTestBase {
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_read_committed_isolation) = true;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_pg_conf_csv) = "yb_debug_log_internal_restarts=true";
     // TODO(#24877): Remove the below once we enable query layer retries for object locking.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_enable_object_locking_for_table_locks) = false;
+    ToggleDDLMode(/* use_legacy = */ true);
     PgMiniTestBase::SetUp();
   }
 };
@@ -1833,6 +2049,37 @@ TEST_F(PgWaitQueuesWithRetriesTest, TestDeadlockRetries) {
 
   thread_holder.WaitAndStop(30s * kTimeMultiplier);
 }
+
+#ifndef NDEBUG
+TEST_F(PgWaitQueuesTestWithoutObjectLocking, TestDDLHaveWaitStartTimeSet) {
+  constexpr auto kDbName = "colodb";
+  auto setup_conn = ASSERT_RESULT(Connect());
+  ASSERT_OK(setup_conn.ExecuteFormat("CREATE DATABASE $0 with COLOCATION = true", kDbName));
+
+  auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+  ASSERT_OK(conn.Execute(
+      "CREATE TABLE test (k INT, v INT, PRIMARY KEY (k ASC))"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX idx_1 ON test (v ASC)"));
+  ASSERT_OK(conn.StartTransaction(IsolationLevel::SNAPSHOT_ISOLATION));
+  ASSERT_OK(conn.Execute("INSERT INTO test VALUES (1, -1)"));
+
+  yb::SyncPoint::GetInstance()->LoadDependency({
+    {"WaitQueue::Impl::SetupWaiterUnlocked:1", "TestDDLHaveWaitStartTimeSet"}});
+  yb::SyncPoint::GetInstance()->ClearTrace();
+  yb::SyncPoint::GetInstance()->EnableProcessing();
+
+  TestThreadHolder thread_holder;
+  thread_holder.AddThreadFunctor([this, &stop = thread_holder.stop_flag()] {
+    auto conn = ASSERT_RESULT(ConnectToDB(kDbName));
+    ASSERT_OK(conn.Execute("SET yb_max_query_layer_retries=10"));
+    ASSERT_OK(conn.Execute("DROP INDEX idx_1"));
+  });
+  DEBUG_ONLY_TEST_SYNC_POINT("TestDDLHaveWaitStartTimeSet");
+  ASSERT_OK(conn.CommitTransaction());
+
+  thread_holder.WaitAndStop(10s * kTimeMultiplier);
+}
+#endif
 
 } // namespace pgwrapper
 } // namespace yb

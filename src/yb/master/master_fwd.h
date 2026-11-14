@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "yb/common/entity_ids_types.h"
+#include "yb/common/hybrid_time.h"
+#include "yb/common/pg_types.h"
 
 #include "yb/gutil/ref_counted.h"
 
@@ -52,6 +54,7 @@ class AsyncTryStepDown;
 class CatalogManager;
 class CatalogManagerIf;
 class CatalogManagerBgTasks;
+class CatalogManagerCdcBgTasks;
 class CdcsdkManager;
 class CdcsdkManagerIf;
 class CloneStateManager;
@@ -73,6 +76,7 @@ class MasterHeartbeatProxy;
 class MasterReplicationProxy;
 class MasterSnapshotCoordinator;
 class MasterTestProxy;
+class MasterYsqlLeaseProxy;
 class NamespaceInfo;
 class ObjectLockInfoManager;
 class PermissionsManager;
@@ -145,8 +149,7 @@ YB_STRONGLY_TYPED_BOOL(IncludeDeleted);
 YB_STRONGLY_TYPED_BOOL(IsSystemObject);
 
 
-YB_DEFINE_ENUM(
-    CollectFlag,
+YB_DEFINE_ENUM(CollectFlag,
     (kAddIndexes)(kIncludeParentColocatedTable)(kSucceedIfCreateInProgress)(kAddUDTypes)
     (kIncludeHiddenTables));
 
@@ -159,7 +162,7 @@ using TablespaceIdToReplicationInfoMap =
 using LeaderStepDownFailureTimes = std::unordered_map<TabletServerId, MonoTime>;
 using TabletReplicaMap = std::unordered_map<TabletServerId, TabletReplica>;
 using TabletToTabletServerMap = std::unordered_map<TabletId, TabletServerId>;
-using TabletInfoMap = std::map<TabletId, TabletInfoPtr>;
+using TabletInfoMap = std::map<TabletId, TabletInfoPtr, std::less<>>;
 struct cloud_hash;
 struct cloud_equal_to;
 using AffinitizedZonesSet = std::unordered_set<CloudInfoPB, cloud_hash, cloud_equal_to>;
@@ -169,6 +172,7 @@ using RetryingTSRpcTaskWithTablePtr = std::shared_ptr<RetryingTSRpcTaskWithTable
 // Use ordered map to make computing fingerprint of the map easier.
 struct PgCatalogVersion;
 using DbOidToCatalogVersionMap = std::map<uint32_t, PgCatalogVersion>;
+using DbOidToHybridTimeMap = std::unordered_map<PgOid, HybridTime>;
 
 // This map represents pg_yb_invalidation_messages: (db_oid, current_version) => inval messages.
 // If the message value is nullopt, it means a SQL null value. If it is empty string, it means

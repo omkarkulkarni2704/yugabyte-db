@@ -34,6 +34,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -75,13 +76,14 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
 
   explicit TabletServiceImpl(TabletServerIf* server);
 
-  void Write(const WriteRequestPB* req, WriteResponsePB* resp, rpc::RpcContext context) override;
+  void Write(
+      const WriteRequestMsg* req, WriteResponseMsg* resp, rpc::RpcContext context) override;
 
   void WaitForAsyncWrite(
       const WaitForAsyncWriteRequestPB* req, WaitForAsyncWriteResponsePB* resp,
       rpc::RpcContext context) override;
 
-  void Read(const ReadRequestPB* req, ReadResponsePB* resp, rpc::RpcContext context) override;
+  void Read(const ReadRequestMsg* req, ReadResponseMsg* resp, rpc::RpcContext context) override;
 
   void VerifyTableRowRange(
       const VerifyTableRowRangeRequestPB* req, VerifyTableRowRangeResponsePB* resp,
@@ -141,10 +143,6 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
                         AbortTransactionResponsePB* resp,
                         rpc::RpcContext context) override;
 
-  void UpdateTransactionStatusLocation(const UpdateTransactionStatusLocationRequestPB* req,
-                                       UpdateTransactionStatusLocationResponsePB* resp,
-                                       rpc::RpcContext context) override;
-
   void UpdateTransactionWaitingForStatus(
       const UpdateTransactionWaitingForStatusRequestPB* req,
       UpdateTransactionWaitingForStatusResponsePB* resp,
@@ -184,6 +182,10 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
                                      GetTserverCatalogMessageListsResponsePB* resp,
                                      rpc::RpcContext context) override;
 
+  void TriggerRelcacheInitConnection(const TriggerRelcacheInitConnectionRequestPB* req,
+                                     TriggerRelcacheInitConnectionResponsePB* resp,
+                                     rpc::RpcContext context) override;
+
   void ListMasterServers(const ListMasterServersRequestPB* req,
                          ListMasterServersResponsePB* resp,
                          rpc::RpcContext context) override;
@@ -203,6 +205,14 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
   void GetMetrics(const GetMetricsRequestPB* req,
                   GetMetricsResponsePB* resp,
                   rpc::RpcContext context) override;
+
+  void SetActiveTableIdsForMetrics(
+      const SetActiveTableIdsForMetricsRequestPB* req, SetActiveTableIdsForMetricsResponsePB* resp,
+      rpc::RpcContext context) override;
+
+  void PgRemoteExec(const PgRemoteExecRequestPB* req,
+                    PgRemoteExecResponsePB* resp,
+                    rpc::RpcContext context) override;
 
   // Method to cancel a given transaction. If the passed in request has a status tablet id, a cancel
   // transaction request is sent to that status tablet alone. Else, the request is broadcast to all
@@ -231,12 +241,21 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
       const ClearMetacacheRequestPB* req, ClearMetacacheResponsePB* resp,
       rpc::RpcContext context) override;
 
+  void ClearYCQLMetaDataCacheOnServer(
+      const ClearYCQLMetaDataCacheOnServerRequestPB* req,
+      ClearYCQLMetaDataCacheOnServerResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void AcquireObjectLocks(
       const AcquireObjectLockRequestPB* req, AcquireObjectLockResponsePB* resp,
       rpc::RpcContext context) override;
 
   void ReleaseObjectLocks(
       const ReleaseObjectLockRequestPB* req, ReleaseObjectLockResponsePB* resp,
+      rpc::RpcContext context) override;
+
+  void WaitForLockersMultiple(
+      const WaitForLockersMultipleRequestPB* req, WaitForLockersMultipleResponsePB* resp,
       rpc::RpcContext context) override;
 
   Result<GetYSQLLeaseInfoResponsePB> GetYSQLLeaseInfo(
@@ -253,21 +272,30 @@ class TabletServiceImpl : public TabletServerServiceIf, public ReadTabletProvide
   Result<VerifyVectorIndexesResponsePB> VerifyVectorIndexes(
       const VerifyVectorIndexesRequestPB& req, CoarseTimePoint deadline) override;
 
+  Result<DumpTabletDataResponsePB> DumpTabletData(
+      const DumpTabletDataRequestPB& req, CoarseTimePoint deadline) override;
+
+  Result<ConnectivityStateResponsePB> ConnectivityState(
+      const ConnectivityStateRequestPB& req, CoarseTimePoint deadline) override;
+
+  void CollectYsqlCallHomeStats(
+      const CollectYsqlCallHomeStatsRequestPB* req, CollectYsqlCallHomeStatsResponsePB* resp,
+      rpc::RpcContext context) override;
+
   void Shutdown() override;
 
  private:
-  Status PerformWrite(const WriteRequestPB* req, WriteResponsePB* resp, rpc::RpcContext* context);
+  Status PerformWrite(
+      const WriteRequestMsg* req, WriteResponseMsg* resp, rpc::RpcContext* context);
 
   Result<std::shared_ptr<tablet::AbstractTablet>> GetTabletForRead(
-    const TabletId& tablet_id, tablet::TabletPeerPtr tablet_peer,
+    TabletIdView tablet_id, tablet::TabletPeerPtr tablet_peer,
     YBConsistencyLevel consistency_level, tserver::AllowSplitTablet allow_split_tablet,
-    tserver::ReadResponsePB* resp) override;
+    tserver::ReadResponseMsg* resp) override;
 
   Result<uint64_t> DoChecksum(const ChecksumRequestPB* req, CoarseTimePoint deadline);
 
-  Status HandleUpdateTransactionStatusLocation(const UpdateTransactionStatusLocationRequestPB* req,
-                                               UpdateTransactionStatusLocationResponsePB* resp,
-                                               std::shared_ptr<rpc::RpcContext> context);
+  Status CheckLocalLeaseEpoch(std::optional<uint64_t> recipient_lease_epoch);
 
   TabletServerIf *const server_;
 };
@@ -300,9 +328,21 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
                     FlushTabletsResponsePB* resp,
                     rpc::RpcContext context) override;
 
+  void AlterTabletTier(const AlterTabletTierRequestPB* req,
+                       AlterTabletTierResponsePB* resp,
+                       rpc::RpcContext context) override;
+
+  void GetTabletTierInfo(const GetTabletTierInfoRequestPB* req,
+                         GetTabletTierInfoResponsePB* resp,
+                         rpc::RpcContext context) override;
+
   void CountIntents(const CountIntentsRequestPB* req,
                     CountIntentsResponsePB* resp,
                     rpc::RpcContext context) override;
+
+  void ClearRocksDBCache(const ClearRocksDBCacheRequestPB* req,
+                         ClearRocksDBCacheResponsePB* resp,
+                         rpc::RpcContext context) override;
 
   void AddTableToTablet(const AddTableToTabletRequestPB* req,
                         AddTableToTabletResponsePB* resp,
@@ -320,6 +360,11 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
   // Called on the Indexed table to backfill the index table(s).
   void BackfillIndex(
       const BackfillIndexRequestPB* req, BackfillIndexResponsePB* resp,
+      rpc::RpcContext context) override;
+
+  // Copies one chunk of an online schema change's source tablet into the target.
+  void TableBackfillChunk(
+      const TableBackfillChunkRequestPB* req, TableBackfillChunkResponsePB* resp,
       rpc::RpcContext context) override;
 
   // Called on the Index table(s) once the backfill is complete.
@@ -350,6 +395,10 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
       const UpdateTransactionTablesVersionRequestPB* req,
       UpdateTransactionTablesVersionResponsePB* resp,
       rpc::RpcContext context) override;
+
+  void ApplyXClusterGuardedInfoIfNewer(
+      const ApplyXClusterGuardedInfoIfNewerRequestPB* req,
+      ApplyXClusterGuardedInfoIfNewerResponsePB* resp, rpc::RpcContext context) override;
 
   void CloneTablet(
       const tablet::CloneTabletRequestPB* req,
@@ -404,6 +453,9 @@ class TabletServiceAdminImpl : public TabletServerAdminServiceIf {
   std::atomic<int32_t> num_tablets_backfilling_{0};
   std::atomic<int32_t> TEST_num_test_retry_calls_{0};
   scoped_refptr<yb::AtomicGauge<uint64_t>> ts_split_op_added_;
+
+  // Held while a YSQL upgrade runs, so that only one runs at a time.
+  std::timed_mutex ysql_upgrade_mutex_;
 };
 
 class ConsensusServiceImpl : public consensus::ConsensusServiceIf {
@@ -464,6 +516,7 @@ class ConsensusServiceImpl : public consensus::ConsensusServiceIf {
  private:
   void CompleteUpdateConsensusResponse(std::shared_ptr<tablet::TabletPeer> tablet_peer,
                                        consensus::LWConsensusResponsePB* resp);
+
   TabletPeerLookupIf* tablet_manager_;
 };
 

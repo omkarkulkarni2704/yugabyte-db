@@ -18,6 +18,7 @@ interface ScheduleTaskParams {
   minNumBackupsToRetain: number;
   schedulingFrequency: number;
   useTablespaces: boolean;
+  useRoles: boolean;
   parallelism: number;
   tableUUIDList: string[];
   universeUUID: string;
@@ -53,4 +54,5 @@ export interface IBackupSchedule extends Pick<IBackup, 'customerUUID' | 'univers
   incrementalBackupFrequency: number;
   incrementalBackupFrequencyTimeUnit: string;
   tableByTableBackup: boolean;
+  isKubernetesOperatorControlled?: boolean;
 }

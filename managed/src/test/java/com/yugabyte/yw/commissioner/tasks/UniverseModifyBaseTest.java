@@ -3,10 +3,15 @@ package com.yugabyte.yw.commissioner.tasks;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static play.libs.Json.newObject;
@@ -21,7 +26,9 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.ModelFactory;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.ProviderInitializer;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.NodeInstanceFormData;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
@@ -37,6 +44,8 @@ import com.yugabyte.yw.models.Users;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -46,15 +55,24 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Before;
+import org.yb.client.ChangeConfigResponse;
+import org.yb.client.ChangeMasterClusterConfigResponse;
+import org.yb.client.GetLoadMovePercentResponse;
+import org.yb.client.GetMasterClusterConfigResponse;
+import org.yb.client.ListLiveTabletServersResponse;
 import org.yb.client.ListMasterRaftPeersResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
+import org.yb.master.CatalogEntityInfo;
 import org.yb.util.PeerInfo;
 import play.libs.Json;
 
 public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
   protected static final String AZ_CODE = "az-1";
+  protected static final String AZ_CODE1 = "az-2";
 
   protected Universe onPremUniverse;
   protected Universe defaultUniverse;
@@ -67,7 +85,7 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
   protected ShellResponse dummyShellResponse;
   protected ShellResponse preflightResponse;
 
-  protected YBClient mockClient;
+  protected YBClientApi mockClient;
 
   protected Hook hook1, hook2;
   protected HookScope hookScope1, hookScope2;
@@ -86,50 +104,13 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     dummyShellResponse.code = ShellResponse.ERROR_CODE_SUCCESS;
     preflightResponse = new ShellResponse();
     preflightResponse.message = "{\"test\": true}";
-    AtomicInteger masterIpCnt = new AtomicInteger();
-    when(mockNodeManager.nodeCommand(any(), any()))
-        .then(
-            invocation -> {
-              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.Precheck)) {
-                NodeTaskParams params = invocation.getArgument(1);
-                assertTrue(StringUtils.isNotBlank((params.nodeName)));
-                NodeInstance.getOrBadRequest(params.nodeUuid);
-                return preflightResponse;
-              }
-              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
-                ShellResponse listResponse = new ShellResponse();
-                NodeTaskParams params = invocation.getArgument(1);
-                ObjectNode respJson =
-                    (ObjectNode)
-                        Json.parse("{\"universe_uuid\":\"" + params.getUniverseUUID() + "\"}");
-                Universe universe = Universe.getOrBadRequest(params.getUniverseUUID());
-                NodeDetails nodeDetails = universe.getNode(params.nodeName);
-                if (nodeDetails != null
-                    && nodeDetails.dedicatedTo == UniverseTaskBase.ServerType.MASTER) {
-                  respJson.put("private_ip", "10.0.0." + masterIpCnt.incrementAndGet());
-                }
-                if (params.nodeUuid != null) {
-                  respJson.put("node_uuid", params.nodeUuid.toString());
-                }
-                listResponse.message = respJson.toString();
-                return listResponse;
-              }
-              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.Control)) {
-                AnsibleClusterServerCtl.Params params = invocation.getArgument(1);
-                assertTrue(StringUtils.isNotBlank(params.command));
-                Universe universe = Universe.getOrBadRequest(params.getUniverseUUID());
-                NodeDetails nodeDetails = universe.getNode(params.nodeName);
-                if ("stop".equalsIgnoreCase(params.command)) {
-                  assertFalse(nodeDetails.isSoftwareDeleted());
-                }
-              }
-              return dummyShellResponse;
-            });
-    mockClient = mock(YBClient.class);
+    mockNodeCommands();
+    mockClient = mock(YBClientApi.class);
     when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
     when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
     when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
-    doAnswer(
+    lenient()
+        .doAnswer(
             inv -> {
               ObjectNode res = newObject();
               res.put("response", "success");
@@ -162,7 +143,116 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     hookScope2.addHook(hook2);
   }
 
+  /** The node commands of VMs that exist and work; a test can restore them after overriding. */
+  protected void mockNodeCommands() {
+    AtomicInteger masterIpCnt = new AtomicInteger();
+    when(mockNodeManager.nodeCommand(any(), any()))
+        .then(
+            invocation -> {
+              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.Precheck)) {
+                NodeTaskParams params = invocation.getArgument(1);
+                assertTrue(StringUtils.isNotBlank((params.nodeName)));
+                NodeInstance.getOrBadRequest(params.nodeUuid);
+                return preflightResponse;
+              }
+              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.List)) {
+                ShellResponse listResponse = new ShellResponse();
+                NodeTaskParams params = invocation.getArgument(1);
+                ObjectNode respJson =
+                    (ObjectNode)
+                        Json.parse("{\"universe_uuid\":\"" + params.getUniverseUUID() + "\"}");
+                Universe universe = Universe.getOrBadRequest(params.getUniverseUUID());
+                NodeDetails nodeDetails = universe.getNode(params.nodeName);
+                if (nodeDetails != null
+                    && nodeDetails.dedicatedTo == UniverseTaskBase.ServerType.MASTER) {
+                  respJson.put("private_ip", "10.0.0." + masterIpCnt.incrementAndGet());
+                }
+                if (params.nodeUuid != null) {
+                  respJson.put("node_uuid", params.nodeUuid.toString());
+                }
+                addAzureLunIndexes(respJson, params);
+                listResponse.message = respJson.toString();
+                return listResponse;
+              }
+              if (invocation.getArgument(0).equals(NodeManager.NodeCommandType.Control)) {
+                AnsibleClusterServerCtl.Params params = invocation.getArgument(1);
+                assertTrue(StringUtils.isNotBlank(params.command));
+                Universe universe = Universe.getOrBadRequest(params.getUniverseUUID());
+                NodeDetails nodeDetails = universe.getNode(params.nodeName);
+                if ("stop".equalsIgnoreCase(params.command)) {
+                  assertFalse(nodeDetails.isSoftwareDeleted());
+                }
+              }
+              return dummyShellResponse;
+            });
+  }
+
+  protected void mockCommonForEditUniverseBasedTasks(Universe universe) {
+    try {
+      Set<String> dbMasters =
+          universe.getMasters().stream()
+              .map(n -> n.cloudInfo.private_ip)
+              .collect(Collectors.toSet());
+      CatalogEntityInfo.SysClusterConfigEntryPB.Builder configBuilder =
+          CatalogEntityInfo.SysClusterConfigEntryPB.newBuilder().setVersion(1);
+      GetMasterClusterConfigResponse mockConfigResponse =
+          new GetMasterClusterConfigResponse(1111, "", configBuilder.build(), null);
+      ChangeMasterClusterConfigResponse mockMasterChangeConfigResponse =
+          new ChangeMasterClusterConfigResponse(1111, "", null);
+      ChangeConfigResponse mockChangeConfigResponse = mock(ChangeConfigResponse.class);
+      when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+      when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
+      when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
+      when(mockClient.waitForMaster(any(), anyLong())).thenReturn(true);
+      when(mockClient.getMasterClusterConfig()).thenReturn(mockConfigResponse);
+      when(mockClient.changeMasterClusterConfig(any())).thenReturn(mockMasterChangeConfigResponse);
+      doAnswer(
+              invocation -> {
+                String host = invocation.getArgument(0);
+                boolean isAdd = invocation.getArgument(2);
+                if (isAdd) {
+                  dbMasters.add(host);
+                } else {
+                  dbMasters.remove(host);
+                }
+                return mockChangeConfigResponse;
+              })
+          .when(mockClient)
+          .changeMasterConfig(anyString(), anyInt(), anyBoolean(), anyBoolean(), anyString());
+      when(mockClient.setFlag(any(), anyString(), anyString(), anyBoolean()))
+          .thenReturn(Boolean.TRUE);
+      when(mockClient.waitForAreLeadersOnPreferredOnlyCondition(anyLong())).thenReturn(true);
+      when(mockClient.getLoadMoveCompletion())
+          .thenReturn(new GetLoadMovePercentResponse(0, "", 100.0, 0, 0, null));
+      ListLiveTabletServersResponse mockListLiveTabletServersResponse =
+          mock(ListLiveTabletServersResponse.class);
+      when(mockClient.listLiveTabletServers()).thenReturn(mockListLiveTabletServersResponse);
+      mockMasterAndPeerRoles(mockClient, () -> dbMasters);
+      mockClockSyncResponse(mockNodeUniverseManager);
+      mockLocaleCheckResponse(mockNodeUniverseManager);
+      mockDbNodePortConnectivityResponse(mockNodeUniverseManager);
+      lenient()
+          .when(
+              mockNodeUniverseManager.runCommand(
+                  any(), any(), eq(Arrays.asList("echo", "command-execution-test")), any()))
+          .thenReturn(ShellResponse.create(0, "Command output:\ncommand-execution-test"));
+      // setCheckNodesAreSafeToTakeDown(mockClient);
+      setMockLiveTabletServers(mockClient, universe);
+      setLeaderlessTabletsMock();
+      setFollowerLagMock();
+      setUnderReplicatedTabletsMock();
+      setDumpEntitiesMock(universe, "", false);
+    } catch (Exception e) {
+      fail(e.getMessage());
+    }
+  }
+
   protected Universe createUniverseForProvider(String universeName, Provider provider) {
+    return createUniverseForProvider(universeName, provider, 3);
+  }
+
+  protected Universe createUniverseForProvider(
+      String universeName, Provider provider, int numNodes) {
     Optional<Region> optional =
         provider.getAllRegions().stream().filter(r -> r.getCode().equals("region-1")).findFirst();
     Region region =
@@ -173,19 +263,20 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     // create default universe
     UniverseDefinitionTaskParams.UserIntent userIntent =
         new UniverseDefinitionTaskParams.UserIntent();
-    userIntent.numNodes = 3;
+    ProviderInitializer pi =
+        TestUtils.getProviderInitializerForTests(userIntent, provider.getUuid());
+    Common.CloudType providerType = provider.getCloudCode();
+    userIntent.numNodes = numNodes;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "default-key";
+    pi.setAccessCode("default-key");
     userIntent.replicationFactor = 3;
     userIntent.regionList = ImmutableList.of(region.getUuid());
-    if (provider.getCloudCode() == Common.CloudType.azu) {
-      userIntent.instanceType = "Standard_D2as_v4";
+    if (providerType == Common.CloudType.azu) {
+      pi.setInstanceType("Standard_D2as_v4");
     } else {
-      userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
+      pi.setInstanceType(ApiUtils.UTIL_INST_TYPE);
     }
-    Common.CloudType providerType = Common.CloudType.valueOf(provider.getCode());
-    userIntent.providerType = providerType;
-    userIntent.provider = provider.getUuid().toString();
+    pi.setProviderType(providerType);
     userIntent.universeName = universeName;
     userIntent.useSystemd = true;
     if (providerType == Common.CloudType.onprem) {
@@ -197,7 +288,7 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     gflags.put("foo", "bar");
     userIntent.masterGFlags = gflags;
     userIntent.tserverGFlags = gflags;
-    userIntent.deviceInfo = ApiUtils.getDummyDeviceInfo(1, 100);
+    pi.setDeviceInfo(ApiUtils.getDummyDeviceInfo(1, 100));
     Universe result = createUniverse(universeName, defaultCustomer.getId(), providerType);
     result =
         Universe.saveDetails(
@@ -251,15 +342,16 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     userIntent.numNodes = 3;
     userIntent.replicationFactor = 3;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "default-key";
-    userIntent.instanceType = ApiUtils.UTIL_INST_TYPE;
     userIntent.regionList = new ArrayList<>(primaryCluster.userIntent.regionList);
     userIntent.enableYSQL = true;
-    Common.CloudType providerType = Common.CloudType.valueOf(provider.getCode());
-    userIntent.providerType = providerType;
-    userIntent.provider = provider.getUuid().toString();
     userIntent.universeName = universeName;
     userIntent.useSystemd = true;
+    TestUtils.initUserIntent(
+        userIntent,
+        provider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "default-key");
 
     Region region = Region.getByProvider(provider.getUuid()).get(0);
     PlacementInfo pi = new PlacementInfo();
@@ -285,28 +377,40 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
     return accessKey;
   }
 
-  public static void mockMasterAndPeerRoles(YBClient client, List<String> masters) {
-    mockMasterAndPeerRoles(client, masters.isEmpty() ? null : masters.get(0), masters);
+  public static void mockMasterAndPeerRoles(YBClientApi client, Collection<String> masters) {
+    mockMasterAndPeerRoles(client, () -> masters);
   }
 
   public static void mockMasterAndPeerRoles(
-      YBClient client, String masterLeaderIp, List<String> masters) {
-    when(client.getLeaderMasterHostAndPort()).thenReturn(HostAndPort.fromHost(masterLeaderIp));
+      YBClientApi client, Supplier<Collection<String>> masterSupplier) {
     try {
       ListMasterRaftPeersResponse listMastersResponse = mock(ListMasterRaftPeersResponse.class);
-      List<PeerInfo> peerInfoList = new ArrayList<>();
-      for (String master : masters) {
-        PeerInfo peerInfo = new PeerInfo();
-
-        peerInfo.setLastKnownPrivateIps(
-            Collections.singletonList(HostAndPort.fromParts(master, 7100)));
-        peerInfo.setMemberType(PeerInfo.MemberType.VOTER);
-        peerInfoList.add(peerInfo);
-      }
-      when(listMastersResponse.getPeersList()).thenReturn(peerInfoList);
+      doAnswer(
+              invocation -> {
+                Collection<String> masters = masterSupplier.get();
+                List<PeerInfo> peerInfoList = new ArrayList<>();
+                for (String master : masters) {
+                  PeerInfo peerInfo = new PeerInfo();
+                  peerInfo.setLastKnownPrivateIps(
+                      Collections.singletonList(HostAndPort.fromParts(master, 7100)));
+                  peerInfo.setMemberType(PeerInfo.MemberType.VOTER);
+                  peerInfoList.add(peerInfo);
+                }
+                return peerInfoList;
+              })
+          .when(listMastersResponse)
+          .getPeersList();
       when(client.listMasterRaftPeers()).thenReturn(listMastersResponse);
-      when(client.getLeaderMasterHostAndPort())
-          .thenReturn(HostAndPort.fromParts(masterLeaderIp, 7100));
+      doAnswer(
+              invocation -> {
+                Collection<String> masters = masterSupplier.get();
+                if (masters.isEmpty()) {
+                  return null;
+                }
+                return HostAndPort.fromParts(masters.iterator().next(), 7100);
+              })
+          .when(client)
+          .getLeaderMasterHostAndPort();
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
@@ -317,7 +421,7 @@ public abstract class UniverseModifyBaseTest extends CommissionerBaseTest {
   }
 
   public static void mockGetMasterRegistrationResponse(
-      YBClient client, List<String> addedIps, List<String> removedIps) {
+      YBClientApi client, List<String> addedIps, List<String> removedIps) {
     /* reimplement once correct RPC method is used
     List<GetMasterRegistrationResponse> responses = new ArrayList<>();
     responses.addAll(

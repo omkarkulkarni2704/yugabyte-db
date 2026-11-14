@@ -74,7 +74,6 @@ public class AlertChannelPagerDutyTest extends FakeDBApplication {
 
     AlertChannel channelConfig = new AlertChannel();
     AlertChannelPagerDutyParams params = new AlertChannelPagerDutyParams();
-    params.setApiKey("Some API Key");
     params.setRoutingKey("Some Routing Key");
     channelConfig.setParams(params);
 
@@ -102,6 +101,9 @@ public class AlertChannelPagerDutyTest extends FakeDBApplication {
         equalTo(
             "YugabyteDB Anywhere SEVERE alert alertConfiguration firing"
                 + " for test@customer.com"));
+
+    assertThat(payloadJson.get("custom_details").get("yba_severity").asText(), equalTo("SEVERE"));
+    assertThat(payloadJson.get("custom_details").has("severity"), equalTo(false));
   }
 
   @Test
@@ -110,7 +112,6 @@ public class AlertChannelPagerDutyTest extends FakeDBApplication {
 
     AlertChannel channelConfig = new AlertChannel();
     AlertChannelPagerDutyParams params = new AlertChannelPagerDutyParams();
-    params.setApiKey("Some API Key");
     params.setRoutingKey("Some Routing Key");
     channelConfig.setParams(params);
 
@@ -133,7 +134,6 @@ public class AlertChannelPagerDutyTest extends FakeDBApplication {
 
     AlertChannel channelConfig = new AlertChannel();
     AlertChannelPagerDutyParams params = new AlertChannelPagerDutyParams();
-    params.setApiKey("Some API Key");
     params.setRoutingKey("Some Routing Key");
     channelConfig.setParams(params);
 

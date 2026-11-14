@@ -57,3 +57,11 @@ HeapDeformTuple
 
 # PG version
 YbgGetPgVersion
+
+# Ident Conf
+YbgLoadIdent
+YbgCheckUsermap
+
+# GUC Conf
+YbgResolveGucValue
+YbGetConfigFileValues

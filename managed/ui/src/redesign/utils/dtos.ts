@@ -1,3 +1,5 @@
+import { OnPremNodeState } from '../helpers/dtos';
+
 export interface RunTimeConfigData {
   configID: number;
   configKey: string;
@@ -254,6 +256,9 @@ export interface NodeAgent {
   universeUuid: string;
   version: string;
   versionMatched: boolean;
+  certificateUuid?: string;
+  universeName?: string;
+  providerName?: string;
 
   lastError?: {
     code: NodeAgentErrorCode;
@@ -277,8 +282,10 @@ export interface ProviderNode {
   inUse: boolean;
   instanceName: string;
   instanceTypeCode: string;
+  manuallyDecommissioned?: boolean;
   nodeName: string;
   nodeUuid: string;
+  state?: OnPremNodeState;
   zoneUuid: string;
 }
 
@@ -293,9 +300,9 @@ export interface MetadataFields {
   apiToken: string;
   platformUrl: string;
   metricsUrl: string;
+  metricsUsername: string;
+  metricsPassword: string;
   metricsScrapePeriodSec: number;
-  dataMountPoints: string[];
-  otherMountPoints: string[];
   lastSyncError?: string | null;
 }
 
@@ -303,3 +310,7 @@ export interface UpdateMetadataFormFields {
   apiToken: string;
   metricsScrapePeriodSec: number;
 }
+
+export type SmartResizeFormValues = {
+  timeDelay: number;
+};

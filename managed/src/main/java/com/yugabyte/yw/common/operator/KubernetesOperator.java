@@ -3,6 +3,7 @@
 package com.yugabyte.yw.common.operator;
 
 import com.google.inject.Inject;
+import com.yugabyte.operator.OperatorConfig;
 import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.common.ReleaseManager;
@@ -32,6 +33,7 @@ import io.yugabyte.operator.v1alpha1.Release;
 import io.yugabyte.operator.v1alpha1.RestoreJob;
 import io.yugabyte.operator.v1alpha1.StorageConfig;
 import io.yugabyte.operator.v1alpha1.SupportBundle;
+import io.yugabyte.operator.v1alpha1.YBCertificate;
 import java.lang.Thread.UncaughtExceptionHandler;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -72,6 +74,9 @@ public class KubernetesOperator {
   public MixedOperation<
           SupportBundle, KubernetesResourceList<SupportBundle>, Resource<SupportBundle>>
       supportBundleClient;
+  public MixedOperation<
+          YBCertificate, KubernetesResourceList<YBCertificate>, Resource<YBCertificate>>
+      ybCertificateClient;
 
   public static final Logger LOG = LoggerFactory.getLogger(KubernetesOperator.class);
 
@@ -93,20 +98,24 @@ public class KubernetesOperator {
                 }
 
                 try (KubernetesClient client = new DefaultKubernetesClient(config)) {
-                  LOG.info("Using namespace : {}", namespace);
+                  boolean ossMode = OperatorConfig.getOssMode();
+                  LOG.info("Using namespace : {}, ossMode: {}", namespace, ossMode);
 
                   this.releasesClient = client.resources(Release.class);
                   this.scClient = client.resources(StorageConfig.class);
                   this.backupClient = client.resources(Backup.class);
                   this.restoreJobClient = client.resources(RestoreJob.class);
-                  this.drConfigClient = client.resources(DrConfig.class);
-
                   this.supportBundleClient = client.resources(SupportBundle.class);
+                  if (!ossMode) {
+                    this.drConfigClient = client.resources(DrConfig.class);
+                    this.ybCertificateClient = client.resources(YBCertificate.class);
+                  }
                   SharedIndexInformer<Release> ybSoftwareReleaseIndexInformer;
                   SharedIndexInformer<StorageConfig> ybStorageConfigIndexInformer;
                   SharedIndexInformer<Backup> ybBackupIndexInformer;
-                  SharedIndexInformer<DrConfig> ybDrConfigIndexInformer;
+                  SharedIndexInformer<DrConfig> ybDrConfigIndexInformer = null;
                   SharedIndexInformer<RestoreJob> ybRestoreJobIndexInformer;
+                  SharedIndexInformer<YBCertificate> ybCertificateIndexInformer = null;
 
                   SharedIndexInformer<SupportBundle> ybSupportBundleIndexInformer;
                   long resyncPeriodInMillis = 10 * 60 * 1000L;
@@ -166,22 +175,24 @@ public class KubernetesOperator {
                                 },
                                 resyncPeriodInMillis);
 
-                    ybDrConfigIndexInformer =
-                        client
-                            .resources(DrConfig.class)
-                            .inNamespace(namespace)
-                            .inform(
-                                new ResourceEventHandler<>() {
-                                  @Override
-                                  public void onAdd(DrConfig d) {}
+                    if (!ossMode) {
+                      ybDrConfigIndexInformer =
+                          client
+                              .resources(DrConfig.class)
+                              .inNamespace(namespace)
+                              .inform(
+                                  new ResourceEventHandler<>() {
+                                    @Override
+                                    public void onAdd(DrConfig d) {}
 
-                                  @Override
-                                  public void onUpdate(DrConfig d1, DrConfig d2) {}
+                                    @Override
+                                    public void onUpdate(DrConfig d1, DrConfig d2) {}
 
-                                  @Override
-                                  public void onDelete(DrConfig b, boolean deletedFinalUnknown) {}
-                                },
-                                resyncPeriodInMillis);
+                                    @Override
+                                    public void onDelete(DrConfig b, boolean deletedFinalUnknown) {}
+                                  },
+                                  resyncPeriodInMillis);
+                    }
 
                     ybRestoreJobIndexInformer =
                         client
@@ -216,6 +227,25 @@ public class KubernetesOperator {
                                       SupportBundle b1, boolean deletedFinalUnknown) {}
                                 },
                                 resyncPeriodInMillis);
+                    if (!ossMode) {
+                      ybCertificateIndexInformer =
+                          client
+                              .resources(YBCertificate.class)
+                              .inNamespace(namespace)
+                              .inform(
+                                  new ResourceEventHandler<>() {
+                                    @Override
+                                    public void onAdd(YBCertificate cm) {}
+
+                                    @Override
+                                    public void onUpdate(YBCertificate cm1, YBCertificate cm2) {}
+
+                                    @Override
+                                    public void onDelete(
+                                        YBCertificate cm, boolean deletedFinalUnknown) {}
+                                  },
+                                  resyncPeriodInMillis);
+                    }
                   } else {
                     // Listen to all namespaces, use the factory to build informer.
                     ybSoftwareReleaseIndexInformer =
@@ -225,23 +255,32 @@ public class KubernetesOperator {
                             StorageConfig.class, resyncPeriodInMillis);
                     ybBackupIndexInformer =
                         informerFactory.sharedIndexInformerFor(Backup.class, resyncPeriodInMillis);
-                    ybDrConfigIndexInformer =
-                        informerFactory.sharedIndexInformerFor(
-                            DrConfig.class, resyncPeriodInMillis);
+                    if (!ossMode) {
+                      ybDrConfigIndexInformer =
+                          informerFactory.sharedIndexInformerFor(
+                              DrConfig.class, resyncPeriodInMillis);
+                    }
                     ybRestoreJobIndexInformer =
                         informerFactory.sharedIndexInformerFor(
                             RestoreJob.class, resyncPeriodInMillis);
                     ybSupportBundleIndexInformer =
                         informerFactory.sharedIndexInformerFor(
                             SupportBundle.class, resyncPeriodInMillis);
+                    if (!ossMode) {
+                      ybCertificateIndexInformer =
+                          informerFactory.sharedIndexInformerFor(
+                              YBCertificate.class, resyncPeriodInMillis);
+                    }
                   }
                   LOG.info("Finished setting up SharedIndexInformers");
 
+                  // OSS mode reconcilers: YBUniverse, Release, Backup, Restore,
+                  // StorageConfig, Provider, SupportBundle.
+                  // Non-OSS additionally: ScheduledBackup, PitrConfig, PitrRestore,
+                  // DrConfig, YBCertificate, TelemetryProvider.
+
                   YBUniverseReconciler ybUniverseController =
                       reconcilerFactory.getYBUniverseReconciler(client);
-
-                  ScheduledBackupReconciler scheduledBackupReconciler =
-                      reconcilerFactory.getScheduledBackupReconciler(client);
 
                   YBProviderReconciler ybProviderReconciler =
                       reconcilerFactory.getYBProviderReconciler(client);
@@ -263,7 +302,8 @@ public class KubernetesOperator {
                           commissioner,
                           taskExecutor,
                           supportBundleUtil,
-                          operatorUtils);
+                          operatorUtils,
+                          confGetter);
 
                   StorageConfigReconciler scReconciler =
                       new StorageConfigReconciler(
@@ -275,15 +315,6 @@ public class KubernetesOperator {
                           backupClient,
                           backupHelper,
                           formFactory,
-                          namespace,
-                          ybStorageConfigIndexInformer,
-                          operatorUtils);
-
-                  DrConfigReconciler drConfigReconciler =
-                      new DrConfigReconciler(
-                          ybDrConfigIndexInformer,
-                          drConfigClient,
-                          drConfigHelper,
                           namespace,
                           ybStorageConfigIndexInformer,
                           operatorUtils);
@@ -305,31 +336,116 @@ public class KubernetesOperator {
                   releaseReconciler.run();
                   scReconciler.run();
                   backupReconciler.run();
-                  drConfigReconciler.run();
                   restoreJobReconciler.run();
                   supportBundleReconciler.run();
 
                   // Async start reconcilers
                   Thread ybUniverseReconcilerThread = new Thread(() -> ybUniverseController.run());
-                  Thread scheduledBackupReconcilerThread =
-                      new Thread(() -> scheduledBackupReconciler.run());
                   Thread ybProviderReconcilerThread = new Thread(() -> ybProviderReconciler.run());
+
+                  Thread scheduledBackupReconcilerThread = null;
+                  Thread pitrConfigReconcilerThread = null;
+                  Thread pitrRestoreReconcilerThread = null;
+                  Thread drConfigReconcilerThread = null;
+                  Thread kmsConfigReconcilerThread = null;
+                  Thread universeKeyRotationReconcilerThread = null;
+                  Thread universeServerCertRotationReconcilerThread = null;
+                  Thread telemetryProviderReconcilerThread = null;
+
+                  if (!ossMode) {
+                    YBCertificateReconciler ybCertificateReconciler =
+                        new YBCertificateReconciler(
+                            ybCertificateIndexInformer,
+                            ybCertificateClient,
+                            namespace,
+                            operatorUtils,
+                            confGetter);
+                    ybCertificateReconciler.run();
+
+                    ScheduledBackupReconciler scheduledBackupReconciler =
+                        reconcilerFactory.getScheduledBackupReconciler(client);
+                    PitrConfigReconciler pitrConfigReconciler =
+                        reconcilerFactory.getPitrConfigReconciler(client);
+                    PitrRestoreReconciler pitrRestoreReconciler =
+                        reconcilerFactory.getPitrRestoreReconciler(client);
+                    DrConfigReconciler drConfigReconciler =
+                        reconcilerFactory.getDrConfigReconciler(client);
+                    KMSConfigReconciler kmsConfigReconciler =
+                        reconcilerFactory.getKMSConfigReconciler(client);
+                    UniverseKeyRotationReconciler universeKeyRotationReconciler =
+                        reconcilerFactory.getUniverseKeyRotationReconciler(client);
+                    UniverseServerCertRotationReconciler universeServerCertRotationReconciler =
+                        reconcilerFactory.getUniverseServerCertRotationReconciler(client);
+                    TelemetryProviderReconciler telemetryProviderReconciler =
+                        reconcilerFactory.getTelemetryProviderReconciler(client);
+
+                    scheduledBackupReconcilerThread =
+                        new Thread(() -> scheduledBackupReconciler.run());
+                    pitrConfigReconcilerThread = new Thread(() -> pitrConfigReconciler.run());
+                    pitrRestoreReconcilerThread = new Thread(() -> pitrRestoreReconciler.run());
+                    drConfigReconcilerThread = new Thread(() -> drConfigReconciler.run());
+                    kmsConfigReconcilerThread = new Thread(() -> kmsConfigReconciler.run());
+                    universeKeyRotationReconcilerThread =
+                        new Thread(() -> universeKeyRotationReconciler.run());
+                    universeServerCertRotationReconcilerThread =
+                        new Thread(() -> universeServerCertRotationReconciler.run());
+                    telemetryProviderReconcilerThread =
+                        new Thread(() -> telemetryProviderReconciler.run());
+                  }
+
                   if (confGetter.getGlobalConf(
                       GlobalConfKeys.KubernetesOperatorCrashYbaOnOperatorFail)) {
                     Thread.UncaughtExceptionHandler exceptionHandler = getExceptionHandler();
                     ybUniverseReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
-                    scheduledBackupReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
                     ybProviderReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                    if (!ossMode) {
+                      scheduledBackupReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                      pitrConfigReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                      pitrRestoreReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                      drConfigReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                      kmsConfigReconcilerThread.setUncaughtExceptionHandler(exceptionHandler);
+                      universeKeyRotationReconcilerThread.setUncaughtExceptionHandler(
+                          exceptionHandler);
+                      universeServerCertRotationReconcilerThread.setUncaughtExceptionHandler(
+                          exceptionHandler);
+                      telemetryProviderReconcilerThread.setUncaughtExceptionHandler(
+                          exceptionHandler);
+                    }
                   }
+
                   ybUniverseReconcilerThread.start();
-                  scheduledBackupReconcilerThread.start();
                   ybProviderReconcilerThread.start();
+                  if (!ossMode) {
+                    scheduledBackupReconcilerThread.start();
+                    pitrConfigReconcilerThread.start();
+                    pitrRestoreReconcilerThread.start();
+                    drConfigReconcilerThread.start();
+                    kmsConfigReconcilerThread.start();
+                    universeKeyRotationReconcilerThread.start();
+                    universeServerCertRotationReconcilerThread.start();
+                    telemetryProviderReconcilerThread.start();
+                  }
 
                   ybUniverseReconcilerThread.join();
-                  scheduledBackupReconcilerThread.join();
                   ybProviderReconcilerThread.join();
+                  if (!ossMode) {
+                    scheduledBackupReconcilerThread.join();
+                    pitrConfigReconcilerThread.join();
+                    pitrRestoreReconcilerThread.join();
+                    drConfigReconcilerThread.join();
+                    kmsConfigReconcilerThread.join();
+                    universeKeyRotationReconcilerThread.join();
+                    universeServerCertRotationReconcilerThread.join();
+                    telemetryProviderReconcilerThread.join();
+                  }
 
-                  LOG.info("Finished running ybUniverseController");
+                  LOG.info(
+                      "Finished running ybUniverseController,"
+                          + " ybProviderReconcilerThread"
+                          + (ossMode
+                              ? ""
+                              : ", scheduledBackupReconciler, pitrConfigReconcilerThread,"
+                                  + " pitrRestoreReconcilerThread, drConfigReconcilerThread"));
                 } catch (KubernetesClientException | ExecutionException exception) {
                   LOG.error("Kubernetes Client Exception : ", exception);
                   throw new RuntimeException(

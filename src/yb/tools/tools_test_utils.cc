@@ -14,7 +14,7 @@
 #include "yb/tools/tools_test_utils.h"
 
 #include "yb/integration-tests/mini_cluster_base.h"
-#include "yb/util/jsonreader.h"
+#include "yb/util/json_document.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/path_util.h"
 #include "yb/util/random_util.h"
@@ -78,22 +78,20 @@ Status RunBackupCommand(
   RETURN_NOT_OK(Subprocess::Call(args, &output));
   LOG(INFO) << "Tool output: " << output;
 
-  JsonReader r(output);
-  RETURN_NOT_OK(r.Init());
+  JsonDocument doc;
+  auto root = VERIFY_RESULT(doc.Parse(output));
   string error;
-  Status s = r.ExtractString(r.root(), "error", &error);
-  if (s.ok()) {
-    LOG(ERROR) << "yb_backup.py error: " << error;
-    return STATUS(RuntimeError, "yb_backup.py error", error);
+  Result<std::string> res = root["error"].GetString();
+  if (res.ok()) {
+    LOG(ERROR) << "yb_backup.py error: " << *res;
+    return STATUS(RuntimeError, "yb_backup.py error", *res);
   }
 
   if (backup_cmd == "create") {
-    string url;
-    RETURN_NOT_OK(r.ExtractString(r.root(), "snapshot_url", &url));
+    auto url = VERIFY_RESULT(root["snapshot_url"].GetString());
     LOG(INFO) << "Backup-create operation result - snapshot url: " << url;
   } else if (backup_cmd == "restore") {
-    bool result_ok = false;
-    RETURN_NOT_OK(r.ExtractBool(r.root(), "success", &result_ok));
+    auto result_ok = VERIFY_RESULT(root["success"].GetBool());
     LOG(INFO) << "Backup-restore operation result: " << result_ok;
     if (!result_ok) {
       return STATUS(RuntimeError, "Failed backup restore operation");
@@ -139,12 +137,18 @@ Status RunYbControllerCommand(
 }
 
 namespace {
+// Plain-text dumps are wrapped in psql restricted mode, and ysql_dump picks a random key per run
+// unless one is given. Callers compare dumps from two clusters, so pin the key to keep them
+// comparable.
+constexpr const char* kRestrictKeyFlag = "--restrict-key=test";
+
 Result<std::string> RunYSQLDumpHelper(
     HostPort& pg_host_port, const std::string& database_name, const std::string& dump_type) {
   const auto kHostFlag = "--host=" + pg_host_port.host();
   const auto kPortFlag = "--port=" + std::to_string(pg_host_port.port());
-  std::vector<std::string> args = {GetPgToolPath("ysql_dump"), kHostFlag,    kPortFlag, dump_type,
-                                   "--include-yb-metadata",    database_name};
+  std::vector<std::string> args = {
+      GetPgToolPath("ysql_dump"), kHostFlag,        kPortFlag,    dump_type,
+      "--include-yb-metadata",    kRestrictKeyFlag, database_name};
   LOG(INFO) << "Run tool: " << AsString(args);
   std::string output;
   RETURN_NOT_OK(Subprocess::Call(args, &output));

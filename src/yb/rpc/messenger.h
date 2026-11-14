@@ -64,6 +64,7 @@
 
 namespace yb {
 
+class Cgroup;
 class MemTracker;
 class Socket;
 struct SourceLocation;
@@ -74,6 +75,8 @@ template <class ContextType>
 class ConnectionContextFactoryImpl;
 
 typedef std::unordered_map<const Protocol*, StreamFactoryPtr> StreamFactories;
+
+using ThreadPoolCgroupProvider = std::function<Cgroup*(TaggedThreadPools::Tag)>;
 
 // Used to construct a Messenger.
 class MessengerBuilder {
@@ -115,6 +118,21 @@ class MessengerBuilder {
 
   MessengerBuilder &SetUncompressedProtocol(const Protocol* protocol) {
     uncompressed_protocol_ = protocol;
+    return *this;
+  }
+
+  MessengerBuilder& SetThreadPoolCgroupProvider(ThreadPoolCgroupProvider provider) {
+    cgroup_provider_ = std::move(provider);
+    return *this;
+  }
+
+  MessengerBuilder& SetSystemHighCgroup(Cgroup* cgroup) {
+    system_high_cgroup_ = cgroup;
+    return *this;
+  }
+
+  MessengerBuilder& SetSystemMedCgroup(Cgroup* cgroup) {
+    system_med_cgroup_ = cgroup;
     return *this;
   }
 
@@ -167,6 +185,14 @@ class MessengerBuilder {
     return last_used_parent_mem_tracker_;
   }
 
+  Cgroup* system_high_cgroup() const {
+    return system_high_cgroup_;
+  }
+
+  Cgroup* system_med_cgroup() const {
+    return system_med_cgroup_;
+  }
+
  private:
   const std::string name_;
   CoarseMonoClock::Duration connection_keepalive_time_;
@@ -181,6 +207,9 @@ class MessengerBuilder {
   int num_connections_to_server_;
   std::shared_ptr<MemTracker> last_used_parent_mem_tracker_;
   bool use_local_host_outbound_ip_base_in_tests_ = false;
+  ThreadPoolCgroupProvider cgroup_provider_;
+  Cgroup* system_high_cgroup_ = nullptr;
+  Cgroup* system_med_cgroup_ = nullptr;
 };
 
 // A Messenger is a container for the reactor threads which run event loops for the RPC services.
@@ -220,14 +249,14 @@ class Messenger : public ProxyContext {
 
   void UnregisterAllServices();
 
-  void ShutdownThreadPools();
-
   // Queue a call for transmission. This will pick the appropriate reactor, and enqueue a task on
   // that reactor to assign and send the call.
   void QueueOutboundCall(OutboundCallPtr call) override;
 
   // Invoke the RpcService to handle a call directly.
-  void Handle(InboundCallPtr call, Queue queue) override;
+  void Handle(InboundCallPtr call, Queue queue);
+
+  void HandleLocal(LocalYBInboundCallPtr call, Queue queue) override;
 
   const Protocol& DefaultProtocol() override { return listen_protocol_; }
   const Protocol& UncompressedProtocol() override { return uncompressed_protocol_; }
@@ -294,6 +323,10 @@ class Messenger : public ProxyContext {
 
   rpc::ThreadPool& ThreadPool(ServicePriority priority = ServicePriority::kNormal);
 
+  const rpc::ThreadPoolPtr& ThreadPoolPtr(ServicePriority priority = ServicePriority::kNormal);
+
+  Result<rpc::ThreadPoolPtr> TaggedThreadPool(TaggedThreadPools::Tag pool_tag = 0);
+
   const std::shared_ptr<RpcMetrics>& rpc_metrics() override {
     return rpc_metrics_;
   }
@@ -346,6 +379,8 @@ class Messenger : public ProxyContext {
   Reactor* RemoteToReactor(const Endpoint& remote, uint32_t idx = 0);
   Status Init(const MessengerBuilder &bld);
 
+  void ShutdownThreadPools();
+
   void BreakConnectivity(const IpAddress& address, bool incoming, bool outgoing);
   void RestoreConnectivity(const IpAddress& address, bool incoming, bool outgoing);
 
@@ -358,6 +393,8 @@ class Messenger : public ProxyContext {
   const std::string& LogPrefix() const {
     return log_prefix_;
   }
+
+  ThreadPoolOptions MakeNormalThreadPoolOptions(TaggedThreadPools::Tag tag) const;
 
   const std::string name_;
 
@@ -381,7 +418,6 @@ class Messenger : public ProxyContext {
   RpcEndpointMap rpc_endpoints_;
 
   std::vector<std::unique_ptr<Reactor>> reactors_;
-  LocalYBInboundCallTracker local_call_tracker_;
 
   const scoped_refptr<MetricEntity> metric_entity_;
   const scoped_refptr<Histogram> outgoing_queue_time_;
@@ -412,14 +448,20 @@ class Messenger : public ProxyContext {
 
   IoThreadPool io_thread_pool_;
   Scheduler scheduler_;
+  LocalYBInboundCallTracker local_call_tracker_;
+
+  size_t thread_pool_workers_limit_;
 
   // Thread pools that are used by services running in this messenger.
-  std::unique_ptr<rpc::ThreadPool> normal_thread_pool_;
+  std::unique_ptr<TaggedThreadPools> normal_thread_pools_;
+
+  rpc::ThreadPoolPtr default_normal_thread_pool_;
 
   std::mutex mutex_high_priority_thread_pool_;
 
   // This could be used for high-priority services such as Consensus.
-  AtomicUniquePtr<rpc::ThreadPool> high_priority_thread_pool_;
+  rpc::ThreadPoolPtr high_priority_thread_pool_;
+  std::atomic<bool> high_priority_thread_pool_ready_;
 
   std::unique_ptr<DnsResolver> resolver_;
 
@@ -436,6 +478,10 @@ class Messenger : public ProxyContext {
 
   std::unique_ptr<CallStateListenerFactory> call_state_listener_factory_;
   std::unique_ptr<MetadataSerializerFactory> metadata_serializer_factory_;
+
+  ThreadPoolCgroupProvider cgroup_provider_;
+  Cgroup* system_high_cgroup_ = nullptr;
+  Cgroup* system_med_cgroup_ = nullptr;
 
 #ifndef NDEBUG
   // This is so we can log where exactly a Messenger was instantiated to better diagnose a CHECK

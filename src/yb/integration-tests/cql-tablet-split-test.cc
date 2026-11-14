@@ -41,6 +41,7 @@
 #include "yb/util/monotime.h"
 #include "yb/util/random.h"
 #include "yb/util/size_literals.h"
+#include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_thread_holder.h"
@@ -485,9 +486,8 @@ class CqlTabletSplitTestExt : public CqlTestBase<ExternalMiniCluster> {
     std::vector<std::string> common_flags;
     common_flags.push_back("--yb_num_shards_per_tserver=1");
 
+    mini_cluster_opt_.replication_factor = std::min(num_tablet_servers(), 3);
     auto& master_flags = mini_cluster_opt_.extra_master_flags;
-    master_flags.push_back(
-        Format("--replication_factor=$0", std::min(num_tablet_servers(), 3)));
     master_flags.push_back("--enable_automatic_tablet_splitting=true");
     master_flags.push_back("--tablet_split_low_phase_size_threshold_bytes=0");
     master_flags.push_back("--tablet_split_high_phase_size_threshold_bytes=0");
@@ -665,8 +665,9 @@ Status RunBatchTimeSeriesTest(
       }
       YB_LOG_EVERY_N_SECS(INFO, 5)
           << "Completed " << num_writes << " writes, num_write_errors: " << num_write_errors;
-      if (IsSanitizer()) {
-        // Give some time for compaction to go.
+      // Throttle on slower (non-release) builds; otherwise compactions can't keep up with the
+      // write rate and post-split compactions get starved, causing the test to time out.
+      if (RegularBuildVsDebugVsSanitizers(false, true, true)) {
         std::this_thread::sleep_for(num_writes.load() * 1ms);
       }
     }

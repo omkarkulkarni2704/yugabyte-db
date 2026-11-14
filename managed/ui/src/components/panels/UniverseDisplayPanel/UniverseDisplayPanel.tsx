@@ -1,9 +1,11 @@
 // Copyright (c) YugabyteDB, Inc.
 
+import type { ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Row, Col } from 'react-bootstrap';
-import { UniverseCard } from './UniverseCard';
 import { useQuery } from 'react-query';
+import { useSelector } from 'react-redux';
+import { UniverseCard } from './UniverseCard';
 
 import { CronToSystemdReminderBanner } from './CronToSystemdReminderBanner';
 import { OnboardingPanel } from './OnboardingPanel';
@@ -25,6 +27,17 @@ import { DEFAULT_RUNTIME_GLOBAL_SCOPE } from '../../../actions/customers';
 import { YBProvider } from '../../configRedesign/providerRedesign/types';
 import { getUniverseStatus, UniverseState } from '../../universes/helpers/universeHelpers';
 import { InstallNodeAgentReminderBanner } from '../../../redesign/features/NodeAgent/InstallNodeAgentReminderBanner';
+import { getIsKubernetesUniverse, getPrimaryCluster } from '@app/utils/UniverseUtils';
+import {
+  isUniverseRevampExperienceEnabled,
+  useOnboardingNewExperienceEnabled
+} from '@app/redesign/features-v2/onboarding/universe-revamp/helper-methods';
+import {
+  UniverseCreationPopover,
+  useUniverseCreationPopover
+} from '@app/redesign/features-v2/onboarding/universe-revamp/popovers/UniverseCreationPopover';
+import { compareUniversesForDashboardDisplay } from './universeDisplaySort';
+import { isDefinedNotNull } from '@app/utils/ObjectUtils';
 
 import './UniverseDisplayPanel.scss';
 
@@ -35,12 +48,23 @@ export const UniverseDisplayPanel = ({
   runtimeConfigs,
   fetchUniverseMetadata
 }: any) => {
+  const {
+    open: isUniverseCreationPopoverOpen,
+    anchorRef: createUniverseAnchorRef,
+    handleClose: handleUniverseCreationPopoverClose,
+    handleClickAway: handleUniverseCreationPopoverClickAway
+  } = useUniverseCreationPopover();
+  // Re-render when SuperAdmin banner toggle flips (in-memory feature mirror).
+  useOnboardingNewExperienceEnabled();
+  const currentUser = useSelector((state: any) => state.customer.currentUser.data);
+
   const providerUuidToName = {};
   (providers.data as YBProvider[]).forEach(
     (provider) => (providerUuidToName[provider.uuid] = provider.name)
   );
   const hasCronBasedUniverse = universeList.data?.some((universe: Universe) => {
-    return !universe.universeDetails.clusters[0].userIntent.useSystemd;
+    const primaryCluster = getPrimaryCluster(universe.universeDetails.clusters);
+    return !!primaryCluster && !primaryCluster.userIntent.useSystemd;
   });
 
   const pausedUniverseUuids = new Set<string>();
@@ -71,12 +95,10 @@ export const UniverseDisplayPanel = ({
       nodeAgent.universeUuid
   );
   if (getPromiseState(providers).isSuccess()) {
-    let universeDisplayList = <span />;
+    let universeDisplayList: ReactNode = <span />;
     if (getPromiseState(universeList).isSuccess()) {
-      universeDisplayList = universeList.data
-        .sort((a: any, b: any) => {
-          return Date.parse(a.creationDate) < Date.parse(b.creationDate);
-        })
+      universeDisplayList = [...universeList.data]
+        .sort(compareUniversesForDashboardDisplay)
         .map((universeItem: any) => {
           return (
             <UniverseCard
@@ -90,7 +112,8 @@ export const UniverseDisplayPanel = ({
         });
     }
     const hasUniverseMissingNodeAgent = universeList.data.some(
-      (universe: Universe) => universe.universeDetails.nodeAgentMissing === true
+      (universe: Universe) =>
+        universe.universeDetails.nodeAgentMissing === true && !getIsKubernetesUniverse(universe)
     );
     const nodeAgentEnablerScanInterval =
       globalRuntimeConfigQuery.data?.configEntries?.find(
@@ -102,9 +125,14 @@ export const UniverseDisplayPanel = ({
       globalRuntimeConfigQuery.data?.configEntries?.find(
         (configEntry: RunTimeConfigEntry) =>
           configEntry.key === RuntimeConfigKey.ENABLE_AUTO_NODE_AGENT_INSTALLATION
-      )?.value === 'true' ?? false;
+      )?.value === 'true';
 
     const showNodeAgentInstallReminderBanner = isNodeAgentEnabled && hasUniverseMissingNodeAgent;
+    const isNewV2CreateUniverseUIEnabled = isUniverseRevampExperienceEnabled(
+      globalRuntimeConfigQuery?.data,
+      currentUser?.role
+    );
+
     return (
       <div className="universe-display-panel-container">
         <Row>
@@ -119,15 +147,22 @@ export const UniverseDisplayPanel = ({
                 }}
                 isControl
               >
-                <Link to="/universes/create">
-                  <YBButton
-                    btnClass="universe-button btn btn-lg btn-orange"
-                    disabled={isDisabled(currentCustomer.data.features, 'universe.create')}
-                    btnText="Create Universe"
-                    btnIcon="fa fa-plus"
-                    data-testid="Dashboard-CreateUniverse"
-                  />
-                </Link>
+                <span ref={createUniverseAnchorRef} style={{ display: 'inline-block' }}>
+                  <Link
+                    to={isNewV2CreateUniverseUIEnabled ? '/create-universe' : '/universes/create'}
+                  >
+                    <YBButton
+                      btnClass="universe-button btn btn-lg btn-orange"
+                      disabled={
+                        isDisabled(currentCustomer.data.features, 'universe.create') ||
+                        !isDefinedNotNull(isNewV2CreateUniverseUIEnabled)
+                      }
+                      btnText="Create Universe"
+                      btnIcon={`fa ${isDefinedNotNull(isNewV2CreateUniverseUIEnabled) ? 'fa-plus' : 'fa-spinner fa-pulse'}`}
+                      data-testid="Dashboard-CreateUniverse"
+                    />
+                  </Link>
+                </span>
               </RbacValidator>
             )}
           </Col>
@@ -140,6 +175,16 @@ export const UniverseDisplayPanel = ({
         )}
         {hasCronBasedUniverse && <CronToSystemdReminderBanner />}
         <Row className="list-group">{universeDisplayList}</Row>
+        {isNewV2CreateUniverseUIEnabled && (
+          <>
+            <UniverseCreationPopover
+              open={isUniverseCreationPopoverOpen}
+              anchorRef={createUniverseAnchorRef}
+              onClose={handleUniverseCreationPopoverClose}
+              onClickAway={handleUniverseCreationPopoverClickAway}
+            />
+          </>
+        )}
       </div>
     );
   } else if (getPromiseState(providers).isEmpty()) {

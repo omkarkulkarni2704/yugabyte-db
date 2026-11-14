@@ -15,7 +15,6 @@
 #include "yb/hnsw/vector_index_test_base.h"
 
 #include "yb/ann_methods/hnswlib_wrapper.h"
-#include "yb/ann_methods/usearch_wrapper.h"
 
 #include "yb/util/size_literals.h"
 
@@ -45,16 +44,13 @@ class VectorIndexPerfTest : public hnsw::VectorIndexTestBase {
       .dimensions = dimensions_,
     };
     indexes_.emplace_back(
-        "usearch",
-        UsearchIndexFactory<Vector, DistanceResult>::Create(
-            vector_index::FactoryMode::kCreate, block_cache_, options,
-            HnswBackend::YB_HNSW, mem_tracker_));
-    indexes_.emplace_back(
         "hnswlib",
-        HnswlibIndexFactory<Vector, DistanceResult>::Create(
-            vector_index::FactoryMode::kCreate, options));
+        ASSERT_RESULT((CreateHnswlibIndexTraits<Vector, DistanceResult>(
+            block_cache_, options, mem_tracker_, /* tenant_extractor= */ nullptr)))
+            ->Create(vector_index::FactoryMode::kCreate, vector_index::StoreVectorPayload::kFalse));
     for (const auto& [_, index] : indexes_) {
-      ASSERT_OK(index->Reserve(count, 1, 1));
+      ASSERT_OK(index->Reserve(
+          count, 1, 1, rocksdb::Cache::ReservationMode::kAlways));
     }
 
     Vector holder;
@@ -63,7 +59,7 @@ class VectorIndexPerfTest : public hnsw::VectorIndexTestBase {
     }
 
     indexes_.emplace_back(
-        "yb_hnsw",
+        "yb_hnsw_hnswlib",
         ASSERT_RESULT(indexes_.front().second->SaveToFile(GetTestPath("0.yb_hnsw"))));
   }
 
@@ -71,12 +67,13 @@ class VectorIndexPerfTest : public hnsw::VectorIndexTestBase {
     RandomVector(holder);
     auto uuid = vector_index::VectorId::GenerateRandom();
     for (const auto& [_, index] : indexes_) {
-      ASSERT_OK(index->Insert(uuid, holder));
+      ASSERT_OK(index->Insert(uuid, holder, Slice()));
     }
   }
 
   std::vector<std::pair<std::string, VectorIndexPtr>> indexes_;
-  MemTrackerPtr mem_tracker_ = MemTracker::GetRootTracker()->FindOrCreateTracker(1_GB, "usearch");
+  MemTrackerPtr mem_tracker_ =
+      MemTracker::GetRootTracker()->FindOrCreateTracker(1_GB, "vector_index_perf");
 };
 
 void VectorIndexPerfTest::TestPerf() {

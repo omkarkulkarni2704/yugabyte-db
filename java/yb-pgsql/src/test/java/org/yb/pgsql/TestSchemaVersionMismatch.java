@@ -22,6 +22,7 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
@@ -51,9 +52,25 @@ public class TestSchemaVersionMismatch extends BasePgSQLTest {
       "  RETURNING * " +
       ") " +
       "SELECT pg_sleep(1), * FROM updated;";
-  
+
   private static final String updateSqlWithPlaceholder = String.format(updateSqlTemplate, "?");
   private static final String updateSqlWithUuid = String.format(updateSqlTemplate, "'" + uuid + "'");
+
+  @Override
+  protected Map<String, String> getTServerFlags() {
+    Map<String, String> flagMap = super.getTServerFlags();
+    // The test expects schema version mismatch errors admist processing of DDLs, most of which
+    // are eliminated with object locking. Hence, disable the feature for the test.
+    toggleDDLMode(flagMap, /* useLegacy */ true);
+    return flagMap;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, /* useLegacy */ true);
+    return flagMap;
+  }
 
   /**
    * Helper method to setup the test table with initial data.
@@ -70,10 +87,10 @@ public class TestSchemaVersionMismatch extends BasePgSQLTest {
     // Insert test data
     StringBuilder insertBuilder = new StringBuilder();
     insertBuilder.append("INSERT INTO todo (id, task, status) VALUES ");
-    
+
     // Add the row that will be updated in the test first
     insertBuilder.append(String.format("('%s', 'task 1', false)", uuid));
-    
+
     // Add additional random test data
     for (int i = 0; i < 100; i++) {
       insertBuilder.append(",");
@@ -281,14 +298,20 @@ public class TestSchemaVersionMismatch extends BasePgSQLTest {
     // The 0A000 error code ("cached plan must not change result type") is expected
     // in testSchemaVersionMismatch when the result tuple descriptor of the prepared
     // statement changes.
+    // "bind message has N result formats but query has M columns" (08P01) is the
+    // same staleness surfacing through the wire protocol: the driver derives the
+    // per-column result format codes of a Bind from the RowDescription of an earlier
+    // execution, so when the DDL thread changes the result shape after that
+    // description but before the statement is re-parsed, the counts disagree.
     if ("40001".equals(e.getSQLState()) ||
         "25P02".equals(e.getSQLState()) ||
         "0A000".equals(e.getSQLState()) ||
+        e.getMessage().contains("result formats but query has") ||
         e.getMessage().contains("Invalid column number") ||
         e.getMessage().contains("marked for deletion")) {
       numExpectedErrors.incrementAndGet();
     } else {
-      LOG.error("Unexpected error code: " + e.getSQLState());
+      LOG.error("Unexpected error code: " + e.getSQLState() + ", message: " + e.getMessage());
       testFailed.set(true);
     }
   }

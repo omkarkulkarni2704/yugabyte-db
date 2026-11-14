@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_type
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_type/
 type: docs
 ---
 
@@ -64,4 +66,5 @@ yugabyte=# DROP TYPE feature_range RESTRICT;
 
 ## See also
 
-- [`CREATE TYPE`](../ddl_create_type)
+- [ALTER TYPE](../ddl_alter_type)
+- [CREATE TYPE](../ddl_create_type)

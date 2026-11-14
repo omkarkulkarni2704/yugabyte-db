@@ -38,16 +38,16 @@
 #include <string>
 #include <utility>
 
-#include "yb/gutil/stringprintf.h"
-
 #include "yb/util/callsite_profiling.h"
 #include "yb/util/debug/trace_event.h"
 #include "yb/util/debug/trace_logging.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
 #include "yb/util/status_log.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/stopwatch.h"
 #include "yb/util/thread.h"
 #include "yb/util/unique_lock.h"
@@ -56,7 +56,6 @@
 
 using std::shared_ptr;
 using std::string;
-using strings::Substitute;
 
 using namespace std::literals;
 
@@ -95,6 +94,7 @@ void MaintenanceOpStats::Clear() {
   ram_anchored_ = 0;
   logs_retained_bytes_ = 0;
   perf_improvement_ = 0;
+  cdcsdk_reset_stale_retention_barrier_ = false;
 }
 
 MaintenanceOp::MaintenanceOp(std::string name, IOUsage io_usage)
@@ -144,6 +144,23 @@ Status MaintenanceManager::Init() {
       std::bind(&MaintenanceManager::RunSchedulerThread, this), &monitor_thread_));
   return Status::OK();
 }
+
+#ifdef __linux__
+void MaintenanceManager::SetCgroup(Cgroup* cgroup) {
+  if (!cgroup) {
+    return;
+  }
+  if (thread_pool_) {
+    thread_pool_->SetCgroup(cgroup);
+  }
+  if (monitor_thread_) {
+    auto status = cgroup->MoveThreadToGroup(monitor_thread_->tid());
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to move maintenance_scheduler to cgroup: " << status;
+    }
+  }
+}
+#endif
 
 void MaintenanceManager::Shutdown() {
   {
@@ -284,6 +301,9 @@ MaintenanceOp* MaintenanceManager::FindBestOp() {
 
   double best_perf_improvement = 0;
   MaintenanceOp* best_perf_improvement_op = nullptr;
+
+  MaintenanceOp* cdcsdk_reset_stale_retention_barrier_op = nullptr;
+
   for (OpMapTy::value_type &val : ops_) {
     MaintenanceOp* op(val.first);
     MaintenanceOpStats& stats(val.second);
@@ -318,6 +338,10 @@ MaintenanceOp* MaintenanceManager::FindBestOp() {
       best_perf_improvement_op = op;
       best_perf_improvement = stats.perf_improvement();
     }
+
+    if (stats.cdcsdk_reset_stale_retention_barrier()) {
+      cdcsdk_reset_stale_retention_barrier_op = op;
+    }
   }
 
   // Look at ops that we can run quickly that free up log retention.
@@ -337,10 +361,10 @@ MaintenanceOp* MaintenanceManager::FindBestOp() {
   auto soft_limit_exceeded_result = parent_mem_tracker_->AnySoftLimitExceeded(0.0 /* score */);
   if (soft_limit_exceeded_result.exceeded) {
     if (!most_mem_anchored_op) {
-      string msg = StringPrintf("we have exceeded our soft memory limit for %s "
-          "(current capacity is %.2f%%).  However, there are no ops currently "
-          "runnable which would free memory.", soft_limit_exceeded_result.tracker_path.c_str(),
-          soft_limit_exceeded_result.current_capacity_pct);
+      string msg = Format("we have exceeded our soft memory limit for $0 "
+          "(current capacity is $1%).  However, there are no ops currently "
+          "runnable which would free memory.", soft_limit_exceeded_result.tracker_path,
+          FixedPoint(soft_limit_exceeded_result.current_capacity_pct, 2));
       YB_LOG_EVERY_N_SECS(INFO, 5) << msg;
       return nullptr;
     }
@@ -349,6 +373,13 @@ MaintenanceOp* MaintenanceManager::FindBestOp() {
         << " (current capacity is " << soft_limit_exceeded_result.current_capacity_pct << "%). "
         << "Running the op which anchors the most memory: " << most_mem_anchored_op->name();
     return most_mem_anchored_op;
+  }
+
+  if (cdcsdk_reset_stale_retention_barrier_op) {
+    VLOG_AND_TRACE("maintenance", 1)
+        << "Performing " << cdcsdk_reset_stale_retention_barrier_op->name() << ", "
+        << "because its retention barrier has gone stale";
+    return cdcsdk_reset_stale_retention_barrier_op;
   }
 
   if (most_logs_retained_bytes_op) {
@@ -367,6 +398,7 @@ MaintenanceOp* MaintenanceManager::FindBestOp() {
       return best_perf_improvement_op;
     }
   }
+
   return nullptr;
 }
 
@@ -374,7 +406,7 @@ void MaintenanceManager::LaunchOp(const ScopedMaintenanceOpRun& run) {
   auto op = run.get();
   MonoTime start_time(MonoTime::Now());
   op->RunningGauge()->Increment();
-  LOG_TIMING(INFO, Substitute("running $0", op->name())) {
+  LOG_TIMING(INFO, Format("running $0", op->name())) {
     TRACE_EVENT1("maintenance", "MaintenanceManager::LaunchOp",
                  "name", op->name());
     op->Perform();
@@ -408,11 +440,13 @@ void MaintenanceManager::GetMaintenanceManagerStatusDump(MaintenanceManagerStatu
       op_pb->set_ram_anchored_bytes(stat.ram_anchored());
       op_pb->set_logs_retained_bytes(stat.logs_retained_bytes());
       op_pb->set_perf_improvement(stat.perf_improvement());
+      op_pb->set_cdcsdk_reset_stale_retention_barrier(stat.cdcsdk_reset_stale_retention_barrier());
     } else {
       op_pb->set_runnable(false);
       op_pb->set_ram_anchored_bytes(0);
       op_pb->set_logs_retained_bytes(0);
       op_pb->set_perf_improvement(0);
+      op_pb->set_cdcsdk_reset_stale_retention_barrier(false);
     }
 
     if (best_op == op) {

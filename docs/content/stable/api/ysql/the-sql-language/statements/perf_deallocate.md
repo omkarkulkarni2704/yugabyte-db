@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: perf_deallocate
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/perf_deallocate/
 type: docs
 ---
 
@@ -49,5 +51,5 @@ yugabyte=# DEALLOCATE ins;
 
 ## See also
 
-- [`EXECUTE`](../perf_execute)
-- [`PREPARE`](../perf_prepare)
+- [EXECUTE](../perf_execute)
+- [PREPARE](../perf_prepare)

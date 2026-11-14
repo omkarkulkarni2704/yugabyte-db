@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: dml_select
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/dml_select/
 type: docs
 ---
 
@@ -128,5 +130,5 @@ yugabyte=# SELECT a.k1, a.k2, a.v as av, b.v as bv FROM sample1 a LEFT JOIN samp
 
 ## See also
 
-- [`CREATE TABLE`](../ddl_create_table)
-- [`INSERT`](../dml_insert)
+- [CREATE TABLE](../ddl_create_table)
+- [INSERT](../dml_insert)

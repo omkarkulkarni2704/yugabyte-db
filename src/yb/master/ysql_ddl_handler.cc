@@ -11,15 +11,24 @@
 // under the License.
 
 #include <chrono>
+#include <optional>
+#include <tuple>
 
 #include "yb/master/catalog_manager.h"
-#include "yb/master/master.h"
 #include "yb/master/master_ddl.pb.h"
+#include "yb/master/master.h"
+#include "yb/master/ysql/ysql_manager.h"
 #include "yb/master/object_lock_info_manager.h"
 #include "yb/master/sys_catalog.h"
 #include "yb/master/xcluster/xcluster_manager_if.h"
 #include "yb/master/ysql_ddl_verification_task.h"
 
+#include "yb/rpc/scheduler.h"
+
+#include "yb/util/format.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
+#include "yb/util/string_util.h"
 #include "yb/util/sync_point.h"
 
 DEFINE_RUNTIME_bool(retry_if_ddl_txn_verification_pending, true,
@@ -53,7 +62,11 @@ DEFINE_test_flag(bool, disable_release_object_locks_on_ddl_verification, false,
     "When set, skip release object lock rpcs to tservers triggered at the end of DDL verification, "
     "that release object locks acquired by the DDL.");
 
-DECLARE_bool(TEST_ysql_yb_enable_ddl_savepoint_support);
+DEFINE_test_flag(int32, ysql_ddl_atomicity_alter_table_request_delay_ms, 0,
+  "Inject delay before sending ALTER TABLE request as part of DDL atomicity rollback.");
+
+DECLARE_bool(ysql_yb_enable_ddl_savepoint_support);
+DECLARE_bool(enable_heartbeat_pg_catalog_versions_cache);
 
 using namespace std::placeholders;
 using std::shared_ptr;
@@ -80,10 +93,9 @@ namespace yb::master {
  *      rollback/rollforward necessary. In this case, the tables remain with the DDL state on them.
  *      If a future DDL transaction tries to modify the same table, it will re-trigger the DDL
  *      verification if it sees that the transaction is in kDdlPostProcessingFailed. A master
- *      restart will also re-trigger the DDL verification. In future we could have a background
- *      thread that periodically checks for such transactions and re-triggers the DDL verification.
+ *      restart will also re-trigger the DDL verification.
  * If DDL transaction is verified successfully, it will be removed from the map. Note that DDL
- * transaction verificaion can thus be kicked off in 4 ways:
+ * transaction verificaion can thus be kicked off in 5 ways:
  * a) When a DDL is started, we kick off a poller through ysql_transaction_ddl that checks the
  *    transaction status and starts the DDL transaction verification once the transaction finishes.
  * b) When a DDL is finished, YSQL will send a ReportYsqlDdlTxnStatus RPC to the master with the
@@ -93,6 +105,8 @@ namespace yb::master {
  *    verification if the transaction is in kDdlPostProcessingFailed state.
  * d) When another DDL tries to modify the same table, it will trigger DDL verification if the
  *    old transaction is in kDdlPostProcessingFailed state.
+ * e) When a DDL transaction is in kDdlPostProcessingFailed state, the master leader will
+ *    re-trigger the DDL verification periodically via a background task.
 */
 Status CatalogManager::ScheduleYsqlTxnVerification(
     const TableInfoPtr& table, const TransactionMetadata& txn,
@@ -133,6 +147,7 @@ bool CatalogManager::CreateOrUpdateDdlTxnVerificationState(
             << " for schema comparison for transaction " << txn;
   ysql_ddl_txn_verfication_state_map_.emplace(txn.transaction_id,
       YsqlDdlTransactionState{TxnState::kUnknown,
+                              txn.status_tablet,
                               YsqlDdlVerificationState::kDdlInProgress,
                               {table}, {} /* processed_tables */, {} /* nochange_tables */});
   return true;
@@ -183,9 +198,17 @@ Status CatalogManager::YsqlTableSchemaChecker(TableInfoPtr table,
   return YsqlDdlTxnCompleteCallback(table, pb_txn_id, is_committed.get(), epoch, __FUNCTION__);
 }
 
-bool CatalogManager::HasDdlVerificationState(const TransactionId& txn) const {
+bool CatalogManager::DeferObjectLockReleaseToDdlVerifier(
+    const TransactionId& txn, bool release_all) {
   LockGuard lock(ddl_txn_verifier_mutex_);
-  return ysql_ddl_txn_verfication_state_map_.contains(txn);
+  auto verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
+  if (!verifier_state) {
+    return false;
+  }
+  if (release_all) {
+    verifier_state->release_all_deferred = true;
+  }
+  return true;
 }
 
 Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
@@ -245,6 +268,15 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
       if (verifier_state->txn_state != TxnState::kCommitted &&
           verifier_state->txn_state != TxnState::kAborted) {
         verifier_state->txn_state = txn_state;
+      } else if (txn_state != verifier_state->txn_state) {
+        // The outcome is already known (e.g. reported by PG) and a retry after a failed post
+        // processing must not override it: schema comparison can be wrong once a newer DDL has
+        // changed the table.
+        LOG(WARNING) << "Using already known state " << verifier_state->txn_state
+                     << " for transaction " << txn << " instead of " << txn_state
+                     << ", debug_caller_info " << debug_caller_info;
+        txn_state = verifier_state->txn_state;
+        is_committed = txn_state == TxnState::kCommitted;
       }
       verifier_state->state = YsqlDdlVerificationState::kDdlPostProcessing;
     }
@@ -283,8 +315,30 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
       continue;
     }
     auto table_txn_id = table->LockForRead()->pb_transaction_id();
-    // If the table is no longer involved in a DDL transaction, then txn has already completed.
+    // If the table is no longer involved in a DDL transaction, check if it waiting for a schema
+    // version from the txn.
+    // If yes, then it is still bound by the txn. Skip the RemoveDdlTransactionState operation as
+    // it'll be done once the ALTER TABLE finishes (see HandleTabletSchemaVersionReport).
+    // Otherwise, the txn has already completed.
     if (table_txn_id.empty()) {
+      TEST_SYNC_POINT("CatalogManager::YsqlDdlTxnCompleteCallback:NoTxnIdOnTable");
+      const auto ddl_txns_waiting_for_schema_version = table->GetDdlTxnsWaitingForSchemaVersion();
+      auto schema_version_txn = std::find_if(
+          ddl_txns_waiting_for_schema_version.cbegin(), ddl_txns_waiting_for_schema_version.cend(),
+          [txn](const std::pair<int, TransactionId>& schema_version_txn) {
+            return schema_version_txn.second == txn;
+          });
+      if (schema_version_txn != ddl_txns_waiting_for_schema_version.cend()) {
+        LOG(INFO) << "table " << table->id() << " has no txn id but is waiting for "
+                  << schema_version_txn->first << ". So it is still bound by txn " << txn;
+        // The alter may never have been sent (e.g. the helper failed after committing the new
+        // version), and this call resets a failed state, so resend it to avoid a hang.
+        if (!SendAlterTableRequestInternal(table, TransactionId::Nil(), epoch).ok()) {
+          ddl_verification_success = false;
+        }
+        continue;
+      }
+
       LOG(INFO) << "table " << table->id() << " has no txn id"
                 << " so is no longer bound by txn " << txn;
       RemoveDdlTransactionState(table->id(), {txn});
@@ -300,16 +354,24 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
       RemoveDdlTransactionState(table->id(), {txn});
       continue;
     }
-    if (table->is_index() && is_committed.has_value()) {
-      // This is an index. If the indexed table is being deleted or marked for deletion, then skip
-      // doing anything as the deletion of the table will delete this index.
+    if (table->is_index() && is_committed.has_value() &&
+        table->IsBeingDroppedDueToDdlTxn(pb_txn_id, *is_committed)) {
+      // Skip an index that is already being deleted, or that is deleted along with its indexed
+      // table: the indexed table is running, is being dropped by this transaction, and lists the
+      // index. Any other index being dropped, including one whose indexed table is already gone,
+      // is dropped on its own.
       const auto& indexed_table_id = table->indexed_table_id();
-      auto indexed_table = VERIFY_RESULT(FindTableById(indexed_table_id));
-      if (table->IsBeingDroppedDueToDdlTxn(pb_txn_id, *is_committed) &&
-          indexed_table->IsBeingDroppedDueToDdlTxn(pb_txn_id, *is_committed)) {
+      auto indexed_table = GetTableInfo(indexed_table_id);
+      const bool index_deletion_started = table->LockForRead()->started_deleting();
+      TEST_SYNC_POINT("YsqlDdlTxnCompleteCallback::AfterIndexStateRead");
+      const bool dropped_with_indexed_table =
+          indexed_table && indexed_table->LockForRead()->is_running() &&
+          indexed_table->IsBeingDroppedDueToDdlTxn(pb_txn_id, *is_committed) &&
+          !indexed_table->GetIndexInfo(table->id()).table_id().empty();
+      if (index_deletion_started || dropped_with_indexed_table) {
         LOG(INFO) << "Skipping DDL transaction verification for index " << table->ToString()
-                << " as the indexed table " << indexed_table->ToString()
-                << " is also being dropped";
+                  << " as it is already being deleted or is dropped together with its indexed "
+                  << "table " << indexed_table_id;
         continue;
       }
     }
@@ -322,6 +384,9 @@ Status CatalogManager::YsqlDdlTxnCompleteCallback(TableInfoPtr table,
 
     auto s = background_tasks_thread_pool_->SubmitFunc([this, table, txn, is_committed, epoch]() {
       auto s = YsqlDdlTxnCompleteCallbackInternal(table.get(), txn, is_committed, epoch);
+      auto sync_point_arg = std::make_tuple(table.get(), &txn, &s);
+      TEST_SYNC_POINT_CALLBACK(
+          "YsqlDdlTxnCompleteCallback::TableVerificationDone", &sync_point_arg);
       if (!s.ok()) {
         LOG(WARNING) << "YsqlDdlTxnCompleteCallback failed for table " << table->ToString()
                      << " txn " << txn << ": " << s.ToString();
@@ -347,8 +412,15 @@ Status CatalogManager::ReportYsqlDdlTxnStatus(
       "Received ReportYsqlDdlTxnStatus request without transaction id");
   // When req->is_committed() is known (i.e., not kNoChange), the first argument table is not
   // needed.
-  return YsqlDdlTxnCompleteCallback(nullptr /* table */, req_txn, req->is_committed(),
-                                    epoch, __FUNCTION__);
+  RETURN_NOT_OK(YsqlDdlTxnCompleteCallback(
+      nullptr /* table */, req_txn, req->is_committed(), epoch, __FUNCTION__));
+
+  if (FLAGS_enable_heartbeat_pg_catalog_versions_cache) {
+    // Best effort refresh of catalog version cache. Bg task
+    // will refresh it anyway.
+    (void)RefreshPgCatalogVersionCache();
+  }
+  return Status::OK();
 }
 
 struct YsqlTableDdlTxnState {
@@ -378,6 +450,18 @@ Status CatalogManager::YsqlDdlTxnCompleteCallbackInternal(
                       << (success.has_value() ? (*success ? "true" : "false") : "nullopt")
                       << " ysql_ddl_txn_verifier_state: "
                       << AsString(l->ysql_ddl_txn_verifier_state());
+
+  // A table this transaction drops on commit, or created and drops on abort, can already be
+  // deleting, for example an index deleted by the drop of its indexed table. Its drop is then
+  // already under way.
+  const bool txn_success = success.value_or(true);
+  if (l->started_deleting() &&
+      ((l->is_being_created_by_ysql_ddl_txn() && !txn_success) ||
+       (l->is_being_deleted_by_ysql_ddl_txn() && txn_success))) {
+    LOG_WITH_FUNC(INFO) << table->ToString() << " is already being deleted";
+    TEST_SYNC_POINT_CALLBACK("YsqlDdlTxnCompleteCallbackInternal::AlreadyDeleting", table);
+    return Status::OK();
+  }
 
   auto& metadata = l.mutable_data()->pb;
 
@@ -445,7 +529,7 @@ Status CatalogManager::HandleSuccessfulYsqlDdlTxn(
   }
   SchemaToPB(builder.Build(), mutable_pb.mutable_schema());
   return YsqlDdlTxnAlterTableHelper(
-      txn_data, ddl_log_entries, /*new_table_name=*/"", /*success=*/true);
+      txn_data, ddl_log_entries, /*success=*/true);
 }
 
 Status CatalogManager::HandleAbortedYsqlDdlTxn(const YsqlTableDdlTxnState txn_data) {
@@ -501,7 +585,7 @@ Status CatalogManager::RollbackYsqlTxnDdlStates(
             rollback_till_ddl_state_index));
     DCHECK_EQ(
         mutable_pb.ysql_ddl_txn_verifier_state_size(), rollback_till_ddl_state_index + 1);
-    return ClearYsqlDdlTxnState(txn_data, rollback_till_ddl_state_index);
+    return ClearYsqlDdlTxnState(txn_data, rollback_till_ddl_state_index, /*is_success=*/false);
   }
 
   // There might be more than one YsqlDdlTxnVerifierStatePB with alter table op but since we are
@@ -521,7 +605,7 @@ Status CatalogManager::RollbackYsqlTxnDdlStates(
     mutable_pb.set_next_column_id(first_ddl_state.previous_next_column_id());
   }
   return YsqlDdlTxnAlterTableHelper(
-      txn_data, ddl_log_entries, new_table_name, /*success=*/false,
+      txn_data, ddl_log_entries, /*success=*/false,
       rollback_till_ddl_state_index);
 }
 
@@ -534,7 +618,7 @@ void RemoveDdlTxnVerifierStateFromIndex(
 }
 
 Status CatalogManager::ClearYsqlDdlTxnState(
-    const YsqlTableDdlTxnState txn_data, int rollback_till_ddl_state_index) {
+    const YsqlTableDdlTxnState txn_data, int rollback_till_ddl_state_index, bool is_success) {
   auto& pb = txn_data.write_lock.mutable_data()->pb;
   VLOG(3) << "Clearing ysql_ddl_txn_verifier_state from table "
           << txn_data.table->id() << ", txn_id: " << txn_data.ddl_txn_id
@@ -545,13 +629,20 @@ Status CatalogManager::ClearYsqlDdlTxnState(
     pb.clear_ysql_ddl_txn_verifier_state();
     pb.clear_transaction();
 
-    RETURN_NOT_OK(
-        GetXClusterManager()->ClearXClusterFieldsAfterYsqlDDL(txn_data.table, pb, txn_data.epoch));
+    // Don't clean up xCluster metadata unless the DDLs succeed since retries will still need
+    // this metadata.
+    if (is_success) {
+      RETURN_NOT_OK(GetXClusterManager()->ClearXClusterFieldsAfterYsqlDDL(
+          txn_data.table, pb, txn_data.epoch));
+    }
   } else {
     // Only a part of the ysql_ddl_txn_verifier_state needs to be cleared.
     // Represents a rollback to a sub-transaction.
     RemoveDdlTxnVerifierStateFromIndex(pb, rollback_till_ddl_state_index);
   }
+
+  const bool xcluster_has_pending_wal_anchor_deletion =
+      pb.has_xcluster_pending_wal_anchor_deletion_source_table_id();
 
   RETURN_NOT_OK(sys_catalog_->Upsert(txn_data.epoch, txn_data.table));
   if (RandomActWithProbability(
@@ -559,6 +650,9 @@ Status CatalogManager::ClearYsqlDdlTxnState(
     return STATUS(InternalError, "Injected random failure for testing.");
   }
   txn_data.write_lock.Commit();
+  if (xcluster_has_pending_wal_anchor_deletion) {
+    GetXClusterManager()->MarkWalAnchorDeletionPending(txn_data.table->id());
+  }
   if (final_cleanup) {
     RemoveDdlTransactionState(txn_data.table->id(), {txn_data.ddl_txn_id});
   } else {
@@ -569,11 +663,10 @@ Status CatalogManager::ClearYsqlDdlTxnState(
 
 Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn_data,
                                                   const std::vector<DdlLogEntry>& ddl_log_entries,
-                                                  const string& new_table_name,
                                                   bool success,
                                                   int rollback_till_ddl_state_index) {
   RSTATUS_DCHECK(
-      rollback_till_ddl_state_index == 0 || FLAGS_TEST_ysql_yb_enable_ddl_savepoint_support,
+      rollback_till_ddl_state_index == 0 || FLAGS_ysql_yb_enable_ddl_savepoint_support,
       InternalError, "Unexpected value of rollback_till_ddl_state_index");
 
   auto& table_pb = txn_data.write_lock.mutable_data()->pb;
@@ -582,7 +675,7 @@ Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn
   table_pb.set_updates_only_index_permissions(false);
   table_pb.set_state(SysTablesEntryPB::ALTERING);
   table_pb.set_state_msg(
-    strings::Substitute("Alter table version=$0 ts=$1", table_pb.version(), LocalTimeAsString()));
+    Format("Alter table version=$0 ts=$1", table_pb.version(), LocalTimeAsString()));
 
   auto final_cleanup = rollback_till_ddl_state_index == 0;
   if (final_cleanup) {
@@ -601,8 +694,6 @@ Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn
   RETURN_NOT_OK(UpdateSysCatalogWithNewSchema(
         txn_data.table,
         ddl_log_entries,
-        "" /* new_namespace_id */,
-        new_table_name,
         txn_data.epoch,
         nullptr /* resp */));
 
@@ -622,12 +713,21 @@ Status CatalogManager::YsqlDdlTxnAlterTableHelper(const YsqlTableDdlTxnState txn
         target_schema_version, txn_data.ddl_txn_id);
   }
 
+  TEST_SYNC_POINT("CatalogManager::YsqlDdlTxnAlterTableHelper:AfterClearYsqlDdlTxnState");
+
   auto action = success ? "roll forward"
                         : (final_cleanup ? "rollback" : "rollback to sub-transaction");
   LOG(INFO) << "Sending Alter Table request as part of " << action << " for table "
             << table->name();
   if (RandomActWithProbability(FLAGS_TEST_ysql_ddl_rollback_failure_probability)) {
     return STATUS(InternalError, "Injected random failure for testing.");
+  }
+  TEST_SYNC_POINT("CatalogManager::YsqlDdlTxnAlterTableHelper:SendAlterTableRequestInternal");
+  if (FLAGS_TEST_ysql_ddl_atomicity_alter_table_request_delay_ms > 0) {
+    LOG(INFO) << "Sleeping for " << FLAGS_TEST_ysql_ddl_atomicity_alter_table_request_delay_ms
+              << "ms before sending Alter Table request";
+    SleepFor(
+        MonoDelta::FromMilliseconds(FLAGS_TEST_ysql_ddl_atomicity_alter_table_request_delay_ms));
   }
   return SendAlterTableRequestInternal(table, TransactionId::Nil(), txn_data.epoch);
 }
@@ -646,7 +746,8 @@ Status CatalogManager::YsqlDdlTxnDropTableHelper(
   dtreq.set_is_index_table(table->is_index());
   auto action =
       success ? "roll forward" : (is_rollback_to_subtxn ? "rollback to sub-txn" : "rollback");
-  LOG(INFO) << "Delete table " << table->id() << " as part of " << action;
+  LOG(INFO) << "Delete table " << table->id() << " as part of " << action
+            << " with is_rollback_to_subtxn: " << is_rollback_to_subtxn;
 
   if (RandomActWithProbability(FLAGS_TEST_ysql_ddl_rollback_failure_probability)) {
     return STATUS(InternalError, "Injected random failure for testing.");
@@ -667,18 +768,14 @@ Status CatalogManager::YsqlDdlTxnDropTableHelper(
     verifier_state->processed_tables.insert(table->id());
   }
 
-  RETURN_NOT_OK(DeleteTableInternal(&dtreq, &dtresp, nullptr /* rpc */, txn_data.epoch));
-  if (is_rollback_to_subtxn) {
-    RemoveDdlRollbackToSubTxnState(table->id(), txn_data.ddl_txn_id);
-  }
-  return Status::OK();
+  return DeleteTableInternal(&dtreq, &dtresp, nullptr /* rpc */, txn_data.epoch);
 }
 
 Status CatalogManager::IsYsqlDdlVerificationDone(
     const IsYsqlDdlVerificationDoneRequestPB* req, IsYsqlDdlVerificationDoneResponsePB* resp,
     rpc::RpcContext* rpc, const LeaderEpoch& epoch) {
 
-  if (GetAtomicFlag(&FLAGS_TEST_hang_on_ddl_verification_progress)) {
+  if (FLAGS_TEST_hang_on_ddl_verification_progress) {
     TEST_SYNC_POINT("YsqlDdlHandler::IsYsqlDdlVerificationDone:Fail");
   }
 
@@ -712,6 +809,22 @@ void CatalogManager::UpdateDdlVerificationState(const TransactionId& txn,
                                                 YsqlDdlVerificationState state) {
   LockGuard lock(ddl_txn_verifier_mutex_);
   UpdateDdlVerificationStateUnlocked(txn, state);
+}
+
+void CatalogManager::HandleAlterTableTaskFailed(const TableInfo& table) {
+  const auto waiting_txns = table.GetDdlTxnsWaitingForSchemaVersion();
+  if (waiting_txns.empty()) {
+    return;
+  }
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  for (const auto& [schema_version, txn] : waiting_txns) {
+    auto verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn);
+    if (verifier_state && verifier_state->state == YsqlDdlVerificationState::kDdlPostProcessing) {
+      LOG(INFO) << "Alter of table " << table.id() << " to schema version " << schema_version
+                << " gave up, marking txn " << txn << " for re-verification";
+      verifier_state->state = YsqlDdlVerificationState::kDdlPostProcessingFailed;
+    }
+  }
 }
 
 void CatalogManager::UpdateDdlRollbackToSubTxnStateUnlocked(
@@ -749,16 +862,32 @@ void CatalogManager::RemoveDdlTransactionStateUnlocked(
           return table->id() == table_id;
     });
     DCHECK_LE(num_tables, 1);
+
+    // If savepoint support is enabled, also delete from the
+    // ysql_ddl_txn_undergoing_subtransaction_rollback_map_ map since the entire
+    // txn is going away for the table.
+    if (FLAGS_ysql_yb_enable_ddl_savepoint_support) {
+      RemoveDdlRollbackToSubTxnStateUnlocked(table_id, txn_id);
+    }
+
     if (tables.empty()) {
-      LOG(INFO) << "Erasing DDL Verification state for " << txn_id;
+      // A rollback to savepoint can undo every DDL of a txn that is still running (txn_state is
+      // kUnknown until the verifier sees the txn finish; state is no signal, since a failed
+      // verification task can set kDdlPostProcessingFailed while the txn runs). Such a txn still
+      // holds its object locks and releases them itself when it finishes, unless a previous
+      // release-all from it was already dropped because this entry existed.
+      const bool release_locks =
+          iter->second.txn_state != TxnState::kUnknown || iter->second.release_all_deferred;
+      LOG(INFO) << "Erasing DDL Verification state for " << txn_id << ", "
+                << (release_locks ? "releasing its object locks"
+                                  : "txn is still running, deferring its object lock release");
       ysql_ddl_txn_verfication_state_map_.erase(iter);
-      ysql_ddl_txn_undergoing_subtransaction_rollback_map_.erase(txn_id);
       // At this point, we can be sure that the docdb schema changes have been applied.
       // For instance, consider the case of an ALTER.
       // 1. Either the alter waits inline successfully before issuing the commit,
       // 2. or when the above times out, this branch is involed by the multi step
       //    TableSchemaVerificationTask's callback post the schema changes have been applied.
-      if (!FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
+      if (release_locks && !FLAGS_TEST_disable_release_object_locks_on_ddl_verification) {
         WARN_NOT_OK(
             background_tasks_thread_pool_->SubmitFunc([this, txn_id]() {
               DoReleaseObjectLocksIfNecessary(txn_id);
@@ -787,16 +916,25 @@ void CatalogManager::RemoveDdlRollbackToSubTxnStateUnlocked(
 
   LOG(INFO) << "Removing " << table_id << " from DDL rollback to sub-transaction state for "
             << txn_id;
+
+  auto& indexes_skipped_due_to_base_table_deletion =
+      iter->second.indexes_skipped_due_to_base_table_deletion;
+  if (indexes_skipped_due_to_base_table_deletion.erase(table_id) > 0) {
+    VLOG(1) << "Removed " << table_id << " from indexes_skipped_due_to_base_table_deletion for "
+            << txn_id;
+  }
+
   auto& tables = iter->second.tables;
   const auto num_tables = std::erase_if(
       tables, [&table_id](const TableInfoPtr& table) { return table->id() == table_id; });
   DCHECK_LE(num_tables, 1);
-  if (tables.empty()) {
+  if (tables.empty() && indexes_skipped_due_to_base_table_deletion.empty()) {
     LOG(INFO) << "Erasing DDL rollback to sub-transaction state " << txn_id;
     ysql_ddl_txn_undergoing_subtransaction_rollback_map_.erase(iter);
   } else {
     VLOG(1) << "DDL rollback to sub-transaction for " << txn_id << " has " << tables.size()
-            << " tables remaining";
+            << " tables and " << indexes_skipped_due_to_base_table_deletion.size()
+            << " indexes skipped due to base table deletion remaining";
   }
 }
 
@@ -929,6 +1067,40 @@ Status CatalogManager::TriggerDdlVerificationIfNeeded(
   return Status::OK();
 }
 
+void CatalogManager::TriggerDdlVerificationForPostProcessingFailedTxns(const LeaderEpoch& epoch) {
+  std::vector<TransactionMetadata> txns;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    for (const auto& [txn_id, verifier_state] : ysql_ddl_txn_verfication_state_map_) {
+      if (verifier_state.state == YsqlDdlVerificationState::kDdlPostProcessingFailed) {
+        DCHECK(!verifier_state.txn_status_tablet.empty())
+            << Format("Missing status tablet for DDL verification txn $0", txn_id);
+        TransactionMetadata txn_meta;
+        txn_meta.transaction_id = txn_id;
+        txn_meta.status_tablet = verifier_state.txn_status_tablet;
+        txns.push_back(txn_meta);
+      }
+    }
+  }
+
+  for (const auto& txn_meta : txns) {
+    WARN_NOT_OK(
+        TriggerDdlVerificationIfNeeded(txn_meta, epoch),
+        Format(
+            "Failed to re-trigger DDL verification for transaction $0", txn_meta.transaction_id));
+  }
+}
+
+std::optional<YsqlDdlVerificationState> CatalogManager::TEST_GetYsqlDdlVerificationState(
+    const TransactionId& txn_id) const {
+  LockGuard lock(ddl_txn_verifier_mutex_);
+  const auto* verifier_state = FindOrNull(ysql_ddl_txn_verfication_state_map_, txn_id);
+  if (!verifier_state) {
+    return std::nullopt;
+  }
+  return verifier_state->state;
+}
+
 // Call TriggerDdlVerificationIfNeeded with a delay.
 void CatalogManager::ScheduleTriggerDdlVerificationIfNeeded(
     const TransactionMetadata& txn, const LeaderEpoch& epoch, int32_t delay_ms) {
@@ -1012,14 +1184,25 @@ Status CatalogManager::YsqlRollbackDocdbSchemaToSubTxn(const std::string& pb_txn
         txn, YsqlDdlSubTransactionRollbackMetadata{
                                 sub_txn_id,
                                 YsqlDdlSubTransactionRollbackState::kDdlSubTxnRollbackInProgress,
-                                {} /* tables */});
+                                {} /* tables */,
+                                {} /* indexes_skipped_due_to_base_table_deletion */});
 
     tables = verifier_state->tables;
   }
 
-  auto rollback_to_sub_txn_success = true;
+  vector<TableInfoPtr> tables_to_trigger_rollback_for;
   for (auto& table : tables) {
     auto table_txn_id = table->LockForRead()->pb_transaction_id();
+
+    // Deletion of a table is async. It is possible that the table was deleted in a previous
+    // rollback to sub-transaction operation but before it could be removed from the
+    // ysql_ddl_txn_verfication_state_map_ map, another RollbackDocdbSchemaToSubTxn RPC arrived.
+    // In such cases, we should skip the rollback to sub-transaction for this table.
+    if (table->LockForRead()->is_deleting() || table->LockForRead()->is_deleted()) {
+      LOG(INFO) << "Skipping rollback to sub-transaction for table " << table->ToString()
+                << " as it is being deleted or deleted";
+      continue;
+    }
 
     // If the table is no longer involved in a DDL transaction or involved in a new DDL transaction,
     // then txn has already completed.
@@ -1030,31 +1213,48 @@ Status CatalogManager::YsqlRollbackDocdbSchemaToSubTxn(const std::string& pb_txn
     if (table_txn_id.empty() || table_txn_id != pb_txn_id) {
       VLOG(3) << "Rolling back to sub-transaction for an already completed "
               << " transaction: " << txn
+              << ", table: " << table->ToString()
               << ", table_txn_id: " << table_txn_id
               << ", pb_txn_id: " << pb_txn_id;
       return Status::OK();
     }
 
+    bool is_table_index = false;
     if (table->is_index()) {
-      // This is an index. If the indexed table is being deleted or marked for deletion due to the
-      // sub-transaction rollback, then skip doing anything as the deletion of the table will delete
-      // this index.
+      // This is an index. If the indexed table lists this index and is being deleted or marked for
+      // deletion due to the sub-transaction rollback, then skip doing anything as the deletion of
+      // the table will delete this index.
       const auto& indexed_table_id = table->indexed_table_id();
       auto indexed_table = VERIFY_RESULT(FindTableById(indexed_table_id));
       if (table->IsBeingDroppedDueToSubTxnRollback(pb_txn_id, sub_txn_id) &&
-          indexed_table->IsBeingDroppedDueToSubTxnRollback(pb_txn_id, sub_txn_id)) {
-        LOG(INFO) << "Skipping rollback to sub-transaction for index " << table->ToString()
+          indexed_table->IsBeingDroppedDueToSubTxnRollback(pb_txn_id, sub_txn_id) &&
+          !indexed_table->GetIndexInfo(table->id()).table_id().empty()) {
+        LOG(INFO) << "Will skip rollback to sub-transaction for index " << table->ToString()
                   << " as the indexed table " << indexed_table->ToString()
                   << " is also being dropped";
-        continue;
+        is_table_index = true;
       }
     }
 
     {
       LockGuard lock(ddl_txn_verifier_mutex_);
+      if (is_table_index) {
+        LOG(INFO) << "Adding table: " << table->ToString()
+                  << " to indexes_skipped_due_to_base_table_deletion";
+        ysql_ddl_txn_undergoing_subtransaction_rollback_map_[txn]
+            .indexes_skipped_due_to_base_table_deletion.insert(table->id());
+        continue;
+      }
+
+      LOG(INFO) << "Adding table: " << table->ToString()
+                << " to ysql_ddl_txn_undergoing_subtransaction_rollback_map_";
       ysql_ddl_txn_undergoing_subtransaction_rollback_map_[txn].tables.push_back(table);
     }
+    tables_to_trigger_rollback_for.push_back(table);
+  }
 
+  bool rollback_to_sub_txn_success = true;
+  for (auto& table : tables_to_trigger_rollback_for) {
     auto s = background_tasks_thread_pool_->SubmitFunc([this, table, txn, sub_txn_id, epoch]() {
       auto s = YsqlRollbackDocdbSchemaToSubTxnHelper(table.get(), txn, sub_txn_id, epoch);
       if (!s.ok()) {
@@ -1208,6 +1408,86 @@ Status CatalogManager::IsRollbackDocdbSchemaToSubtxnDone(
   return (is_done && !is_success)
              ? STATUS_FORMAT(InternalError, "Rollback to sub-transaction failed.")
              : Status::OK();
+}
+
+template <class LockType>
+bool CatalogManager::IsTableDeletionDueToRollbackToSubTxnWithLock(
+    const TableInfo* table, const LockType& l, TransactionId& txn_id) {
+  if (!FLAGS_ysql_yb_enable_ddl_savepoint_support) {
+    return false;
+  }
+
+  // Get the transaction id (if exists) that is modifying the table.
+  auto txn_id_res = l->GetCurrentDdlTransactionId();
+  if (!txn_id_res.ok() || txn_id_res->IsNil()) {
+    // Transaction ID will always be present in case of rollback to sub-transaction operation.
+    LOG(INFO) << "No transaction id found on table: " << l->pb.name()
+              << " [id=" << table->id() << "]";
+    return false;
+  }
+  txn_id = *txn_id_res;
+
+  VLOG_WITH_FUNC(4) << "The transaction modifying the table: " << l->pb.name()
+                    << " [id=" << table->id() << "] is " << txn_id;
+
+  SubTransactionId rolled_back_sub_transaction_id;
+  {
+    LockGuard lock(ddl_txn_verifier_mutex_);
+    const auto rollback_to_subtxn_state =
+        FindOrNull(ysql_ddl_txn_undergoing_subtransaction_rollback_map_, txn_id);
+    if (rollback_to_subtxn_state == nullptr) {
+      VLOG_WITH_FUNC(4) << "No rollback to sub-transaction in progress for transaction: " << txn_id;
+      return false;
+    }
+
+    // For an index, we skip the deletion of index directly via rollback to sub-transaction
+    // operation when the main table is also getting deleted. See the
+    // YsqlRollbackDocdbSchemaToSubTxn function above.
+    // So, in such a case, we need to check in indexes_skipped_due_to_base_table_deletion.
+    if (table->is_index() &&
+        rollback_to_subtxn_state->indexes_skipped_due_to_base_table_deletion.contains(
+            table->id())) {
+      VLOG_WITH_FUNC(4) << "Table: " << l->pb.name() << " [id=" << table->id() << "]"
+                        << " is an index whose base table is also getting deleted due to rollback "
+                           "to sub-transaction operation.";
+      return true;
+    }
+
+    auto tables_itr = std::find_if(
+        rollback_to_subtxn_state->tables.begin(), rollback_to_subtxn_state->tables.end(),
+        [&table](const TableInfoPtr& table_info) {
+          return table_info->id() == table->id(); });
+    if (tables_itr == rollback_to_subtxn_state->tables.end()) {
+      // This table is not undergoing rollback to sub-transaction operation.
+      // Either it has already completed or it wasn't affected.
+      VLOG_WITH_FUNC(4) << "No rollback to sub-transaction in progress for table: "
+                        << l->pb.name() << " [id=" << table->id() << "]";
+      return false;
+    }
+    rolled_back_sub_transaction_id = rollback_to_subtxn_state->sub_txn;
+  }
+
+  VLOG_WITH_FUNC(4) << "Table: " << l->pb.name() << " [id=" << table->id() << "]"
+                    << " is being deleted due to rollback to sub-transaction: "
+                    << rolled_back_sub_transaction_id << " of transaction: " << txn_id;
+
+  // The table must be created within or after the rolled back sub-transaction.
+  const YsqlDdlTxnVerifierStatePB& first_ddl_state = l->ysql_ddl_txn_verifier_state_first();
+  return first_ddl_state.contains_create_table_op() &&
+         first_ddl_state.has_sub_transaction_id() &&
+         first_ddl_state.sub_transaction_id() >= rolled_back_sub_transaction_id;
+}
+
+// Explicit instantiations for the locks used.
+template bool CatalogManager::IsTableDeletionDueToRollbackToSubTxnWithLock(
+    const TableInfo* table, const TableInfo::WriteLock& l, TransactionId& txn_id);
+template bool CatalogManager::IsTableDeletionDueToRollbackToSubTxnWithLock(
+    const TableInfo* table, const TableInfo::ReadLock& l, TransactionId& txn_id);
+
+bool CatalogManager::IsTableDeletionDueToRollbackToSubTxn(
+    const TableInfo* table, TransactionId& txn_id) {
+  auto l = table->LockForRead();
+  return IsTableDeletionDueToRollbackToSubTxnWithLock(table, l, txn_id);
 }
 
 } // namespace yb::master

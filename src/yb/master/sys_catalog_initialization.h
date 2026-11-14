@@ -28,10 +28,6 @@
 
 #include "yb/util/status_fwd.h"
 
-DECLARE_string(initial_sys_catalog_snapshot_path);
-DECLARE_bool(enable_ysql);
-DECLARE_bool(create_initial_sys_catalog_snapshot);
-
 namespace yb {
 namespace master {
 
@@ -55,6 +51,12 @@ class InitialSysCatalogSnapshotWriter {
  private:
   std::vector<tablet::ChangeMetadataRequestPB> initdb_metadata_changes_;
 };
+
+// Merges consecutive add_table changes with the same tablet, database and
+// only_abort_txns_not_using_table_locks into add_multiple_tables changes, preserving order. Only
+// those fields of an add_table change are kept; other changes are returned unchanged.
+std::vector<tablet::ChangeMetadataRequestPB> MergeAddTableChanges(
+    tserver::ExportedTabletMetadataChanges&& changes);
 
 Status RestoreInitialSysCatalogSnapshot(
     const std::string& initial_snapshot_path,

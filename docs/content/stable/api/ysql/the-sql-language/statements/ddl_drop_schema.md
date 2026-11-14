@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_schema
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_schema/
 type: docs
 ---
 
@@ -70,5 +72,5 @@ DROP SCHEMA
 
 ## See also
 
-- [`CREATE SCHEMA`](../ddl_create_schema)
-- [`ALTER SCHEMA`](../ddl_alter_schema)
+- [CREATE SCHEMA](../ddl_create_schema)
+- [ALTER SCHEMA](../ddl_alter_schema)

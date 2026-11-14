@@ -4,10 +4,13 @@ package com.yugabyte.yw.commissioner.tasks;
 
 import static com.yugabyte.yw.common.AssertHelper.assertJsonEqual;
 import static com.yugabyte.yw.common.ModelFactory.createUniverse;
+import static com.yugabyte.yw.models.TaskInfo.State.Failure;
 import static com.yugabyte.yw.models.TaskInfo.State.Success;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -28,6 +31,7 @@ import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeManager;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.TestUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.CustomerTask;
@@ -47,14 +51,14 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.junit.MockitoJUnitRunner;
 import org.yb.client.ListMasterRaftPeersResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import play.libs.Json;
 
 @RunWith(MockitoJUnitRunner.class)
 public class StartMasterOnNodeTest extends CommissionerBaseTest {
 
   private Universe defaultUniverse;
-  private YBClient mockClient;
+  private YBClientApi mockClient;
 
   @Before
   public void setUp() {
@@ -65,8 +69,15 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
         new UniverseDefinitionTaskParams.UserIntent();
     userIntent.numNodes = 3;
     userIntent.ybSoftwareVersion = "yb-version";
-    userIntent.accessKeyCode = "demo-access";
     userIntent.regionList = ImmutableList.of(region.getUuid());
+
+    TestUtils.initUserIntent(
+        userIntent,
+        defaultProvider,
+        ApiUtils.UTIL_INST_TYPE,
+        ApiUtils.getDummyDeviceInfo(1, 100),
+        "demo-access");
+
     defaultUniverse = createUniverse(defaultCustomer.getId());
     Universe.saveDetails(
         defaultUniverse.getUniverseUUID(),
@@ -98,7 +109,7 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
               return ShellResponse.create(ShellResponse.ERROR_CODE_SUCCESS, "true");
             });
 
-    mockClient = mock(YBClient.class);
+    mockClient = mock(YBClientApi.class);
 
     try {
       lenient().when(mockClient.waitForServer(any(), anyLong())).thenReturn(true);
@@ -109,7 +120,9 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
       lenient().when(listMastersResponse.getPeersList()).thenReturn(Collections.emptyList());
       when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
       mockClockSyncResponse(mockNodeUniverseManager);
-      when(mockClient.getLeaderMasterHostAndPort()).thenReturn(HostAndPort.fromHost("10.0.0.1"));
+      lenient()
+          .when(mockClient.getLeaderMasterHostAndPort())
+          .thenReturn(HostAndPort.fromHost("10.0.0.1"));
     } catch (Exception e) {
       fail();
     }
@@ -124,7 +137,7 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
   private TaskInfo submitTask(NodeTaskParams taskParams, String nodeName) {
     Universe universe = Universe.getOrBadRequest(taskParams.getUniverseUUID());
     taskParams.clusters.addAll(universe.getUniverseDetails().clusters);
-    taskParams.expectedUniverseVersion = 2;
+    taskParams.expectedUniverseVersion = -1;
     taskParams.nodeName = nodeName;
     if (universe.getNode(nodeName) != null) {
       NodeDetails node = universe.getNode(nodeName);
@@ -212,21 +225,73 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
 
   @Test
   public void testStartMasterOnNodeIfUnderReplicatedMasterAndNodeIsLive() {
-    Universe universe = createUniverse("Demo");
+    Universe universe = defaultUniverse;
     universe =
         Universe.saveDetails(
-            universe.getUniverseUUID(), ApiUtils.mockUniverseUpdaterWithInactiveNodes());
+            universe.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
     NodeTaskParams taskParams = new NodeTaskParams();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
     TaskInfo taskInfo = submitTask(taskParams, "host-n2");
     assertEquals(Success, taskInfo.getTaskState());
 
-    verify(mockNodeManager, times(10)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(2)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
     assertEquals(START_MASTER_TASK_SEQUENCE.size(), subTasksByPosition.size());
     assertStartMasterSequence(subTasksByPosition);
+  }
+
+  // PLAT-23125: the master-start configure step only updates gflags and does not write the
+  // collector config, so the new master must get its collector config rewritten.
+  @Test
+  public void testStartMasterOnNodeRewritesOtelCollectorWhenMetricsExportEnabled() {
+    enableMetricsExport(defaultUniverse.getUniverseUUID());
+    Universe universe =
+        Universe.saveDetails(
+            defaultUniverse.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    TaskInfo taskInfo = submitTask(taskParams, "host-n2");
+    assertEquals(
+        taskInfo.getErrorMessage()
+            + taskInfo.getSubTasks().stream()
+                .filter(t -> t.getTaskState() == Failure)
+                .map(t -> t.getTaskType() + ": " + t.getErrorMessage())
+                .collect(Collectors.toList()),
+        Success,
+        taskInfo.getTaskState());
+
+    List<TaskInfo> refreshes =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+            .collect(Collectors.toList());
+    assertEquals(1, refreshes.size());
+    // Not best effort outside failover, so a failure that leaves the collector stopped shows.
+    assertFalse(refreshes.get(0).getTaskParams().get("ignoreErrors").asBoolean());
+    // After the quorum change and the master address update, so a slow node cannot delay them.
+    int lastAddressUpdate =
+        taskInfo.getSubTasks().stream()
+            .filter(
+                t ->
+                    t.getTaskType() == TaskType.ChangeMasterConfig
+                        || (t.getTaskType() == TaskType.AnsibleConfigureServers
+                            && t.getTaskParams().path("updateMasterAddrsOnly").asBoolean()))
+            .mapToInt(TaskInfo::getPosition)
+            .max()
+            .getAsInt();
+    assertTrue(refreshes.get(0).getPosition() > lastAddressUpdate);
+    assertOtelRewritesRunLast(taskInfo);
   }
 
   @Test
@@ -245,10 +310,15 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
 
   @Test
   public void testStartMasterOnNodeIfUnderReplicatedMasterAndNodeIsRemoved() {
-    Universe universe = createUniverse("DemoX");
+    Universe universe = defaultUniverse;
     universe =
         Universe.saveDetails(
-            universe.getUniverseUUID(), ApiUtils.mockUniverseUpdaterWithInactiveNodes());
+            universe.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
     NodeTaskParams taskParams = new NodeTaskParams();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
     // Node "host-n4" is in Removed state already.
@@ -257,7 +327,15 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
 
   @Test
   public void testStartMasterOnNodeIfNodeInReadOnlyCluster() {
-    Universe universe = createUniverse("DemoX");
+    Universe universe = defaultUniverse;
+    universe =
+        Universe.saveDetails(
+            universe.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
     universe =
         Universe.saveDetails(
             universe.getUniverseUUID(),
@@ -272,10 +350,15 @@ public class StartMasterOnNodeTest extends CommissionerBaseTest {
 
   @Test
   public void testStartMasterInUniverseRetries() {
-    Universe universe = createUniverse("Demo");
+    Universe universe = defaultUniverse;
     universe =
         Universe.saveDetails(
-            universe.getUniverseUUID(), ApiUtils.mockUniverseUpdaterWithInactiveNodes());
+            universe.getUniverseUUID(),
+            u -> {
+              for (NodeDetails node : u.getUniverseDetails().nodeDetailsSet) {
+                node.isMaster = false;
+              }
+            });
     NodeTaskParams taskParams = new NodeTaskParams();
     taskParams.setUniverseUUID(universe.getUniverseUUID());
     taskParams.clusters.addAll(universe.getUniverseDetails().clusters);

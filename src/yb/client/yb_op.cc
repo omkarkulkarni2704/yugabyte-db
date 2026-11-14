@@ -65,6 +65,7 @@
 
 #include "yb/util/async_util.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/status_format.h"
 #include "yb/yql/pggate/util/ybc_guc.h"
@@ -86,22 +87,6 @@ using std::string;
 
 namespace {
 
-void SetPartitionKey(const Slice& value, LWPgsqlReadRequestPB* request) {
-  request->dup_partition_key(value);
-}
-
-void SetPartitionKey(const Slice& value, PgsqlReadRequestPB* request) {
-  request->set_partition_key(value.cdata(), value.size());
-}
-
-void SetPartitionKey(const Slice& value, LWPgsqlWriteRequestPB* request) {
-  request->dup_partition_key(value);
-}
-
-void SetPartitionKey(const Slice& value, PgsqlWriteRequestPB* request) {
-  request->set_partition_key(value.cdata(), value.size());
-}
-
 template <typename Req>
 void GetPartitionKey(const Req& request, std::string* partition_key) {
   if (request.has_partition_key()) {
@@ -111,298 +96,9 @@ void GetPartitionKey(const Req& request, std::string* partition_key) {
   }
 }
 
-template <typename Req>
-Result<const PartitionKey&> FindPartitionKeyByUpperBound(
-    std::reference_wrapper<const TablePartitionList> partition_list, const Req& request) {
-  const auto& partitions = partition_list.get();
-  if (!request.has_upper_bound()) {
-    return partitions.back();
-  }
-
-  const auto& key = request.upper_bound().key();
-  auto idx = FindPartitionStartIndex(partitions, key);
-  if (!request.upper_bound().is_inclusive() && key == partitions[idx]) {
-    --idx;
-  }
-  return partitions[idx];
-}
-
-template<class Req>
-bool IsNonIndexBackwardScan(const Req& request) {
-  return !request.has_index_request() && !request.is_forward_scan();
-}
-
-// Returns true if backward scan may depend on partitions change (for example, due to tablet
-// splitting). Currently, there's only one case: if table is range partitioned and a request
-// is non-index request, then additional action may be required to correctly handle a backward
-// scan (for example, to adjust partition key).
-bool IsPartitionsChangeDependantBackwardScan(const YBPgsqlReadOp& read_op) {
-  return !read_op.table()->IsHashPartitioned() && IsNonIndexBackwardScan(read_op.request());
-}
-
-template<class Req>
-Status InitHashPartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema, Req* request) {
-  // Seek a specific partition_key from read_request.
-  // 1. Not specified hash condition - Full scan.
-  // 2. paging_state -- Set by server to continue current request.
-  // 3. hash column values -- Given to scan ONE SET of specific hash values.
-  // 4. lower and upper bound -- Set by PgGate to query a specific set of hash values.
-  // 5. range and regular condition - These are filter expression and will be processed by DocDB.
-  //    Shouldn't we able to set RANGE boundary here?
-
-  // If primary index lookup using ybctid requests are batched, there is a possibility that tablets
-  // might get split after the batch of requests have been prepared. Hence, we need to execute the
-  // prepared request in both tablet partitions. For this purpose, we use paging state to continue
-  // executing the request in the second sub-partition after completing the first sub-partition.
-  //
-  // batched ybctids
-  // In order to represent a single ybctid or a batch of ybctids, we leverage the lower bound and
-  // upper bounds to set hash codes and max hash codes.
-
-  bool has_paging_state = request->paging_state().has_next_partition_key() ||
-      request->index_request().paging_state().has_next_partition_key();
-  if (has_paging_state) {
-    // If this is a subsequent query, use the partition key from the paging state. This is only
-    // supported for forward scan.
-    auto *paging_state = &request->paging_state();
-    if (request->has_index_request()) {
-      paging_state = &request->index_request().paging_state();
-    }
-
-    SetPartitionKey(paging_state->next_partition_key(), request);
-
-    // Check that the paging state hash_code is within [ hash_code, max_hash_code ] bounds.
-    if (schema.num_hash_key_columns() > 0 && !request->partition_key().empty()) {
-      uint16 paging_state_hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(
-          request->partition_key());
-      if ((request->has_hash_code() && paging_state_hash_code < request->hash_code()) ||
-          (request->has_max_hash_code() && paging_state_hash_code > request->max_hash_code())) {
-        return STATUS_SUBSTITUTE(
-            InternalError,
-            "Out of bounds partition key found in paging state:"
-            "Query's partition bounds: [$0, $1], paging state partition: $2",
-            request->has_hash_code() ? request->hash_code() : 0,
-            request->has_max_hash_code() ? request->max_hash_code() : 0,
-            paging_state_hash_code);
-      }
-      request->set_hash_code(paging_state_hash_code);
-    }
-  } else if (!request->partition_column_values().empty()) {
-    // If hashed columns are set, use them to compute the exact key and set the bounds
-    SetPartitionKey(
-        VERIFY_RESULT(partition_schema.EncodePgsqlHash(request->partition_column_values())),
-        request);
-
-    // Make sure given key is not smaller than lower bound (if any)
-    if (request->has_hash_code()) {
-      auto hash_code = static_cast<uint16>(request->hash_code());
-      auto lower_bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
-      if (request->partition_key() < lower_bound) {
-        SetPartitionKey(std::move(lower_bound), request);
-      }
-    }
-
-    // Make sure given key is not bigger than upper bound (if any)
-    if (request->has_max_hash_code()) {
-      auto hash_code = static_cast<uint16>(request->max_hash_code());
-      auto upper_bound = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
-      if (request->partition_key() > upper_bound) {
-        SetPartitionKey(std::move(upper_bound), request);
-      }
-    }
-
-    if (!request->partition_key().empty()) {
-      // If one specific partition_key is found, set both bounds to equal partition key now because
-      // this is a point get.
-      auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->partition_key());
-      request->set_hash_code(hash_code);
-      request->set_max_hash_code(hash_code);
-    }
-
-  } else if (AreBoundsHashCode(*request)) {
-    // lower_bound / upper_bound are set to hash codes. This is possible during upgrade if the
-    // AutoFlag yb_allow_dockey_bounds is false to maintain backward compatibility.
-    DCHECK(dockv::PartitionSchema::IsValidHashPartitionKeyBound(request->lower_bound().key()));
-    DCHECK(dockv::PartitionSchema::IsValidHashPartitionKeyBound(request->upper_bound().key()));
-
-    SetPartitionKey(request->lower_bound().key(), request);
-
-    // Translate to hash-code bounds as well.
-    if (request->has_lower_bound()) {
-      auto hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->lower_bound().key());
-      if (!request->lower_bound().is_inclusive()) {
-        ++hash;
-      }
-      request->set_hash_code(hash);
-    }
-    if (request->has_upper_bound()) {
-      auto hash = dockv::PartitionSchema::DecodeMultiColumnHashValue(request->upper_bound().key());
-      if (!request->upper_bound().is_inclusive()) {
-        --hash;
-      }
-      request->set_max_hash_code(hash);
-    }
-  } else if (request->has_lower_bound() || request->has_upper_bound()) {
-    // lower_bound / upper_bound are set to dockeys.
-
-    if (request->has_lower_bound()) {
-      const auto lower_bound_hash_code =
-          VERIFY_RESULT(dockv::DocKey::DecodeHash(request->lower_bound().key()));
-      request->set_hash_code(lower_bound_hash_code);
-    }
-
-    if (request->has_upper_bound()) {
-      const auto upper_bound_hash_code =
-          VERIFY_RESULT(dockv::DocKey::DecodeHash(request->upper_bound().key()));
-      request->set_max_hash_code(upper_bound_hash_code);
-    }
-
-    auto partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(request->hash_code());
-    SetPartitionKey(std::move(partition_key), request);
-  } else {
-    // Full scan. Default to empty key.
-    request->clear_partition_key();
-  }
-
-  // Validate that the bounds are hash codes when the AutoFlag yb_allow_dockey_bounds is false and
-  // vice-versa.
-  if (request->has_lower_bound() || request->has_upper_bound()) {
-    DCHECK(AreBoundsHashCode(*request) ^ yb_allow_dockey_bounds);
-  }
-
-  return Status::OK();
-}
-
-template<class Req>
-Status InitRangePartitionKey(
-    const Schema& schema, const TablePartitionList& partitions, Req* request) {
-  // Seek a specific partition_key from read_request.
-  // 1. Not specified range condition - Full scan.
-  // 2. paging_state -- Set by server to continue the same request.
-  // 3. upper and lower bound -- Set by PgGate to fetch rows within a boundary.
-
-  if (request->has_paging_state() &&
-      request->paging_state().has_next_partition_key()) {
-    // If this is a subsequent query, use the partition key from the paging state.
-    SetPartitionKey(request->paging_state().next_partition_key(), request);
-  } else if (IsNonIndexBackwardScan(*request)) {
-    // A special case for backward scan: partition is selected on base of upper bound.
-    const auto& key = VERIFY_RESULT_REF(FindPartitionKeyByUpperBound(partitions, *request));
-    SetPartitionKey(key, request);
-  } else if (request->has_lower_bound()) {
-    // If the read request provides a scan boundary, use that to derive the partition key.
-    SetPartitionKey(request->lower_bound().key(), request);
-  } else {
-    // Full scan: start from first or last partition depending on scan direction.
-    if (request->is_forward_scan()) {
-      request->clear_partition_key();
-    } else {
-      SetPartitionKey(partitions.back(), request);
-    }
-    return Status::OK();
-  }
-
-  return Status::OK();
-}
-
-template <class Col>
-Result<std::vector<dockv::KeyEntryValue>> GetRangeComponents(
-    const Schema& schema, const Col& range_cols, const bool lower_bound) {
-  size_t column_idx = 0;
-  auto range_cols_it = range_cols.begin();
-  const auto num_range_key_columns = schema.num_range_key_columns();
-  dockv::KeyEntryValues result;
-  for (const auto& col_id : schema.column_ids()) {
-    if (!schema.is_range_column(col_id)) {
-      continue;
-    }
-
-    const ColumnSchema& column_schema = VERIFY_RESULT(schema.column_by_id(col_id));
-
-    if (schema.table_properties().partitioning_version() > 0) {
-      if (column_idx < static_cast<size_t>(range_cols.size())) {
-        result.push_back(dockv::KeyEntryValue::FromQLValuePBForKey(
-            range_cols_it->value(), column_schema.sorting_type()));
-      } else {
-        result.emplace_back(
-            lower_bound ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest);
-      }
-    } else {
-      if (column_idx >= static_cast<size_t>(range_cols.size()) ||
-          range_cols_it->value().value_case() == QLValuePB::VALUE_NOT_SET) {
-        result.emplace_back(
-            lower_bound ? dockv::KeyEntryType::kLowest : dockv::KeyEntryType::kHighest);
-      } else {
-        result.push_back(dockv::KeyEntryValue::FromQLValuePB(
-            range_cols_it->value(), column_schema.sorting_type()));
-      }
-    }
-
-    ++range_cols_it;
-    if (++column_idx == num_range_key_columns) {
-      break;
-    }
-  }
-
-  if (!lower_bound) {
-    result.emplace_back(dockv::KeyEntryType::kHighest);
-  }
-  return result;
-}
-
-template <class Col>
-Result<std::string> GetRangePartitionKey(
-    const Schema& schema, const Col& range_cols) {
-  RSTATUS_DCHECK(!schema.num_hash_key_columns(), IllegalState,
-      "Cannot get range partition key for hash partitioned table");
-
-  auto range_components = VERIFY_RESULT(GetRangeComponents(schema, range_cols, true));
-  return dockv::DocKey(std::move(range_components)).Encode().ToStringBuffer();
-}
-
-template<class Req>
-Status InitReadPartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema,
-    const TablePartitionList& partitions, Req* request) {
-  if (schema.num_hash_key_columns() > 0) {
-    return InitHashPartitionKey(schema, partition_schema, request);
-  }
-
-  return InitRangePartitionKey(schema, partitions, request);
-}
-
-template<class Req>
-Status InitWritePartitionKey(
-    const Schema& schema, const dockv::PartitionSchema& partition_schema, Req* request) {
-  const auto& ybctid = request->ybctid_column_value().value();
-  if (schema.num_hash_key_columns() > 0) {
-    if (!IsNull(ybctid)) {
-      const uint16 hash_code = VERIFY_RESULT(dockv::DocKey::DecodeHash(ybctid.binary_value()));
-      request->set_hash_code(hash_code);
-      SetPartitionKey(dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code), request);
-      return Status::OK();
-    }
-
-    // Computing the partition_key.
-    SetPartitionKey(
-        VERIFY_RESULT(partition_schema.EncodePgsqlHash(request->partition_column_values())),
-        request);
-    return Status::OK();
-  } else {
-    // Range partitioned table
-    if (!IsNull(ybctid)) {
-      SetPartitionKey(ybctid.binary_value(), request);
-      return Status::OK();
-    }
-
-    // Computing the range key.
-    SetPartitionKey(
-        VERIFY_RESULT(GetRangePartitionKey(schema, request->range_column_values())),
-        request);
-    return Status::OK();
-  }
-}
+// Partition-key computation lives in yb_dockv so callers that must not link yb_client can route.
+using dockv::GetRangeComponents;
+using dockv::GetRangePartitionKey;
 
 template <class Req>
 Status DoGetRangePartitionBounds(const Schema& schema,
@@ -415,13 +111,13 @@ Status DoGetRangePartitionBounds(const Schema& schema,
   const auto& condition_expr = request.condition_expr();
   if (condition_expr.has_condition() &&
       implicit_cast<size_t>(range_cols.size()) < schema.num_range_key_columns()) {
-    auto prefixed_range_components = VERIFY_RESULT(qlexpr::InitKeyColumnPrimitiveValues(
+    auto prefixed_range_components = VERIFY_RESULT(qlexpr::InitKeyColumnValues(
         range_cols, schema, schema.num_hash_key_columns()));
     qlexpr::QLScanRange scan_range(schema, condition_expr.condition());
     *lower_bound = qlexpr::GetRangeKeyScanSpec(
-        schema, &prefixed_range_components, &scan_range, nullptr, true /* lower_bound */);
+        schema, &prefixed_range_components, &scan_range, nullptr, qlexpr::BoundType::kLower);
     *upper_bound = qlexpr::GetRangeKeyScanSpec(
-        schema, &prefixed_range_components, &scan_range, nullptr, false /* upper_bound */);
+        schema, &prefixed_range_components, &scan_range, nullptr, qlexpr::BoundType::kUpper);
   } else if (!range_cols.empty()) {
     *lower_bound = VERIFY_RESULT(GetRangeComponents(schema, range_cols, true));
     *upper_bound = VERIFY_RESULT(GetRangeComponents(schema, range_cols, false));
@@ -429,7 +125,7 @@ Status DoGetRangePartitionBounds(const Schema& schema,
   return Status::OK();
 }
 
-std::string ResponseSuffix(const PgsqlResponsePB& response) {
+std::string ResponseSuffix(const LWPgsqlResponsePB& response) {
   const auto str = response.ShortDebugString();
   return str.empty() ? std::string() : (", response: " + str);
 }
@@ -443,19 +139,19 @@ auto NewYBPgsqlOp(Args&&... args) {
 }
 
 auto NewYBPgsqlWriteOp(
-    const shared_ptr<YBTable>& table, rpc::Sidecars* sidecars,
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars,
     PgsqlWriteRequestPB::PgsqlStmtType stmt_type) {
-  auto op = NewYBPgsqlOp<YBPgsqlWriteOp>(table, *sidecars);
+  auto op = NewYBPgsqlOp<YBPgsqlWriteOp>(table, arena, *sidecars);
   auto& req = *op->mutable_request();
   req.set_stmt_type(stmt_type);
-  req.set_table_id(table->id());
+  req.ref_table_id(table->id());
   req.set_schema_version(table->schema().version());
   req.set_stmt_id(op->GetQueryId());
 
   return op;
 }
 
-auto NewYBPgsqlLockOp(const shared_ptr<YBTable>& table, bool is_lock = true) {
+auto NewYBPgsqlLockOp(const YBTablePtr& table, bool is_lock = true) {
   auto op = NewYBPgsqlOp<YBPgsqlLockOp>(table);
   auto& req = *op->mutable_request();
   req.set_is_lock(is_lock);
@@ -468,8 +164,8 @@ auto NewYBPgsqlLockOp(const shared_ptr<YBTable>& table, bool is_lock = true) {
 // YBOperation
 //--------------------------------------------------------------------------------------------------
 
-YBOperation::YBOperation(const shared_ptr<YBTable>& table)
-  : table_(table) {
+YBOperation::YBOperation(const YBTablePtr& table, const ThreadSafeArenaPtr& arena)
+    : table_(table), arena_(arena) {
 }
 
 YBOperation::~YBOperation() = default;
@@ -482,8 +178,8 @@ void YBOperation::ResetTablet() {
   tablet_.reset();
 }
 
-void YBOperation::ResetTable(YBTablePtr new_table) {
-  table_ = std::move(new_table);
+void YBOperation::ResetTable(const YBTablePtr& new_table) {
+  table_ = new_table;
   // tablet_ can no longer be valid.
   tablet_.reset();
 }
@@ -500,19 +196,8 @@ void YBOperation::MarkTablePartitionListAsStale() {
 // YBRedisOp
 //--------------------------------------------------------------------------------------------------
 
-YBRedisOp::YBRedisOp(const shared_ptr<YBTable>& table)
-    : YBOperation(table) {
-}
-
-RedisResponsePB* YBRedisOp::mutable_response() {
-  if (!redis_response_) {
-    redis_response_.reset(new RedisResponsePB());
-  }
-  return redis_response_.get();
-}
-
-const RedisResponsePB& YBRedisOp::response() const {
-  return *DCHECK_NOTNULL(redis_response_.get());
+YBRedisOp::YBRedisOp(const YBTablePtr& table)
+    : YBOperationBase(table, SharedThreadSafeArena()) {
 }
 
 OpGroup YBRedisReadOp::group() const {
@@ -522,36 +207,40 @@ OpGroup YBRedisReadOp::group() const {
 
 // YBRedisWriteOp -----------------------------------------------------------------
 
-YBRedisWriteOp::YBRedisWriteOp(const shared_ptr<YBTable>& table)
-    : YBRedisOp(table), redis_write_request_(new RedisWriteRequestPB()) {
+YBRedisWriteOp::YBRedisWriteOp(const YBTablePtr& table)
+    : YBRedisOp(table), redis_write_request_(arena_->ArenaObjectFactory()) {
 }
 
 size_t YBRedisWriteOp::space_used_by_request() const {
-  return redis_write_request_->ByteSizeLong();
+  return redis_write_request_->SpaceUsedLong();
 }
 
 std::string YBRedisWriteOp::ToString() const {
-  return "REDIS_WRITE " + redis_write_request_->key_value().key();
+  return Format("REDIS_WRITE $0", redis_write_request_->key_value().key());
 }
 
-void YBRedisWriteOp::SetHashCode(uint16_t hash_code) {
-  hash_code_ = hash_code;
-  redis_write_request_->mutable_key_value()->set_hash_code(hash_code);
+uint16_t YBRedisWriteOp::hash_code() const {
+  return redis_write_request_->key_value().hash_code();
 }
 
-const std::string& YBRedisWriteOp::GetKey() const {
+std::string_view YBRedisWriteOp::GetKey() const {
   return redis_write_request_->key_value().key();
 }
 
 Status YBRedisWriteOp::GetPartitionKey(std::string *partition_key) const {
   const Slice& slice(redis_write_request_->key_value().key());
-  return table_->partition_schema().EncodeRedisKey(slice, partition_key);
+  RETURN_NOT_OK(table_->partition_schema().EncodeRedisKey(slice, partition_key));
+  if (!partition_key->empty()) {
+    auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key);
+    redis_write_request_->mutable_key_value()->set_hash_code(hash_code);
+  }
+  return Status::OK();
 }
 
 // YBRedisReadOp -----------------------------------------------------------------
 
-YBRedisReadOp::YBRedisReadOp(const shared_ptr<YBTable>& table)
-    : YBRedisOp(table), redis_read_request_(new RedisReadRequestPB()) {
+YBRedisReadOp::YBRedisReadOp(const YBTablePtr& table)
+    : YBRedisOp(table), redis_read_request_(arena_->ArenaObjectFactory()) {
 }
 
 size_t YBRedisReadOp::space_used_by_request() const {
@@ -559,26 +248,30 @@ size_t YBRedisReadOp::space_used_by_request() const {
 }
 
 std::string YBRedisReadOp::ToString() const {
-  return "REDIS_READ " + redis_read_request_->key_value().key();
+  return Format("REDIS_READ $0", redis_read_request_->key_value().key());
 }
 
-void YBRedisReadOp::SetHashCode(uint16_t hash_code) {
-  hash_code_ = hash_code;
-  redis_read_request_->mutable_key_value()->set_hash_code(hash_code);
+uint16_t YBRedisReadOp::hash_code() const {
+  return redis_read_request_->key_value().hash_code();
 }
 
-const std::string& YBRedisReadOp::GetKey() const {
+std::string_view YBRedisReadOp::GetKey() const {
   return redis_read_request_->key_value().key();
 }
 
 Status YBRedisReadOp::GetPartitionKey(std::string *partition_key) const {
   if (!redis_read_request_->key_value().has_key()) {
-    *partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(
-        redis_read_request_->key_value().hash_code());
+    auto hash_code = redis_read_request_->key_value().hash_code();
+    *partition_key = dockv::PartitionSchema::EncodeMultiColumnHashValue(hash_code);
     return Status::OK();
   }
   const Slice& slice(redis_read_request_->key_value().key());
-  return table_->partition_schema().EncodeRedisKey(slice, partition_key);
+  RETURN_NOT_OK(table_->partition_schema().EncodeRedisKey(slice, partition_key));
+  if (!partition_key->empty()) {
+    auto hash_code = dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key);
+    redis_read_request_->mutable_key_value()->set_hash_code(hash_code);
+  }
+  return Status::OK();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -588,8 +281,8 @@ Status YBRedisReadOp::GetPartitionKey(std::string *partition_key) const {
 // - The name will be clean up later.
 //--------------------------------------------------------------------------------------------------
 
-YBqlOp::YBqlOp(const shared_ptr<YBTable>& table)
-      : YBOperation(table) , ql_response_(new QLResponsePB()) {
+YBqlOp::YBqlOp(const YBTablePtr& table, const ThreadSafeArenaPtr& arena)
+    : YBOperationBase(table, arena) {
 }
 
 YBqlOp::~YBqlOp() {
@@ -601,16 +294,20 @@ bool YBqlOp::succeeded() const {
 
 // YBqlWriteOp -----------------------------------------------------------------
 
-YBqlWriteOp::YBqlWriteOp(const shared_ptr<YBTable>& table)
-    : YBqlOp(table), ql_write_request_(new QLWriteRequestPB()) {
+YBqlWriteOp::YBqlWriteOp(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, LWQLWriteRequestPB* request)
+    : YBqlOp(table, arena),
+      ql_write_request_(request ? request : arena_->NewArenaObject<LWQLWriteRequestPB>()) {
 }
 
-YBqlWriteOp::~YBqlWriteOp() {}
+YBqlWriteOp::~YBqlWriteOp() = default;
 
-static std::unique_ptr<YBqlWriteOp> NewYBqlWriteOp(const shared_ptr<YBTable>& table,
-                                                   QLWriteRequestPB::QLStmtType stmt_type) {
-  auto op = std::unique_ptr<YBqlWriteOp>(new YBqlWriteOp(table));
-  QLWriteRequestPB* req = op->mutable_request();
+static std::unique_ptr<YBqlWriteOp> NewYBqlWriteOp(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena,
+    QLWriteRequestPB::QLStmtType stmt_type) {
+  auto op = std::unique_ptr<YBqlWriteOp>(
+      new YBqlWriteOp(table, arena, /* request= */ nullptr));
+  auto* req = op->mutable_request();
   req->set_type(stmt_type);
   req->set_client(YQL_CLIENT_CQL);
   // TODO: Request ID should be filled with CQL stream ID. Query ID should be replaced too.
@@ -624,29 +321,33 @@ static std::unique_ptr<YBqlWriteOp> NewYBqlWriteOp(const shared_ptr<YBTable>& ta
   return op;
 }
 
-std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewInsert(const YBTablePtr& table) {
-  return NewYBqlWriteOp(table, QLWriteRequestPB::QL_STMT_INSERT);
+std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewInsert(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena) {
+  return NewYBqlWriteOp(table, arena, QLWriteRequestPB::QL_STMT_INSERT);
 }
 
-std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewUpdate(const YBTablePtr& table) {
-  return NewYBqlWriteOp(table, QLWriteRequestPB::QL_STMT_UPDATE);
+std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewUpdate(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena) {
+  return NewYBqlWriteOp(table, arena, QLWriteRequestPB::QL_STMT_UPDATE);
 }
 
-std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewDelete(const YBTablePtr& table) {
-  return NewYBqlWriteOp(table, QLWriteRequestPB::QL_STMT_DELETE);
+std::unique_ptr<YBqlWriteOp> YBqlWriteOp::NewDelete(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena) {
+  return NewYBqlWriteOp(table, arena, QLWriteRequestPB::QL_STMT_DELETE);
 }
 
 std::string YBqlWriteOp::ToString() const {
-  return "QL_WRITE " + ql_write_request_->ShortDebugString();
+  return Format("QL_WRITE $0", *ql_write_request_);
 }
 
 Status YBqlWriteOp::GetPartitionKey(string* partition_key) const {
-  return table_->partition_schema().EncodeKey(ql_write_request_->hashed_column_values(),
-                                              partition_key);
-}
-
-void YBqlWriteOp::SetHashCode(const uint16_t hash_code) {
-  ql_write_request_->set_hash_code(hash_code);
+  RETURN_NOT_OK(table_->partition_schema().EncodeKey(
+      ql_write_request_->hashed_column_values(), partition_key));
+  if (table_->partition_schema().IsHashPartitioning()) {
+    ql_write_request_->set_hash_code(
+        dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key));
+  }
+  return Status::OK();
 }
 
 uint16_t YBqlWriteOp::GetHashCode() const {
@@ -694,24 +395,33 @@ size_t YBqlWriteHashKeyComparator::operator()(const YBqlWriteOpPtr& op) const {
   return hash;
 }
 
-bool YBqlWriteHashKeyComparator::operator()(const YBqlWriteOpPtr& op1,
-                                              const YBqlWriteOpPtr& op2) const {
+namespace {
+
+template <class Col>
+bool ValuesEquals(const Col& lhs, const Col& rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  auto it1 = lhs.begin();
+  auto it2 = rhs.begin();
+  for (; it1 != lhs.end(); ++it1, ++it2) {
+    DCHECK(it1->has_value());
+    DCHECK(it2->has_value());
+    if (it1->value() != it2->value())
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool YBqlWriteHashKeyComparator::operator()(
+    const YBqlWriteOpPtr& op1, const YBqlWriteOpPtr& op2) const {
   // Check if two write ops overlap that they apply to the same hash key in the same table.
   if (op1->table() != op2->table() && op1->table()->id() != op2->table()->id()) {
     return false;
   }
-  const QLWriteRequestPB& req1 = op1->request();
-  const QLWriteRequestPB& req2 = op2->request();
-  if (req1.hashed_column_values_size() != req2.hashed_column_values_size()) {
-    return false;
-  }
-  for (int i = 0; i < req1.hashed_column_values().size(); i++) {
-    DCHECK(req1.hashed_column_values()[i].has_value());
-    DCHECK(req2.hashed_column_values()[i].has_value());
-    if (req1.hashed_column_values()[i].value() != req2.hashed_column_values()[i].value())
-      return false;
-  }
-  return true;
+  return ValuesEquals(op1->request().hashed_column_values(), op2->request().hashed_column_values());
 }
 
 // YBqlWriteOp::PrimaryHash/Equal ---------------------------------------------------------------
@@ -728,45 +438,36 @@ size_t YBqlWritePrimaryKeyComparator::operator()(const YBqlWriteOpPtr& op) const
   return hash;
 }
 
-bool YBqlWritePrimaryKeyComparator::operator()(const YBqlWriteOpPtr& op1,
-                                                 const YBqlWriteOpPtr& op2) const {
+bool YBqlWritePrimaryKeyComparator::operator()(
+    const YBqlWriteOpPtr& op1, const YBqlWriteOpPtr& op2) const {
   if (!YBqlWriteHashKeyComparator()(op1, op2)) {
     return false;
   }
 
   // Check if two write ops overlap that they apply to the range key also.
-  const QLWriteRequestPB& req1 = op1->request();
-  const QLWriteRequestPB& req2 = op2->request();
-  if (req1.range_column_values_size() != req2.range_column_values_size()) {
-    return false;
-  }
-  for (int i = 0; i < req1.range_column_values().size(); i++) {
-    DCHECK(req1.range_column_values()[i].has_value());
-    DCHECK(req2.range_column_values()[i].has_value());
-    if (req1.range_column_values()[i].value() != req2.range_column_values()[i].value())
-      return false;
-  }
-  return true;
+  return ValuesEquals(op1->request().range_column_values(), op2->request().range_column_values());
 }
 
 // YBqlReadOp -----------------------------------------------------------------
 
-YBqlReadOp::YBqlReadOp(const shared_ptr<YBTable>& table)
-    : YBqlOp(table),
-      ql_read_request_(new QLReadRequestPB()),
+YBqlReadOp::YBqlReadOp(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, LWQLReadRequestPB* request)
+    : YBqlOp(table, arena),
+      ql_read_request_(request ? request : arena_->NewArenaObject<LWQLReadRequestPB>()),
       yb_consistency_level_(YBConsistencyLevel::STRONG) {
 }
 
-YBqlReadOp::~YBqlReadOp() {}
+YBqlReadOp::~YBqlReadOp() = default;
 
 OpGroup YBqlReadOp::group() const {
   return yb_consistency_level_ == YBConsistencyLevel::CONSISTENT_PREFIX
       ? OpGroup::kConsistentPrefixRead : OpGroup::kLeaderRead;
 }
 
-std::unique_ptr<YBqlReadOp> YBqlReadOp::NewSelect(const shared_ptr<YBTable>& table) {
-  std::unique_ptr<YBqlReadOp> op(new YBqlReadOp(table));
-  QLReadRequestPB *req = op->mutable_request();
+std::unique_ptr<YBqlReadOp> YBqlReadOp::NewSelect(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena) {
+  std::unique_ptr<YBqlReadOp> op(new YBqlReadOp(table, arena, /* request= */ nullptr));
+  auto* req = op->mutable_request();
   req->set_client(YQL_CLIENT_CQL);
   // TODO: Request ID should be filled with CQL stream ID. Query ID should be replaced too.
   req->set_request_id(reinterpret_cast<uint64_t>(op.get()));
@@ -780,11 +481,7 @@ std::unique_ptr<YBqlReadOp> YBqlReadOp::NewSelect(const shared_ptr<YBTable>& tab
 }
 
 std::string YBqlReadOp::ToString() const {
-  return "QL_READ " + ql_read_request_->DebugString();
-}
-
-void YBqlReadOp::SetHashCode(const uint16_t hash_code) {
-  ql_read_request_->set_hash_code(hash_code);
+  return Format("QL_READ $0", *ql_read_request_);
 }
 
 Status YBqlReadOp::GetPartitionKey(string* partition_key) const {
@@ -843,12 +540,12 @@ Status YBqlReadOp::GetPartitionKey(string* partition_key) const {
             paging_state_hash_code < ql_read_request_->hash_code()) ||
         (ql_read_request_->has_max_hash_code() &&
             paging_state_hash_code > ql_read_request_->max_hash_code())) {
-      return STATUS_SUBSTITUTE(InternalError,
-                               "Out of bounds partition key found in paging state:"
-                               "Query's partition bounds: [$0, $1], paging state partition: $2",
-                               ql_read_request_->hash_code(),
-                               ql_read_request_->max_hash_code() ,
-                               paging_state_hash_code);
+      return STATUS_FORMAT(InternalError,
+                           "Out of bounds partition key found in paging state:"
+                           "Query's partition bounds: [$0, $1], paging state partition: $2",
+                           ql_read_request_->hash_code(),
+                           ql_read_request_->max_hash_code() ,
+                           paging_state_hash_code);
     }
 
     ql_read_request_->set_hash_code(paging_state_hash_code);
@@ -857,14 +554,24 @@ Status YBqlReadOp::GetPartitionKey(string* partition_key) const {
   return Status::OK();
 }
 
-std::vector<ColumnSchema> MakeColumnSchemasFromColDesc(
-  const google::protobuf::RepeatedPtrField<QLRSColDescPB>& rscol_descs) {
+template <class Col>
+std::vector<ColumnSchema> DoMakeColumnSchemasFromColDesc(const Col& rscol_descs) {
   std::vector<ColumnSchema> column_schemas;
   column_schemas.reserve(rscol_descs.size());
   for (const auto& rscol_desc : rscol_descs) {
     column_schemas.emplace_back(rscol_desc.name(), QLType::FromQLTypePB(rscol_desc.ql_type()));
   }
   return column_schemas;
+}
+
+std::vector<ColumnSchema> MakeColumnSchemasFromColDesc(
+    const google::protobuf::RepeatedPtrField<QLRSColDescPB>& rscol_descs) {
+  return DoMakeColumnSchemasFromColDesc(rscol_descs);
+}
+
+std::vector<ColumnSchema> MakeColumnSchemasFromColDesc(
+    const ArenaList<LWQLRSColDescPB>& rscol_descs) {
+  return DoMakeColumnSchemasFromColDesc(rscol_descs);
 }
 
 std::vector<ColumnSchema> YBqlReadOp::MakeColumnSchemasFromRequest() const {
@@ -887,8 +594,8 @@ Result<qlexpr::QLRowBlock> YBqlReadOp::MakeRowBlock() const {
 // YBPgsql Operators
 //--------------------------------------------------------------------------------------------------
 
-YBPgsqlOp::YBPgsqlOp(const shared_ptr<YBTable>& table)
-    : YBOperation(table) {
+YBPgsqlOp::YBPgsqlOp(const YBTablePtr& table, const ThreadSafeArenaPtr& arena)
+    : YBOperationBase(table, arena) {
 }
 
 bool YBPgsqlOp::succeeded() const {
@@ -896,37 +603,47 @@ bool YBPgsqlOp::succeeded() const {
 }
 
 bool YBPgsqlOp::applied() {
-  return succeeded() && !response_.skipped();
+  return succeeded() && !response().skipped();
 }
 
 YBPgsqlOpSidecarBase::YBPgsqlOpSidecarBase(
-    const shared_ptr<YBTable>& table, rpc::Sidecars& sidecars)
-    : YBPgsqlOp(table), sidecars_(sidecars) {
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars& sidecars)
+    : YBPgsqlOp(table, arena), sidecars_(sidecars) {
 }
 
 //--------------------------------------------------------------------------------------------------
 // YBPgsqlWriteOp
 
 YBPgsqlWriteOp::YBPgsqlWriteOp(
-    const shared_ptr<YBTable>& table, rpc::Sidecars& sidecars, PgsqlWriteRequestPB* request)
-    : YBPgsqlOpSidecarBase(table, sidecars), request_(request) {
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars& sidecars,
+    LWPgsqlWriteRequestPB* request)
+    : YBPgsqlOpSidecarBase(table, arena, sidecars),
+      request_(request ? request : arena_->NewArenaObject<LWPgsqlWriteRequestPB>()),
+      own_request_(!request) {
 }
 
-YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewInsert(const YBTablePtr& table, rpc::Sidecars* sidecars) {
-  return NewYBPgsqlWriteOp(table, sidecars, PgsqlWriteRequestPB::PGSQL_INSERT);
+YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewInsert(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
+  return NewYBPgsqlWriteOp(
+      table, arena, sidecars, PgsqlWriteRequestPB::PGSQL_INSERT);
 }
 
-YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewUpdate(const YBTablePtr& table, rpc::Sidecars* sidecars) {
-  return NewYBPgsqlWriteOp(table, sidecars, PgsqlWriteRequestPB::PGSQL_UPDATE);
+YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewUpdate(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
+  return NewYBPgsqlWriteOp(
+      table, arena, sidecars, PgsqlWriteRequestPB::PGSQL_UPDATE);
 }
 
-YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewDelete(const YBTablePtr& table, rpc::Sidecars* sidecars) {
-  return NewYBPgsqlWriteOp(table, sidecars, PgsqlWriteRequestPB::PGSQL_DELETE);
+YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewDelete(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
+  return NewYBPgsqlWriteOp(
+      table, arena, sidecars, PgsqlWriteRequestPB::PGSQL_DELETE);
 }
 
-YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewFetchSequence(const std::shared_ptr<YBTable>& table,
-                                                   rpc::Sidecars* sidecars) {
-  return NewYBPgsqlWriteOp(table, sidecars, PgsqlWriteRequestPB::PGSQL_FETCH_SEQUENCE);
+YBPgsqlWriteOpPtr YBPgsqlWriteOp::NewFetchSequence(
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
+  return NewYBPgsqlWriteOp(
+      table, arena, sidecars, PgsqlWriteRequestPB::PGSQL_FETCH_SEQUENCE);
 }
 
 std::string YBPgsqlWriteOp::ToString() const {
@@ -935,17 +652,13 @@ std::string YBPgsqlWriteOp::ToString() const {
       (write_time_ ? " write_time: " + write_time_.ToString() : ""), ResponseSuffix(response()));
 }
 
-void YBPgsqlWriteOp::SetHashCode(const uint16_t hash_code) {
-  request_->set_hash_code(hash_code);
-}
-
 Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
-  if (!request_.is_owner()) {
+  if (!own_request_) {
     client::GetPartitionKey(*request_, partition_key);
     return Status::OK();
   }
-  RETURN_NOT_OK(InitWritePartitionKey(
-      table_->InternalSchema(), table_->partition_schema(), request_.get()));
+  RETURN_NOT_OK(dockv::InitPartitionKey(
+      table_->InternalSchema(), table_->partition_schema(), request_));
   *partition_key = std::move(*request_->mutable_partition_key());
   return Status::OK();
 }
@@ -954,44 +667,33 @@ Status YBPgsqlWriteOp::GetPartitionKey(std::string* partition_key) const {
 // YBPgsqlReadOp
 
 YBPgsqlReadOp::YBPgsqlReadOp(
-    const shared_ptr<YBTable>& table, rpc::Sidecars& sidecars, PgsqlReadRequestPB* request)
-    : YBPgsqlOpSidecarBase(table, sidecars),
-      request_(request) {
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars& sidecars,
+    LWPgsqlReadRequestPB* request)
+    : YBPgsqlOpSidecarBase(table, arena, sidecars),
+      request_(request ? request : arena_->NewArenaObject<LWPgsqlReadRequestPB>()),
+      own_request_(!request) {
 }
 
 YBPgsqlReadOpPtr YBPgsqlReadOp::NewSelect(
-    const shared_ptr<YBTable>& table, rpc::Sidecars* sidecars) {
-  auto op = NewYBPgsqlOp<YBPgsqlReadOp>(table, *sidecars);
+    const YBTablePtr& table, const ThreadSafeArenaPtr& arena, rpc::Sidecars* sidecars) {
+  auto op = NewYBPgsqlOp<YBPgsqlReadOp>(
+      table, arena, *sidecars);
   auto& req = *op->mutable_request();
-  req.set_table_id(table->id());
-  req.set_schema_version(table->schema().version());
+  req.ref_table_id(op->table()->id());
+  req.set_schema_version(op->table()->schema().version());
   req.set_stmt_id(op->GetQueryId());
 
   return op;
 }
 
 std::string YBPgsqlReadOp::ToString() const {
-  return "PGSQL_READ " + request_->ShortDebugString() + ResponseSuffix(response());
-}
-
-void YBPgsqlReadOp::SetHashCode(const uint16_t hash_code) {
-  request_->set_hash_code(hash_code);
-}
-
-std::vector<ColumnSchema> YBPgsqlReadOp::MakeColumnSchemasFromColDesc(
-  const google::protobuf::RepeatedPtrField<PgsqlRSColDescPB>& rscol_descs) {
-  std::vector<ColumnSchema> column_schemas;
-  column_schemas.reserve(rscol_descs.size());
-  for (const auto& rscol_desc : rscol_descs) {
-    column_schemas.emplace_back(rscol_desc.name(), QLType::FromQLTypePB(rscol_desc.ql_type()));
-  }
-  return column_schemas;
+  return Format("PGSQL_READ $0$1", *request_, ResponseSuffix(response()));
 }
 
 std::vector<ColumnSchema> YBPgsqlReadOp::MakeColumnSchemasFromRequest() const {
   // Tests don't have access to the QL internal statement object, so they have to use rsrow
   // descriptor from the read request.
-  return MakeColumnSchemasFromColDesc(request().rsrow_desc().rscol_descs());
+  return DoMakeColumnSchemasFromColDesc(request().rsrow_desc().rscol_descs());
 }
 
 OpGroup YBPgsqlReadOp::group() const {
@@ -1004,23 +706,36 @@ void YBPgsqlReadOp::SetUsedReadTime(const ReadHybridTime& used_time, const Table
   used_tablet_ = tablet;
 }
 
-Status YBPgsqlReadOp::GetPartitionKey(std::string* partition_key) const {
-  // This instance's partition_key may have stale value in case of backward scan and dynamically
-  // changed partitions. New key is calculated on-the-fly.
-  if (IsPartitionsChangeDependantBackwardScan(*this)) {
-    *partition_key = VERIFY_RESULT_REF(
-        FindPartitionKeyByUpperBound(*table_->GetPartitionsShared(), *request_));
-    return Status::OK();
+void GetPartitionKeyForBackwardScan(
+    std::reference_wrapper<const TablePartitionList> partition_list, std::string* partition_key) {
+  const auto& partitions = partition_list.get();
+  if (partition_key->empty()) {
+    *partition_key = partitions.back();
+  } else {
+    auto idx = FindPartitionStartIndex(partitions, *partition_key);
+    if (partitions[idx] == *partition_key) {
+      CHECK_GT(idx, 0) << "Invalid partition key: " << Slice(*partition_key).ToDebugHexString();
+      --idx;
+    }
+    *partition_key = partitions[idx];
   }
-  if (!request_.is_owner()) {
+}
+
+Status YBPgsqlReadOp::GetPartitionKey(std::string* partition_key) const {
+  if (!own_request_) {
     client::GetPartitionKey(*request_, partition_key);
+    if (!request_->is_forward_scan()) {
+      GetPartitionKeyForBackwardScan(*(table_->GetPartitionsShared()), partition_key);
+    }
     return Status::OK();
   }
 
-  RETURN_NOT_OK(InitReadPartitionKey(
-      table_->InternalSchema(), table_->partition_schema(), *(table_->GetPartitionsShared()),
-      request_.get()));
+  RETURN_NOT_OK(dockv::InitPartitionKey(
+      table_->InternalSchema(), table_->partition_schema(), request_));
   *partition_key = std::move(*request_->mutable_partition_key());
+  if (!request_->is_forward_scan()) {
+    GetPartitionKeyForBackwardScan(*(table_->GetPartitionsShared()), partition_key);
+  }
   return Status::OK();
 }
 
@@ -1028,15 +743,16 @@ Status YBPgsqlReadOp::GetPartitionKey(std::string* partition_key) const {
 // YBPgsqlLockOp
 ////////////////////////////////////////////////////////////
 
-YBPgsqlLockOp::YBPgsqlLockOp(const std::shared_ptr<YBTable>& table)
-    : YBPgsqlOp(table) {
+YBPgsqlLockOp::YBPgsqlLockOp(const YBTablePtr& table)
+    : YBPgsqlOp(table, SharedThreadSafeArena()),
+      request_(arena_->ArenaObjectFactory()) {
 }
 
-YBPgsqlLockOpPtr YBPgsqlLockOp::NewLock(const std::shared_ptr<YBTable>& table) {
+YBPgsqlLockOpPtr YBPgsqlLockOp::NewLock(const YBTablePtr& table) {
   return NewYBPgsqlLockOp(table);
 }
 
-YBPgsqlLockOpPtr YBPgsqlLockOp::NewUnlock(const std::shared_ptr<YBTable>& table) {
+YBPgsqlLockOpPtr YBPgsqlLockOp::NewUnlock(const YBTablePtr& table) {
   return NewYBPgsqlLockOp(table, /* is_lock = */ false);
 }
 
@@ -1048,13 +764,20 @@ std::string YBPgsqlLockOp::ToString() const {
   return Format("ADVISORY LOCK $0", request_.ShortDebugString());
 }
 
-void YBPgsqlLockOp::SetHashCode(uint16_t hash_code) {
-  request_.set_hash_code(hash_code);
-}
-
 Status YBPgsqlLockOp::GetPartitionKey(std::string* partition_key) const {
-  return table_->partition_schema().EncodeKey(
-      request_.lock_id().lock_partition_column_values(), partition_key);
+  if (request_.lock_id().lock_partition_column_values().size()) {
+    RETURN_NOT_OK(table_->partition_schema().EncodeKey(
+        request_.lock_id().lock_partition_column_values(), partition_key));
+  } else {
+    RSTATUS_DCHECK(
+      !request_.is_lock() && tablet() != nullptr,
+      IllegalState, "");
+    *partition_key = tablet()->partition().partition_key_start();
+  }
+  if (!partition_key->empty() && table_->partition_schema().IsHashPartitioning()) {
+    request_.set_hash_code(dockv::PartitionSchema::DecodeMultiColumnHashValue(*partition_key));
+  }
+  return Status::OK();
 }
 
 ////////////////////////////////////////////////////////////
@@ -1149,20 +872,20 @@ Status YBNoOp::Execute(YBClient* client, const dockv::YBPartialRow& key) {
 }
 
 bool YBPgsqlReadOp::should_apply_intents(IsolationLevel isolation_level) {
-  return isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION ||
+  return (isolation_level == IsolationLevel::SERIALIZABLE_ISOLATION && !force_snapshot_read_) ||
          IsValidRowMarkType(GetRowMarkTypeFromPB(*request_));
 }
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
-    const TablePartitionList& partitions, LWPgsqlReadRequestPB* request) {
-  return InitReadPartitionKey(schema, partition_schema, partitions, request);
+    LWPgsqlReadRequestPB* request) {
+  return dockv::InitPartitionKey(schema, partition_schema, request);
 }
 
 Status InitPartitionKey(
     const Schema& schema, const dockv::PartitionSchema& partition_schema,
     LWPgsqlWriteRequestPB* request) {
-  return InitWritePartitionKey(schema, partition_schema, request);
+  return dockv::InitPartitionKey(schema, partition_schema, request);
 }
 
 Status GetRangePartitionBounds(const Schema& schema,
@@ -1181,12 +904,7 @@ Status GetRangePartitionBounds(const Schema& schema,
 
 bool IsTolerantToPartitionsChange(const YBOperation& op) {
   return (op.type() != YBOperation::PGSQL_READ) ||
-      !IsPartitionsChangeDependantBackwardScan(down_cast<const YBPgsqlReadOp&>(op));
-}
-
-Result<const PartitionKey&> TEST_FindPartitionKeyByUpperBound(
-    const TablePartitionList& partitions, const PgsqlReadRequestPB& request) {
-  return FindPartitionKeyByUpperBound(partitions, request);
+      (down_cast<const YBPgsqlReadOp&>(op)).request().is_forward_scan();
 }
 
 }  // namespace client

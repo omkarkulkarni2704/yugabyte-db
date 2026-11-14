@@ -21,6 +21,7 @@
 
 #include <boost/multi_index/hashed_index.hpp>
 #include <boost/multi_index/mem_fun.hpp>
+#include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
 #include <boost/multi_index_container.hpp>
 
@@ -72,17 +73,18 @@
 #include "yb/util/scope_exit.h"
 #include "yb/util/status_format.h"
 #include "yb/util/status_log.h"
+#include "yb/util/sync_point.h"
 #include "yb/util/tsan_util.h"
 #include "yb/util/yb_pg_errcodes.h"
 
 DECLARE_uint64(transaction_heartbeat_usec);
-DEFINE_UNKNOWN_double(transaction_max_missed_heartbeat_periods, 10.0,
-              "Maximum heartbeat periods that a pending transaction can miss before the "
-              "transaction coordinator expires the transaction. The total expiration time in "
-              "microseconds is transaction_heartbeat_usec times "
-              "transaction_max_missed_heartbeat_periods. The value passed to this flag may be "
-              "fractional.");
-DEFINE_UNKNOWN_uint64(transaction_check_interval_usec, 500000,
+DEFINE_RUNTIME_double(transaction_max_missed_heartbeat_periods, 30.0,
+    "Maximum heartbeat periods that a pending transaction can miss before the "
+    "transaction coordinator expires the transaction. The total expiration time in "
+    "microseconds is transaction_heartbeat_usec times "
+    "transaction_max_missed_heartbeat_periods. The value passed to this flag may be "
+    "fractional.");
+DEFINE_NON_RUNTIME_uint64(transaction_check_interval_usec, 500000,
     "Transaction check interval in usec.");
 DEFINE_UNKNOWN_uint64(transaction_resend_applying_interval_usec, 5000000,
               "Transaction resend applying interval in usec.");
@@ -90,8 +92,7 @@ DEFINE_UNKNOWN_uint64(transaction_deadlock_detection_interval_usec, 60000000,
               "Deadlock detection interval in usec.");
 TAG_FLAG(transaction_deadlock_detection_interval_usec, advanced);
 
-DEFINE_RUNTIME_int32(
-    clear_deadlocked_txns_info_older_than_heartbeats, 10,
+DEFINE_RUNTIME_int32(clear_deadlocked_txns_info_older_than_heartbeats, 10,
     "Minimum number of transaction heartbeat periods for which a deadlocked transaction's info is "
     "retained, after it has been reported to be aborted. This ensures the memory used to track "
     "info of deadlocked transactions does not grow unbounded.");
@@ -139,8 +140,8 @@ namespace yb {
 namespace tablet {
 
 std::chrono::microseconds GetTransactionTimeout() {
-  const double timeout = GetAtomicFlag(&FLAGS_transaction_max_missed_heartbeat_periods) *
-                         GetAtomicFlag(&FLAGS_transaction_heartbeat_usec);
+  const double timeout = FLAGS_transaction_max_missed_heartbeat_periods *
+                         FLAGS_transaction_heartbeat_usec;
   // Cast to avoid -Wimplicit-int-float-conversion.
   return timeout >= static_cast<double>(std::chrono::microseconds::max().count())
       ? std::chrono::microseconds::max()
@@ -155,6 +156,7 @@ struct NotifyApplyingData {
   SubtxnSetPB aborted;
   HybridTime commit_time;
   bool sealed;
+  uint32_t xrepl_origin_id = 0;
   // Only for external/xcluster transactions. How long to wait before retrying a failed apply
   // transaction.
   std::string ToString() const {
@@ -295,8 +297,8 @@ class TransactionState {
       return false;
     }
     auto retain_until = deadlock_time_.AddMicroseconds(
-        GetAtomicFlag(&FLAGS_clear_deadlocked_txns_info_older_than_heartbeats) *
-        GetAtomicFlag(&FLAGS_transaction_heartbeat_usec));
+        FLAGS_clear_deadlocked_txns_info_older_than_heartbeats *
+        FLAGS_transaction_heartbeat_usec);
     return retain_until > context_.coordinator_context().clock().Now();
   }
 
@@ -419,7 +421,11 @@ class TransactionState {
 
     replicating_ = nullptr;
 
-    // We are not leader, so could abort all queued requests.
+    // Replication of this transaction's update failed (e.g., this peer lost leadership, the Raft
+    // append failed, or a leader-side check refused it); the transaction itself is not aborted and
+    // keeps its status.  Fail the requests queued behind the update: the client can resend a
+    // refused COMMITTED update, and an ABORTED update dropped here is redone when the transaction
+    // expires.
     ClearRequests(STATUS(Aborted, "Replication failed"));
   }
 
@@ -603,7 +609,8 @@ class TransactionState {
                  .transaction = id_,
                  .aborted = GetAbortedSubtxnInfo()->pb(),
                  .commit_time = commit_time_,
-                 .sealed = status_ == TransactionStatus::SEALED});
+                 .sealed = status_ == TransactionStatus::SEALED,
+                 .xrepl_origin_id = xrepl_origin_id_});
           }
         }
       }
@@ -772,6 +779,16 @@ class TransactionState {
         status = STATUS(
             TryAgain, "Heartbeat with inactive pg_session_req_version",
             AdvisoryLocksError(*pg_session_req_version_));
+      }
+      // A transaction of a blocked database is aborted here, so its locks release and its waiters
+      // fail at once; the client's own cleanup on the refused heartbeat does not abort it at the
+      // coordinator.
+      if (status.ok() && state.has_origination_info()) {
+        status = context_.coordinator_context().CheckTransactionMayContinue(
+            state.origination_info());
+        if (!status.ok()) {
+          Abort();
+        }
       }
       // When session level txns are involved in a deadlock due to cyclic advisory lock request
       // dependencies, the detector sends an update transaction request with PENDING status but
@@ -959,6 +976,9 @@ class TransactionState {
     }
 
     status_ = TransactionStatus::COMMITTED;
+    if (data.state.has_xrepl_origin_id()) {
+      xrepl_origin_id_ = data.state.xrepl_origin_id();
+    }
     StartApply();
     return Status::OK();
   }
@@ -1026,12 +1046,14 @@ class TransactionState {
     tablets_with_not_applied_intents_ = involved_tablets_.size();
     if (context_.leader()) {
       for (const auto& tablet : involved_tablets_) {
-        context_.NotifyApplying(
-            {.tablet = tablet.first,
-             .transaction = id_,
-             .aborted = GetAbortedSubtxnInfo()->pb(),
-             .commit_time = commit_time_,
-             .sealed = status_ == TransactionStatus::SEALED});
+        context_.NotifyApplying({
+            .tablet = tablet.first,
+            .transaction = id_,
+            .aborted = GetAbortedSubtxnInfo()->pb(),
+            .commit_time = commit_time_,
+            .sealed = status_ == TransactionStatus::SEALED,
+            .xrepl_origin_id = xrepl_origin_id_,
+        });
       }
     }
     NotifyAbortWaiters(TransactionStatusResult(TransactionStatus::COMMITTED, commit_time_));
@@ -1121,6 +1143,7 @@ class TransactionState {
   // Indicates whether the wait-for dependency from session level txn to the regular txn has changed
   // based on which the coordinator forwards the wait-for probe to the deadlock detector.
   bool forward_probe_to_detector_ = false;
+  uint32_t xrepl_origin_id_ = 0;
 };
 
 struct CompleteWithStatusEntry {
@@ -1220,7 +1243,8 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
   }
 
   virtual ~Impl() {
-    Shutdown();
+    StartShutdown();
+    CompleteShutdown();
   }
 
   void RemoveInactiveTransactions(Waiters* waiters) override {
@@ -1277,10 +1301,17 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     return TransactionInfo{it->first_touch(), it->pg_session_req_version()};
   }
 
-  void Shutdown() {
+  // Stops the pollers so that no leader actions (which submit transaction status update operations)
+  // run after this returns. This must happen before the tablet pauses its read/write operations
+  // during shutdown, otherwise a poll could try to submit an operation against a paused tablet and
+  // fail with a non-shutdown status. See issue #32211.
+  void StartShutdown() {
     deadlock_detection_poller_.Shutdown();
-    deadlock_detector_.Shutdown();
     poller_.Shutdown();
+  }
+
+  void CompleteShutdown() {
+    deadlock_detector_.Shutdown();
     rpcs_.Shutdown();
   }
 
@@ -1396,7 +1427,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       }
     }
 
-    if (GetAtomicFlag(&FLAGS_TEST_inject_random_delay_on_txn_status_response_ms)) {
+    if (FLAGS_TEST_inject_random_delay_on_txn_status_response_ms) {
       if (response->status().size() > 0 && response->status(0) == TransactionStatus::PENDING) {
         AtomicFlagRandomSleepMs(&FLAGS_TEST_inject_random_delay_on_txn_status_response_ms);
       }
@@ -1527,6 +1558,14 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       auto it = managed_transactions_.find(*id);
       if (it == managed_transactions_.end()) {
         auto status = HandleTransactionNotFound(*id, state);
+        // AlreadyPresent means the transaction was already committed, fully applied, and cleaned
+        // up from managed_transactions_. This is a stale retry of the commit request whose
+        // response was lost (e.g. due to a leader change). Acknowledge it as success.
+        if (status.IsAlreadyPresent()) {
+          lock.unlock();
+          request->CompleteWithStatus(Status::OK());
+          return;
+        }
         if (status.ok()) {
           it = managed_transactions_.emplace(
               this, *id, state.start_time(), context_.clock().Now(), log_prefix_).first;
@@ -1561,7 +1600,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     if (!managed_transactions_.empty()) {
       auto& txn = *managed_transactions_.get<FirstEntryIndexTag>().begin();
       if (details) {
-        *details += Format("Transaction coordinator: $0\n", txn);
+        *details += Format("Transaction coordinator: $0", txn);
       }
       return txn.first_entry_raft_index();
     }
@@ -1663,6 +1702,9 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     state.add_tablets(context_.tablet_id());
     state.set_commit_hybrid_time(action.commit_time.ToUint64());
     state.set_sealed(action.sealed);
+    if (action.xrepl_origin_id) {
+      state.set_xrepl_origin_id(action.xrepl_origin_id);
+    }
     *state.mutable_aborted() = action.aborted;
 
     auto handle = rpcs_.Prepare();
@@ -1686,16 +1728,22 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       const rpc::Rpcs::Handle& handle, const NotifyApplyingData& action,
       const Status& status, const tserver::UpdateTransactionResponsePB& resp) {
     client::UpdateClock(resp, &context_);
-    rpcs_.Unregister(handle);
+    // Prevent Rpcs::CompleteShutdown from destroying the coordinator while it could be
+    // used through `this`.
+    auto unregister_rpc = rpcs_.UnregisterOnScopeExit(handle);
     if (status.ok()) {
       return;
     }
+
+    DEBUG_ONLY_TEST_SYNC_POINT_CALLBACK(
+        "TransactionCoordinator::Impl::ApplyingReplicated:BeforeUse",
+        const_cast<std::string*>(&context_.tablet_id()));
     LOG_WITH_PREFIX(WARNING)
         << "Failed to send apply for transaction: " << action.transaction << ": "
         << status;
     const auto split_child_tablet_ids = SplitChildTabletIdsData(status).value();
     const bool tablet_has_been_split = !split_child_tablet_ids.empty();
-    if (status.IsNotFound() || tablet_has_been_split) {
+    if (status.IsNotFound() || status.IsDeleted() || tablet_has_been_split) {
       Lock lock(this, context_.LeaderTerm());
       auto it = managed_transactions_.find(action.transaction);
       if (it == managed_transactions_.end()) {
@@ -1751,9 +1799,15 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       auto submit_status =
           context_.SubmitUpdateTransaction(update, actions->leader_term);
       if (!submit_status.ok()) {
-        LOG_WITH_PREFIX(DFATAL)
+        LOG_WITH_PREFIX_COND_SEVERITY(
+            submit_status.IsShutdownInProgress(), WARNING, DFATAL)
             << "Could not submit transaction status update operation: "
             << "status: " << submit_status;
+        AbortedData data = {
+            .state = *update->request(),
+            .op_id = update->op_id(),
+        };
+        ProcessAborted(data);
       }
     }
   }
@@ -1772,16 +1826,33 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
     return it;
   }
 
+  // Returns:
+  //   OK          - transaction not found but state is CREATED/PROMOTED, caller should create it.
+  //   AlreadyPresent - transaction was already committed and cleaned up. This happens when
+  //                    a commit request was accepted and fully applied, but the response was lost
+  //                    (e.g. due to a status tablet leader change), causing the client to retry.
+  //                    The caller should acknowledge this retry with success.
+  //   Other error - transaction expired or was aborted.
   Status HandleTransactionNotFound(const TransactionId& id,
                                    const LWTransactionStatePB& state) {
     if (state.status() != TransactionStatus::CREATED &&
         state.status() != TransactionStatus::PROMOTED) {
+      // Check if this is a stale retry of a commit that already succeeded. After a transaction
+      // is committed and all intents are applied, it is erased from managed_transactions_ but
+      // its ID is retained in recently_committed_txn_ids_ for a bounded period. Without this
+      // check, we would incorrectly return "expired or aborted" for a transaction that actually
+      // committed, causing the client to report a spurious failure.
+      if (state.status() == TransactionStatus::COMMITTED &&
+          recently_committed_txn_ids_.contains(id)) {
+        LOG_WITH_PREFIX(INFO)
+            << "Transaction " << id << " was already committed and applied, "
+            << "acknowledging stale commit retry";
+        return STATUS(AlreadyPresent, "Transaction already committed");
+      }
       YB_LOG_WITH_PREFIX_HIGHER_SEVERITY_WHEN_TOO_MANY(INFO, WARNING, 1s, 50)
           << "Request to unknown transaction " << id << ": "
           << state.ShortDebugString();
-      return STATUS_EC_FORMAT(
-          Expired, PgsqlError(YBPgErrorCode::YB_PG_YB_TXN_ABORTED),
-          "Transaction $0 expired or aborted by a conflict", id);
+      return CreateExpiredStatus("Transaction $0 expired or aborted by a conflict", id);
     }
 
     if (deleting_.load(std::memory_order_acquire)) {
@@ -1875,7 +1946,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
           if (leader) {
             metrics_.Increment(TabletCounters::kExpiredTransactions);
             bool modified = index.modify(it, [](TransactionState& state) {
-              VLOG(4) << state.LogPrefix() << "Cleanup expired transaction";
+              YB_LOG_EVERY_N_SECS(INFO, 1) << state.LogPrefix() << "Cleanup expired transaction";
               state.Abort();
             });
             DCHECK(modified);
@@ -1887,6 +1958,7 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
       for (auto& transaction : managed_transactions_) {
         const_cast<TransactionState&>(transaction).Poll(leader, now_physical);
       }
+      PruneRecentlyCommittedUnlocked();
     }
   }
 
@@ -1901,8 +1973,32 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
         state.ClearRequests(status);
       });
       if (!it->ShouldBeRetained()) {
+        bool was_committed = it->status() != TransactionStatus::ABORTED;
+        auto txn_id = it->id();
         managed_transactions_.erase(it);
+        // Remember committed transaction IDs so we can distinguish "committed and cleaned up"
+        // from "expired/never committed" when a stale commit retry arrives.
+        if (was_committed) {
+          AddToRecentlyCommitted(txn_id);
+        }
       }
+    }
+  }
+
+  void AddToRecentlyCommitted(const TransactionId& id) {
+    // Retain for 2x the transaction RPC timeout -- this is the maximum window during which a
+    // client can retry a commit RPC. The 2x multiplier provides extra safety margin.
+    auto expiry = CoarseMonoClock::now() + TransactionRpcTimeout() * 2;
+    recently_committed_txn_ids_.insert({id, expiry});
+    VLOG_WITH_PREFIX(2) << "Added transaction " << id << " to recently committed cache";
+  }
+
+  void PruneRecentlyCommittedUnlocked() {
+    auto now = CoarseMonoClock::now();
+    auto& expiry_index = recently_committed_txn_ids_.get<RecentlyCommittedExpiryTag>();
+    auto it = expiry_index.begin();
+    while (it != expiry_index.end() && it->expiry <= now) {
+      it = expiry_index.erase(it);
     }
   }
 
@@ -1976,7 +2072,9 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
                   const Status& status,
                   const tserver::GetTransactionStatusAtParticipantResponsePB& resp) {
                 client::UpdateClock(resp, &context_);
-                rpcs_.Unregister(handle);
+                // Prevent Rpcs::CompleteShutdown from destroying the coordinator while it could be
+                // used through `this`.
+                auto unregister_rpc = rpcs_.UnregisterOnScopeExit(handle);
 
                 VLOG_WITH_PREFIX(4)
                     << "TXN: " << transaction_id << " batch status at " << p.tablet << ": "
@@ -2041,6 +2139,30 @@ class TransactionCoordinator::Impl : public TransactionStateContext,
   std::mutex managed_mutex_;
   ManagedTransactions managed_transactions_;
 
+  // Bounded cache of transaction IDs that were recently committed and fully applied.
+  // Used to distinguish "committed and cleaned up" from "expired/never committed" when a
+  // stale UpdateTransaction(COMMITTED) retry arrives after a leader change.
+  struct RecentlyCommittedEntry {
+    TransactionId id;
+    CoarseTimePoint expiry;
+  };
+  class RecentlyCommittedExpiryTag;
+  typedef boost::multi_index_container<RecentlyCommittedEntry,
+      boost::multi_index::indexed_by<
+          boost::multi_index::hashed_unique<
+              boost::multi_index::member<
+                  RecentlyCommittedEntry, TransactionId, &RecentlyCommittedEntry::id>,
+              TransactionIdHash
+          >,
+          boost::multi_index::ordered_non_unique<
+              boost::multi_index::tag<RecentlyCommittedExpiryTag>,
+              boost::multi_index::member<
+                  RecentlyCommittedEntry, CoarseTimePoint, &RecentlyCommittedEntry::expiry>
+          >
+      >
+  > RecentlyCommittedTransactions;
+  RecentlyCommittedTransactions recently_committed_txn_ids_;
+
   std::atomic<bool> deleting_{false};
   std::condition_variable last_transaction_finished_;
 
@@ -2089,8 +2211,12 @@ void TransactionCoordinator::Start() {
   impl_->Start();
 }
 
-void TransactionCoordinator::Shutdown() {
-  impl_->Shutdown();
+void TransactionCoordinator::StartShutdown() {
+  impl_->StartShutdown();
+}
+
+void TransactionCoordinator::CompleteShutdown() {
+  impl_->CompleteShutdown();
 }
 
 Status TransactionCoordinator::PrepareForDeletion(const CoarseTimePoint& deadline) {

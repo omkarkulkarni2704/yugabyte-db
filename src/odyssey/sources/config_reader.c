@@ -107,6 +107,7 @@ typedef enum {
 	OD_LPOOL_RESERVE_PREPARED_STATEMENT,
 	OD_LPOOL_CLIENT_IDLE_TIMEOUT,
 	OD_LPOOL_IDLE_IN_TRANSACTION_TIMEOUT,
+	OD_LPOOL_ATTACH_CHECK,
 	OD_LSTORAGE_DB,
 	OD_LSTORAGE_USER,
 	OD_LSTORAGE_PASSWORD,
@@ -149,13 +150,28 @@ typedef enum {
 
 	/* YB */
 	OD_YB_USE_AUTH_BACKEND,
-	OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL,
+	OD_YB_CERT_AUTH,
 	OD_YB_ENABLE_MULTI_ROUTE_POOL,
 	OD_YB_YSQL_MAX_CONNECTIONS,
 	OD_YB_OPTIMIZED_SESSION_PARAMETERS,
 	OD_YB_MAX_POOLS,
 	OD_YB_JITTER_TIME,
 	OD_TEST_YB_AUTH_DELAY_MS,
+	OD_YB_ALTER_GUC_ADOPTION_STRATEGY,
+	OD_YB_ALTER_GUC_STALE_BACKEND_TTL_MS,
+	OD_YB_TCMALLOC_GC_INTERVAL,
+	OD_YB_MAX_PREPARED_STATEMENTS,
+	OD_YB_WAIT_FOR_RFQ_ON_SYNC,
+	OD_YB_BACKEND_DRAIN_TIMEOUT_MS,
+	OD_YB_DATA_DIRECTORY,
+	OD_YB_LTLS_MAX_PROTOCOL_VERSION,
+	OD_YB_LTLS_PREFER_SERVER_CIPHERS,
+	OD_YB_LTLS_ECDH_CURVE,
+	OD_YB_LTLS_DH_PARAMS_FILE,
+	OD_YB_LTLS_CRL_FILE,
+	OD_YB_LTLS_CRL_DIR,
+	OD_YB_LTLS_CIPHER_LIST,
+	OD_YB_LTLS_PASSPHRASE_COMMAND,
 } od_lexeme_t;
 
 static od_keyword_t od_config_keywords[] = {
@@ -275,6 +291,7 @@ static od_keyword_t od_config_keywords[] = {
 	od_keyword("pool_client_idle_timeout", OD_LPOOL_CLIENT_IDLE_TIMEOUT),
 	od_keyword("pool_idle_in_transaction_timeout",
 		   OD_LPOOL_IDLE_IN_TRANSACTION_TIMEOUT),
+	od_keyword("pool_attach_check", OD_LPOOL_ATTACH_CHECK),
 	od_keyword("storage_db", OD_LSTORAGE_DB),
 	od_keyword("storage_user", OD_LSTORAGE_USER),
 	od_keyword("storage_password", OD_LSTORAGE_PASSWORD),
@@ -329,8 +346,7 @@ static od_keyword_t od_config_keywords[] = {
 
 	/* YB */
 	od_keyword("yb_use_auth_backend", OD_YB_USE_AUTH_BACKEND),
-	od_keyword("yb_optimized_extended_query_protocol",
-		   OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL),
+	od_keyword("yb_cert_auth", OD_YB_CERT_AUTH),
 	od_keyword("yb_enable_multi_route_pool", OD_YB_ENABLE_MULTI_ROUTE_POOL),
 	od_keyword("yb_ysql_max_connections", OD_YB_YSQL_MAX_CONNECTIONS),
 	od_keyword("yb_optimized_session_parameters",
@@ -338,6 +354,28 @@ static od_keyword_t od_config_keywords[] = {
 	od_keyword("yb_max_pools", OD_YB_MAX_POOLS),
 	od_keyword("yb_jitter_time", OD_YB_JITTER_TIME),
 	od_keyword("TEST_yb_auth_delay_ms", OD_TEST_YB_AUTH_DELAY_MS),
+	od_keyword("yb_alter_guc_adoption_strategy",
+		   OD_YB_ALTER_GUC_ADOPTION_STRATEGY),
+	od_keyword("yb_alter_guc_stale_backend_ttl_ms",
+		   OD_YB_ALTER_GUC_STALE_BACKEND_TTL_MS),
+	od_keyword("yb_max_prepared_statements",
+		   OD_YB_MAX_PREPARED_STATEMENTS),
+	od_keyword("yb_tcmalloc_gc_interval", OD_YB_TCMALLOC_GC_INTERVAL),
+	od_keyword("yb_wait_for_rfq_on_sync",
+		   OD_YB_WAIT_FOR_RFQ_ON_SYNC),
+	od_keyword("yb_backend_drain_timeout_ms",
+		   OD_YB_BACKEND_DRAIN_TIMEOUT_MS),
+	od_keyword("yb_data_directory", OD_YB_DATA_DIRECTORY),
+	/* TLS */
+	od_keyword("yb_tls_max_protocol_version", OD_YB_LTLS_MAX_PROTOCOL_VERSION),
+	od_keyword("yb_tls_prefer_server_ciphers",
+		   OD_YB_LTLS_PREFER_SERVER_CIPHERS),
+	od_keyword("yb_tls_ecdh_curve", OD_YB_LTLS_ECDH_CURVE),
+	od_keyword("yb_tls_dh_params_file", OD_YB_LTLS_DH_PARAMS_FILE),
+	od_keyword("yb_tls_crl_file", OD_YB_LTLS_CRL_FILE),
+	od_keyword("yb_tls_crl_dir", OD_YB_LTLS_CRL_DIR),
+	od_keyword("yb_tls_cipher_list", OD_YB_LTLS_CIPHER_LIST),
+	od_keyword("yb_tls_passphrase_command", OD_YB_LTLS_PASSPHRASE_COMMAND),
 
 	{ 0, 0, 0 },
 };
@@ -346,6 +384,13 @@ static od_keyword_t od_role_keywords[] = {
 	od_keyword("admin", OD_RULE_ROLE_ADMIN),
 	od_keyword("stat", OD_RULE_ROLE_STAT),
 	od_keyword("notallow", OD_RULE_ROLE_NOTALLOW),
+	{ 0, 0, 0 },
+};
+
+od_keyword_t yb_od_alter_guc_adoption_strategy_keywords[] = {
+	od_keyword("fluctuating", YB_GUC_ADOPTION_FLUCTUATING),
+	od_keyword("gradual", YB_GUC_ADOPTION_GRADUAL),
+	od_keyword("connection_static", YB_GUC_ADOPTION_CONNECTION_STATIC),
 	{ 0, 0, 0 },
 };
 
@@ -531,6 +576,21 @@ static bool od_config_reader_number64(od_config_reader_t *reader,
 	return true;
 }
 
+static bool yb_od_config_reader_number32(od_config_reader_t *reader,
+	uint32_t *number)
+{
+od_token_t token;
+int rc;
+rc = od_parser_next(&reader->parser, &token);
+if (rc != OD_PARSER_NUM) {
+od_parser_push(&reader->parser, &token);
+od_config_reader_error(reader, &token, "expected 'number'");
+return false;
+}
+*number = token.value.num;
+return true;
+}
+
 static bool od_config_reader_yes_no(od_config_reader_t *reader, int *value)
 {
 	od_token_t token;
@@ -689,6 +749,7 @@ static int od_config_reader_listen(od_config_reader_t *reader)
 				return OK_RESPONSE;
 			}
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		default:
 			od_config_reader_error(
 				reader, &token,
@@ -715,7 +776,7 @@ static int od_config_reader_listen(od_config_reader_t *reader)
 			continue;
 		/* client_login_timeout */
 		case OD_LCLIENT_LOGIN_TIMEOUT:
-			if (!od_config_reader_number(
+			if (!yb_od_config_reader_number32(
 				    reader, &listen->client_login_timeout))
 				return NOT_OK_RESPONSE;
 			continue;
@@ -758,6 +819,58 @@ static int od_config_reader_listen(od_config_reader_t *reader)
 		case OD_LCOMPRESSION:
 			if (!od_config_reader_yes_no(reader,
 						     &listen->compression))
+				return NOT_OK_RESPONSE;
+			continue;
+			/* YB */
+		/* yb_tls_max_protocol_version */
+		case OD_YB_LTLS_MAX_PROTOCOL_VERSION:
+			if (!od_config_reader_string(
+				    reader,
+				    &listen->tls_opts->yb_tls_max_protocol_version))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_prefer_server_ciphers */
+		case OD_YB_LTLS_PREFER_SERVER_CIPHERS:
+			if (!od_config_reader_yes_no(
+				    reader,
+				    &listen->tls_opts->yb_tls_prefer_server_ciphers))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_ecdh_curve */
+		case OD_YB_LTLS_ECDH_CURVE:
+			if (!od_config_reader_string(
+				    reader, &listen->tls_opts->yb_tls_ecdh_curve))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_dh_params_file */
+		case OD_YB_LTLS_DH_PARAMS_FILE:
+			if (!od_config_reader_string(
+				    reader, &listen->tls_opts->yb_tls_dh_params_file))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_crl_file */
+		case OD_YB_LTLS_CRL_FILE:
+			if (!od_config_reader_string(
+				    reader, &listen->tls_opts->yb_tls_crl_file))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_crl_dir */
+		case OD_YB_LTLS_CRL_DIR:
+			if (!od_config_reader_string(
+				    reader, &listen->tls_opts->yb_tls_crl_dir))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_cipher_list */
+		case OD_YB_LTLS_CIPHER_LIST:
+			if (!od_config_reader_string(
+				    reader, &listen->tls_opts->yb_tls_cipher_list))
+				return NOT_OK_RESPONSE;
+			continue;
+		/* yb_tls_passphrase_command */
+		case OD_YB_LTLS_PASSPHRASE_COMMAND:
+			if (!od_config_reader_string(
+				    reader,
+				    &listen->tls_opts->yb_tls_passphrase_command))
 				return NOT_OK_RESPONSE;
 			continue;
 		default:
@@ -811,6 +924,7 @@ static int od_config_reader_storage(od_config_reader_t *reader,
 				return OK_RESPONSE;
 			}
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		default:
 			od_config_reader_error(
 				reader, &token,
@@ -956,6 +1070,10 @@ static inline int od_config_reader_pgoptions_kv_pair(
 static inline int od_config_reader_pgoptions(od_config_reader_t *reader,
 					     kiwi_vars_t *dest)
 {
+	/*
+	 * YB Note: This is not expected to be called, we don't support reading
+	 * options from config file right now
+	 */
 	od_token_t token;
 	int rc;
 	rc = od_parser_next(&reader->parser, &token);
@@ -971,6 +1089,7 @@ static inline int od_config_reader_pgoptions(od_config_reader_t *reader,
 		if (token.value.num == '{')
 			break;
 		/* fall through */
+		yb_od_attribute_fallthrough;
 	default:
 		od_config_reader_error(reader, &token,
 				       "incorrect or unexpected parameter");
@@ -1003,6 +1122,7 @@ static inline int od_config_reader_pgoptions(od_config_reader_t *reader,
 			if (token.value.num == '}')
 				return 0;
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		case OD_PARSER_KEYWORD:
 		default:
 			od_config_reader_error(
@@ -1078,6 +1198,7 @@ od_config_reader_ldap_storage_credentials(od_config_reader_t *reader,
 				return OK_RESPONSE;
 			}
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		case OD_PARSER_KEYWORD:
 			break;
 		default:
@@ -1152,6 +1273,7 @@ static int od_config_reader_rule_settings(od_config_reader_t *reader,
 			if (token.value.num == '}')
 				return 0;
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		default:
 			od_config_reader_error(
 				reader, &token,
@@ -1417,6 +1539,13 @@ static int od_config_reader_rule_settings(od_config_reader_t *reader,
 				    reader,
 				    &rule->pool->reserve_prepared_statement))
 				return NOT_OK_RESPONSE;
+			continue;
+		/* pool_attach_check */
+		case OD_LPOOL_ATTACH_CHECK:
+			if (!od_config_reader_yes_no(
+				    reader, &rule->pool->attach_check)) {
+				return NOT_OK_RESPONSE;
+			}
 			continue;
 		/* pool_client_idle_timeout */
 		case OD_LPOOL_CLIENT_IDLE_TIMEOUT:
@@ -1746,6 +1875,7 @@ od_config_reader_ldap_endpoint(od_config_reader_t *reader)
 				goto init;
 			}
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		case OD_PARSER_KEYWORD:
 			break;
 		default:
@@ -1878,6 +2008,7 @@ static inline od_retcode_t od_config_reader_module(od_config_reader_t *reader,
 					return 0;
 				}
 				/* fall through */
+				yb_od_attribute_fallthrough;
 			default:
 				continue;
 			}
@@ -1952,6 +2083,7 @@ static int od_config_reader_database(od_config_reader_t *reader,
 				return 0;
 			}
 			/* fall through */
+			yb_od_attribute_fallthrough;
 		default:
 			od_config_reader_error(
 				reader, &token,
@@ -2002,6 +2134,30 @@ static int od_config_reader_hba_import(od_config_reader_t *config_reader)
 	od_config_reader_close(&reader);
 
 	return rc;
+}
+
+static bool
+yb_od_config_reader_alter_guc_adoption(od_config_reader_t *reader,
+				       enum yb_od_alter_guc_adoption *value)
+{
+	od_token_t token;
+	int rc;
+	rc = od_parser_next(&reader->parser, &token);
+	if (rc != OD_PARSER_KEYWORD)
+		goto error;
+	od_keyword_t *keyword;
+	keyword = od_keyword_match(yb_od_alter_guc_adoption_strategy_keywords,
+				   &token);
+	if (keyword == NULL)
+		goto error;
+	*value = keyword->id;
+	return true;
+error:
+	od_parser_push(&reader->parser, &token);
+	od_config_reader_error(
+		reader, &token,
+		"expected 'fluctuating/gradual/connection_static'");
+	return false;
 }
 
 static int od_config_reader_parse(od_config_reader_t *reader,
@@ -2111,12 +2267,15 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 			}
 			continue;
 		/* log_debug */
-		case OD_LLOG_DEBUG:
-			if (!od_config_reader_yes_no(reader,
-						     &config->log_debug)) {
+		case OD_LLOG_DEBUG: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
 				goto error;
 			}
+			config->log_debug = val;
 			continue;
+		}
 		/* log_stdout */
 		case OD_LLOG_TO_STDOUT:
 			if (!od_config_reader_yes_no(reader,
@@ -2125,33 +2284,45 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 			}
 			continue;
 		/* log_config */
-		case OD_LLOG_CONFIG:
-			if (!od_config_reader_yes_no(reader,
-						     &config->log_config)) {
+		case OD_LLOG_CONFIG: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
 				goto error;
 			}
+			config->log_config = val;
 			continue;
+		}
 		/* log_session */
-		case OD_LLOG_SESSION:
-			if (!od_config_reader_yes_no(reader,
-						     &config->log_session)) {
+		case OD_LLOG_SESSION: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
 				goto error;
 			}
+			config->log_session = val;
 			continue;
+		}
 		/* log_query */
-		case OD_LLOG_QUERY:
-			if (!od_config_reader_yes_no(reader,
-						     &config->log_query)) {
+		case OD_LLOG_QUERY: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
 				goto error;
 			}
+			config->log_query = val;
 			continue;
+		}
 		/* log_stats */
-		case OD_LLOG_STATS:
-			if (!od_config_reader_yes_no(reader,
-						     &config->log_stats)) {
+		case OD_LLOG_STATS: {
+			/* YB: First read int and then assign to _Atomic int */
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
 				goto error;
 			}
+			config->log_stats = val;
 			continue;
+		}
 		/* log_format */
 		case OD_LLOG_FORMAT:
 			if (!od_config_reader_string(reader,
@@ -2317,6 +2488,7 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 				}
 			}
 			// fall through
+			yb_od_attribute_fallthrough;
 			default:
 				od_config_reader_error(
 					reader, &tok,
@@ -2441,11 +2613,10 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 				goto error;
 			}
 			continue;
-		/* yb_optimized_extended_query_protocol */
-		case OD_YB_OPTIMIZED_EXTENDED_QUERY_PROTOCOL:
-			if (!od_config_reader_yes_no(
-				    reader,
-				    &config->yb_optimized_extended_query_protocol)) {
+		/* yb_cert_auth */
+		case OD_YB_CERT_AUTH:
+			if (!od_config_reader_yes_no(reader,
+						     &config->yb_cert_auth)) {
 				goto error;
 			}
 			continue;
@@ -2481,6 +2652,69 @@ static int od_config_reader_parse(od_config_reader_t *reader,
 		case OD_TEST_YB_AUTH_DELAY_MS:
 			if (!od_config_reader_number(
 				    reader, &config->TEST_yb_auth_delay_ms)) {
+				goto error;
+			}
+			continue;
+		/* yb_alter_guc_adoption_strategy */
+		case OD_YB_ALTER_GUC_ADOPTION_STRATEGY:
+			if (!yb_od_config_reader_alter_guc_adoption(
+				    reader,
+				    &config->yb_alter_guc_adoption_strategy)) {
+				goto error;
+			}
+			continue;
+		/* yb_alter_guc_stale_backend_ttl_ms */
+		case OD_YB_ALTER_GUC_STALE_BACKEND_TTL_MS:
+			if (!od_config_reader_number(
+				    reader,
+				    &config->yb_alter_guc_stale_backend_ttl_ms)) {
+				goto error;
+			}
+			continue;
+		/* yb_max_prepared_statements */
+		case OD_YB_MAX_PREPARED_STATEMENTS: {
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
+				goto error;
+			}
+			config->yb_max_prepared_statements = val;
+			continue;
+		}
+		/* yb_tcmalloc_gc_interval */
+		case OD_YB_TCMALLOC_GC_INTERVAL: {
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
+				goto error;
+			}
+			if (val < 0)
+				goto error;
+			config->yb_tcmalloc_gc_interval = val;
+			continue;
+		}
+		/* yb_wait_for_rfq_on_sync */
+		case OD_YB_WAIT_FOR_RFQ_ON_SYNC: {
+			int val;
+			if (!od_config_reader_yes_no(reader, &val)) {
+				goto error;
+			}
+			config->yb_wait_for_rfq_on_sync = val;
+			continue;
+		}
+		/* yb_backend_drain_timeout_ms */
+		case OD_YB_BACKEND_DRAIN_TIMEOUT_MS: {
+			int val;
+			if (!od_config_reader_number(reader, &val)) {
+				goto error;
+			}
+			if (val < 0)
+				goto error;
+			config->yb_backend_drain_timeout_ms = val;
+			continue;
+		}
+		/* yb_data_directory */
+		case OD_YB_DATA_DIRECTORY:
+			if (!od_config_reader_string(
+				    reader, &config->yb_data_directory)) {
 				goto error;
 			}
 			continue;
@@ -2539,10 +2773,23 @@ void yb_read_conf_from_env_var(od_rules_t *rules, od_config_t *config,
 	/* strlen returns 0 if the env var is not set. */
 	const int yb_password_len = strlen(yb_password);
 
+	const char *yb_ctrl_username = getenv("YB_YSQL_CONN_MGR_USER");
+	if (yb_ctrl_username == NULL) {
+		yb_ctrl_username = "yugabyte";
+	}
+
+	const char *yb_ctrl_dbname = getenv("YB_YSQL_CONN_MGR_DB");
+	if (yb_ctrl_dbname == NULL) {
+		yb_ctrl_dbname = "yugabyte";
+	}
+
 	/*
-	 * Connections from Ysql Connection Manager will be authenticated
-	 * via yb-tserver-key. Therefore, yb_password can't be null.
+	 * YB: Connections from Ysql Connection Manager will be authenticated
+	 * via yb-tserver-key. Control connections use yb_ctrl_username and
+	 * yb_ctrl_dbname. Therefore, all three must be non-null.
 	 */
+	assert(yb_ctrl_username != NULL);
+	assert(yb_ctrl_dbname != NULL);
 	assert(yb_password != NULL);
 
 	od_list_t *i;
@@ -2564,15 +2811,24 @@ void yb_read_conf_from_env_var(od_rules_t *rules, od_config_t *config,
 		}
 #endif
 
+		/* Set storage_user and storage_db for control connection pool */
+		if (rule->pool->routing == OD_RULE_POOL_INTERVAL) {
+			if (rule->storage_user)
+				free(rule->storage_user);
+			rule->storage_user = strndup(yb_ctrl_username, USER_NAME_MAX_LEN - 1);
+			rule->storage_user_len = strlen(rule->storage_user);
+
+			if (rule->storage_db)
+				free(rule->storage_db);
+			rule->storage_db = strndup(yb_ctrl_dbname, DB_NAME_MAX_LEN - 1);
+		}
+
 		/* Set storage_password */
 		if (yb_password != NULL) {
 			if (rule->storage_password)
 				free(rule->storage_password);
-			rule->storage_password = (char *)malloc(
-				sizeof(char) * (yb_password_len + 1));
-			strcpy(rule->storage_password, yb_password);
-			rule->storage_password_len =
-				strlen(rule->storage_password);
+			rule->storage_password = strdup(yb_password);
+			rule->storage_password_len = yb_password_len;
 		}
 	}
 }

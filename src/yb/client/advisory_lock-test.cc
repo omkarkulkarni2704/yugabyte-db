@@ -28,6 +28,7 @@
 #include "yb/integration-tests/mini_cluster.h"
 #include "yb/integration-tests/yb_mini_cluster_test_base.h"
 
+#include "yb/master/master_cluster.proxy.h"
 #include "yb/master/master_defaults.h"
 
 #include "yb/rpc/sidecars.h"
@@ -129,7 +130,7 @@ class AdvisoryLockTest: public MiniClusterTestWithClient<MiniCluster> {
     auto* server = cluster_->mini_tablet_server(0)->server();
     auto& pool = server->TransactionPool();
     auto txn = VERIFY_RESULT(pool.TakeAndInit(SNAPSHOT_ISOLATION, TransactionRpcDeadline()));
-    RETURN_NOT_OK(txn->SetPgTxnStart(server->Clock()->Now().GetPhysicalValueMicros()));
+    RETURN_NOT_OK(txn->SetPgTxnStart(server->Clock()->Now().GetPhysicalValueMicros(), false));
     return txn;
   }
 
@@ -327,7 +328,7 @@ TEST_F(AdvisoryLockTest, UnlockAllAdvisoryLocks) {
 
   // Release all locks.
   ASSERT_OK(session->TEST_ApplyAndFlush(
-      ASSERT_RESULT(advisory_locks_table_->MakeUnlockAllOp(kDBOid))));
+      ASSERT_RESULT(advisory_locks_table_->MakeUnlockAllOps(kDBOid))));
   // Should be just txn metadata left unremoved.
   CheckNumIntents(cluster_.get(), 1, table_->id());
 

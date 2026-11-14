@@ -35,6 +35,7 @@
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/threadpool.h"
 #include "yb/util/unique_lock.h"
@@ -61,6 +62,10 @@ DEFINE_RUNTIME_uint32(xcluster_poller_task_delay_considered_stuck_secs, 3600 /* 
     "Maximum amount of time between tasks of a xcluster poller above which it is considered as "
     "stuck.");
 
+DEFINE_RUNTIME_bool(xcluster_kill_ddl_queue_pg_connection_on_pause, true,
+    "If true, terminate the pg backend running a replicated DDL whenever the replication group is "
+    "paused, whether by a user or by failover, so that the pause can complete.");
+
 DEFINE_test_flag(int32, xcluster_simulated_lag_ms, 0,
     "Simulate lag in xcluster replication. Replication is paused if set to -1.");
 DEFINE_test_flag(string, xcluster_simulated_lag_tablet_filter, "",
@@ -70,14 +75,17 @@ DEFINE_test_flag(string, xcluster_simulated_lag_tablet_filter, "",
 DEFINE_test_flag(bool, cdc_skip_replication_poll, false,
                  "If true, polling will be skipped.");
 
+DEFINE_test_flag(bool, xcluster_block_first_poll, false,
+    "If true, pollers that have not yet sent a GetChanges request will not send one. Pollers that "
+    "have already polled are not affected.");
+
 DEFINE_test_flag(bool, xcluster_simulate_get_changes_response_error, false,
                  "Simulate xCluster GetChanges returning an error.");
 
 DEFINE_test_flag(bool, xcluster_disable_poller_term_check, false,
     "If true, the poller will not check the leader term.");
 
-DEFINE_test_flag(
-    double, xcluster_simulate_random_failure_after_apply, 0,
+DEFINE_test_flag(double, xcluster_simulate_random_failure_after_apply, 0,
     "If non-zero, simulate a random failure after writing rows to the target tablet.");
 
 DECLARE_int32(cdc_read_rpc_timeout_ms);
@@ -139,6 +147,7 @@ XClusterPoller::XClusterPoller(
       is_stream_paused_(is_stream_paused),
       wait_state_(ash::WaitStateInfo::CreateIfAshIsEnabled<ash::WaitStateInfo>()) {
   DCHECK_NE(GetLeaderTerm(), yb::OpId::kUnknownTerm);
+  DCHECK(source_client_ || is_stream_paused_);
   if (wait_state_) {
     auto status = InitializeWaitState(ts_uuid);
     if (!status.ok()) {
@@ -208,17 +217,57 @@ void XClusterPoller::CompleteShutdown() {
   DCHECK(shutdown_);
   VLOG_WITH_PREFIX_AND_FUNC(2) << "Begin";
 
+  if (ddl_queue_handler_ && active_ddl_queue_handler_calls_ > 0) {
+    // DDLQueueHandlerCallScope completes the shutdown once ddl_queue handler finishes its work.
+    LOG_WITH_PREFIX(INFO)
+        << "DDL queue handler is running, it will complete the shutdown once done";
+    return;
+  }
+
   // Wait for tasks that started before shutdown to complete. We release mutex as new tasks acquire
   // it before checking for shutdown.
   { std::lock_guard l(data_mutex_); }
 
+  DoCompleteShutdown();
+}
+
+void XClusterPoller::DoCompleteShutdown() {
+  if (shutdown_completed_.exchange(true)) {
+    return;
+  }
+
   if (output_client_) {
     output_client_->CompleteShutdown();
+  }
+  if (ddl_queue_handler_) {
+    // Only clean up the ddl queue handler after all other tasks have completed.
+    ddl_queue_handler_->Shutdown();
   }
 
   XClusterAsyncExecutor::CompleteShutdown();
 
   VLOG_WITH_PREFIX_AND_FUNC(2) << "End";
+}
+
+XClusterPoller::DDLQueueHandlerCallScope::DDLQueueHandlerCallScope(XClusterPoller& poller)
+    : poller_(poller) {
+  DCHECK(poller_.ddl_queue_handler_);
+  // Must store the time before the increment, see active_ddl_queue_handler_calls_.
+  poller_.last_task_schedule_time_ = MonoTime::Now();
+  ++poller_.active_ddl_queue_handler_calls_;
+}
+
+XClusterPoller::DDLQueueHandlerCallScope::~DDLQueueHandlerCallScope() {
+  // Must store the time before the decrement, see active_ddl_queue_handler_calls_.
+  poller_.last_task_schedule_time_ = MonoTime::Now();
+  --poller_.active_ddl_queue_handler_calls_;
+
+  // Load shutdown_ before the count: a call that starts after we load shutdown_ is guaranteed to
+  // see it set and return before touching the handler.
+  if (poller_.shutdown_ && poller_.active_ddl_queue_handler_calls_ == 0) {
+    LOG(INFO) << poller_.LogPrefix() << "DDL queue handler finished, completing shutdown";
+    poller_.DoCompleteShutdown();
+  }
 }
 
 std::string XClusterPoller::LogPrefix() const {
@@ -285,12 +334,14 @@ void XClusterPoller::UpdateSafeTime(HybridTime new_time) {
       break;
     }
     if (producer_safe_time_.compare_exchange_strong(existing, new_time)) {
+      VLOG_WITH_PREFIX(2) << Format("Updated safe time from $0 -> $1", existing, new_time);
       break;
     }
   }
 }
 
 void XClusterPoller::InvalidateSafeTime() {
+  VLOG_WITH_PREFIX(2) << "Invalidating safe time";
   producer_safe_time_.store(HybridTime::kInvalid);
 }
 
@@ -303,10 +354,10 @@ void XClusterPoller::SchedulePoll() {
 
   // determine if we should delay our upcoming poll
   int64_t delay_ms =
-      GetAtomicFlag(&FLAGS_async_replication_polling_delay_ms);  // normal throttling.
-  if (idle_polls_ >= GetAtomicFlag(&FLAGS_async_replication_max_idle_wait)) {
+      FLAGS_async_replication_polling_delay_ms;  // normal throttling.
+  if (idle_polls_ >= FLAGS_async_replication_max_idle_wait) {
     delay_ms = std::max(
-        delay_ms, (int64_t)GetAtomicFlag(&FLAGS_async_replication_idle_delay_ms));  // idle backoff.
+        delay_ms, (int64_t)FLAGS_async_replication_idle_delay_ms);  // idle backoff.
   }
   if (poll_failures_ > 0) {
     delay_ms =
@@ -328,16 +379,28 @@ void XClusterPoller::DoPoll() {
     return;
   }
 
+  if (!source_client_) {
+    // Pause-only poller whose stream was resumed. The consumer recreates it with a source client.
+    MarkFailed("the stream was resumed and this pause-only poller has no source client");
+    return;
+  }
+
   if (ddl_queue_handler_) {
+    DDLQueueHandlerCallScope ddl_queue_handler_call(*this);
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
     if (op_id_.index() == 0 && op_id_.term() == 0) {
       // This a new ddl_queue poller, so need to first process anything currently in the DDL queue.
       // This is needed to ensure that we don't miss any DDLs that were already in the queue when
       // the last poller was stopped.
       auto ddl_queue_status = ddl_queue_handler_->ProcessPendingBatchIfExists();
+      RETURN_WHEN_OFFLINE;
       if (!ddl_queue_status.ok()) {
         LOG_WITH_PREFIX(WARNING) << "Failed to process existing DDL queue: "
                                  << ddl_queue_status.ToString();
+        StoreDdlQueueReplicationError(ddl_queue_status);
+        if (FLAGS_enable_xcluster_stat_collection) {
+          poll_stats_history_.SetError(std::move(ddl_queue_status));
+        }
         IncrementPollFailures();
         return SchedulePoll();
       }
@@ -352,12 +415,19 @@ void XClusterPoller::DoPoll() {
   ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
 
   if (PREDICT_FALSE(FLAGS_TEST_cdc_skip_replication_poll)) {
-    idle_polls_ = GetAtomicFlag(&FLAGS_async_replication_max_idle_wait);
+    idle_polls_ = FLAGS_async_replication_max_idle_wait;
     SchedulePoll();
     return;
   }
 
-  const auto xcluster_simulated_lag_ms = GetAtomicFlag(&FLAGS_TEST_xcluster_simulated_lag_ms);
+  if (PREDICT_FALSE(FLAGS_TEST_xcluster_block_first_poll) && !TEST_has_polled_) {
+    idle_polls_ = FLAGS_async_replication_max_idle_wait;
+    SchedulePoll();
+    return;
+  }
+  TEST_has_polled_ = true;
+
+  const auto xcluster_simulated_lag_ms = FLAGS_TEST_xcluster_simulated_lag_ms;
   if (PREDICT_FALSE(xcluster_simulated_lag_ms != 0)) {
     auto flag_info =
         gflags::GetCommandLineFlagInfoOrDie("TEST_xcluster_simulated_lag_tablet_filter");
@@ -366,7 +436,7 @@ void XClusterPoller::DoPoll() {
     if (tablet_filter.empty() || std::find(
                                      tablet_filter_list.begin(), tablet_filter_list.end(),
                                      producer_tablet_info_.tablet_id) != tablet_filter_list.end()) {
-      auto delay = GetAtomicFlag(&FLAGS_async_replication_idle_delay_ms);
+      auto delay = FLAGS_async_replication_idle_delay_ms;
       if (xcluster_simulated_lag_ms > 0) {
         delay = xcluster_simulated_lag_ms;
       }
@@ -389,7 +459,7 @@ void XClusterPoller::DoPoll() {
   cdc::GetChangesRequestPB req;
   req.set_stream_id(producer_tablet_info_.stream_id.ToString());
   req.set_tablet_id(producer_tablet_info_.tablet_id);
-  req.set_serve_as_proxy(GetAtomicFlag(&FLAGS_cdc_consumer_use_proxy_forwarding));
+  req.set_serve_as_proxy(FLAGS_cdc_consumer_use_proxy_forwarding);
   // If we finished processing a ChangeMetadataOp, then we need to force update the cdc_state
   // checkpoint. This ensures that if the poller restarts, it will only go back at most 1 schema
   // version.
@@ -436,14 +506,15 @@ void XClusterPoller::DoPoll() {
                 std::make_shared<cdc::GetChangesResponsePB>(std::move(resp))));
       });
 
-  SetHandleAndSendRpc(handle);
-
   SET_WAIT_STATUS(XCluster_WaitingForGetChanges);
+  SetHandleAndSendRpc(handle);
 }
 
 Status XClusterPoller::DoPausePoller() {
   DCHECK(is_stream_paused_);
   if (ddl_queue_handler_) {
+    DDLQueueHandlerCallScope ddl_queue_handler_call(*this);
+    SCHECK(!IsOffline(), ShutdownInProgress, "Poller is offline");
     // Before pausing, ensure that we've updated the safe time to include the last executed DDL.
     RETURN_NOT_OK_PREPEND(
         ddl_queue_handler_->UpdateSafeTimeForPause(),
@@ -591,7 +662,7 @@ void XClusterPoller::VerifyApplyChangesResponse(XClusterOutputClientResponse res
 
     // Repeat the ApplyChanges step, with exponential backoff.
     apply_failures_ =
-        std::min(apply_failures_ + 1, GetAtomicFlag(&FLAGS_replication_failure_delay_exponent));
+        std::min(apply_failures_ + 1, FLAGS_replication_failure_delay_exponent);
     xcluster_consumer_->IncrementApplyFailureCount();
     ScheduleApplyChanges(std::move(response.get_changes_response));
     return;
@@ -606,19 +677,21 @@ void XClusterPoller::HandleApplyChangesResponse(XClusterOutputClientResponse res
   DCHECK(response.get_changes_response);
 
   if (ddl_queue_handler_) {
+    DDLQueueHandlerCallScope ddl_queue_handler_call(*this);
     ACQUIRE_MUTEX_IF_ONLINE_ELSE_RETURN;
     auto s = ddl_queue_handler_->ProcessGetChangesResponse(response);
+    RETURN_WHEN_OFFLINE;
     if (!s.ok()) {
       if (s.IsTryAgain()) {
         // The handler will return try again when waiting for safe time to catch up, so can log
         // these errors less frequently.
         YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 300, 1)
-            << LogPrefix() << "ExecuteCommittedDDLs Error: " << s << " " << THROTTLE_MSG;
+            << LogPrefix() << "ExecuteCommittedDDLs Error: " << s << " ";
       } else {
         YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 30, 1)
-            << LogPrefix() << "ExecuteCommittedDDLs Error: " << s << " " << THROTTLE_MSG;
+            << LogPrefix() << "ExecuteCommittedDDLs Error: " << s << " ";
       }
-      StoreNOKReplicationError();
+      StoreDdlQueueReplicationError(s);
       if (FLAGS_enable_xcluster_stat_collection) {
         poll_stats_history_.SetError(std::move(s));
       }
@@ -725,8 +798,22 @@ bool XClusterPoller::IsStuck() const {
     return false;
   }
 
-  const auto lag = MonoTime::Now() - last_task_schedule_time_;
-  if (lag > 1s * GetAtomicFlag(&FLAGS_xcluster_poller_task_delay_considered_stuck_secs)) {
+  // Load the count before last_task_schedule_time_, see active_ddl_queue_handler_calls_.
+  const bool has_in_progress_ddl = ddl_queue_handler_ && active_ddl_queue_handler_calls_ > 0;
+  const MonoDelta lag = MonoTime::Now() - last_task_schedule_time_;
+
+  if (has_in_progress_ddl) {
+    // The ddl_queue poller may run long-running DDLs, so allow it to run longer than regular
+    // pollers.  Each DDL is still bounded by its own RPC timeouts, and a pause terminates it.
+    if (lag > 10min) {
+      YB_LOG_WITH_PREFIX_EVERY_N_SECS(WARNING, 600)
+          << "ddl_queue poller has been processing DDLs for " << lag
+          << ". Current DDL: " << ddl_queue_handler_->GetRunningDdlDescription();
+    }
+    return false;
+  }
+
+  if (lag > 1s * FLAGS_xcluster_poller_task_delay_considered_stuck_secs) {
     LOG_WITH_PREFIX(DFATAL) << "XCluster Poller has not executed any tasks for " << lag.ToString();
     return true;
   }
@@ -773,27 +860,45 @@ XClusterPollerStats XClusterPoller::GetStats() const {
   return stats;
 }
 
-void XClusterPoller::StoreReplicationError(ReplicationErrorPb error) {
+void XClusterPoller::StoreReplicationError(
+    ReplicationErrorPb error, const std::string& error_detail) {
   DCHECK_NE(error, ReplicationErrorPb::REPLICATION_ERROR_UNINITIALIZED);
 
   std::lock_guard l(replication_error_mutex_);
-  if (previous_replication_error_ != error) {
+  if (previous_replication_error_ != error || previous_replication_error_detail_ != error_detail) {
     // Avoid unnecessarily storing same errors since this is used in perf critical master heartbeat
     // path.
-    xcluster_consumer_->StoreReplicationError(GetPollerId(), error);
+    xcluster_consumer_->StoreReplicationError(GetPollerId(), error, error_detail);
     previous_replication_error_ = error;
+    previous_replication_error_detail_ = error_detail;
   }
 }
 
 void XClusterPoller::StoreNOKReplicationError() {
   {
     std::lock_guard l(replication_error_mutex_);
-    if (previous_replication_error_ != ReplicationErrorPb::REPLICATION_OK) {
+    if (previous_replication_error_ != ReplicationErrorPb::REPLICATION_OK &&
+        previous_replication_error_ != ReplicationErrorPb::REPLICATION_ERROR_UNINITIALIZED) {
       return;
     }
   }
 
   StoreReplicationError(ReplicationErrorPb::REPLICATION_SYSTEM_ERROR);
+}
+
+void XClusterPoller::StoreDdlQueueReplicationError(const Status& status) {
+  DCHECK(!status.ok());
+  if (ddl_queue_handler_->IsDdlReplicationPausedDueToStuckDdl()) {
+    StoreReplicationError(
+        ReplicationErrorPb::REPLICATION_DDL_QUEUE_PAUSED,
+        status.ToString(/*include_file_and_line=*/false));
+    return;
+  }
+  // Don't report TryAgain errors as these are expected during normal operations.
+  if (status.IsTryAgain()) {
+    return;
+  }
+  StoreNOKReplicationError();
 }
 
 void XClusterPoller::ClearReplicationError() {
@@ -827,6 +932,20 @@ void XClusterPoller::SetPaused(bool is_paused) {
   }
 }
 
+bool XClusterPoller::ShouldKillStuckDdlBackend() const {
+  return is_stream_paused_ && ddl_queue_handler_ &&
+         FLAGS_xcluster_kill_ddl_queue_pg_connection_on_pause &&
+         ddl_queue_handler_->HasDdlInFlight();
+}
+
+void XClusterPoller::KillStuckDdlBackend() {
+  DDLQueueHandlerCallScope ddl_queue_handler_call(*this);
+  if (!is_stream_paused_) {
+    return;
+  }
+  ddl_queue_handler_->KillPgConnection();
+}
+
 Status XClusterPoller::InitializeWaitState(const std::string& ts_uuid) {
   wait_state_->UpdateMetadata({
       .root_request_id = producer_tablet_info_.stream_id.GetUuid(),
@@ -844,7 +963,7 @@ Status XClusterPoller::InitializeWaitState(const std::string& ts_uuid) {
 
 void XClusterPoller::IncrementPollFailures() {
   poll_failures_ =
-      std::min(poll_failures_ + 1, GetAtomicFlag(&FLAGS_replication_failure_delay_exponent));
+      std::min(poll_failures_ + 1, FLAGS_replication_failure_delay_exponent);
 
   xcluster_consumer_->IncrementPollFailureCount();
 }

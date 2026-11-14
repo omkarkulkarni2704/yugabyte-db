@@ -120,6 +120,25 @@ typedef struct ReplicationSlotPersistentData
 
 	/* YB: The last time at which a publication's table list was refreshed */
 	uint64_t	yb_last_pub_refresh_time;
+
+	/*
+	 * YB: Whether tables without primary key are allowed to be polled by
+	 * replication slot.
+	 */
+	bool		yb_allow_tables_without_primary_key;
+
+	/*
+	 * YB: Whether the slot will use pub refresh mechanism or mechanism to poll sys
+	 * catalog tablet for detecting changes to publications.
+	 */
+	bool		yb_detect_publication_changes_implicitly;
+
+	/*
+	 * YB: The publication this slot is statically bound to (publication-scoped
+	 * replication slots, created with the yb_publication option). Empty string
+	 * for regular slots.
+	 */
+	NameData	yb_bound_publication_name;
 } ReplicationSlotPersistentData;
 
 /*
@@ -187,6 +206,9 @@ typedef struct ReplicationSlot
 	XLogRecPtr	candidate_xmin_lsn;
 	XLogRecPtr	candidate_restart_valid;
 	XLogRecPtr	candidate_restart_lsn;
+
+	/* YB fields */
+	YbCRSLsnType yb_lsn_type;
 } ReplicationSlot;
 
 #define SlotIsPhysical(slot) ((slot)->data.database == InvalidOid)
@@ -216,6 +238,7 @@ extern PGDLLIMPORT int max_replication_slots;
 /* YB */
 extern PGDLLIMPORT const char *YB_OUTPUT_PLUGIN;
 extern PGDLLIMPORT const char *PG_OUTPUT_PLUGIN;
+extern PGDLLIMPORT const char *YB_GRPC_STREAM_INDICATOR;
 extern PGDLLIMPORT const char *LSN_TYPE_SEQUENCE;
 extern PGDLLIMPORT const char *LSN_TYPE_HYBRID_TIME;
 extern PGDLLIMPORT const char *ORDERING_MODE_ROW;
@@ -232,9 +255,10 @@ extern void ReplicationSlotCreate(const char *name, bool db_specific,
 								  CRSSnapshotAction yb_snapshot_action,
 								  uint64_t *yb_consistent_snapshot_time,
 								  YbCRSLsnType lsn_type,
-								  YbCRSOrderingMode yb_ordering_mode);
+								  YbCRSOrderingMode yb_ordering_mode,
+								  const char *yb_publication_name);
 extern void ReplicationSlotPersist(void);
-extern void ReplicationSlotDrop(const char *name, bool nowait);
+extern void ReplicationSlotDrop(const char *name, bool nowait, bool yb_force, bool yb_if_exists);
 
 extern void ReplicationSlotAcquire(const char *name, bool nowait);
 extern void ReplicationSlotRelease(void);
@@ -267,5 +291,13 @@ extern void CheckSlotPermissions(void);
 /* YB */
 extern void ReplicationSlotCleanupForProc(PGPROC *proc);
 extern char YBCGetReplicaIdentityForRelation(Oid relid);
+extern void YbReplicationSlotCreateForDB(const char *name, bool two_phase,
+										 const char *yb_plugin_name,
+										 CRSSnapshotAction yb_snapshot_action,
+										 uint64_t *yb_consistent_snapshot_time,
+										 YbCRSLsnType lsn_type,
+										 YbCRSOrderingMode yb_ordering_mode,
+										 Oid database_oid,
+										 const char *yb_publication_name);
 
 #endif							/* SLOT_H */

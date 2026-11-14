@@ -4,6 +4,8 @@ package com.yugabyte.yw.common;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -16,6 +18,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
@@ -23,6 +26,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -39,6 +43,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
+import org.yb.ybc.CloudStoreSpec;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -67,6 +72,8 @@ public class AWSUtilTest extends FakeDBApplication {
         .thenReturn(2);
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.enforceCertVerificationBackupRestore)))
         .thenReturn(true);
+    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.allowYbaRestoreWithOldBackup)))
+        .thenReturn(false);
     doReturn(mockS3Client).when(mockAWSUtil).createS3Client(any());
   }
 
@@ -433,7 +440,7 @@ public class AWSUtilTest extends FakeDBApplication {
   }
 
   @Test
-  public void testDownloadYbaBackup() throws Exception {
+  public void testDownloadYbaBackupOldFailure() throws Exception {
     // Setup test data
     CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
     s3Data.awsAccessKeyId = "test-key";
@@ -456,10 +463,112 @@ public class AWSUtilTest extends FakeDBApplication {
     when(backupObject.lastModified()).thenReturn(Instant.parse("2025-03-26T12:00:00Z"));
     mockObjects.add(backupObject);
 
+    when(mockListResult.contents()).thenReturn(mockObjects);
+    when(mockListResult.keyCount()).thenReturn(mockObjects.size());
+    when(mockListResult.isTruncated()).thenReturn(false);
+    when(mockListResult.nextContinuationToken()).thenReturn(null);
+
+    when(mockS3Client.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(mockListResult);
+
+    // Test backup download fails because the backup is more than 1 day old
+    Exception exception =
+        assertThrows(
+            "YB Anywhere restore is not allowed when backup file is more than 1 day old, enable"
+                + " runtime flag yb.yba_backup.allow_restore_with_old_backup to continue",
+            PlatformServiceException.class,
+            () -> {
+              mockAWSUtil.downloadYbaBackup(s3Data, "test-backup-dir", tempBackupPath);
+            });
+  }
+
+  @Test
+  public void testDownloadYbaBackupNoBackupsFound() throws Exception {
+    CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
+    s3Data.awsAccessKeyId = "test-key";
+    s3Data.awsSecretAccessKey = "test-secret";
+    s3Data.backupLocation = "s3://test-bucket/backup/cloudPath";
+    s3Data.awsHostBase = "s3.amazonaws.com";
+
+    Path tempBackupPath = Files.createTempDirectory("test-backup");
+    tempBackupPath.toFile().deleteOnExit();
+
+    ListObjectsV2Response mockListResult = mock(ListObjectsV2Response.class);
+    when(mockListResult.contents()).thenReturn(Collections.emptyList());
+    when(mockListResult.keyCount()).thenReturn(0);
+    when(mockListResult.isTruncated()).thenReturn(false);
+    when(mockListResult.nextContinuationToken()).thenReturn(null);
+
+    when(mockS3Client.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(mockListResult);
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Could not find YB Anywhere backup in S3 bucket",
+            PlatformServiceException.class,
+            () -> mockAWSUtil.downloadYbaBackup(s3Data, "test-backup-dir", tempBackupPath));
+  }
+
+  @Test
+  public void testDownloadYbaBackupNoMatchingBackup() throws Exception {
+    CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
+    s3Data.awsAccessKeyId = "test-key";
+    s3Data.awsSecretAccessKey = "test-secret";
+    s3Data.backupLocation = "s3://test-bucket/backup/cloudPath";
+    s3Data.awsHostBase = "s3.amazonaws.com";
+
+    Path tempBackupPath = Files.createTempDirectory("test-backup");
+    tempBackupPath.toFile().deleteOnExit();
+
+    ListObjectsV2Response mockListResult = mock(ListObjectsV2Response.class);
+    List<S3Object> mockObjects = new ArrayList<>();
+
+    S3Object nonBackupObject = mock(S3Object.class);
+    when(nonBackupObject.key()).thenReturn("backup/cloudPath/test-backup-dir/notes.txt");
+    when(nonBackupObject.lastModified()).thenReturn(Instant.now());
+    mockObjects.add(nonBackupObject);
+
+    when(mockListResult.contents()).thenReturn(mockObjects);
+    when(mockListResult.keyCount()).thenReturn(mockObjects.size());
+    when(mockListResult.isTruncated()).thenReturn(false);
+    when(mockListResult.nextContinuationToken()).thenReturn(null);
+
+    when(mockS3Client.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(mockListResult);
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Could not find matching YB Anywhere backup in S3 bucket",
+            PlatformServiceException.class,
+            () -> mockAWSUtil.downloadYbaBackup(s3Data, "test-backup-dir", tempBackupPath));
+  }
+
+  @Test
+  public void testDownloadYbaBackup() throws Exception {
+    // Setup test data
+    CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
+    s3Data.awsAccessKeyId = "test-key";
+    s3Data.awsSecretAccessKey = "test-secret";
+    s3Data.backupLocation = "s3://test-bucket/backup/cloudPath";
+    s3Data.awsHostBase = "s3.amazonaws.com";
+
+    // Create a temporary directory for the backup
+    Path tempBackupPath = Files.createTempDirectory("test-backup");
+    tempBackupPath.toFile().deleteOnExit();
+
+    // Mock S3 client behavior
+    ListObjectsV2Response mockListResult = mock(ListObjectsV2Response.class);
+    List<S3Object> mockObjects = new ArrayList<>();
+
+    // Create a mock S3Object for the backup file
+    S3Object backupObject = mock(S3Object.class);
+    when(backupObject.key())
+        .thenReturn("backup/cloudPath/test-backup-dir/backup_2025-03-27_11-00-00.tgz");
+    when(backupObject.lastModified()).thenReturn(Instant.now().minus(2, ChronoUnit.HOURS));
+    mockObjects.add(backupObject);
+
     S3Object backupObject2 = mock(S3Object.class);
     when(backupObject2.key())
         .thenReturn("backup/cloudPath/test-backup-dir/backup_2025-03-27_12-00-00.tgz");
-    when(backupObject2.lastModified()).thenReturn(Instant.parse("2025-03-27T12:00:00Z"));
+    // Make the backup file less than 1 day old
+    when(backupObject2.lastModified()).thenReturn(Instant.now().minus(1, ChronoUnit.HOURS));
     mockObjects.add(backupObject2);
 
     S3Object backupObject3 = mock(S3Object.class);
@@ -566,5 +675,107 @@ public class AWSUtilTest extends FakeDBApplication {
                       .key()
                       .equals("backup/cloudPath/test-backup-dir/backup_2025-03-26_12-00-00.tgz");
                 }));
+  }
+
+  private CustomerConfigStorageS3Data federationS3Data() {
+    CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
+    s3Data.backupLocation = "s3://test-bucket/backup";
+    s3Data.useCrossCloudFederation = true;
+    return s3Data;
+  }
+
+  @Test
+  public void testWebTokenCredentialSourceIsNotFederation() {
+    // WEB_TOKEN predates this feature and means EKS/IRSA web-identity. Treating it as the
+    // federation marker would silently reclassify every pre-existing config that uses it.
+    CustomerConfigStorageS3Data s3Data = new CustomerConfigStorageS3Data();
+    s3Data.iamConfig.credentialSource =
+        IAMTemporaryCredentialsProvider.IAMCredentialSource.WEB_TOKEN;
+    assertFalse(AWSUtil.isCrossCloudFederationConfig(s3Data));
+  }
+
+  @Test
+  public void testIsCrossCloudFederationConfig() {
+    assertTrue(AWSUtil.isCrossCloudFederationConfig(federationS3Data()));
+    // A default config is not a cross-cloud federation config.
+    assertFalse(AWSUtil.isCrossCloudFederationConfig(new CustomerConfigStorageS3Data()));
+    assertFalse(AWSUtil.isCrossCloudFederationConfig(null));
+  }
+
+  // Federation with no resolved audience: every YBA-side bucket call short-circuits before touching
+  // S3, deferring real access to the GCP node via YBC.
+
+  @Test
+  public void testCanCredentialListObjectsSkipsForFederationConfig() {
+    // Non-empty locations, yet no S3 listing is stubbed to succeed: returning true proves the skip.
+    assertTrue(
+        mockAWSUtil.canCredentialListObjects(
+            federationS3Data(), Collections.singletonMap("us-east-1", "s3://test-bucket/backup")));
+  }
+
+  @Test
+  public void testCheckFileExistsSkipsForFederationConfig() {
+    // A federation backup is always a YB-Controller backup, so report the marker as present.
+    assertTrue(
+        mockAWSUtil.checkFileExists(
+            federationS3Data(), Collections.singleton("s3://test-bucket/backup"), "success", true));
+  }
+
+  @Test
+  public void testCheckListObjectsWithYbcSuccessMarkerSkipsForFederationConfig() {
+    // null csSpec proves the skip short-circuits before any dereference.
+    mockAWSUtil.checkListObjectsWithYbcSuccessMarkerCloudStore(federationS3Data(), null);
+  }
+
+  @Test
+  @Parameters({
+    "s3.us-west-2.amazonaws.com, us-west-2",
+    "s3-us-west-2.amazonaws.com, us-west-2",
+    "s3.dualstack.us-west-2.amazonaws.com, us-west-2",
+    "s3-fips.us-west-2.amazonaws.com, us-west-2",
+    "s3-control.me-central-1.amazonaws.com, me-central-1",
+    "s3.us-gov-west-1.amazonaws.com, us-gov-west-1",
+    // Name no region, so the caller keeps its default. A website endpoint is not an API endpoint,
+    // and 'website' must not be read as the region.
+    "s3.amazonaws.com, none",
+    "s3-website-us-west-2.amazonaws.com, none",
+    "rmn.kiba.local, none",
+    "bucket.vpce-a1.s3.ap-south-1.amazonaws.com, none"
+  })
+  public void testExtractRegionFromHostBase(String hostBase, String expectedRegion) {
+    String expected = "none".equals(expectedRegion) ? null : expectedRegion;
+    assertEquals(expected, AWSUtil.extractRegionFromHostBase(hostBase));
+  }
+
+  @Test
+  public void testExtractRegionFromHostBaseHandlesBlank() {
+    assertNull(AWSUtil.extractRegionFromHostBase(null));
+    assertNull(AWSUtil.extractRegionFromHostBase(""));
+  }
+
+  @Test
+  @Parameters({
+    // Nothing to go on: keep the historical default.
+    "none, none, us-east-1",
+    // No signing region, so read it off the host base.
+    "s3.us-west-2.amazonaws.com, none, us-west-2",
+    // An explicit signing region wins over the host base.
+    "s3.us-west-2.amazonaws.com, eu-central-1, eu-central-1"
+  })
+  public void testFederationCredsMapResolvesRegion(
+      String hostBase, String signingRegion, String expectedRegion) {
+    // YBC receives this region verbatim and has no cross-region redirect handling of its own, so a
+    // wrong value here fails the backup with an opaque HTTP 301.
+    CustomerConfigStorageS3Data s3Data = federationS3Data();
+    if (!"none".equals(hostBase)) {
+      s3Data.awsHostBase = hostBase;
+    }
+    if (!"none".equals(signingRegion)) {
+      s3Data.fallbackRegion = signingRegion;
+    }
+    CloudStoreSpec spec =
+        mockAWSUtil.createCloudStoreSpec(
+            YbcBackupUtil.DEFAULT_REGION_STRING, "commonDir", null, s3Data, null);
+    assertEquals(expectedRegion, spec.getCredsMap().get(AWSUtil.YBC_AWS_DEFAULT_REGION_FIELDNAME));
   }
 }

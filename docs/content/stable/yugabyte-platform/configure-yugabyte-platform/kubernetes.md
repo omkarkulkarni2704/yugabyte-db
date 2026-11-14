@@ -4,6 +4,8 @@ headerTitle: Create Kubernetes provider configuration
 linkTitle: Kubernetes
 description: Configure the Kubernetes provider configuration
 headContent: For deploying universes on Kubernetes
+aliases:
+  - /stable/deploy/enterprise-edition/configure-cloud-providers/kubernetes
 menu:
   stable_yugabyte-platform:
     identifier: set-up-kubernetes-provider-1
@@ -112,7 +114,7 @@ Continue configuring your Kubernetes provider by clicking **Add region** and com
 
 1. Optionally, use **Kube Config** to upload the `kubeconfig` file. If this file is available at the provider level, you are not required to supply it.
 
-1. Optionally, use the **Storage Classes** field to enter a comma-delimited value. If you do not specify this value, it would default to standard. You need to ensure that this storage class exists in your Kubernetes cluster. Refer to [Hardware requirements for pods](../../prepare/server-nodes-hardware/).
+1. Optionally, use the **Storage Classes** field to enter the storage class name as a single string (for example, `yb-standard`). If you do not specify a value, it defaults to `standard`. Ensure that this storage class exists in your Kubernetes cluster. Refer to [Hardware requirements for pods](../../prepare/server-nodes-hardware/). After a universe is created, you can change storage class and volume count on YugabyteDB v2026.1.0.0 or later using [Full move for Kubernetes universes](../../scale-deployments/kubernetes-full-move/).
 
 1. Optionally, use the **Kube Pod Address Template** field to enter the pod address template.
 
@@ -272,7 +274,15 @@ serviceEndpoints:
 
 ### Run as non-root
 
-Overrides to run YugabyteDB as a non-root user:
+Starting in YugabyteDB v2026.1.2, YugabyteDB Docker images are STIG-compliant and hardened, and Kubernetes pods run as a non-root user by default.
+
+{{< note title="OpenShift" >}}
+
+This section does not apply to OpenShift. OpenShift always runs YugabyteDB pods as non-root and enforces that policy itself, not through `podSecurityContext`. Do not set or modify `podSecurityContext` on OpenShift; doing so can cause the pods to fail. For OpenShift, see [Create OpenShift provider configuration](../openshift/).
+
+{{< /note >}}
+
+In versions earlier than v2026.1.2, use the following overrides to run YugabyteDB as a non-root user:
 
 ```yml
 podSecurityContext:
@@ -284,7 +294,18 @@ podSecurityContext:
   runAsGroup: 10001
 ```
 
-Note that you cannot change users during the Helm upgrades.
+This is the default starting in v2026.1.2.
+
+If you upgrade a non-OpenShift universe to v2026.1.2 or later and you haven't pinned a user in `podSecurityContext`, the pods migrate to the non-root user from the image. Disabling `podSecurityContext` is not enough to keep running as root, because the image itself no longer defaults to root.
+
+To keep running as root on a non-OpenShift universe, set the following override before you upgrade:
+
+```yml
+podSecurityContext:
+  enabled: true
+  runAsNonRoot: false
+  runAsUser: 0
+```
 
 ### Tolerations
 
@@ -420,7 +441,7 @@ If you plan to create multi-region YugabyteDB universes, you can set up [Multi-C
 
 The Kubernetes MCS API is currently in alpha, though there are various implementations of MCS which are [considered to be stable](https://github.com/kubernetes-sigs/mcs-api/issues/17#issuecomment-1309073682). To know more, see [API versioning](https://kubernetes.io/docs/reference/using-api/#api-versioning) in the Kubernetes documentation.
 
-MCS support in YBA is currently in [Early Access](/preview/releases/versioning/#feature-maturity). Keep in mind following caveats:
+MCS support in YBA is currently in [Early Access](/stable/releases/versioning/#feature-maturity). Keep in mind following caveats:
 
 - Universe metrics may not display correct metrics for all the pods.
 - xCluster replication needs an additional manual step to work on OpenShift MCS.

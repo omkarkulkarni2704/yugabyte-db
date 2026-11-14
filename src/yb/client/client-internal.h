@@ -32,12 +32,15 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "yb/client/client.h"
+#include "yb/client/request_id_allocator.h"
 
 #include "yb/common/common_net.pb.h"
 #include "yb/common/entity_ids.h"
@@ -209,6 +212,7 @@ class YBClient::Data {
                        const YBTableName& table_name,
                        const TableId& table_id,
                        CoarseTimePoint deadline,
+                       std::optional<TransactionMetadata> requester_transaction,
                        bool wait = true);
   Status IsBackfillIndexInProgress(YBClient* client,
                                    const TableId& table_id,
@@ -277,7 +281,7 @@ class YBClient::Data {
                         CoarseTimePoint deadline,
                         YBTableInfo* info);
   Status GetTableSchema(YBClient* client,
-                        const TableId& table_id,
+                        TableIdView table_id,
                         CoarseTimePoint deadline,
                         YBTableInfo* info,
                         master::IncludeHidden include_hidden = master::IncludeHidden::kFalse,
@@ -290,7 +294,7 @@ class YBClient::Data {
                         master::IncludeHidden include_hidden = master::IncludeHidden::kFalse,
                         master::GetTableSchemaResponsePB* resp_ignored = nullptr);
   Status GetTableSchema(YBClient* client,
-                        const TableId& table_id,
+                        TableIdView table_id,
                         CoarseTimePoint deadline,
                         std::shared_ptr<YBTableInfo> info,
                         StatusCallback callback,
@@ -301,6 +305,14 @@ class YBClient::Data {
                                  CoarseTimePoint deadline,
                                  std::shared_ptr<std::vector<YBTableInfo>> info,
                                  StatusCallback callback);
+
+  // Asynchronous counterpart of YBClient::GetNamespaceInfo. The RPC retains `resp` until
+  // `callback` has run.
+  void GetNamespaceInfo(YBClient* client,
+                        const NamespaceId& namespace_id,
+                        CoarseTimePoint deadline,
+                        std::shared_ptr<master::GetNamespaceInfoResponsePB> resp,
+                        StdStatusCallback callback);
 
   Result<IndexPermissions> GetIndexPermissions(
       YBClient* client,
@@ -360,7 +372,9 @@ class YBClient::Data {
       std::shared_ptr<TableId> table_id,
       std::shared_ptr<std::unordered_map<std::string, std::string>> options,
       CoarseTimePoint deadline,
-      StdStatusCallback callback);
+      StdStatusCallback callback,
+      std::shared_ptr<bool> xcluster_use_target_applied_filter = nullptr,
+      std::shared_ptr<std::vector<TabletId>> xcluster_bootstrap_tablet_ids = nullptr);
 
   void DeleteNotServingTablet(
       YBClient* client, const TabletId& tablet_id, CoarseTimePoint deadline,
@@ -374,10 +388,19 @@ class YBClient::Data {
       YBClient* client, master::ReleaseObjectLocksGlobalRequestPB request, CoarseTimePoint deadline,
       StdStatusCallback callback);
 
+  void WaitForLockersMultipleGlobalAsync(
+      YBClient* client, master::WaitForLockersMultipleGlobalRequestPB request,
+      CoarseTimePoint deadline, StdStatusCallback callback);
+
   void GetTableLocations(
       YBClient* client, const TableId& table_id, int32_t max_tablets,
       RequireTabletsRunning require_tablets_running, PartitionsOnly partitions_only,
       CoarseTimePoint deadline, GetTableLocationsCallback callback);
+
+  void GetTabletLocations(
+      YBClient* client, const std::vector<TabletId>& tablet_ids,
+      master::IncludeHidden include_hidden, CoarseTimePoint deadline,
+      GetTabletLocationsCallback callback);
 
   bool IsTabletServerLocal(const internal::RemoteTabletServer& rts) const;
 
@@ -502,11 +525,12 @@ class YBClient::Data {
       const std::vector<TableName>& table_names, const std::vector<PgSchemaName>& pg_schema_names,
       std::function<void(Result<master::GetXClusterStreamsResponsePB>)> user_cb);
 
-  // Get xCluster streams by source table ids.
+  // Get xCluster streams by source table ids, optionally asking the source to create the streams of
+  // the tables that do not have one.
   Status GetXClusterStreams(
       YBClient* client, CoarseTimePoint deadline,
       const xcluster::ReplicationGroupId& replication_group_id, const NamespaceId& namespace_id,
-      const std::vector<TableId>& source_table_ids,
+      const std::vector<TableId>& source_table_ids, bool create_stream_if_missing,
       std::function<void(Result<master::GetXClusterStreamsResponsePB>)> user_cb);
 
   Status IsXClusterBootstrapRequired(
@@ -623,20 +647,20 @@ class YBClient::Data {
 
   bool use_threadpool_for_callbacks_;
   std::unique_ptr<ThreadPool> threadpool_;
+  // Per-DB-OID token cache for per-task cgroup switching on callback submissions.
+  // Declared after threadpool_ so tokens are destroyed before the pool.
+  std::function<Cgroup*(uint64_t)> callback_cgroup_provider_;
+  std::mutex per_tag_tokens_mutex_;
+  std::unordered_map<uint64_t, std::unique_ptr<ThreadPoolToken>> per_tag_tokens_
+      GUARDED_BY(per_tag_tokens_mutex_);
 
   server::ClockPtr clock_;
-  const ClientId id_;
+
+  // Allocates ids for the retryable write requests, so the server could track different RPCs
+  // related to the same write operation and reject duplicates, and owns the client ids they are
+  // sent with. The implementation is picked by FLAGS_client_request_id_allocator.
+  const std::unique_ptr<internal::RequestIdAllocator> request_id_allocator_;
   const std::string log_prefix_;
-
-  // Used to track requests that were sent to a particular tablet, so it could track different
-  // RPCs related to the same write operation and reject duplicates.
-  struct TabletRequests {
-    RetryableRequestId request_id_seq = 0;
-    std::set<RetryableRequestId> running_requests;
-  };
-
-  simple_spinlock tablet_requests_mutex_;
-  TabletRequests requests_;
 
   std::array<std::atomic<int>, 2> tserver_count_cached_;
 

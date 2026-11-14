@@ -26,6 +26,7 @@
 #include "yb/docdb/bounded_rocksdb_iterator.h"
 #include "yb/docdb/consensus_frontier.h"
 #include "yb/docdb/doc_ql_filefilter.h"
+#include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/docdb_filter_policy.h"
 #include "yb/docdb/docdb_statistics.h"
 #include "yb/docdb/intent_aware_iterator.h"
@@ -33,7 +34,6 @@
 #include "yb/docdb/read_operation_data.h"
 
 #include "yb/gutil/casts.h"
-#include "yb/gutil/sysinfo.h"
 
 #include "yb/rocksdb/db/db_impl.h"
 #include "yb/rocksdb/db/filename.h"
@@ -53,6 +53,8 @@
 
 #include "yb/rocksutil/yb_rocksdb_logger.h"
 
+#include "yb/util/cgroups.h"
+#include "yb/util/enum_parse.h"
 #include "yb/util/flags.h"
 #include "yb/util/flag_validators.h"
 #include "yb/util/priority_thread_pool.h"
@@ -103,9 +105,9 @@ DEFINE_UNKNOWN_int32(rocksdb_universal_compaction_min_merge_width, 4,
 DEFINE_RUNTIME_int64(rocksdb_compact_flush_rate_limit_bytes_per_sec, 1_GB,
     "Use to control write rate of flush and compaction.");
 DEFINE_NON_RUNTIME_string(rocksdb_compact_flush_rate_limit_sharing_mode, "tserver",
-    "Allows to control rate limit sharing/calculation across RocksDB instances\n"
-    "  tserver - rate limit is shared across all RocksDB instances at tabset server level\n"
-    "  none - rate limit is calculated independently for every RocksDB instance");
+    "Controls rate limit sharing across RocksDB instances: "
+    "tserver - rate limit is shared across all instances at the tserver level; "
+    "none - rate limit is calculated independently for every instance.");
 DEFINE_UNKNOWN_uint64(rocksdb_compaction_size_threshold_bytes, 2ULL * 1024 * 1024 * 1024,
     "Threshold beyond which compaction is considered large.");
 DEFINE_RUNTIME_uint64(rocksdb_max_file_size_for_compaction, 0,
@@ -121,8 +123,11 @@ DEFINE_NON_RUNTIME_int32(rocksdb_max_write_buffer_number, 100500,
 DEFINE_NON_RUNTIME_uint64(rocksdb_max_manifest_file_size, 10_MB,
     "Maximum size of manifest file before which it is consolidated");
 
-DEFINE_RUNTIME_bool(
-    rocksdb_advise_random_on_open, true,
+DEFINE_NON_RUNTIME_bool(rocksdb_persist_options_file, false,
+    "Write the RocksDB OPTIONS file on every DB open and options change. Nothing reads it, and "
+    "with many tablets the rewrites are a noticeable share of the bootstrap I/O.");
+
+DEFINE_RUNTIME_bool(rocksdb_advise_random_on_open, true,
     "If set to true, will hint the underlying file system that the file access pattern is random, "
     "when a sst file is opened.");
 
@@ -153,10 +158,16 @@ DEFINE_UNKNOWN_bool(use_docdb_aware_bloom_filter, true,
 
 DEFINE_UNKNOWN_bool(use_multi_level_index, true, "Whether to use multi-level data index.");
 
+DEFINE_RUNTIME_AUTO_bool(allow_three_shared_parts_data_block_key_value_encoding,
+    kExternal, false, true,
+    "Allow to use three_shared_parts for writing RocksDB data blocks.");
+
+// DEPRECATED: replaced by ycql_regular_tablets_data_block_key_value_encoding and
+// ysql_regular_tablets_data_block_key_value_encoding.
 // Using class kExternal as this change affects the format of data in the SST files which are sent
 // to xClusters during bootstrap.
-DEFINE_RUNTIME_AUTO_string_DO_NOT_USE(
-    regular_tablets_data_block_key_value_encoding, kExternal, "shared_prefix", "three_shared_parts",
+DEFINE_RUNTIME_AUTO_string_DO_NOT_USE(regular_tablets_data_block_key_value_encoding,
+    kExternal, "shared_prefix", "three_shared_parts",
     "Key-value encoding to use for regular data blocks in RocksDB. Possible options: "
     "shared_prefix, three_shared_parts");
 
@@ -184,7 +195,7 @@ DEFINE_UNKNOWN_int32(block_restart_interval, kDefaultDataBlockRestartInterval,
 DEFINE_UNKNOWN_int32(index_block_restart_interval, kDefaultIndexBlockRestartInterval,
     "Controls the number of data blocks to be indexed inside an index block.");
 
-DEFINE_UNKNOWN_bool(prioritize_tasks_by_disk, false,
+DEFINE_NON_RUNTIME_bool(prioritize_tasks_by_disk, false,
     "Consider disk load when considering compaction and flush priorities.");
 
 namespace yb {
@@ -218,15 +229,20 @@ Result<rocksdb::CompressionType> GetConfiguredCompressionType(const std::string&
 
 namespace docdb {
 
-  Result<rocksdb::KeyValueEncodingFormat> GetConfiguredKeyValueEncodingFormat(
-    const std::string& flag_value) {
-    for (const auto& encoding_format : rocksdb::KeyValueEncodingFormatList()) {
-      if (flag_value == KeyValueEncodingFormatToString(encoding_format)) {
-        return encoding_format;
-      }
+Result<rocksdb::KeyValueEncodingFormat> GetConfiguredKeyValueEncodingFormat(
+  const std::string& flag_value) {
+  for (const auto& encoding_format : rocksdb::KeyValueEncodingFormatList()) {
+    if (flag_value != KeyValueEncodingFormatToString(encoding_format)) {
+      continue;
     }
-    return STATUS_FORMAT(InvalidArgument, "Key-value encoding format $0 is not valid.", flag_value);
+    if (encoding_format == rocksdb::KeyValueEncodingFormat::kKeyDeltaEncodingThreeSharedParts &&
+        !FLAGS_allow_three_shared_parts_data_block_key_value_encoding) {
+      return rocksdb::KeyValueEncodingFormat::kKeyDeltaEncodingSharedPrefix;
+    }
+    return encoding_format;
   }
+  return STATUS_FORMAT(InvalidArgument, "Key-value encoding format $0 is not valid.", flag_value);
+}
 
 } // namespace docdb
 
@@ -237,11 +253,6 @@ DEFINE_validator(compression_type,
 
 DEFINE_validator(regular_tablets_data_block_key_value_encoding,
     FLAG_OK_VALIDATOR(yb::docdb::GetConfiguredKeyValueEncodingFormat(_value)));
-
-using std::shared_ptr;
-using std::string;
-using std::unique_ptr;
-using strings::Substitute;
 
 namespace yb {
 namespace docdb {
@@ -280,7 +291,6 @@ void SetupBloomFilter(rocksdb::ReadOptions& read_options, const BloomFilterOptio
 }
 
 rocksdb::ReadOptions PrepareReadOptions(
-    rocksdb::DB* rocksdb,
     const BloomFilterOptions& bloom_filter,
     const rocksdb::QueryId query_id,
     std::shared_ptr<rocksdb::ReadFileFilter> file_filter,
@@ -313,12 +323,12 @@ BoundedRocksDbIterator CreateRocksDBIterator(
     const rocksdb::CacheRestartBlockKeys cache_restart_block_keys,
     rocksdb::Statistics* statistics) {
   rocksdb::ReadOptions read_opts = PrepareReadOptions(
-      rocksdb, bloom_filter, query_id, std::move(file_filter), iterate_upper_bound,
+      bloom_filter, query_id, std::move(file_filter), iterate_upper_bound,
       cache_restart_block_keys, statistics);
   return BoundedRocksDbIterator(rocksdb, read_opts, docdb_key_bounds);
 }
 
-unique_ptr<IntentAwareIterator> CreateIntentAwareIterator(
+IntentAwareIteratorPtr CreateIntentAwareIterator(
     const DocDB& doc_db,
     const BloomFilterOptions& bloom_filter,
     const rocksdb::QueryId query_id,
@@ -326,16 +336,17 @@ unique_ptr<IntentAwareIterator> CreateIntentAwareIterator(
     const ReadOperationData& read_operation_data,
     std::shared_ptr<rocksdb::ReadFileFilter> file_filter,
     const Slice* iterate_upper_bound,
-    const FastBackwardScan use_fast_backward_scan) {
+    const IntentAwareIteratorFlags flags) {
   // Current policy is to enable restart block keys caching only when fast backward scan is enabled.
-  const auto cache_restart_block_keys = rocksdb::CacheRestartBlockKeys { use_fast_backward_scan };
+  const auto cache_restart_block_keys = rocksdb::CacheRestartBlockKeys {
+      flags.Test(IntentAwareIteratorFlag::kFastBackwardScan) };
 
   // TODO(dtxn) do we need separate options for intents db?
   rocksdb::ReadOptions read_opts = PrepareReadOptions(
-      doc_db.regular, bloom_filter, query_id, std::move(file_filter), iterate_upper_bound,
+      bloom_filter, query_id, std::move(file_filter), iterate_upper_bound,
       cache_restart_block_keys, GetRegularDBStatistics(read_operation_data.statistics));
   return std::make_unique<IntentAwareIterator>(
-      doc_db, read_opts, read_operation_data, txn_op_context, use_fast_backward_scan);
+      doc_db, read_opts, read_operation_data, txn_op_context, flags);
 }
 
 BoundedRocksDbIterator CreateIntentsIteratorWithHybridTimeFilter(
@@ -344,18 +355,25 @@ BoundedRocksDbIterator CreateIntentsIteratorWithHybridTimeFilter(
     const KeyBounds* docdb_key_bounds,
     const Slice* iterate_upper_bound,
     const rocksdb::CacheRestartBlockKeys cache_restart_block_keys,
-    rocksdb::Statistics* statistics) {
-  auto min_running_ht = status_manager->MinRunningHybridTime();
-  if (min_running_ht == HybridTime::kMax) {
-    VLOG(4) << "No transactions running";
-    return {};
+    rocksdb::Statistics* statistics,
+    bool use_ht_file_filter) {
+  std::shared_ptr<rocksdb::ReadFileFilter> file_filter = nullptr;
+
+  if (use_ht_file_filter) {
+    auto min_running_ht = status_manager->MinRunningHybridTime();
+    if (min_running_ht == HybridTime::kMax) {
+      VLOG(4) << "No transactions running";
+      return {};
+    }
+    file_filter = CreateIntentHybridTimeFileFilter(min_running_ht);
   }
+
   return CreateRocksDBIterator(
       intentsdb,
       docdb_key_bounds,
       docdb::BloomFilterOptions::Inactive(),
       rocksdb::kDefaultQueryId,
-      CreateIntentHybridTimeFileFilter(min_running_ht),
+      file_filter,
       iterate_upper_bound,
       cache_restart_block_keys,
       statistics);
@@ -366,7 +384,7 @@ namespace {
 std::mutex rocksdb_flags_mutex;
 
 int32_t GetMaxBackgroundFlushes() {
-  const auto kNumCpus = base::NumCPUs();
+  const auto kNumCpus = NumEffectiveCPUs();
   if (FLAGS_rocksdb_max_background_flushes == -1) {
     constexpr auto kCpusPerFlushThread = 8;
     constexpr auto kAutoMaxBackgroundFlushesHighLimit = 4;
@@ -397,7 +415,7 @@ int32_t GetMaxBackgroundCompactions() {
     return rocksdb_max_background_compactions;
   }
 
-  const auto kNumCpus = base::NumCPUs();
+  const auto kNumCpus = NumEffectiveCPUs();
   if (kNumCpus <= 4) {
     rocksdb_max_background_compactions = 1;
   } else if (kNumCpus <= 8) {
@@ -443,7 +461,7 @@ void AutoInitFromRocksDBFlags(rocksdb::Options* options) {
   options->base_background_compactions = GetBaseBackgroundCompactions();
 }
 
-void AutoInitFromBlockBasedTableOptions(rocksdb::BlockBasedTableOptions* table_options) {
+void AutoInitBlockBasedTableOptionsFromFlags(rocksdb::BlockBasedTableOptions* table_options) {
   std::unique_lock<std::mutex> lock(rocksdb_flags_mutex);
 
   table_options->block_size = FLAGS_db_block_size_bytes;
@@ -585,7 +603,7 @@ rocksdb::Options TEST_AutoInitFromRocksDBFlags() {
 
 rocksdb::BlockBasedTableOptions TEST_AutoInitFromRocksDbTableFlags() {
   rocksdb::BlockBasedTableOptions blockBasedTableOptions;
-  AutoInitFromBlockBasedTableOptions(&blockBasedTableOptions);
+  AutoInitBlockBasedTableOptionsFromFlags(&blockBasedTableOptions);
   return blockBasedTableOptions;
 }
 
@@ -612,7 +630,7 @@ int32_t GetGlobalRocksDBPriorityThreadPoolSize() {
     // over that value.
     priority_thread_pool_size = GetMaxBackgroundCompactions();
   } else {
-    const int kNumCpus = base::NumCPUs();
+    const int kNumCpus = NumEffectiveCPUs();
     // If we did not override the per-rocksdb queue size, then just use a production friendly
     // formula.
     //
@@ -622,7 +640,7 @@ int32_t GetGlobalRocksDBPriorityThreadPoolSize() {
     } else if (kNumCpus < 8) {
       priority_thread_pool_size = 2;
     } else {
-      priority_thread_pool_size = (int32_t) std::floor(kNumCpus * 3.5 / 8.0);
+      priority_thread_pool_size = static_cast<int32_t>(std::floor(kNumCpus * 3.5 / 8.0));
     }
   }
 
@@ -639,20 +657,14 @@ PriorityThreadPool* GetGlobalPriorityThreadPool() {
   return &priority_thread_pool_for_compactions_and_flushes;
 }
 
-void InitRocksDBOptions(
-    rocksdb::Options* options, const string& log_prefix,
-    const TabletId& tablet_id,
-    const shared_ptr<rocksdb::Statistics>& statistics,
-    const tablet::TabletOptions& tablet_options,
-    rocksdb::BlockBasedTableOptions table_options,
-    const uint64_t group_no) {
+void InitRocksDBBaseOptions(
+    rocksdb::Options* options, const std::string& log_prefix, const TabletId& tablet_id,
+    const tablet::TabletOptions& tablet_options, const uint64_t group_no) {
   AutoInitFromRocksDBFlags(options);
-  SetLogPrefix(options, log_prefix);
   options->tablet_id = tablet_id;
   options->create_if_missing = true;
   // We should always sync data to ensure we can recover rocksdb from crash.
   options->disableDataSync = false;
-  options->statistics = statistics;
   options->info_log_level = YBRocksDBLogger::ConvertToRocksDBLogLevel(FLAGS_minloglevel);
   options->initial_seqno = FLAGS_initial_seqno;
   options->boundary_extractor = DocBoundaryValuesExtractorInstance();
@@ -674,6 +686,9 @@ void InitRocksDBOptions(
   }
 
   options->max_manifest_file_size = FLAGS_rocksdb_max_manifest_file_size;
+  options->persist_options_file = FLAGS_rocksdb_persist_options_file;
+  // Unflushed writes are recovered from the Raft log.
+  options->disable_wal = true;
 
   // Since the flag validator for FLAGS_compression_type will fail if the result of this call is not
   // OK, this CHECK_RESULT should never fail and is safe.
@@ -682,39 +697,6 @@ void InitRocksDBOptions(
   options->listeners.insert(
       options->listeners.end(), tablet_options.listeners.begin(),
       tablet_options.listeners.end()); // Append listeners
-
-  // Set block cache options.
-  if (tablet_options.block_cache) {
-    table_options.block_cache = tablet_options.block_cache;
-    // Cache the bloom filters in the block cache.
-    table_options.cache_index_and_filter_blocks = true;
-  } else {
-    table_options.no_block_cache = true;
-    table_options.cache_index_and_filter_blocks = false;
-  }
-
-  AutoInitFromBlockBasedTableOptions(&table_options);
-
-  // Set our custom bloom filter that is docdb aware.
-  if (FLAGS_use_docdb_aware_bloom_filter) {
-    const auto filter_block_size_bits = table_options.filter_block_size * 8;
-    table_options.filter_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
-        filter_block_size_bits, options->info_log.get());
-    table_options.supported_filter_policies =
-        std::make_shared<rocksdb::BlockBasedTableOptions::FilterPoliciesMap>();
-    AddSupportedFilterPolicy(std::make_shared<const DocDbAwareHashedComponentsFilterPolicy>(
-            filter_block_size_bits, options->info_log.get()), &table_options);
-    AddSupportedFilterPolicy(std::make_shared<const DocDbAwareV2FilterPolicy>(
-            filter_block_size_bits, options->info_log.get()), &table_options);
-  }
-
-  if (FLAGS_use_multi_level_index) {
-    table_options.index_type = rocksdb::IndexType::kMultiLevelBinarySearch;
-  } else {
-    table_options.index_type = rocksdb::IndexType::kBinarySearch;
-  }
-
-  options->table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_options));
 
   // Compaction related options.
 
@@ -763,6 +745,71 @@ void InitRocksDBOptions(
   options->iterator_replacer = std::make_shared<rocksdb::IteratorReplacer>(&WrapIterator);
 
   options->priority_thread_pool_metrics = tablet_options.priority_thread_pool_metrics;
+}
+
+std::shared_ptr<rocksdb::TableFactory> CreateRocksDBTableFactory(
+    const tablet::TabletOptions& tablet_options, StorageDbType db_type, rocksdb::Logger* info_log,
+    rocksdb::BlockBasedTableOptions table_options) {
+  // Set block cache options.
+  if (tablet_options.block_cache) {
+    table_options.block_cache = tablet_options.block_cache;
+    // Cache the bloom filters in the block cache.
+    table_options.cache_index_and_filter_blocks = true;
+  } else {
+    table_options.no_block_cache = true;
+    table_options.cache_index_and_filter_blocks = false;
+  }
+
+  AutoInitBlockBasedTableOptionsFromFlags(&table_options);
+
+  // Set our custom bloom filter that is docdb aware. Only the regular DB read path consults
+  // bloom filters: every intents DB iterator runs with BloomFilterOptions::Inactive(), so
+  // building filter blocks there would only cost flush CPU and SST space.
+  if (db_type == StorageDbType::kRegular && FLAGS_use_docdb_aware_bloom_filter) {
+    const auto filter_block_size_bits = table_options.filter_block_size * 8;
+    table_options.filter_policy = std::make_shared<const DocDbAwareV3FilterPolicy>(
+        filter_block_size_bits, info_log);
+    table_options.supported_filter_policies =
+        std::make_shared<rocksdb::BlockBasedTableOptions::FilterPoliciesMap>();
+    AddSupportedFilterPolicy(std::make_shared<const DocDbAwareHashedComponentsFilterPolicy>(
+                                 filter_block_size_bits, info_log), &table_options);
+    AddSupportedFilterPolicy(std::make_shared<const DocDbAwareV2FilterPolicy>(
+                                 filter_block_size_bits, info_log), &table_options);
+  }
+
+  if (FLAGS_use_multi_level_index) {
+    table_options.index_type = rocksdb::IndexType::kMultiLevelBinarySearch;
+  } else {
+    table_options.index_type = rocksdb::IndexType::kBinarySearch;
+  }
+
+  return std::shared_ptr<rocksdb::TableFactory>(
+      rocksdb::NewBlockBasedTableFactory(table_options));
+}
+
+void InitRocksDBOptionsWithoutTableFactory(
+    rocksdb::Options* options, const std::string& log_prefix,
+    const TabletId& tablet_id,
+    const std::shared_ptr<rocksdb::Statistics>& statistics,
+    const tablet::TabletOptions& tablet_options,
+    const uint64_t group_no) {
+  InitRocksDBBaseOptions(options, log_prefix, tablet_id, tablet_options, group_no);
+  SetLogPrefix(options, log_prefix);
+  options->statistics = statistics;
+}
+
+void InitRocksDBOptions(
+    rocksdb::Options* options, const std::string& log_prefix,
+    const TabletId& tablet_id,
+    const std::shared_ptr<rocksdb::Statistics>& statistics,
+    const tablet::TabletOptions& tablet_options,
+    StorageDbType db_type,
+    rocksdb::BlockBasedTableOptions table_options,
+    const uint64_t group_no) {
+  InitRocksDBOptionsWithoutTableFactory(
+      options, log_prefix, tablet_id, statistics, tablet_options, group_no);
+  options->table_factory = CreateRocksDBTableFactory(
+      tablet_options, db_type, options->info_log.get(), std::move(table_options));
 }
 
 void SetLogPrefix(rocksdb::Options* options, const std::string& log_prefix) {
@@ -907,9 +954,9 @@ class RocksDBPatcher::Impl {
       auto& consensus_frontier = down_cast<ConsensusFrontier&>(*file.largest.user_frontier);
       // If all the data in the file is already as of old time, no need to set any filter.
       if (consensus_frontier.hybrid_time() <= value) {
-        LOG(INFO) << "No need to set hybrid time filter since the largest frontier is already"
-                  << " older. Largest frontier HT " << consensus_frontier.hybrid_time()
-                  << ", filter HT " << value;
+        LOG(DETAIL) << "No need to set hybrid time filter since the largest frontier is already"
+                    << " older. Largest frontier HT " << consensus_frontier.hybrid_time()
+                    << ", filter HT " << value;
         return;
       }
       if (db_oid) {
@@ -1105,6 +1152,20 @@ std::shared_ptr<rocksdb::RateLimiter> CreateRocksDBRateLimiter() {
       rocksdb::NewGenericRateLimiter(FLAGS_rocksdb_compact_flush_rate_limit_bytes_per_sec));
   }
   return nullptr;
+}
+
+Result<BloomFilterOptions> BloomFilterOptions::Make(
+    const DocReadContext& doc_read_context, Slice lower, Slice upper, bool allow_variable) {
+  // Fixed bloom filter mode requires that all keys the scan can return have the bloom filter key.
+  const auto user_key_for_fixed_filter =
+      VERIFY_RESULT(doc_read_context.UserKeyForFixedBloomFilter(lower, upper));
+  if (user_key_for_fixed_filter) {
+    return BloomFilterOptions::Fixed(*user_key_for_fixed_filter);
+  }
+  if (allow_variable) {
+    return BloomFilterOptions::Variable();
+  }
+  return BloomFilterOptions::Inactive();
 }
 
 } // namespace docdb

@@ -13,10 +13,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <span>
 
 #include <boost/logic/tribool.hpp>
 
+#include "yb/common/common_types.pb.h"
 #include "yb/common/doc_hybrid_time.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/transaction.h"
@@ -29,6 +31,8 @@
 #include "yb/docdb/storage_set.h"
 
 #include "yb/rocksdb/write_batch.h"
+
+#include "yb/vector_index/vector_index_fwd.h"
 
 namespace yb {
 namespace docdb {
@@ -131,6 +135,19 @@ class PostApplyMetadataWriter : public rocksdb::DirectWriter {
   std::span<const PostApplyTransactionMetadata> metadatas_;
 };
 
+class TransactionMetadataUpdateWriter : public rocksdb::DirectWriter {
+ public:
+  TransactionMetadataUpdateWriter(
+      Slice transaction_id, HybridTime update_time, const LWTransactionMetadataPB& metadata_update);
+
+  Status Apply(rocksdb::DirectWriteHandler& handler) override;
+
+ private:
+  Slice transaction_id_;
+  HybridTime update_time_;
+  const LWTransactionMetadataPB& metadata_update_;
+};
+
 YB_STRONGLY_TYPED_BOOL(IgnoreMaxApplyLimit);
 
 // Base class used by IntentsWriter to handle found intents.
@@ -156,6 +173,9 @@ class IntentsWriterContext {
   virtual Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) = 0;
 
   virtual Status Complete(rocksdb::DirectWriteHandler& handler, bool transaction_finished) = 0;
+
+  // Called from IntentsWriter::WriteApplied.
+  virtual void WriteApplied() {}
 
   const TransactionId& transaction_id() const {
     return transaction_id_;
@@ -187,6 +207,22 @@ class IntentsWriterContext {
   int64_t left_records_;
 };
 
+// Base class for IntentsWriterContext that provides an iterator for intents.
+class IntentsWriterContextBase : public IntentsWriterContext {
+ public:
+  IntentsWriterContextBase(
+      const TransactionId& transaction_id,
+      IgnoreMaxApplyLimit ignore_max_apply_limit,
+      rocksdb::DB* intents_db,
+      const KeyBounds* key_bounds,
+      HybridTime file_filter_ht);
+
+  virtual ~IntentsWriterContextBase() = default;
+
+ protected:
+  BoundedRocksDbIterator intent_iter_;
+};
+
 struct ExternalTxnApplyStateData;
 using ExternalTxnApplyState = std::map<TransactionId, ExternalTxnApplyStateData>;
 
@@ -200,6 +236,7 @@ class IntentsWriter : public rocksdb::DirectWriter {
                 const Slice& key_to_apply = Slice());
 
   Status Apply(rocksdb::DirectWriteHandler& handler) override;
+  void WriteApplied() override;
   bool key_applied() { return key_applied_; }
 
  private:
@@ -243,9 +280,81 @@ class FrontierSchemaVersionUpdater {
   SchemaVersion max_schema_version_ = std::numeric_limits<SchemaVersion>::min();
 };
 
+class VectorIndexesUpdater {
+ public:
+  // The vectors are inserted with holds on their chunks added to chunk_holds, see
+  // vector_index::VectorLSMInsertContext::chunk_holds.
+  VectorIndexesUpdater(
+      DocVectorIndexesPtr indexes, SchemaPackingProvider& schema_packing_provider,
+      ConsensusFrontiers& frontiers, const StorageSet& apply_to_storages,
+      vector_index::VectorLSMChunkHolds& chunk_holds, bool xcluster_target = false);
+
+  // write_time is the time the regular record is written at. The reverse mapping entry is written
+  // at the same time, and the vector index feed is gated by it.
+  Status Feed(
+      rocksdb::DirectWriteHandler& handler, Slice key, Slice value, DocHybridTime write_time);
+  Status Complete();
+
+  // Whether an index this update applies to takes the row with the specified key, written at
+  // write_ht.
+  bool AppliesToRow(Slice key, HybridTime write_ht) const;
+
+ private:
+  template <class Decoder>
+  Status FeedPackedRow(
+      rocksdb::DirectWriteHandler& handler, size_t prefix_size, Slice key, Slice value);
+
+  // Table-owned vector reverse mapping. When indexes_ is set, also inserts into vector indexes
+  // in the same pass (one FetchValue per vector column; required for V2 decoder).
+  template <class Decoder>
+  Status FeedPackedRowTableOwnedReverseMapping(
+      rocksdb::DirectWriteHandler& handler, Decoder& decoder, Slice key);
+
+  // Legacy reverse mapping and vector index updates driven by the indexes list.
+  template <class Decoder>
+  Status FeedPackedRowLegacyVectorIndexes(
+      rocksdb::DirectWriteHandler& handler, Decoder& decoder, Slice key);
+
+  bool ApplyToVectorIndex(size_t index) const {
+    return apply_to_storages_.TestVectorIndex(index);
+  }
+
+  bool IntentApplyShouldUpdateVectorIndex(
+      const DocVectorIndex& vector_index, HybridTime write_ht) const;
+
+  // Whether the table with the specified key prefix writes the vector reverse mapping. Fixed at
+  // table creation, so it does not depend on the schema version the row is packed with.
+  Result<bool> TableWritesVectorReverseMapping(Slice table_key_prefix);
+
+  DocVectorIndexesPtr indexes_;
+  SchemaPackingProvider& schema_packing_provider_;
+  ConsensusFrontiers& frontiers_;
+  StorageSet apply_to_storages_;
+  vector_index::VectorLSMChunkHolds& chunk_holds_;
+  const bool xcluster_target_;
+  // Write time of the record being fed, see Feed.
+  DocHybridTime write_time_;
+
+  struct IndexBatch {
+    // TODO(#30819 vector_index) Optimize memory management
+    DocVectorIndexInsertEntries entries;
+    // Got a row to apply to the index, possibly with a NULL vector, see Complete.
+    bool should_apply = false;
+  };
+
+  std::vector<IndexBatch> batches_;
+  // The table the cached values below belong to, they are all replaced when it changes.
+  KeyBuffer table_key_prefix_;
+  std::optional<bool> table_writes_vector_reverse_mapping_;
+  std::shared_ptr<const dockv::SchemaPacking> schema_packing_;
+  SchemaVersion schema_packing_version_ = std::numeric_limits<SchemaVersion>::max();
+  bool schema_packing_owns_vector_reverse_mapping_ = false;
+};
+
 using ApplyIntentsContextCompleteListener = boost::function<void(const ConsensusFrontiers&)>;
 
-class ApplyIntentsContext : public IntentsWriterContext, public FrontierSchemaVersionUpdater {
+class ApplyIntentsContext : public IntentsWriterContextBase,
+                            public FrontierSchemaVersionUpdater {
  public:
   ApplyIntentsContext(
       const TabletId& tablet_id, const TransactionId& transaction_id,
@@ -253,8 +362,10 @@ class ApplyIntentsContext : public IntentsWriterContext, public FrontierSchemaVe
       HybridTime log_ht, HybridTime file_filter_ht, const OpId& apply_op_id,
       const KeyBounds* key_bounds, SchemaPackingProvider& schema_packing_provider,
       ConsensusFrontiers& frontiers, rocksdb::DB* intents_db,
-      const DocVectorIndexesPtr& vector_indexes, const StorageSet& apply_to_storages,
-      ApplyIntentsContextCompleteListener complete_listener);
+      DocVectorIndexesPtr vector_indexes, const StorageSet& apply_to_storages,
+      TableType table_type, ApplyIntentsContextCompleteListener complete_listener);
+
+  ~ApplyIntentsContext() override;
 
   void Start(const std::optional<Slice>& first_key) override;
 
@@ -266,19 +377,14 @@ class ApplyIntentsContext : public IntentsWriterContext, public FrontierSchemaVe
 
   Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) override;
 
+  // Releases the holds on the vector index chunks the applied intents were inserted into.
+  void WriteApplied() override;
+
  private:
   Result<bool> StoreApplyState(const Slice& key, rocksdb::DirectWriteHandler& handler);
-  Status ProcessVectorIndexes(rocksdb::DirectWriteHandler& handler, Slice key, Slice value);
-  template <class Decoder>
-  Status ProcessVectorIndexesForPackedRow(
-      rocksdb::DirectWriteHandler& handler, size_t prefix_size, Slice key, Slice value);
 
   bool ApplyToRegularDB() const {
     return apply_to_storages_.TestRegularDB();
-  }
-
-  bool ApplyToVectorIndex(size_t index) const {
-    return apply_to_storages_.TestVectorIndex(index);
   }
 
   const TabletId& tablet_id_;
@@ -289,16 +395,14 @@ class ApplyIntentsContext : public IntentsWriterContext, public FrontierSchemaVe
   const HybridTime log_ht_;
   const OpId apply_op_id_;
   const KeyBounds* key_bounds_;
-  DocVectorIndexesPtr vector_indexes_;
   StorageSet apply_to_storages_;
-  BoundedRocksDbIterator intent_iter_;
-  // TODO(vector_index) Optimize memory management
-  std::vector<DocVectorIndexInsertEntries> vector_index_batches_;
+  std::optional<VectorIndexesUpdater> vector_indexes_updater_;
 
-  std::shared_ptr<const dockv::SchemaPacking> schema_packing_;
-  SchemaVersion schema_packing_version_ = std::numeric_limits<SchemaVersion>::max();
-  KeyBuffer schema_packing_table_prefix_;
   ApplyIntentsContextCompleteListener complete_listener_;
+  rocksdb::DB* intents_db_;
+
+  // Released by WriteApplied, at the latest on destruction.
+  vector_index::VectorLSMChunkHolds chunk_holds_;
 };
 
 class RemoveIntentsContext : public IntentsWriterContext {
@@ -341,38 +445,97 @@ class NonTransactionalBatchWriter : public rocksdb::DirectWriter,
       std::reference_wrapper<const LWKeyValueWriteBatchPB> put_batch, HybridTime write_hybrid_time,
       HybridTime batch_hybrid_time, rocksdb::DB* intents_db,
       rocksdb::WriteBatch* intents_write_batch, SchemaPackingProvider& schema_packing_provider,
-      ConsensusFrontiers& frontiers);
+      ConsensusFrontiers& frontiers, const DocVectorIndexesPtr& vector_indexes,
+      const StorageSet& apply_to_storages, TableType table_type,
+      std::atomic<bool>* can_advance_intents_flush_op_id,
+      XClusterTargetApplied xcluster_target_applied);
+
+  ~NonTransactionalBatchWriter() override;
+
   bool Empty() const;
 
   Status Apply(rocksdb::DirectWriteHandler& handler) override;
+
+  // Re-notify for table tombstones discovered while applying external intents. Call after
+  // WriteToRocksDB returns so the regular-DB write is visible: external intents are not
+  // IntentAwareIterator-visible, so a miss between the in-loop notify and memtable publish can
+  // cache "no tombstone" under the already-raised watermark; this second notify bumps generation
+  // and clears that poison. No-op when no such tombstone was seen.
+  void FlushPendingTableTombstoneNotifies();
+
+  // Releases the holds on the vector index chunks this writer inserted into. This has to happen as
+  // soon as the regular DB write returned, before the intents DB write of the same op: when that
+  // write stalls, the intents DB flush waits for the vector indexes to flush, which a held chunk
+  // blocks.
+  void WriteApplied() override;
 
  private:
   // Reads all stored external intents for provided transactions and prepares batches that will
   // apply them into regular db and remove from intents db.
   Status PrepareApplyExternalIntents(
-      ExternalTxnApplyState* apply_external_transactions, rocksdb::DirectWriteHandler& handler);
+      ExternalTxnApplyState& apply_external_transactions, rocksdb::DirectWriteHandler& handler);
 
   // Adds external pair to write batch.
   // Returns true if add was skipped because pair is a regular (non external) record.
   Result<bool> AddEntryToWriteBatch(
       const yb::docdb::LWKeyValuePairPB& kv_pair,
-      ExternalTxnApplyState* apply_external_transactions,
-      rocksdb::DirectWriteHandler& regular_write_handler, IntraTxnWriteId* write_id);
+      ExternalTxnApplyState& apply_external_transactions,
+      rocksdb::DirectWriteHandler& regular_write_handler,
+      IntraTxnWriteId& write_id);
 
   // Parse the merged external intent value, and write them to regular writer handler. Also updates
   // min/max schema version.
   // Returns true when the entire batch was applied, and false if some intents were skipped.
   Result<bool> PrepareApplyExternalIntentsBatch(
-      const Slice& original_input_value, ExternalTxnApplyStateData* apply_data,
+      Slice original_input_value, ExternalTxnApplyStateData& apply_data,
       rocksdb::DirectWriteHandler& regular_write_handler);
 
- private:
   const LWKeyValueWriteBatchPB& put_batch_;
   HybridTime write_hybrid_time_;
   HybridTime batch_hybrid_time_;
   BoundedRocksDbIterator intents_db_iter_;
   Slice intents_db_iter_upperbound_;
   rocksdb::WriteBatch* intents_write_batch_;
+  DocVectorIndexesPtr vector_indexes_;
+  StorageSet apply_to_storages_;
+  TableType table_type_;
+  std::atomic<bool>* can_advance_intents_flush_op_id_;
+  const XClusterTargetApplied xcluster_target_applied_;
+
+  // Table-tombstone (key, value, write_ht) triples seen while applying external intents. Flushed
+  // via FlushPendingTableTombstoneNotifies after WriteToRocksDB (see that method's comment).
+  struct PendingTableTombstoneNotify {
+    std::string key;
+    std::string value;
+    HybridTime write_ht;
+  };
+  std::vector<PendingTableTombstoneNotify> pending_table_tombstone_notifies_;
+
+  // Released by WriteApplied, at the latest on destruction.
+  vector_index::VectorLSMChunkHolds chunk_holds_;
+};
+
+// Context class for dumping intents records for a transaction.
+class DumpIntentsContext : public IntentsWriterContextBase {
+ public:
+  DumpIntentsContext(
+      const TransactionId& transaction_id,
+      rocksdb::DB* intents_db,
+      SchemaPackingProvider* schema_packing_provider);
+
+  void Start(const std::optional<Slice>& first_key) override;
+
+  Result<bool> Entry(
+      const Slice& reverse_index_key, const Slice& reverse_index_value, bool metadata,
+      rocksdb::DirectWriteHandler& handler) override;
+
+  Status DeleteVectorIds(Slice key, Slice ids, rocksdb::DirectWriteHandler& handler) override;
+
+  Status Complete(rocksdb::DirectWriteHandler& handler, bool transaction_finished) override;
+
+ private:
+  SchemaPackingProvider* schema_packing_provider_;
+  int64_t intent_count_ = 0;
 };
 
 } // namespace docdb

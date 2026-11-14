@@ -13,10 +13,15 @@
 
 #include "yb/integration-tests/upgrade-tests/ysql_major_upgrade_test_base.h"
 
+#include <sys/stat.h>
+
+#include <fstream>
+
 #include "yb/client/client-test-util.h"
 #include "yb/client/table_info.h"
 #include "yb/util/async_util.h"
 #include "yb/util/backoff_waiter.h"
+#include "yb/util/pg_util.h"
 #include "yb/yql/pgwrapper/libpq_utils.h"
 
 using namespace std::chrono_literals;
@@ -60,6 +65,44 @@ class YsqlMajorUpgradeTest : public YsqlMajorUpgradeTestBase {
     RETURN_NOT_OK(cluster_->WaitForMasterToMarkTSDead(static_cast<int>(master_tserver_idx)));
 
     return master_tserver;
+  }
+
+  // Returns Name, State and PPid from /proc/<pid>/status, or nullopt if the process is gone.
+  static std::optional<std::tuple<std::string, char, pid_t>> GetProcStatus(pid_t pid) {
+    std::ifstream status(Format("/proc/$0/status", pid));
+    std::string line, name;
+    char state = 0;
+    pid_t ppid = -1;
+    while (std::getline(status, line)) {
+      if (line.starts_with("Name:")) {
+        name = line.substr(line.find_first_not_of(" \t", 5));
+      } else if (line.starts_with("State:")) {
+        state = line[line.find_first_not_of(" \t", 6)];
+      } else if (line.starts_with("PPid:")) {
+        ppid = std::stoi(line.substr(5));
+      }
+    }
+    if (name.empty()) {
+      return std::nullopt;
+    }
+    return std::make_tuple(name, state, ppid);
+  }
+
+  static bool IsProcessRunning(pid_t pid) {
+    const auto status = GetProcStatus(pid);
+    return status && std::get<1>(*status) != 'Z';
+  }
+
+  // Returns the closest ancestor of pid named name, or 0 if there is none.
+  static pid_t FindAncestorProcess(pid_t pid, const std::string& name) {
+    for (auto status = GetProcStatus(pid); status && std::get<2>(*status) > 1;) {
+      pid = std::get<2>(*status);
+      status = GetProcStatus(pid);
+      if (status && std::get<0>(*status) == name) {
+        return pid;
+      }
+    }
+    return 0;
   }
 };
 
@@ -2284,6 +2327,189 @@ TEST_F(YsqlMajorUpgradeTest, IndexWithRenamedColumn) {
     " c_new  | integer | yes  | c_new2\n"
     "lsm, for table \"public.t_part\"\n"
     "Number of partitions: 1 (Use \\d+ to list them.)\n\n");
+}
+
+TEST_F(YsqlMajorUpgradeTest, NamespaceMapConsistencyAfterFailedUpgrade) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  // Enable failure injection for second yugabyte creation attempt
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "TEST_fail_yugabyte_namespace_creation_on_second_attempt", "true"));
+
+  // First upgrade attempt - will fail during pg_restore when creating yugabyte
+  ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+
+  // Rollback the failed upgrade
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+
+  // Disable the failure injection
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "TEST_fail_yugabyte_namespace_creation_on_second_attempt", "false"));
+
+  // Second upgrade attempt should succeed (this would fail without the fix)
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
+
+  // Complete the upgrade
+  ASSERT_OK(RestartAllTServersInCurrentVersion(kNoDelayBetweenNodes));
+  ASSERT_OK(FinalizeUpgrade());
+
+  // Verify we can connect and query
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB("yugabyte"));
+  ASSERT_OK(conn.Fetch("SELECT 1"));
+}
+
+TEST_F(YsqlMajorUpgradeTest, TestQuotationIndex) {
+  auto conn = ASSERT_RESULT(cluster_->ConnectToDB());
+
+  ASSERT_OK(conn.Execute("CREATE TABLE t1(col int);"));
+  ASSERT_OK(conn.Execute("CREATE UNIQUE INDEX i1 on t1(col asc);"));
+  ASSERT_OK(conn.Execute("ALTER TABLE t1 ADD CONSTRAINT \"c1 new check\" UNIQUE USING INDEX i1;"));
+  ASSERT_OK(UpgradeClusterToMixedMode());
+}
+
+// Test class that sets a custom pg_upgrade working directory flag.
+class YsqlMajorUpgradeWorkingDirTest : public YsqlMajorUpgradeTest {
+ public:
+  YsqlMajorUpgradeWorkingDirTest() = default;
+
+  void SetUpOptions(ExternalMiniClusterOptions& opts) override {
+    YsqlMajorUpgradeTest::SetUpOptions(opts);
+    // Create working directory inside the test data directory, which is automatically cleaned up.
+    custom_working_dir_ = JoinPathSegments(GetTestDataDirectory(), "pg_upgrade_workdir");
+    CHECK_OK(Env::Default()->CreateDir(custom_working_dir_));
+    AddUnDefOkAndSetFlag(opts.extra_master_flags, "pg_upgrade_working_dir", custom_working_dir_);
+  }
+
+  std::string custom_working_dir_;
+};
+
+// Verify pg_upgrade's working directory is set to our custom directory.
+TEST_F(YsqlMajorUpgradeWorkingDirTest, PgUpgradeSetWorkingDirectory) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  auto log_waiter = cluster_->GetMasterLogWaiter(
+      "You must have read and write access in the current directory");
+
+  // Make the directory non-writable.
+  // Expect upgrade to fail with "You must have read and write access in the current directory".
+  ASSERT_EQ(chmod(custom_working_dir_.c_str(), 0555), 0) << "chmod failed: " << strerror(errno);
+  ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+  ASSERT_TRUE(log_waiter.IsEventOccurred());
+
+  // Rollback the failed upgrade before retrying.
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+
+  // Restore permissions and expect upgrade to now succeed.
+  ASSERT_EQ(chmod(custom_working_dir_.c_str(), 0755), 0) << "chmod failed: " << strerror(errno);
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
+}
+
+// Verify that when pg_upgrade fails, the temporary socket directory is cleaned up
+// and not left behind as a stale artifact.
+TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterFailedUpgrade) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  constexpr int kNonDefaultUpgradePort = 15000;
+  ASSERT_OK(cluster_->SetFlagOnMasters(
+      "ysql_upgrade_postgres_port", std::to_string(kNonDefaultUpgradePort)));
+
+  // Inject a failure right before the pg_upgrade binary runs.
+  // This skips the slow pg_upgrade dump/restore cycle while still exercising the
+  // socket directory creation and cleanup paths.
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_fail_ysql_pg_upgrade", "true"));
+
+  ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+
+  auto* leader = cluster_->GetLeaderMaster();
+  auto socket_dir = PgDeriveSocketDir(
+      HostPort(leader->bound_rpc_addr().host(), kNonDefaultUpgradePort));
+
+  ASSERT_FALSE(Env::Default()->DirExists(socket_dir))
+      << "Stale socket directory was not cleaned up: " << socket_dir;
+
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+
+  // Verify upgrade succeeds after rollback with no stale state left behind.
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_fail_ysql_pg_upgrade", "false"));
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
+}
+
+// Verify that when the yb-master is killed during pg_upgrade, the yb-master that comes back on that
+// node cleans up the temporary socket directory the killed one left behind.
+TEST_F(YsqlMajorUpgradeTest, SocketDirCleanedUpAfterMasterKilledDuringUpgrade) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  auto* leader = cluster_->GetLeaderMaster();
+  const auto upgrade_port = narrow_cast<uint16_t>(
+      std::stoi(ASSERT_RESULT(cluster_->GetFlag(leader, "ysql_upgrade_postgres_port"))));
+  auto socket_dir = PgDeriveSocketDir(HostPort(leader->bound_rpc_addr().host(), upgrade_port));
+
+  // Kill the leader right before the pg_upgrade binary runs, with the new version postgres up.
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_kill_master_before_ysql_pg_upgrade", "true"));
+  ASSERT_NOK(PerformYsqlMajorCatalogUpgrade());
+  // The upgrade RPC can fail once the killed master's sockets close, before the process has
+  // exited; Restart() requires it to be gone.
+  ASSERT_OK(WaitFor(
+      [leader]() -> Result<bool> { return !leader->IsProcessAlive(); }, 30s,
+      "yb-master to be killed before pg_upgrade"));
+  ASSERT_TRUE(Env::Default()->DirExists(socket_dir))
+      << "Killed master did not leave its socket directory behind: " << socket_dir;
+
+  // Only the restarted master can remove the directory.
+  ASSERT_OK(leader->Restart());
+  ASSERT_FALSE(Env::Default()->DirExists(socket_dir))
+      << "Stale socket directory was not cleaned up: " << socket_dir;
+
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_kill_master_before_ysql_pg_upgrade", "false"));
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
+}
+
+// Verify that when the yb-master is killed while pg_upgrade runs a ysql_dump, both pg_upgrade and
+// the ysql_dump end instead of running on as orphans.
+TEST_F(
+    YsqlMajorUpgradeTest,
+    YB_DISABLE_TEST_ON_MACOS(MasterKilledDuringUpgradeKillsPgUpgradeAndYsqlDump)) {
+  ASSERT_OK(RestartAllMastersInCurrentVersion(kNoDelayBetweenNodes));
+
+  auto* leader = cluster_->GetLeaderMaster();
+  const auto leader_pid = leader->pid();
+
+  // Make the first ysql_dump leave its pid in pid_dir and wait there for a signal.
+  const auto pid_dir = JoinPathSegments(GetTestDataDirectory(), "ysql_dump_pid");
+  ASSERT_OK(Env::Default()->CreateDir(pid_dir));
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_ysql_pg_upgrade_dump_pid_dir", pid_dir));
+
+  ASSERT_OK(StartYsqlMajorCatalogUpgrade());
+
+  pid_t ysql_dump_pid = 0;
+  ASSERT_OK(WaitFor(
+      [&]() -> Result<bool> {
+        const auto files = VERIFY_RESULT(Env::Default()->GetChildren(pid_dir, ExcludeDots::kTrue));
+        if (files.empty()) {
+          return false;
+        }
+        ysql_dump_pid = std::stoi(files.front());
+        return true;
+      },
+      5min, "pg_upgrade to start a ysql_dump"));
+  const auto pg_upgrade_pid = FindAncestorProcess(ysql_dump_pid, "pg_upgrade");
+  ASSERT_NE(pg_upgrade_pid, 0) << "ysql_dump " << ysql_dump_pid << " has no pg_upgrade ancestor";
+  LOG(INFO) << "Killing yb-master " << leader_pid << " while pg_upgrade " << pg_upgrade_pid
+            << " runs ysql_dump " << ysql_dump_pid;
+
+  leader->Shutdown();
+  ASSERT_OK(WaitFor(
+      [pg_upgrade_pid]() -> Result<bool> { return !IsProcessRunning(pg_upgrade_pid); }, 5s,
+      "pg_upgrade to exit after its yb-master was killed"));
+  ASSERT_OK(WaitFor(
+      [ysql_dump_pid]() -> Result<bool> { return !IsProcessRunning(ysql_dump_pid); }, 5s,
+      "ysql_dump to exit after its yb-master was killed"));
+
+  ASSERT_OK(leader->Restart());
+  ASSERT_OK(cluster_->SetFlagOnMasters("TEST_ysql_pg_upgrade_dump_pid_dir", ""));
+  ASSERT_OK(RollbackYsqlMajorCatalogVersion());
+  ASSERT_OK(PerformYsqlMajorCatalogUpgrade());
 }
 
 }  // namespace yb

@@ -49,7 +49,6 @@
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/strings/human_readable.h"
 
-#include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/locks.h"
 #include "yb/util/logging.h"
@@ -59,9 +58,10 @@
 #include "yb/util/result.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
+#include "yb/util/sync_point.h"
 
-using std::vector;
 using std::string;
+using std::vector;
 
 using namespace std::literals;
 
@@ -85,7 +85,6 @@ TAG_FLAG(global_log_cache_size_limit_percentage, advanced);
 DEFINE_test_flag(bool, log_cache_skip_eviction, false,
                  "Don't evict log entries in tests.");
 
-using strings::Substitute;
 
 METRIC_DEFINE_gauge_int64(tablet, log_cache_num_ops, "Log Cache Operation Count",
                           yb::MetricUnit::kOperations,
@@ -99,8 +98,7 @@ METRIC_DEFINE_counter(tablet, log_cache_disk_reads, "Log Cache Disk Reads",
 
 DECLARE_bool(get_changes_honor_deadline);
 
-namespace yb {
-namespace consensus {
+namespace yb::consensus {
 
 namespace {
 
@@ -108,7 +106,7 @@ const std::string kParentMemTrackerId = "LogCache"s;
 
 }
 
-typedef vector<const ReplicateMsg*>::const_iterator MsgIter;
+using MsgIter = vector<const ReplicateMsg *>::const_iterator;
 
 LogCache::LogCache(const scoped_refptr<MetricEntity>& metric_entity,
                    const log::LogPtr& log,
@@ -146,9 +144,9 @@ LogCache::LogCache(const scoped_refptr<MetricEntity>& metric_entity,
 MemTrackerPtr LogCache::GetServerMemTracker(const MemTrackerPtr& server_tracker) {
   CHECK(FLAGS_global_log_cache_size_limit_percentage > 0 &&
         FLAGS_global_log_cache_size_limit_percentage <= 100)
-    << Substitute("Flag FLAGS_global_log_cache_size_limit_percentage must be between 0 and 100. ",
-                  "Current value: $0",
-                  FLAGS_global_log_cache_size_limit_percentage);
+    << Format("Flag FLAGS_global_log_cache_size_limit_percentage must be between 0 and 100. "
+              "Current value: $0",
+              FLAGS_global_log_cache_size_limit_percentage);
 
   int64_t global_max_ops_size_bytes = FLAGS_global_log_cache_size_limit_mb * 1_MB;
   int64_t root_mem_limit = MemTracker::GetRootTracker()->limit();
@@ -182,7 +180,7 @@ LogCache::PrepareAppendResult LogCache::PrepareAppendOperations(const ReplicateM
   std::vector<CacheEntry> entries_to_insert;
   entries_to_insert.reserve(msgs.size());
   for (const auto& msg : msgs) {
-    CacheEntry e = { msg, msg->SpaceUsedLong() };
+    CacheEntry e = {.msg = msg, .mem_usage = msg->SpaceUsedLong()};
     result.mem_required += e.mem_usage;
     entries_to_insert.emplace_back(std::move(e));
   }
@@ -289,12 +287,12 @@ void LogCache::LogCallback(bool overwritten_cache,
   user_callback.Run(log_status);
 }
 
-int64_t LogCache::earliest_op_index() const {
-  auto ret = log_->GetLogReader()->GetMinReplicateIndex();
-  if (ret == -1) { // No finalized log files yet.  Query the active log.
-    ret = log_->GetMinReplicateIndex();
-  }
-  return ret;
+Result<int64_t> LogCache::earliest_op_index() const {
+  return log_->EarliestOpIndex();
+}
+
+Result<int64_t> LogCache::min_anchorable_index() const {
+  return log_->MinAnchorableIndex();
 }
 
 Result<log::ReadableLogSegmentPtr> CheckHasFooter(
@@ -309,8 +307,9 @@ Result<log::ReadableLogSegmentPtr> CheckHasFooter(
 
 Result<HybridTime> LogCache::GetMinStartTimeRunningTxnsFromSegmentFooter(
     int64_t segment_number) const {
-  const auto segment = VERIFY_RESULT(
-      CheckHasFooter(log_->GetLogReader()->GetSegmentBySequenceNumber(segment_number)));
+  const auto segment = VERIFY_RESULT(CheckHasFooter(
+      VERIFY_RESULT(log_->GetLogReader())
+          ->GetSegmentBySequenceNumber(segment_number)));
 
   // Segments from older DB versions will have a footer without min_start_time_running_txns
   // stored in it. For such segments, return HybridTime::kInitial. This is to preserve the semantics
@@ -321,8 +320,11 @@ Result<HybridTime> LogCache::GetMinStartTimeRunningTxnsFromSegmentFooter(
 }
 
 Result<int64_t> LogCache::GetMaxReplicateIndexFromSegmentFooter(int64_t segment_number) const {
-  const auto segment = VERIFY_RESULT(
-      CheckHasFooter(log_->GetLogReader()->GetSegmentBySequenceNumber(segment_number)));
+  TEST_SYNC_POINT("LogCache::GetMaxReplicateIndexFromSegmentFooter::Entered");
+  TEST_SYNC_POINT("LogCache::GetMaxReplicateIndexFromSegmentFooter::BeforeRead");
+  const auto segment = VERIFY_RESULT(CheckHasFooter(
+      VERIFY_RESULT(log_->GetLogReader())
+          ->GetSegmentBySequenceNumber(segment_number)));
 
   return segment->footer().has_max_replicate_index() ? segment->footer().max_replicate_index() : 0;
 }
@@ -345,7 +347,7 @@ Result<yb::OpId> LogCache::LookupOpId(int64_t op_index) const {
     // the local node. In that case, don't try to read the op from the
     // log reader, since it might actually race against the writing of the op.
     if (op_index >= next_sequential_op_index_) {
-      return STATUS(Incomplete, Substitute("Op with index $0 is ahead of the local log "
+      return STATUS(Incomplete, Format("Op with index $0 is ahead of the local log "
                                           "(next sequential op: $1)",
                                           op_index, next_sequential_op_index_));
     }
@@ -356,11 +358,11 @@ Result<yb::OpId> LogCache::LookupOpId(int64_t op_index) const {
   }
 
   // If it misses, read from the log.
-  return log_->GetLogReader()->LookupOpId(op_index);
+  return log_->LookupOpId(op_index);
 }
 
 Result<int64_t> LogCache::LookupOpWalSegmentNumber(int64_t op_index) const {
-  return log_->GetLogReader()->LookupOpWalSegmentNumber(op_index);
+  return VERIFY_RESULT(log_->GetLogReader())->LookupOpWalSegmentNumber(op_index);
 }
 
 namespace {
@@ -376,8 +378,9 @@ int64_t TotalByteSizeForMessage(const LWReplicateMsg& msg) {
 
 } // anonymous namespace
 
-Result<ReadOpsResult> LogCache::ReadOps(int64_t after_op_index, size_t max_size_bytes) {
-  return ReadOps(after_op_index, 0 /* to_op_index */, max_size_bytes);
+Result<ReadOpsResult> LogCache::ReadOps(
+    int64_t after_op_index, size_t max_size_bytes, log::ObeyMemoryLimit obey_memory_limit) {
+  return ReadOps(after_op_index, /*to_op_index=*/0, max_size_bytes, obey_memory_limit);
 }
 
 // Disabled thread safety analysis because the locking seems to be inconsistent, we capture
@@ -389,8 +392,10 @@ Result<ReadOpsResult> LogCache::ReadOps(
     int64_t after_op_index,
     int64_t to_op_index,
     size_t max_size_bytes,
+    log::ObeyMemoryLimit obey_memory_limit,
     CoarseTimePoint deadline,
-    bool fetch_single_entry) NO_THREAD_SAFETY_ANALYSIS {
+    bool fetch_single_entry,
+    const OpId* known_preceding_op) NO_THREAD_SAFETY_ANALYSIS {
   DCHECK_GE(after_op_index, 0);
 
   VLOG_WITH_PREFIX(4) << "ReadOps, after_op_index: " << after_op_index
@@ -400,7 +405,11 @@ Result<ReadOpsResult> LogCache::ReadOps(
   int64_t starting_op_segment_seq_num;
   int64_t next_index;
   int64_t to_index;
-  result.preceding_op = VERIFY_RESULT(LookupOpId(after_op_index));
+  if (known_preceding_op && known_preceding_op->index == after_op_index) {
+    result.preceding_op = *known_preceding_op;
+  } else {
+    result.preceding_op = VERIFY_RESULT(LookupOpId(after_op_index));
+  }
 
   std::unique_lock<simple_spinlock> l(lock_);
   next_index = after_op_index + 1;
@@ -417,16 +426,19 @@ Result<ReadOpsResult> LogCache::ReadOps(
   }
 
   // Return as many operations as we can, up to the limit.
+  bool hit_memory_limit = false;
   int64_t remaining_space = max_size_bytes;
-  while (remaining_space >= 0 &&
-         (fetch_single_entry ? next_index == to_index : next_index < to_index)) {
+  while (fetch_single_entry ? next_index == to_index : next_index < to_index) {
+    if (hit_memory_limit || remaining_space < 0) {
+      break;
+    }
     // Stop reading if a deadline was specified and the deadline has been exceeded.
     if (deadline != CoarseTimePoint::max() && CoarseMonoClock::Now() >= deadline) {
       break;
     }
 
     // If the messages the peer needs haven't been loaded into the queue yet, load them.
-    MessageCache::const_iterator iter = cache_.lower_bound(next_index);
+    auto iter = cache_.lower_bound(next_index);
     if (iter == cache_.end() || iter->first != next_index) {
       int64_t up_to;
       if (fetch_single_entry) {
@@ -444,11 +456,16 @@ Result<ReadOpsResult> LogCache::ReadOps(
       l.unlock();
 
       ReplicateMsgs raw_replicate_ptrs;
-      RETURN_NOT_OK_PREPEND(
-          log_->GetLogReader()->ReadReplicatesInRange(
-              next_index, up_to, remaining_space, &raw_replicate_ptrs, &starting_op_segment_seq_num,
-              deadline),
-          Substitute("Failed to read ops $0..$1", next_index, up_to));
+      auto s = VERIFY_RESULT(log_->GetLogReader())->ReadReplicatesInRange(
+          next_index, up_to, remaining_space, obey_memory_limit, &raw_replicate_ptrs,
+          &starting_op_segment_seq_num, deadline);
+      if (!s.ok()) {
+        if (s.IsBusy() && result.messages.size() > 0) {
+          hit_memory_limit = true;
+        } else {
+          RETURN_NOT_OK_PREPEND(s, Format("Failed to read ops $0..$1", next_index, up_to));
+        }
+      }
 
       metrics_.disk_reads->IncrementBy(raw_replicate_ptrs.size());
       VLOG_WITH_PREFIX(1) << "Successfully read " << raw_replicate_ptrs.size() << " ops from disk.";
@@ -467,7 +484,8 @@ Result<ReadOpsResult> LogCache::ReadOps(
         next_index++;
       }
     } else {
-      const auto seg_num_result = log_->GetLogReader()->LookupOpWalSegmentNumber(next_index);
+      const auto seg_num_result =
+          VERIFY_RESULT(log_->GetLogReader())->LookupOpWalSegmentNumber(next_index);
       if (seg_num_result.ok()) {
         starting_op_segment_seq_num = *seg_num_result;
       } else if (!seg_num_result.status().IsNotFound()) {
@@ -497,7 +515,7 @@ Result<ReadOpsResult> LogCache::ReadOps(
       }
     }
   }
-  result.have_more_messages = HaveMoreMessages(remaining_space < 0);
+  result.have_more_messages = HaveMoreMessages(remaining_space < 0 || hit_memory_limit);
   return result;
 }
 
@@ -573,7 +591,8 @@ Result<OpId> LogCache::TEST_GetLastOpIdWithType(int64_t max_allowed_index, Opera
   constexpr int kStepSize = 20;
   for (auto end = max_allowed_index; end > 0; end -= kStepSize) {
     auto result = VERIFY_RESULT(ReadOps(
-        std::max<int64_t>(0, end - kStepSize), end, std::numeric_limits<int>::max()));
+        std::max<int64_t>(0, end - kStepSize), end, std::numeric_limits<int>::max(),
+        log::ObeyMemoryLimit::kFalse));
     for (auto it = result.messages.end(); it != result.messages.begin();) {
       --it;
       if ((**it).op_type() == op_type) {
@@ -581,8 +600,9 @@ Result<OpId> LogCache::TEST_GetLastOpIdWithType(int64_t max_allowed_index, Opera
       }
     }
   }
-  return STATUS_FORMAT(NotFound, "Operation of type $0 not found before $1",
-                       OperationType_Name(op_type), max_allowed_index);
+  return STATUS_FORMAT(
+      NotFound, "Operation of type $0 not found before $1", OperationType_Name(op_type),
+      max_allowed_index);
 }
 
 string LogCache::StatsString() const {
@@ -591,10 +611,10 @@ string LogCache::StatsString() const {
 }
 
 string LogCache::StatsStringUnlocked() const REQUIRES(lock_) {
-  return Substitute("LogCacheStats(num_ops=$0, bytes=$1, disk_reads=$2)",
-                    metrics_.num_ops->value(),
-                    metrics_.size->value(),
-                    metrics_.disk_reads->value());
+  return Format("LogCacheStats(num_ops=$0, bytes=$1, disk_reads=$2)",
+                metrics_.num_ops->value(),
+                metrics_.size->value(),
+                metrics_.disk_reads->value());
 }
 
 std::string LogCache::ToString() const {
@@ -603,9 +623,9 @@ std::string LogCache::ToString() const {
 }
 
 std::string LogCache::ToStringUnlocked() const REQUIRES(lock_) {
-  return Substitute("Pinned index: $0, $1",
-                    min_pinned_op_index_,
-                    StatsStringUnlocked());
+  return Format("Pinned index: $0, $1",
+                min_pinned_op_index_,
+                StatsStringUnlocked());
 }
 
 std::string LogCache::LogPrefix() const {
@@ -632,10 +652,10 @@ void LogCache::DumpToStrings(vector<string>* lines) const {
   for (const auto& entry : cache_) {
     const ReplicateMsgPtr msg = entry.second.msg;
     lines->push_back(
-      Substitute("Message[$0] $1.$2 : REPLICATE. Type: $3, Size: $4",
-                 counter++, msg->id().term(), msg->id().index(),
-                 OperationType_Name(msg->op_type()),
-                 msg->SerializedSize()));
+      Format("Message[$0] $1.$2 : REPLICATE. Type: $3, Size: $4",
+             counter++, msg->id().term(), msg->id().index(),
+             OperationType_Name(msg->op_type()),
+             msg->SerializedSize()));
   }
 }
 
@@ -650,11 +670,11 @@ void LogCache::DumpToHtml(std::ostream& out) const {
   int counter = 0;
   for (const auto& entry : cache_) {
     const ReplicateMsgPtr msg = entry.second.msg;
-    out << Substitute("<tr><th>$0</th><th>$1.$2</th><td>REPLICATE $3</td>"
-                      "<td>$4</td><td>$5</td></tr>",
-                      counter++, msg->id().term(), msg->id().index(),
-                      OperationType_Name(msg->op_type()),
-                      msg->SerializedSize(), msg->id().ShortDebugString()) << endl;
+    out << Format("<tr><th>$0</th><th>$1.$2</th><td>REPLICATE $3</td>"
+                  "<td>$4</td><td>$5</td></tr>",
+                  counter++, msg->id().term(), msg->id().index(),
+                  OperationType_Name(msg->op_type()),
+                  msg->SerializedSize(), msg->id().ShortDebugString()) << endl;
   }
   out << "</table>";
 }
@@ -716,5 +736,4 @@ LogCache::Metrics::Metrics(const scoped_refptr<MetricEntity>& metric_entity)
 }
 #undef INSTANTIATE_METRIC
 
-} // namespace consensus
-} // namespace yb
+} // namespace yb::consensus

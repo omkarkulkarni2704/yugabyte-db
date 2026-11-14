@@ -22,6 +22,7 @@
 #include "utils/snapshot.h"
 
 /* YB includes */
+#include "nodes/plannodes.h"
 #include "nodes/ybtidbitmap.h"
 
 /* We don't want this file to depend on execnodes.h. */
@@ -158,7 +159,8 @@ extern void yb_index_delete(Relation indexRelation,
 							Datum *values, bool *isnull,
 							Datum ybctid,
 							Relation heapRelation,
-							struct IndexInfo *indexInfo);
+							struct IndexInfo *indexInfo,
+							bool persist_missing_row);
 extern void yb_index_update(Relation indexRelation,
 							Datum *values, bool *isnull,
 							Datum oldYbctid, Datum newYbctid,
@@ -213,7 +215,7 @@ extern bytea *index_opclass_options(Relation relation, AttrNumber attnum,
 									Datum attoptions, bool validate);
 
 
-extern bool yb_index_might_recheck(Relation heapRelation,
+extern bool yb_index_might_recheck(Scan *scan, Relation heapRelation,
 								   Relation indexRelation, bool xs_want_itup,
 								   ScanKey keys, int nkeys);
 

@@ -45,18 +45,21 @@
 
 #include <sys/stat.h>
 
+#include <chrono>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <set>
 
 #include <boost/algorithm/string.hpp>
-#include "yb/util/flags/auto_flags_util.h"
-#include "yb/util/string_case.h"
+#include <boost/regex.hpp>
+
+#include "yb/common/version_info.h"
 
 #if YB_TCMALLOC_ENABLED
 #include <gperftools/malloc_extension.h>
@@ -66,27 +69,36 @@
 
 #include "yb/gutil/map-util.h"
 #include "yb/gutil/strings/human_readable.h"
+#include "yb/gutil/strings/numbers.h"
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
+
 #include "yb/rpc/secure.h"
 #include "yb/rpc/secure_stream.h"
-#include "yb/server/html_print_helper.h"
+
 #include "yb/server/pprof-path-handlers.h"
 #include "yb/server/server_base.h"
 #include "yb/server/webserver.h"
+
 #include "yb/util/flags.h"
+#include "yb/util/flags/auto_flags_util.h"
 #include "yb/util/format.h"
 #include "yb/util/histogram.pb.h"
+#include "yb/util/html_print_helper.h"
+#include "yb/util/jsonwriter.h"
 #include "yb/util/logging.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/memory/memory.h"
 #include "yb/util/metrics.h"
-#include "yb/util/jsonwriter.h"
+#include "yb/util/path_util.h"
+#include "yb/util/perf_util.h"
 #include "yb/util/result.h"
-#include "yb/util/status_log.h"
+#include "yb/util/slice.h"
 #include "yb/util/stack_trace_tracker.h"
+#include "yb/util/status_log.h"
+#include "yb/util/string_case.h"
+#include "yb/util/subprocess.h"
+#include "yb/util/tostring.h"
 #include "yb/util/url-coding.h"
-#include "yb/common/version_info.h"
 
 DEFINE_RUNTIME_uint64(web_log_bytes, 1024 * 1024,
     "The maximum number of bytes to display on the debug webserver's log page");
@@ -111,7 +123,6 @@ using std::string;
 using std::endl;
 using std::map;
 using std::vector;
-using strings::Substitute;
 
 using namespace std::placeholders;
 
@@ -320,9 +331,9 @@ static void JsonOutputMemTrackers(const std::vector<MemTrackerData>& trackers,
     jw.String("peak_consumption_bytes");
     jw.Int64(tracker->peak_consumption());
 
-    // UpdateConsumption returns true if consumption is taken from external source,
-    // for instance tcmalloc stats. So we should show only it in this case.
-    if (data.consumption_excluded_from_ancestors && !data.tracker->UpdateConsumption()) {
+    // Only show consumption_excluded_from_ancestors for mem trackers whose consumption is NOT taken
+    // from an external source (for instance tcmalloc stats).
+    if (data.consumption_excluded_from_ancestors && !data.tracker->HasExternalSource()) {
       jw.String("full_consumption_bytes");
       jw.Int64(tracker->consumption() + data.consumption_excluded_from_ancestors);
     }
@@ -349,7 +360,7 @@ static void HtmlOutputMemTrackers(const std::vector<MemTrackerData>& trackers,
                                   int max_depth,
                                   bool use_full_path) {
   *output << "<h1>Memory usage by subsystem</h1>\n";
-  *output << "<table class='table table-striped' id='memtrackerstable'>\n";
+  *output << "<table class='table table-striped collapsable-table'>\n";
   *output << "  <tr><th>Id</th><th>Current Consumption</th>"
       "<th>Peak consumption</th><th>Limit</th></tr>\n";
   for (auto it = trackers.begin(); it != trackers.end(); it++) {
@@ -392,14 +403,14 @@ static void HtmlOutputMemTrackers(const std::vector<MemTrackerData>& trackers,
       *output << "    <td>" << tracker_id << "</td>";
     }
 
-    // UpdateConsumption returns true if consumption is taken from external source,
-    // for instance tcmalloc stats. So we should show only it in this case.
-    if (!data.consumption_excluded_from_ancestors || data.tracker->UpdateConsumption()) {
-      *output << Format("<td>$0</td>", current_consumption_str);
-    } else {
+    // Only show consumption_excluded_from_ancestors for mem trackers whose consumption is NOT taken
+    // from an external source (for instance tcmalloc stats).
+    if (data.consumption_excluded_from_ancestors && !data.tracker->HasExternalSource()) {
       auto full_consumption_str = HumanReadableNumBytes::ToString(
           tracker->consumption() + data.consumption_excluded_from_ancestors);
       *output << Format("<td>$0 ($1)</td>", current_consumption_str, full_consumption_str);
+    } else {
+      *output << Format("<td>$0</td>", current_consumption_str);
     }
     *output << Format("<td>$0</td><td>$1</td>\n", peak_consumption_str, limit_str);
     *output << "  </tr>\n";
@@ -440,7 +451,7 @@ static Result<MetricLevel> MetricLevelFromName(const std::string& level) {
   } else if (level == "warn") {
     return MetricLevel::kWarn;
   }
-  return STATUS(NotSupported, Substitute("Unknown Metric Level $0", level));
+  return STATUS(NotSupported, Format("Unknown Metric Level $0", level));
 }
 
 template<class Value>
@@ -465,11 +476,16 @@ static void WriteMetricsAsJson(const MetricRegistry* const metrics,
 
 static void WriteMetricsForPrometheus(const MetricRegistry* const metrics,
                                       const Webserver::WebRequest& req,
-                                      Webserver::WebResponse* resp) {
+                                      Webserver::WebResponse* resp,
+                                      const std::function<void(MetricPrometheusOptions*)>&
+                                          configure_prometheus_options) {
   MetricPrometheusOptions opts;
   opts.export_help_and_type = ExportHelpAndType(FLAGS_export_help_and_type_in_prometheus_metrics);
-  opts.max_metric_entries = GetAtomicFlag(&FLAGS_max_prometheus_metric_entries);
+  opts.max_metric_entries = FLAGS_max_prometheus_metric_entries;
   ParseRequestOptions(req, &opts);
+  if (configure_prometheus_options) {
+    configure_prometheus_options(&opts);
+  }
 
   std::stringstream* output = &resp->output;
 
@@ -521,7 +537,7 @@ static void StackTraceTrackerHandler(
     WeightFormatter format_weight = {}) {
   std::stringstream& output = resp->output;
 
-  if (!GetAtomicFlag(&FLAGS_track_stack_traces)) {
+  if (!FLAGS_track_stack_traces) {
     output << "track_stack_traces must be turned on to use this page.";
     return;
   }
@@ -592,6 +608,48 @@ static void ResetStackTraceHandler(const Webserver::WebRequest& req, Webserver::
   Tags tags(false /* as_text */);
   resp->output << "Tracked stack traces reset." << tags.line_break
                << "<a href=\"javascript:window.location=document.referrer\">Back</a>";
+}
+
+static void PerfHandler(
+    const Webserver::WebRequest& req, Webserver::WebResponse* resp,
+    const std::string& storage_dir) {
+  std::stringstream& output = resp->output;
+
+  const std::string seconds_str = FindWithDefault(req.parsed_args, "seconds", "1");
+  const std::string freq_str = FindWithDefault(req.parsed_args, "freq", "99");
+
+  int seconds, freq;
+  if (!safe_strto32(seconds_str, &seconds) || seconds <= 0) {
+    output << "Invalid 'seconds' value: " << seconds_str;
+    return;
+  }
+  if (!safe_strto32(freq_str, &freq) || freq <= 0) {
+    output << "Invalid 'freq' value: " << freq_str;
+    return;
+  }
+
+  PerfProfiler profiler;
+  auto s = profiler.Start(freq, storage_dir);
+  if (!s.ok()) {
+    output << s.ToString();
+    return;
+  }
+
+  std::this_thread::sleep_for(std::chrono::seconds(seconds));
+
+  auto stop_result = profiler.Stop();
+  if (!stop_result.ok()) {
+    output << stop_result.status().ToString();
+    return;
+  } else {
+    // Output a download link for the collapsed stacks file.
+    output << Format(
+        "<br><a href=\"/$0\" download>Download collapsed stacks</a> (to load into another viewer "
+        "like Speedscope, or for archiving)<br>",
+        stop_result->collapsed_stacks_name);
+    // Output flamegraph.
+    output << stop_result->flamegraph;
+  }
 }
 
 } // anonymous namespace
@@ -666,6 +724,16 @@ void ParseRequestOptions(
       prometheus_opts->server_allowlist_string = FindHandlingAllOrNone("server_allowlist", "ALL");
 
       prometheus_opts->server_blocklist_string = FindHandlingAllOrNone("server_blocklist", "NONE");
+
+      // Active-table filtering is only available under v2, which also exports a server-level copy
+      // of every table-level metric, so filtered tables still count towards node totals.
+      // Parsed argument names are lower cased by the webserver, so callers may spell these
+      // parameters with any casing.
+      arg = FindWithDefault(req.parsed_args, "apply_table_ids_filter", "false");
+      prometheus_opts->apply_table_ids_filter = ParseLeadingBoolValue(arg.c_str(), false);
+
+      prometheus_opts->table_always_allowlist_string =
+          FindHandlingAllOrNone("table_always_allowlist", "NONE");
     } else {
       prometheus_opts->priority_regex_string =
           FindWithDefault(req.parsed_args, "priority_regex", ".*");
@@ -724,14 +792,19 @@ void AddDefaultPathHandlers(Webserver* webserver) {
                                  DebugStackTraceHandler, true, false);
   webserver->RegisterPathHandler("/reset-stack-traces", "Reset Stack Traces",
                                  ResetStackTraceHandler, true, false);
+  webserver->RegisterPathHandler(
+      "/perf", "perf", std::bind(PerfHandler, _1, _2, webserver->DocRoot()), true /* styled */,
+      false /* is_on_nav_bar */);
 
   AddPprofPathHandlers(webserver);
 }
 
-void RegisterMetricsJsonHandler(Webserver* webserver, const MetricRegistry* const metrics) {
+void RegisterMetricsJsonHandler(
+    Webserver* webserver, const MetricRegistry* const metrics,
+    std::function<void(MetricPrometheusOptions*)> configure_prometheus_options) {
   Webserver::PathHandlerCallback callback = std::bind(WriteMetricsAsJson, metrics, _1, _2);
   Webserver::PathHandlerCallback prometheus_callback = std::bind(
-      WriteMetricsForPrometheus, metrics, _1, _2);
+      WriteMetricsForPrometheus, metrics, _1, _2, std::move(configure_prometheus_options));
   bool not_styled = false;
   bool not_on_nav_bar = false;
   webserver->RegisterPathHandler("/metrics", "Metrics", callback, not_styled, not_on_nav_bar);

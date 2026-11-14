@@ -33,6 +33,7 @@
 #include "yb/server/server_base.h"
 
 #include <algorithm>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,7 +50,6 @@
 
 #include "yb/gutil/bind.h"
 #include "yb/gutil/strings/strcat.h"
-#include "yb/gutil/sysinfo.h"
 #include "yb/gutil/walltime.h"
 
 #include "yb/rpc/messenger.h"
@@ -70,9 +70,12 @@
 #include "yb/server/webserver.h"
 
 #include "yb/util/atomic.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/concurrent_value.h"
+#include "yb/util/dist_trace.h"
 #include "yb/util/env.h"
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/jsonwriter.h"
 #include "yb/util/mem_tracker.h"
 #include "yb/util/metrics.h"
@@ -142,10 +145,8 @@ using std::shared_ptr;
 using std::string;
 using std::stringstream;
 using std::vector;
-using strings::Substitute;
 
-namespace yb {
-namespace server {
+namespace yb::server {
 
 namespace {
 
@@ -167,6 +168,11 @@ struct CommonMemTrackers {
 };
 
 std::unique_ptr<CommonMemTrackers> common_mem_trackers;
+
+// Several servers (tserver, CQL, Redis) can share a process, and tracing is process-wide: it is set
+// up by the first of them to initialize and torn down by the last one to shut down.
+std::mutex dist_trace_mutex;
+int dist_trace_servers = 0;
 
 } // anonymous namespace
 
@@ -205,6 +211,9 @@ RpcServerBase::RpcServerBase(string name, const ServerBaseOptions& options,
   if (mem_tracker_->id() == kServerMemTrackerName) {
     common_mem_trackers = std::make_unique<CommonMemTrackers>();
 
+    common_mem_trackers->trackers.push_back(MemTracker::CreateTracker(
+        /* byte_limit = */ -1, kUntrackedTrackerName, std::bind(&MemTracker::GetUntrackedMemory)));
+
 #if YB_GOOGLE_TCMALLOC
     RegisterTCMallocTracker("Sum of CPU Cache Freelists", "tcmalloc.cpu_free");
     RegisterTCMallocTracker("Central Cache Freelist", "tcmalloc.central_cache_free");
@@ -222,7 +231,7 @@ RpcServerBase::RpcServerBase(string name, const ServerBaseOptions& options,
     auto root = MemTracker::GetRootTracker();
     root->SetPollChildrenConsumptionFunctors([]() {
           for (auto& tracker : common_mem_trackers->trackers) {
-            tracker->UpdateConsumption();
+            tracker->MaybeUpdateConsumption();
           }
         });
   }
@@ -283,7 +292,7 @@ const NodeInstancePB& RpcServerBase::instance_pb() const {
 Status RpcServerBase::SetupMessengerBuilder(rpc::MessengerBuilder* builder) {
   if (FLAGS_num_reactor_threads == -1) {
     // Auto set the number of reactors based on the number of cores.
-    auto count = std::min(16, static_cast<int>(base::NumCPUs()));
+    auto count = std::min(16, static_cast<int>(NumEffectiveCPUs()));
     RETURN_NOT_OK(SET_FLAG_DEFAULT_AND_CURRENT(num_reactor_threads, count));
     LOG(INFO) << "Auto setting FLAGS_num_reactor_threads to " << FLAGS_num_reactor_threads;
   }
@@ -348,7 +357,7 @@ Status RpcServerBase::Init() {
 }
 
 string RpcServerBase::ToString() const {
-  return strings::Substitute("$0 : rpc=$1", name_, yb::ToString(first_rpc_address()));
+  return Format("$0 : rpc=$1", name_, yb::ToString(first_rpc_address()));
 }
 
 void RpcServerBase::GetStatusPB(ServerStatusPB* status) const {
@@ -473,9 +482,11 @@ void RpcServerBase::Shutdown() {
     stop_metrics_logging_latch_.CountDown();
     metrics_logging_thread_->Join();
   }
-  if (rpc_server_) {
-    rpc_server_->Shutdown();
-  }
+  // Messenger::Shutdown stops the thread pools, the acceptor and the registered services, so there
+  // is nothing left for the RPC server itself to tear down. Going through it is also the only way
+  // to mark the messenger as closing before its services stop accepting work, otherwise in-flight
+  // operations keep retrying RPCs that can no longer complete and block shutdown until their
+  // deadlines expire.
   if (messenger_) {
     messenger_->Shutdown();
   }
@@ -501,6 +512,7 @@ RpcAndWebServerBase::RpcAndWebServerBase(
   fs_opts.parent_mem_tracker = mem_tracker_;
   fs_opts.wal_paths = options.fs_opts.wal_paths;
   fs_opts.data_paths = options.fs_opts.data_paths;
+  fs_opts.tier_by_path = options.fs_opts.tier_by_path;
   fs_opts.server_type = options.server_type;
   fs_manager_.reset(new FsManager(options.env, fs_opts));
 
@@ -550,6 +562,15 @@ Status RpcAndWebServerBase::Init() {
     return STATUS(NetworkError, "Simulated port conflict error");
   }
 
+  // Set up distributed tracing before the RPC server below, so it is ready for the first call.
+  if (dist_trace::IsDistTraceEnabled()) {
+    std::lock_guard lock(dist_trace_mutex);
+    if (dist_trace_servers++ == 0) {
+      dist_trace::InitDistTrace(name_, fs_manager_->uuid());
+    }
+    dist_trace_initialized_ = true;
+  }
+
   RETURN_NOT_OK(RpcServerBase::Init());
 
   return Status::OK();
@@ -597,14 +618,8 @@ Status RpcAndWebServerBase::GetRegistration(ServerRegistrationPB* reg, RpcOnly r
     RETURN_NOT_OK_PREPEND(
         AddHostPortPBs(endpoints, reg->mutable_private_rpc_addresses()),
         "Failed to add RPC endpoints to registration");
-    for (const auto &addr : reg->private_rpc_addresses()) {
-      LOG(INFO) << " Using private rpc addresses: ( " << addr.ShortDebugString()
-                << " )";
-    }
   } else {
     HostPortsToPBs(addrs, reg->mutable_private_rpc_addresses());
-    LOG(INFO) << "Using private rpc address "
-              << reg->private_rpc_addresses(0).host();
   }
 
   HostPortsToPBs(options_.broadcast_addresses, reg->mutable_broadcast_addresses());
@@ -620,12 +635,8 @@ Status RpcAndWebServerBase::GetRegistration(ServerRegistrationPB* reg, RpcOnly r
       RETURN_NOT_OK_PREPEND(AddHostPortPBs(
           web_addrs, reg->mutable_http_addresses()),
           "Failed to add HTTP addresses to registration");
-      for (const auto &addr : reg->http_addresses()) {
-        LOG(INFO) << "Using http addresses: ( " << addr.ShortDebugString() << " )";
-      }
     } else {
       HostPortsToPBs({ web_input_hp }, reg->mutable_http_addresses());
-      LOG(INFO) << "Using http address " << reg->http_addresses(0).host();
     }
   }
   reg->mutable_cloud_info()->set_placement_cloud(options_.placement_cloud());
@@ -644,12 +655,12 @@ string RpcAndWebServerBase::GetEasterEggMessage() const {
 }
 
 string RpcAndWebServerBase::FooterHtml() const {
-  return Substitute("<pre class='message'><i class=\"fa-lg fa fa-gift\" aria-hidden=\"true\"></i>"
-                    " $0</pre><pre>$1\nserver uuid $2 local time $3</pre>",
-                    GetEasterEggMessage(),
-                    VersionInfo::GetShortVersionString(),
-                    instance_pb_->permanent_uuid(),
-                    Timestamp(GetCurrentTimeMicros()).ToHumanReadableTime());
+  return Format("<pre class='message'><i class=\"fa-lg fa fa-gift\" aria-hidden=\"true\"></i>"
+                " $0</pre><pre>$1\nserver uuid $2 local time $3</pre>",
+                GetEasterEggMessage(),
+                VersionInfo::GetShortVersionString(),
+                instance_pb_->permanent_uuid(),
+                Timestamp(GetCurrentTimeMicros()).ToHumanReadableTime());
 }
 
 void RpcAndWebServerBase::DisplayIconTile(std::stringstream* output, const string icon,
@@ -683,6 +694,7 @@ void RpcAndWebServerBase::DisplayGeneralInfoIcons(std::stringstream* output) {
   // TLS.
   DisplayIconTile(output, "fa-lock", "TLS", "/tls");
   DisplayIconTile(output, "fa-times", "xCluster", "/xcluster");
+  DisplayIconTile(output, "fa-area-chart", "CPU Profile", "/perf");
 }
 
 void RpcAndWebServerBase::DisplayMemoryIcons(std::stringstream* output) {
@@ -743,7 +755,9 @@ Status RpcAndWebServerBase::Start() {
 
   AddDefaultPathHandlers(web_server_.get());
   AddRpczPathHandlers(messenger_.get(), ShouldExportLocalCalls(), web_server_.get());
-  RegisterMetricsJsonHandler(web_server_.get(), metric_registry_.get());
+  RegisterMetricsJsonHandler(
+      web_server_.get(), metric_registry_.get(),
+      [this](MetricPrometheusOptions* options) { ConfigurePrometheusMetricsOptions(options); });
   RegisterPathUsageHandler(web_server_.get(), fs_manager_.get());
   RegisterTlsHandler(web_server_.get(), this);
   TracingPathHandlers::RegisterHandlers(web_server_.get());
@@ -755,12 +769,31 @@ Status RpcAndWebServerBase::Start() {
 
   RETURN_NOT_OK(RpcServerBase::Start());
 
+  ServerRegistrationPB reg;
+  RETURN_NOT_OK(GetRegistration(&reg));
+  for (const auto& addr : reg.private_rpc_addresses()) {
+    LOG(INFO) << "Using private rpc address: " << addr.ShortDebugString();
+  }
+  for (const auto& addr : reg.http_addresses()) {
+    LOG(INFO) << "Using http address: " << addr.ShortDebugString();
+  }
+
   return Status::OK();
 }
 
 void RpcAndWebServerBase::Shutdown() {
   RpcServerBase::Shutdown();
   web_server_->Stop();
+
+  // Tear tracing down after the messenger above, so that no inbound call can still be looking up
+  // the tracer.
+  if (dist_trace_initialized_) {
+    dist_trace_initialized_ = false;
+    std::lock_guard lock(dist_trace_mutex);
+    if (--dist_trace_servers == 0) {
+      dist_trace::ShutdownDistTrace();
+    }
+  }
 }
 
 std::string TEST_RpcAddress(size_t index, Private priv) {
@@ -813,5 +846,8 @@ void TEST_Isolate(rpc::Messenger* messenger) {
   }
 }
 
-} // namespace server
-} // namespace yb
+std::string MakeServerLogPrefix(const std::string& uuid) {
+  return Format("P $0: ", uuid);
+}
+
+} // namespace yb::server

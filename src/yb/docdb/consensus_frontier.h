@@ -43,7 +43,7 @@ const size_t kSizePerDbFilter = kSizeDbOid + HybridTime::SizeOfHybridTimeRepr;
 // important for transactions, because boundary values would have the commit time of a transaction,
 // but e.g. "apply intent" Raft log entries will have a later hybrid time, which would be reflected
 // here.
-class ConsensusFrontier : public rocksdb::UserFrontier {
+class ConsensusFrontier : public storage::UserFrontier {
  public:
   std::unique_ptr<UserFrontier> Clone() const override {
     return std::make_unique<ConsensusFrontier>(*this);
@@ -60,8 +60,8 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   bool Equals(const UserFrontier& rhs) const override;
   std::string ToString() const override;
   void ToPB(google::protobuf::Any* pb) const override;
-  void Update(const rocksdb::UserFrontier& rhs, rocksdb::UpdateUserValueType type) override;
-  bool IsUpdateValid(const rocksdb::UserFrontier& rhs, rocksdb::UpdateUserValueType type) const
+  void Update(const storage::UserFrontier& rhs, storage::UpdateUserValueType type) override;
+  bool IsUpdateValid(const storage::UserFrontier& rhs, storage::UpdateUserValueType type) const
       override;
   Status FromPB(const google::protobuf::Any& pb) override;
   void FromOpIdPBDeprecated(const OpIdPB& pb) override;
@@ -115,7 +115,7 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   void SetGlobalFilter(HybridTime value);
 
   void UpdateSchemaVersion(
-      const Uuid& table_id, SchemaVersion version, rocksdb::UpdateUserValueType type);
+      const Uuid& table_id, SchemaVersion version, storage::UpdateUserValueType type);
   void AddSchemaVersion(const Uuid& table_id, SchemaVersion version);
   void ResetSchemaVersion();
 
@@ -124,8 +124,7 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   bool UpdateCoTableId(const Uuid& cotable_id, const Uuid& new_cotable_id);
 
   // Merge current frontier with provided map, preferring min values.
-  void MakeExternalSchemaVersionsAtMost(
-      std::unordered_map<Uuid, SchemaVersion>* min_schema_versions) const;
+  void MakeExternalSchemaVersionsAtMost(CotableSchemaVersionMap* min_schema_versions) const;
 
   HybridTime max_value_level_ttl_expiration_time() const {
     return max_value_level_ttl_expiration_time_;
@@ -142,6 +141,8 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   void SetBackfillDone();
   void SetBackfillPosition(Slice key);
   void SetHasVectorDeletion();
+  void SetSplitGeneration(uint64_t split_generation);
+  void SetSplitMinChunkSerialNo(uint64_t serial_no);
 
   bool backfill_done() const {
     return backfill_done_;
@@ -153,6 +154,14 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
 
   bool has_vector_deletion() const {
     return has_vector_deletion_;
+  }
+
+  uint64_t split_generation() const {
+    return split_generation_;
+  }
+
+  uint64_t split_min_chunk_serial_no() const {
+    return split_min_chunk_serial_no_;
   }
 
  private:
@@ -170,7 +179,7 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   HybridTime max_value_level_ttl_expiration_time_;
 
   std::optional<SchemaVersion> primary_schema_version_;
-  std::unordered_map<Uuid, SchemaVersion> cotable_schema_versions_;
+  CotableSchemaVersionMap cotable_schema_versions_;
 
   // Serialized filter that is set only for the largest frontier of sst files
   // during restore. There are two types of filter - a global filter
@@ -192,12 +201,20 @@ class ConsensusFrontier : public rocksdb::UserFrontier {
   */
   ByteBuffer<64> hybrid_time_filter_;
 
+  // Vector-index only.
+  // TODO(vector_index): group these into a nested vector index related struct.
   bool backfill_done_ = false;
   std::string backfill_key_;
   bool has_vector_deletion_ = false;
+  // The tablet's split_generation recorded when split_min_chunk_serial_no was stamped.
+  // Used to detect whether a new split requires a new split_min_chunk_serial_no.
+  uint64_t split_generation_ = 0;
+  // Smallest chunk serial_no that is not inherited parent data.
+  // 0 means no pending post-split compaction.
+  uint64_t split_min_chunk_serial_no_ = 0;
 };
 
-using ConsensusFrontiers = rocksdb::UserFrontiersBase<ConsensusFrontier>;
+using ConsensusFrontiers = storage::UserFrontiersBase<ConsensusFrontier>;
 
 inline void set_op_id(const OpId& op_id, ConsensusFrontiers* frontiers) {
   frontiers->Smallest().set_op_id(op_id);
@@ -234,7 +251,7 @@ OpId MaxPersistentOpIdForDb(DB* db, bool invalid_if_no_new_data) {
   // See TabletPeer::GetEarliestNeededLogIndex
   if (db == nullptr ||
       (invalid_if_no_new_data &&
-       db->GetFlushAbility() == rocksdb::FlushAbility::kNoNewData)) {
+       db->GetFlushAbility() == storage::FlushAbility::kNoNewData)) {
     return OpId::Invalid();
   }
 

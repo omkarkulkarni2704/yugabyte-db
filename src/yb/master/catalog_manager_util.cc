@@ -13,22 +13,33 @@
 
 #include "yb/master/catalog_manager_util.h"
 
+#include <algorithm>
+#include <numeric>
+
+#include "yb/common/common_net.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/wire_protocol.h"
 
 #include "yb/dockv/partition.h"
 
+#include "yb/gutil/strings/numbers.h"
+
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_manager_if.h"
 #include "yb/master/master_cluster.pb.h"
+#include "yb/master/master_ddl.pb.h"
+#include "yb/master/master_util.h"
 #include "yb/master/ysql_tablespace_manager.h"
 
 #include "yb/tserver/tserver_service.pb.h"
 #include "yb/tserver/tserver_service.proxy.h"
 
 #include "yb/util/flags.h"
+#include "yb/util/format.h"
 #include "yb/util/math_util.h"
+#include "yb/util/status_format.h"
 #include "yb/util/string_util.h"
+#include "yb/util/trace.h"
 
 using std::string;
 using std::vector;
@@ -45,7 +56,6 @@ DECLARE_int32(replication_factor);
 namespace yb {
 namespace master {
 
-using strings::Substitute;
 
 Status CatalogManagerUtil::IsLoadBalanced(const master::TSDescriptorVector& ts_descs) {
   ZoneToDescMap zone_to_ts;
@@ -69,16 +79,16 @@ Status CatalogManagerUtil::IsLoadBalanced(const master::TSDescriptorVector& ts_d
                 << " for placement uuid " << entry.first;
 
       if (std_dev >= FLAGS_balancer_load_max_standard_deviation) {
-        return STATUS(IllegalState, Substitute("Load not balanced: deviation=$0 in $1 for "
-                                               "placement uuid $2.",
-                                               std_dev, zone.first, entry.first));
+        return STATUS(IllegalState, Format("Load not balanced: deviation=$0 in $1 for "
+                                           "placement uuid $2.",
+                                           SimpleDtoa(std_dev), zone.first, entry.first));
       }
     }
   }
   return Status::OK();
 }
 
-ReplicationInfoPB CatalogManagerUtil::GetTableReplicationInfo(
+Result<ReplicationInfoPB> CatalogManagerUtil::GetTableReplicationInfo(
     const scoped_refptr<const TableInfo>& table,
     const std::shared_ptr<const YsqlTablespaceManager>
         tablespace_manager,
@@ -95,15 +105,13 @@ ReplicationInfoPB CatalogManagerUtil::GetTableReplicationInfo(
     }
   }
 
-  // For system catalog tables, return cluster config replication info.
+  // For non-system tables, return table-level replication info if available.
   if (!table->is_system() && tablespace_manager) {
-    auto result = tablespace_manager->GetTableReplicationInfo(table);
-    if (!result.ok()) {
-      LOG(WARNING) << result.status();
-    } else if (*result) {
+    auto repl_info_opt = VERIFY_RESULT(tablespace_manager->GetTableReplicationInfo(table));
+    if (repl_info_opt) {
       VLOG(3) << "Returning table replication info obtained from pg_tablespace: "
-              << (*result)->ShortDebugString() << " for table " << table->id();
-      return **result;
+              << repl_info_opt->ShortDebugString() << " for table " << table->id();
+      return *repl_info_opt;
     }
   }
 
@@ -138,7 +146,7 @@ Status CatalogManagerUtil::AreLeadersOnPreferredOnly(
     }
 
     const auto replication_info =
-        GetTableReplicationInfo(table, tablespace_manager, cluster_replication_info);
+        VERIFY_RESULT(GetTableReplicationInfo(table, tablespace_manager, cluster_replication_info));
 
     std::unordered_set<std::string> accepting_leader_load;
 
@@ -157,7 +165,7 @@ Status CatalogManagerUtil::AreLeadersOnPreferredOnly(
         if (!accepting_leader_load.contains(replica.first)) {
           return STATUS(
               IllegalState,
-              Substitute("Tserver $0 not expected to have leader of tablet $1",
+              Format("Tserver $0 not expected to have leader of tablet $1",
                   replica.first, tablet->id()));
         }
       }
@@ -185,49 +193,6 @@ Status CatalogManagerUtil::GetPerZoneTSDesc(const TSDescriptorVector& ts_descs,
   return Status::OK();
 }
 
-bool CatalogManagerUtil::IsCloudInfoEqual(const CloudInfoPB& lhs, const CloudInfoPB& rhs) {
-  return (lhs.placement_cloud() == rhs.placement_cloud() &&
-          lhs.placement_region() == rhs.placement_region() &&
-          lhs.placement_zone() == rhs.placement_zone());
-}
-
-bool CatalogManagerUtil::DoesCloudInfoContainCloudInfo(const CloudInfoPB& lhs,
-                                                       const CloudInfoPB& rhs) {
-  if (!lhs.has_placement_cloud()) return true;
-  if (lhs.placement_cloud() != rhs.placement_cloud()) return false;
-  if (!lhs.has_placement_region()) return true;
-  if (lhs.placement_region() != rhs.placement_region()) return false;
-  if (!lhs.has_placement_zone()) return true;
-  return lhs.placement_zone() == rhs.placement_zone();
-}
-
-bool CatalogManagerUtil::DoesPlacementInfoContainCloudInfo(const PlacementInfoPB& placement_info,
-                                                           const CloudInfoPB& cloud_info) {
-  for (const auto& placement_block : placement_info.placement_blocks()) {
-    if (DoesCloudInfoContainCloudInfo(placement_block.cloud_info(), cloud_info)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool CatalogManagerUtil::DoesPlacementInfoSpanMultipleRegions(
-    const PlacementInfoPB& placement_info) {
-  int num_blocks = placement_info.placement_blocks_size();
-  if (num_blocks < 2) {
-    return false;
-  }
-  const auto& first_block = placement_info.placement_blocks(0).cloud_info();
-  for (int i = 1; i < num_blocks; ++i) {
-    const auto& cur_block = placement_info.placement_blocks(i).cloud_info();
-    if (first_block.placement_cloud() != cur_block.placement_cloud() ||
-        first_block.placement_region() != cur_block.placement_region()) {
-      return true;
-    }
-  }
-  return false;
-}
-
 Result<std::string> CatalogManagerUtil::GetPlacementUuidFromRaftPeer(
     const ReplicationInfoPB& replication_info, const consensus::RaftPeerPB& peer) {
   switch (peer.member_type()) {
@@ -241,8 +206,7 @@ Result<std::string> CatalogManagerUtil::GetPlacementUuidFromRaftPeer(
       // This peer is a read replica.
       std::vector<std::string> placement_uuid_matches;
       for (const auto& placement_info : replication_info.read_replicas()) {
-        if (CatalogManagerUtil::DoesPlacementInfoContainCloudInfo(
-                placement_info, peer.cloud_info())) {
+        if (PlacementInfoContainsCloudInfo(placement_info, peer.cloud_info())) {
           placement_uuid_matches.push_back(placement_info.placement_uuid());
         }
       }
@@ -367,7 +331,7 @@ Status CatalogManagerUtil::IsPlacementInfoValid(const PlacementInfoPB& placement
       cloud_info_string.insert(ci_string);
     } else {
       return STATUS(IllegalState,
-                    Substitute("Placement information specified should not contain duplicates. "
+                    Format("Placement information specified should not contain duplicates. "
                     "Given placement block: $0 is a duplicate", ci.ShortDebugString()));
     }
   }
@@ -395,7 +359,7 @@ Status CatalogManagerUtil::IsPlacementInfoValid(const PlacementInfoPB& placement
 
     if (!star_star_star && !c_star_star && !c_r_star && !c_r_z) {
       return STATUS(IllegalState,
-                        Substitute("Placement information specified should be prefixes."
+                        Format("Placement information specified should be prefixes."
                         "Given placement block: $0 isn't a prefix", pb.ShortDebugString()));
     }
   }
@@ -416,7 +380,7 @@ Status CatalogManagerUtil::IsPlacementInfoValid(const PlacementInfoPB& placement
         // pb1 shouldn't be prefix of pb2.
         if (CatalogManagerUtil::IsCloudInfoPrefix(pb1, pb2)) {
           return STATUS(IllegalState,
-                        Substitute("Placement information specified should not overlap. $0 and"
+                        Format("Placement information specified should not overlap. $0 and"
                         " $1 overlap. For instance, c1.r1.z1,c1.r1 is invalid while "
                         "c1.r1.z1,c1.r1.z2 is valid. Also note that c1.r1,c1.r1 is valid.",
                         pb1.ShortDebugString(), pb2.ShortDebugString()));
@@ -425,14 +389,69 @@ Status CatalogManagerUtil::IsPlacementInfoValid(const PlacementInfoPB& placement
     }
   }
 
-  int total_min_replica_count = 0;
-  for (auto& placement_block : placement_info.placement_blocks()) {
+  int64_t total_min_replica_count = 0;
+  for (const auto& placement_block : placement_info.placement_blocks()) {
     total_min_replica_count += placement_block.min_num_replicas();
   }
   if (total_min_replica_count > placement_info.num_replicas()) {
     return STATUS_FORMAT(IllegalState, "num_replicas ($0) should be greater than or equal to the "
         "total of replica counts specified in placement_info ($1).", placement_info.num_replicas(),
         total_min_replica_count);
+  }
+
+  RETURN_NOT_OK(ValidateMaxNumReplicasFields(placement_info));
+
+  return Status::OK();
+}
+
+Status CatalogManagerUtil::ValidateMaxNumReplicasFields(const PlacementInfoPB& placement_info) {
+  if (!PlacementInfoHasMaxNumReplicas(placement_info)) {
+    return Status::OK();
+  }
+
+  // Enforcing per-block maximums requires unambiguously attributing every tserver to a single
+  // placement block. Wildcard (partially-specified) blocks can overlap fully-qualified ones, so
+  // when any block has an explicit maximum, every block in the placement must be fully qualified
+  // and no block may be duplicated. Otherwise a tserver in a capped block could be attributed to
+  // an overlapping wildcard block, bypassing the cap.
+  int64_t total_max_replica_count = 0;
+  std::unordered_set<std::string> placement_ids;
+  for (const auto& placement_block : placement_info.placement_blocks()) {
+    const auto& cloud_info = placement_block.cloud_info();
+    if (IsWildcardCloudInfo(cloud_info)) {
+      return STATUS_FORMAT(
+          IllegalState,
+          "max_num_replicas is not supported in combination with wildcard placement blocks: $0",
+          placement_block.ShortDebugString());
+    }
+    if (!placement_ids.insert(TSDescriptor::generate_placement_id(cloud_info)).second) {
+      return STATUS_FORMAT(
+          IllegalState,
+          "max_num_replicas is not supported in combination with duplicate placement blocks: $0",
+          placement_block.ShortDebugString());
+    }
+    if (placement_block.has_max_num_replicas()) {
+      if (placement_block.max_num_replicas() < 1) {
+        return STATUS_FORMAT(
+            IllegalState, "max_num_replicas ($0) must be greater than or equal to 1",
+            placement_block.max_num_replicas());
+      }
+      if (placement_block.max_num_replicas() < placement_block.min_num_replicas()) {
+        return STATUS_FORMAT(
+            IllegalState,
+            "max_num_replicas ($0) must be greater than or equal to min_num_replicas ($1)",
+            placement_block.max_num_replicas(), placement_block.min_num_replicas());
+      }
+    }
+    total_max_replica_count += placement_block.has_max_num_replicas()
+        ? placement_block.max_num_replicas()
+        : placement_info.num_replicas();
+  }
+  if (total_max_replica_count < placement_info.num_replicas()) {
+    return STATUS_FORMAT(
+        IllegalState,
+        "num_replicas ($0) should be less than or equal to the total maximum replica count ($1).",
+        placement_info.num_replicas(), total_max_replica_count);
   }
 
   return Status::OK();
@@ -449,7 +468,7 @@ Status ValidateAndAddPreferredZone(
         cloud_info_str);
   }
 
-  if (!CatalogManagerUtil::DoesPlacementInfoContainCloudInfo(placement_info, cloud_info)) {
+  if (!CloudInfoMatchesPlacementInfo(cloud_info, placement_info)) {
     return STATUS_FORMAT(
         InvalidArgument, "Preferred zone '$0' not found in Placement info '$1'", cloud_info_str,
         placement_info);
@@ -538,6 +557,15 @@ Status CatalogManagerUtil::CheckValidLeaderAffinity(const ReplicationInfoPB& rep
   return Status::OK();
 }
 
+Result<bool> CatalogManagerUtil::GetIsTruncateTableDone(
+    const TableInfoPtr& table, IsTruncateTableDoneResponsePB* resp) {
+  LOG(INFO) << "Run IsTruncateTableDone for table id " << table->id();
+  TRACE("Locking table");
+  RETURN_NOT_OK(CheckIfTableDeletedOrNotVisibleToClient(table->LockForRead(),
+                                                        DCHECK_NOTNULL(resp)));
+  return !table->HasTasks(server::MonitoredTaskType::kTruncateTablet);
+}
+
 void CatalogManagerUtil::FillTableInfoPB(
     const TableId& table_id, const std::string& table_name, const TableType& table_type,
     const Schema& schema, uint32_t schema_version, const dockv::PartitionSchema& partition_schema,
@@ -562,31 +590,64 @@ void CatalogManagerUtil::FillTableInfoPB(
   pb->mutable_partition_schema()->CopyFrom(partition_schema);
 }
 
-Result<bool> CMPerTableLoadState::CompareReplicaLoads(
-    const TabletServerId &ts1, const TabletServerId &ts2) {
-  auto ts1_load = per_ts_replica_load_.find(ts1);
-  auto ts2_load = per_ts_replica_load_.find(ts2);
-  SCHECK(ts1_load != per_ts_replica_load_.end(), IllegalState,
-         Format("per_ts_replica_load_ does not contain $0", ts1));
-  SCHECK(ts2_load != per_ts_replica_load_.end(), IllegalState,
-         Format("per_ts_replica_load_ does not contain $0", ts2));
-
-  if (ts1_load->second != ts2_load->second) {
-    return ts1_load->second < ts2_load->second;
+size_t CatalogManagerUtil::GetReplicationFactor(const ReplicationInfoPB& replication_info) {
+  if (replication_info.has_live_replicas()) {
+    return GetNumReplicasOrGlobalReplicationFactor(replication_info.live_replicas());
   }
-
-  auto ts1_global_load = VERIFY_RESULT(global_load_state_->GetGlobalReplicaLoad(ts1));
-  auto ts2_global_load = VERIFY_RESULT(global_load_state_->GetGlobalReplicaLoad(ts2));
-
-  if (ts1_global_load == ts2_global_load) {
-    return ts1 < ts2;
-  }
-  return ts1_global_load < ts2_global_load;
+  return FLAGS_replication_factor;
 }
 
-void CMPerTableLoadState::SortLoad() {
-  Comparator comp(this);
-  std::sort(sorted_replica_load_.begin(), sorted_replica_load_.end(), comp);
+Status CMPerTableLoadState::Init(
+    const TSDescriptorVector& ts_descs,
+    const std::unordered_map<TabletServerId, uint32_t>& table_load) {
+  const size_t n = ts_descs.size();
+  uuids_.reserve(n);
+  table_load_.reserve(n);
+  global_load_.reserve(n);
+  for (const auto& ts : ts_descs) {
+    const auto& uuid = ts->permanent_uuid();
+    auto it = table_load.find(uuid);
+    SCHECK(it != table_load.end(), IllegalState,
+           Format("table_load does not contain $0", uuid));
+    uuids_.push_back(uuid);
+    table_load_.push_back(it->second);
+    global_load_.push_back(VERIFY_RESULT(global_load_state_->GetGlobalReplicaLoad(uuid)));
+  }
+  sorted_.resize(n);
+  std::iota(sorted_.begin(), sorted_.end(), 0);
+  std::sort(sorted_.begin(), sorted_.end(),
+            [this](size_t a, size_t b) { return LessLoaded(a, b); });
+  pos_.resize(n);
+  for (size_t p = 0; p < n; ++p) {
+    pos_[sorted_[p]] = p;
+  }
+  return Status::OK();
+}
+
+bool CMPerTableLoadState::LessLoaded(size_t a, size_t b) const {
+  if (table_load_[a] != table_load_[b]) {
+    return table_load_[a] < table_load_[b];
+  }
+  if (global_load_[a] != global_load_[b]) {
+    return global_load_[a] < global_load_[b];
+  }
+  return uuids_[a] < uuids_[b];
+}
+
+void CMPerTableLoadState::AddReplica(size_t idx) {
+  DCHECK_LT(idx, uuids_.size());
+  ++table_load_[idx];
+  ++global_load_[idx];
+  ++global_load_state_->per_ts_replica_load_[uuids_[idx]];
+  // The key only grew, so the entry can only move towards the loaded end.
+  size_t p = pos_[idx];
+  while (p + 1 < sorted_.size() && LessLoaded(sorted_[p + 1], idx)) {
+    sorted_[p] = sorted_[p + 1];
+    pos_[sorted_[p]] = p;
+    ++p;
+  }
+  sorted_[p] = idx;
+  pos_[idx] = p;
 }
 
 int32_t GetNumReplicasOrGlobalReplicationFactor(const PlacementInfoPB& placement_info) {
@@ -600,7 +661,8 @@ const BlacklistPB& GetBlacklist(const SysClusterConfigEntryPB& pb, bool blacklis
 
 Status ExecutePgsqlStatements(
     const std::string& database_name, const std::vector<std::string>& statements,
-    CatalogManagerIf& catalog_manager, CoarseTimePoint deadline, StdStatusCallback callback) {
+    CatalogManagerIf& catalog_manager, CoarseTimePoint deadline, StdStatusCallback callback,
+    std::string_view yb_internal_conn_kind) {
   SCHECK(!database_name.empty(), InvalidArgument, "Database name is empty");
   if (statements.empty()) {
     return Status::OK();
@@ -615,6 +677,9 @@ Status ExecutePgsqlStatements(
   for (const auto& statement : statements) {
     req.add_pgsql_statements(statement);
   }
+  if (!yb_internal_conn_kind.empty()) {
+    req.set_yb_internal_conn_kind(std::string(yb_internal_conn_kind));
+  }
 
   auto resp = std::make_shared<tserver::AdminExecutePgsqlResponsePB>();
   auto controller = std::make_shared<rpc::RpcController>();
@@ -624,7 +689,10 @@ Status ExecutePgsqlStatements(
       req, resp.get(), controller.get(), [controller, resp, cb = std::move(callback)]() {
         Status status = controller->status();
         if (status.ok() && resp->has_error()) {
-          status = StatusFromPB(resp->error().status());
+          // Underlying error code could be NetworkError from libpq. Convert it to IllegalState.
+          status = STATUS_FORMAT(
+              IllegalState, "Error executing pgsql statements: $0",
+              resp->error().status().message());
         }
         cb(status);
       });
@@ -634,6 +702,50 @@ Status ExecutePgsqlStatements(
 
 bool UseRelfilenodeForTableMatch(const SnapshotInfoPB& snapshot_pb) {
   return snapshot_pb.format_version() == kUseRelfilenodeFormatVersion;
+}
+
+Status CatalogManagerUtil::FillTableLoadState(
+    const scoped_refptr<TableInfo>& table_info,
+    std::unordered_map<TabletServerId, uint32_t>* per_ts_replica_load) {
+  auto tablets = VERIFY_RESULT(table_info->GetTabletsIncludeInactive());
+
+  for (const auto& tablet : tablets) {
+    // Ignore if tablet is not running.
+    {
+      auto tablet_lock = tablet->LockForRead();
+      if (!tablet_lock->is_running()) {
+        continue;
+      }
+    }
+    auto replica_locs = tablet->GetReplicaLocations();
+
+    for (const auto& loc : *replica_locs) {
+      // Ignore replica if not present in the tserver list passed.
+      auto it = per_ts_replica_load->find(loc.first);
+      if (it == per_ts_replica_load->end()) {
+        continue;
+      }
+      // Account for this load.
+      ++it->second;
+    }
+  }
+  return Status::OK();
+}
+
+Status ValidateVectorIndexBackend(const TableId& table_id, const SysTablesEntryPB& table) {
+  if (!table.has_index_info() || !table.index_info().has_vector_idx_options() ||
+      table.index_info().vector_idx_options().idx_type() != PgVectorIndexType::HNSW) {
+    return Status::OK();
+  }
+  const auto backend = table.index_info().vector_idx_options().hnsw().backend();
+  if (backend == HnswBackend::YB_HNSW_USEARCH || backend == HnswBackend::YB_HNSW_HNSWLIB) {
+    return Status::OK();
+  }
+  return STATUS(
+      NotSupported,
+      Format("Vector index $0 ($1) uses backend $2, which is no longer supported",
+             table.name(), table_id, HnswBackend_Name(backend)),
+      MasterError(MasterErrorPB::SNAPSHOT_FAILED));
 }
 
 } // namespace master

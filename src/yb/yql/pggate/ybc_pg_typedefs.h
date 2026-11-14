@@ -13,7 +13,11 @@
 // This module contains C definitions for all YugaByte structures that are used to exhange data
 // and metadata between Postgres and YBClient libraries.
 
-#pragma once
+// YB: include guard instead of pragma once: this header is installed into
+// the PostgreSQL server include directory, and pragma once does not
+// deduplicate identical copies of a header visible via two paths.
+#ifndef YB_YQL_PGGATE_YBC_PG_TYPEDEFS_H
+#define YB_YQL_PGGATE_YBC_PG_TYPEDEFS_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -58,6 +62,15 @@ YB_DEFINE_HANDLE_TYPE(PgTableDesc);
 
 // Handle to a memory context.
 YB_DEFINE_HANDLE_TYPE(PgMemctx);
+
+// Handle to a global view read scan.
+YB_DEFINE_HANDLE_TYPE(PgGlobalViewRead);
+
+// Handle to a distributed trace span context.
+YB_DEFINE_HANDLE_TYPE(OtelSpanContext);
+
+// Handle to a live distributed-trace span for a single executor plan node.
+YB_DEFINE_HANDLE_TYPE(OtelNodeSpan);
 
 // Represents STATUS_* definitions from src/postgres/src/include/c.h.
 #define YBC_STATUS_OK     (0)
@@ -200,8 +213,17 @@ typedef enum {
 typedef enum {
   kLowerPriorityRange,
   kHigherPriorityRange,
-  kHighestPriority
+  kHighestPriority,
+  // Pre-empted by any conflicting transaction, whichever priority range it belongs to.
+  kLowestPriority
 } YbcTxnPriorityRequirement;
+
+// Single key column value for YBCGetTabletForKey (used by yb_get_tablet_for_key).
+typedef struct {
+  const YbcPgTypeEntity *type_entity;
+  uint64_t datum;
+  bool is_null;
+} YbcPgKeyValue;
 
 // PostgreSQL can represent text strings up to 1 GB minus a four-byte header.
 static const int64_t kYBCMaxPostgresTextSizeBytes = 1024ll * 1024 * 1024 - 4;
@@ -210,6 +232,7 @@ static const int64_t kYBCMaxPostgresTextSizeBytes = 1024ll * 1024 * 1024 - 4;
 typedef unsigned int YbcPgOid;
 
 typedef uint64_t YbcReadPointHandle;
+#define YbcInvalidReadPointHandle 0
 
 const YbcPgTypeEntity *YBCPgFindTypeEntity(YbcPgOid type_oid);
 
@@ -285,32 +308,22 @@ typedef struct YbcPgExecOutParamValue {
 #endif
 } YbcPgExecOutParamValue;
 
+// Value of a rowmark field when no row mark is set.  A sentinel outside
+// RowMarkType is needed because 0 is a valid value (ROW_MARK_EXCLUSIVE).
+#define YBC_NO_ROW_MARK (-1)
+
 // Structure to hold the execution-control parameters.
 typedef struct YbcPgExecParameters {
-  // TODO(neil) Move forward_scan flag here.
-  // Scan parameters.
-  // bool is_forward_scan;
-
-  // LIMIT parameters for executing DML read.
-  // - limit_count is the value of SELECT ... LIMIT
-  // - limit_offset is value of SELECT ... OFFSET
-  // - limit_use_default: Although count and offset are pushed down to YugaByte from Postgres,
-  //   they are not always being used to identify the number of rows to be read from DocDB.
-  //   Full-scan is needed when further operations on the rows are not done by YugaByte.
+  // - plan_limit is the limit imposed by the upper plan, most commonly by the Limit node.
+  // - vector_limit is the limit to use in vector index scans.
   // - out_param is an output parameter of an execution while all other parameters are IN params.
   //
-  //   Examples:
-  //   o WHERE clause is not processed by YugaByte. All rows must be sent to Postgres code layer
-  //     for filtering before LIMIT is applied.
-  //   o ORDER BY clause is not processed by YugaByte. Similarly all rows must be fetched and sent
-  //     to Postgres code layer.
   // For now we only support one rowmark.
 
 #ifdef __cplusplus
-  uint64_t limit_count = 0;
-  uint64_t limit_offset = 0;
-  bool limit_use_default = true;
-  int rowmark = -1;
+  uint64_t plan_limit = 0;
+  uint64_t vector_limit = 0;
+  int rowmark = YBC_NO_ROW_MARK;
   // Cast these *_wait_policy fields to yb::WaitPolicy for C++ use. (2 is for yb::WAIT_ERROR)
   // Note that WAIT_ERROR has a different meaning between pg_wait_policy and docdb_wait_policy.
   // Please see the WaitPolicy enum in common.proto for details.
@@ -326,9 +339,8 @@ typedef struct YbcPgExecParameters {
   int yb_fetch_row_limit = 1024; // Default yb_fetch_row_limit in guc.c
   int yb_fetch_size_limit = 0; // Default yb_fetch_size_limit in guc.c
 #else
-  uint64_t limit_count;
-  uint64_t limit_offset;
-  bool limit_use_default;
+  uint64_t plan_limit;
+  uint64_t vector_limit;
   int rowmark;
   // Cast these *_wait_policy fields to LockWaitPolicy for C use.
   // Note that WAIT_ERROR has a different meaning between pg_wait_policy and docdb_wait_policy.
@@ -362,14 +374,25 @@ typedef struct {
   int collation_id;
 } YbcPgAttrValueDescriptor;
 
+// What the auxiliary value of a wait event holds, see YBCGetWaitEventAuxKind.
+typedef enum {
+  YB_ASH_AUX_NONE = 0,
+  // ash::PggateRPC value.
+  YB_ASH_AUX_PGGATE_RPC,
+  // OID of the relation which is read or written.
+  YB_ASH_AUX_RELATION_OID,
+} YbcAshAuxKind;
+
 typedef struct {
   uint32_t wait_event;
-  uint16_t rpc_code;
+  // Zero when the wait event has no auxiliary value. ash::PggateRPC::kNoRPC and kInvalidOid
+  // are both zero, so zero is also the unset value of either kind.
+  uint32_t aux;
 } YbcWaitEventInfo;
 
 typedef struct {
   uint32_t* wait_event;
-  uint16_t* rpc_code;
+  uint32_t* aux;
 } YbcWaitEventInfoPtr;
 
 typedef struct {
@@ -383,6 +406,13 @@ typedef struct {
   int (*CheckUserMap)(const char *, const char *, const char *, bool case_insensitive);
   /* pgstat.h */
   YbcWaitEventInfo (*PgstatReportWaitStart)(YbcWaitEventInfo);
+  YbcReadPointHandle (*GetCatalogSnapshotReadPoint)(YbcPgOid table_oid, bool create_if_not_exists);
+  /* replication origin */
+  uint16_t (*GetSessionReplicationOriginId)();
+  int64_t (*GetSessionReplicationOriginTimestamp)();
+  bool (*HasProcessableAbortInterrupt)();
+  /* xact.h */
+  bool (*IsInParallelMode)();
 } YbcPgCallbacks;
 
 typedef struct {
@@ -404,6 +434,16 @@ typedef struct {
   YbcPgAttrValueDescriptor *attrs;
 } YbcPgYBTupleIdDescriptor;
 
+// The values a primary key column of the indexed table is compared for equality with
+// (col = value, or col IN (values)) in a vector index search. The datums have the column's type.
+// Columns under a non-C collation are never passed: their quals aren't pushed down.
+typedef struct {
+  int attr_num;
+  const YbcPgTypeEntity *type_entity;
+  size_t nvalues;
+  const uint64_t *datums;
+} YbcPgVectorKeyColumn;
+
 typedef struct {
   const char *host;
   const char *cloud;
@@ -417,7 +457,7 @@ typedef struct {
 } YbcServerDescriptor;
 
 typedef struct {
-  bool is_primary;
+  bool is_key;
   bool is_hash;
 } YbcPgColumnInfo;
 
@@ -463,7 +503,10 @@ typedef struct {
   uint64_t read_ops;
   uint64_t writes;
   uint64_t read_wait;
+  // Rows the storage layer read (see PgsqlRequestMetricsPB).
   uint64_t rows_scanned;
+  // Rows the storage layer returned.
+  uint64_t rows_received;
 } YbcPgExecReadWriteStats;
 
 typedef struct {
@@ -498,6 +541,10 @@ typedef struct {
 typedef enum {
   YB_YQL_METRICS_CAPTURE_NONE = 0,
   YB_YQL_METRICS_CAPTURE_ALL = 1,
+  // List of metrics to capture for PGSS metrics:
+  // - kCountersForPgStatStatements, kEventStatsForPgStatStatements in tablet_metrics.cc
+  // - kRegularDBTickersForPgStatStatements in docdb_statistics.cc
+  YB_YQL_METRICS_CAPTURE_PGSS_METRICS = 2,
 } YbcPgMetricsCaptureType;
 
 typedef struct {
@@ -574,8 +621,19 @@ typedef enum {
   YB_YQL_PREFETCHER_TRUST_CACHE_AUTH,
   YB_YQL_PREFETCHER_TRUST_CACHE,
   YB_YQL_PREFETCHER_RENEW_CACHE_SOFT,
-  YB_YQL_PREFETCHER_RENEW_CACHE_HARD
+  YB_YQL_PREFETCHER_RENEW_CACHE_HARD,
+  // Serve the request only from what is already cached; if no cached response matches, fail
+  // instead of reading the catalog. Used to start a connection from an older catalog version that
+  // this node already holds.
+  YB_YQL_PREFETCHER_TRUST_CACHE_LOOKUP_ONLY
 } YbcPgSysTablePrefetcherCacheMode;
+
+// Mirrors YsqlCatalogPrefetchKindPB in pgsql_protocol.proto.
+typedef enum {
+  YB_YQL_PREFETCH_KIND_NONE = 0,
+  YB_YQL_PREFETCH_KIND_CONNECTION_START = 1,
+  YB_YQL_PREFETCH_KIND_HIGH_PRIORITY = 2,
+} YbcPgSysTablePrefetchKind;
 
 typedef struct {
   uint64_t read;
@@ -605,6 +663,19 @@ typedef enum {
   // Use a distributed transaction for full ACID semantics (common case).
   YB_TRANSACTIONAL
 } YbcPgTransactionSetting;
+
+typedef enum {
+  YB_PG_ON_CONFLICT_NONE = 0,
+  YB_PG_ON_CONFLICT_NOTHING = 1,
+  YB_PG_ON_CONFLICT_UPDATE = 2,
+} YbcPgOnConflictAction;
+
+typedef enum {
+  YB_PG_ON_CONFLICT_OUTCOME_UNKNOWN = 0,
+  YB_PG_ON_CONFLICT_OUTCOME_INSERTED = 1,
+  YB_PG_ON_CONFLICT_OUTCOME_UPDATED = 2,
+  YB_PG_ON_CONFLICT_OUTCOME_SKIPPED = 3,
+} YbcPgOnConflictOutcome;
 
 // Postgres WAL record pointer defined in Postgres' xlogdefs.h
 typedef uint64_t YbcPgXLogRecPtr;
@@ -637,12 +708,29 @@ typedef struct {
   const char *yb_lsn_type;
   uint64_t active_pid;
   bool expired;
+  bool allow_tables_without_primary_key;
+  bool detect_publication_changes_implicitly;
+  const char *bound_publication_name;
 } YbcReplicationSlotDescriptor;
+
+typedef struct {
+  const char *stream_id;
+  uint64_t confirmed_flush_lsn;
+  uint64_t restart_lsn;
+  uint32_t xmin;
+  uint64_t record_id_commit_time_ht;
+  uint64_t last_pub_refresh_time;
+  uint64_t active_pid;
+} YbcSlotEntryDescriptor;
 
 // Upon adding any more palloc'd members in the below struct, add logic to free it in
 // DeepFreeRecordBatch function of yb_virtual_wal_client.c.
 typedef struct {
   const char* column_name;
+  // When TEST_ysql_yb_enable_replication_slot_transactional_ddl is on, the column is identified by
+  // column_attr_num and column_name is NULL. Otherwise it is identified by column_name and
+  // column_attr_num is 0.
+  int column_attr_num;
   // Null indicates that the value is explicitly null while Omitted indicates that the value is
   // present but was just not sent from the CDC service due to the Replica Identity (CHANGE,
   // MODIFIED_COLUMNS_OLD_AND_NEW_IMAGES).
@@ -662,6 +750,7 @@ typedef enum {
   YB_PG_ROW_MESSAGE_ACTION_UPDATE = 4,
   YB_PG_ROW_MESSAGE_ACTION_DELETE = 5,
   YB_PG_ROW_MESSAGE_ACTION_DDL = 6,
+  YB_PG_ROW_MESSAGE_ACTION_PUBLICATION_REFRESH = 7,
 } YbcPgRowMessageAction;
 
 // Upon adding any more palloc'd members in the below struct, add logic to free it in
@@ -674,12 +763,24 @@ typedef struct {
   uint64_t commit_time;
   // The hybrid time of the commit. Used to set the correct read time for catalog changes.
   uint64_t commit_time_ht;
+  // The hybrid time of the record's intent write. Used as in_txn_limit when reading catalog
+  // tables after an interleaved DDL in the same transaction.
+  uint64_t record_time_ht;
   YbcPgRowMessageAction action;
   // Valid for DMLs and kPgInvalidOid for other (BEGIN/COMMIT) records.
   YbcPgOid table_oid;
   // Virtual LSN and xid generated by the virtual wal.
   YbcPgXLogRecPtr lsn;
   uint32_t xid;
+  // Replication origin id associated with the transaction.
+  uint32_t xrepl_origin_id;
+  // DocDB transaction id associated with the record.
+  bool has_docdb_txn_id;
+  char docdb_txn_id[37]; /* UUID string length (36) + null terminator */
+  // Subtransactions of the DocDB transaction rolled back to a savepoint, run length encoded as in
+  // SubtxnSetPB. Only set on BEGIN records.
+  uint32_t* aborted_subtxn_set;
+  int aborted_subtxn_set_size;
 } YbcPgRowMessage;
 
 // Upon adding any more palloc'd members in the below struct, add logic to free it in
@@ -689,23 +790,37 @@ typedef struct {
   YbcPgRowMessage* rows;
   bool needs_publication_table_list_refresh;
   uint64_t publication_refresh_time;
+  bool explicit_alter_publication_detected;
+  uint64_t publication_refresh_record_time;
+  char publication_refresh_txn_id[37]; /* UUID string length (36) + null terminator */
 } YbcPgChangeRecordBatch;
+
+typedef struct {
+  // Query id as seen on pg_stat_statements to identify identical normalized
+  // queries. There might be many queries with different root_request_id
+  // but with the same query_id.
+  uint64_t query_id;
+  // Plan hash from yb_pg_stat_plans. YB_ASH_DEFAULT_PLAN_ID for utility
+  // statements or when QPM is disabled.
+  uint64_t plan_id;
+} YbcAshQueryPlanPair;
 
 // A struct to store ASH metadata in PG's procarray
 typedef struct {
   // A unique id corresponding to a YSQL query in bytes.
   unsigned char root_request_id[16];
 
-  // Query id as seen on pg_stat_statements to identify identical
-  // normalized queries. There might be many queries with different
-  // root_request_id but with the same query_id.
-  uint64_t query_id;
+  // Query id and plan id pair for the currently executing query.
+  YbcAshQueryPlanPair qp;
 
   // pid of the YSQL/YCQL backend which is executing the query
   int32_t pid;
 
   // OID of database.
   uint32_t database_id;
+
+  // OID of current user.
+  uint32_t user_id;
 
   // If addr_family is AF_INET (ipv4) or AF_INET6 (ipv6), client_addr stores
   // the ipv4/ipv6 address and client_port stores the port of the PG process
@@ -754,7 +869,9 @@ typedef struct {
   // those RPCs. This will always be 0 for PG samples
   int64_t rpc_request_id;
 
-  // Auxiliary information about the sample.
+  // Auxiliary information about the sample, truncated to 15 characters. A TServer sample
+  // stores a tablet or table id. A PG sample stores the associated info based on the
+  // wait event in string format.
   char aux_info[16];
 
   // 32-bit wait event code of the sample.
@@ -837,6 +954,14 @@ typedef struct {
   const char** replicas;
   size_t replicas_count;
   bool is_hash_partitioned;
+  const char* tablet_state;
+  YbcPgOid pg_table_oid;
+  /* Tablet leader disk sizes from master; has_disk_size false when unavailable. */
+  bool has_disk_size;
+  int64_t sst_files_disk_size;
+  int64_t wal_files_disk_size;
+  int64_t uncompressed_sst_files_disk_size;
+  int64_t vector_index_disk_size;
 } YbcPgGlobalTabletsDescriptor;
 
 typedef struct {
@@ -889,7 +1014,11 @@ typedef struct {
   // The clone time in microseconds since the unix epoch (not a hybrid time).
   uint64_t clone_time;
   const char* src_db_name;
-  const char* src_owner;
+  // Raw role name (as stored in pg_authid.rolname) of the new database owner.
+  // ysql_dump consumes this via its --rename-owner option and quotes it via
+  // fmtId() at emission time, so this must be passed unquoted. The source DB
+  // owner is no longer carried on this struct: ysql_dump derives it itself
+  // from pg_database.datdba.
   const char* tgt_owner;
 } YbcCloneInfo;
 
@@ -969,6 +1098,12 @@ typedef struct {
   int num_lists;
 } YbcCatalogMessageLists;
 
+typedef struct {
+  YbcPgOid table_oid;
+  uint64_t mutations;
+  char* last_analyze_info;
+} YbcAutoAnalyzeInfo;
+
 typedef enum {
   /*
    * Taken from XClusterNamespaceInfoPB.XClusterRole in
@@ -981,49 +1116,8 @@ typedef enum {
   XCLUSTER_ROLE_AUTOMATIC_TARGET = 4,
 } YbcXClusterReplicationRole;
 
-typedef enum {
-  // Transaction control
-  YB_BEGIN_SUBTRANSACTION,
-  YB_END_SUBTRANSACTION,
-  YB_ACTIVATE_SUBTRANSACTION,
-  YB_ROLLBACK_TO_SUBTRANSACTION,
-  YB_COMMIT_TRANSACTION,
-
-  // Snapshot management
-  YB_GET_TRANSACTION_SNAPSHOT,
-  YB_CHANGE_TRANSACTION_SNAPSHOT,
-  YB_EXPORT_SNAPSHOT,
-  YB_IMPORT_SNAPSHOT,
-
-  // DDLs
-  YB_ENTER_DDL_TRANSACTION_MODE,
-  YB_EXIT_DDL_TRANSACTION_MODE,
-  YB_EXECUTE_DDL,
-
-  // Lock acquisition
-  YB_ACQUIRE_ADVISORY_LOCK,
-  YB_ACQUIRE_OBJECT_LOCK,
-
-  // Functions, stored procedures and utilities
-  YB_UNBATCHABLE_SQL_STMT_IN_SQL_FUNCTION,
-  YB_UNBATCHABLE_PL_STMT,
-  YB_UNBATCHABLE_SQL_STMT_IN_PL_FUNCTION,
-  YB_COPY_BATCH,
-
-  // Miscellaneous
-  YB_SWITCH_TO_DB_CATALOG_VERSION_MODE,
-  YB_CATALOG_TABLE_PREFETCH,
-  YB_END_OF_TOP_LEVEL_STMT,
-  YB_END_OPERATIONS_BUFFERING,
-
-  // Internal buffer control
-  YB_BUFFER_FULL,
-  YB_CONFLICTING_KEY_WRITE,
-  YB_CONFLICTING_READ,
-} YbcFlushReason;
-
 typedef struct {
-  YbcFlushReason reason;
+  uint8_t reason;
   uint64_t uintarg;
   YbcPgOid oidarg;
   const char* strarg1;
@@ -1047,10 +1141,84 @@ typedef struct {
   int effective_pggate_isolation_level;
   bool read_from_followers_enabled;
   int32_t follower_read_staleness_ms;
+  // Unix microseconds; see yb_origination_time in pg_yb_utils.c.
+  uint64_t origination_time;
 } YbcPgInitTransactionData;
+
+typedef struct {
+  bool is_region_local;
+  YbcPgOid tablespace_oid;
+} YbcPgTableLocalityInfo;
+
+// Decisions about the skip intents optimization for one operation on a relation. The optimization
+// applies only to a relation created, or with its storage swapped, in the current transaction, and
+// only while yb_enable_new_relation_fastpath_write is on. The two fields answer different
+// questions and must not be collapsed into one:
+//
+// - skip_intents: this operation bypasses the intents db. For a write that means the row goes
+//   straight to the regular db; for a read it means the intents db is not consulted, which is
+//   sound only because every write to the relation so far went to the regular db too. It depends
+//   on transaction state (nesting level, savepoints, whether the optimization was already
+//   disabled), so it can turn off partway through a transaction.
+//
+// - read_at_in_txn_limit: this operation must read at in_txn_limit rather than at
+//   the transaction read time. It depends only on the relation, so it holds for the whole
+//   transaction and stays set after skip_intents turns off. That is the point of keeping it
+//   separate: rows an earlier skip intents write put in the regular db sit above the transaction
+//   read time, and only a read at the in_txn_limit still sees them.
+//
+// Both are false for a relation the optimization can never apply to -- a colocated, temp or system
+// relation stays false even when it was created in the current transaction.
+//
+// skip_intents implies read_at_in_txn_limit.
+typedef struct {
+  bool skip_intents;
+  bool read_at_in_txn_limit;
+} YbcPgSkipIntentsOptimizationInfo;
+
+// For relations the optimization can never apply to, such as system catalogs.
+#define YB_SKIP_INTENTS_OPTIMIZATION_INFO_NONE ((YbcPgSkipIntentsOptimizationInfo){false, false})
+
+// Merge sort key information
+typedef struct {
+  // Position of the merge sort column in the index
+  uint16_t att_idx;
+  // Position of the merge sort column in the table
+  uint16_t value_idx;
+  int (*comparator)(uint64_t datum1, bool isnull1, uint64_t datum2, bool isnull2, void *sortstate);
+  void *sortstate;
+} YbcSortKey;
+
+typedef struct YbcCloudInfo {
+  const char *cloud;
+  const char *region;
+  const char *zone;
+} YbcCloudInfo;
+
+typedef struct YbcReplicationInfo {
+  int32_t num_live_replicas;
+  const YbcCloudInfo *live_replicas;
+  int32_t num_affinitized_leaders;
+  const YbcCloudInfo *affinitized_leaders;
+} YbcReplicationInfo;
+
+typedef uint64_t YbcIsExplicitlyLockedRowSkippedCheckHandle;
+
+typedef struct YbcIsExplicitlyLockedRowSkippedCheckHandleOptional {
+  bool has_value;
+  YbcIsExplicitlyLockedRowSkippedCheckHandle value;
+} YbcIsExplicitlyLockedRowSkippedCheckHandleOptional;
+
+typedef struct {
+  int num_rows;
+  int num_cols;
+  bool reached_size_limit;
+} YbcPgGvScanResult;
 
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
 
 #undef YB_DEFINE_HANDLE_TYPE
+
+#endif  // YB_YQL_PGGATE_YBC_PG_TYPEDEFS_H

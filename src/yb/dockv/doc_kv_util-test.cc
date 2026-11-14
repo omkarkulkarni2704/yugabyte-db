@@ -23,10 +23,13 @@
 
 #include "yb/rocksdb/util/random.h"
 
+#include "yb/util/format.h"
 #include "yb/util/monotime.h"
 #include "yb/util/random_util.h"
 #include "yb/util/size_literals.h"
 #include "yb/util/slice.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/tsan_util.h"
 
@@ -78,12 +81,12 @@ TEST(DocKVUtilTest, EncodeAndDecodeHybridTimeInKey) {
 
 TEST(DocKVUtilTest, AppendZeroEncodedStrToKey) {
   KeyBuffer buf("a"s);
-  AppendZeroEncodedStrToKey("bc", &buf);
+  AppendZeroEncodedStrToKey("bc", buf);
   ASSERT_EQ("abc", buf.ToStringBuffer());
   string str_with_embedded_zeros = "f";
   str_with_embedded_zeros.push_back('\x0');
   str_with_embedded_zeros.push_back('g');
-  AppendZeroEncodedStrToKey(str_with_embedded_zeros, &buf);
+  AppendZeroEncodedStrToKey(str_with_embedded_zeros, buf);
   ASSERT_EQ(7, buf.size());
   ASSERT_EQ('f', buf[3]);
   ASSERT_EQ('\x00', buf[4]);
@@ -93,7 +96,7 @@ TEST(DocKVUtilTest, AppendZeroEncodedStrToKey) {
 
 TEST(DocKVUtilTest, TerminateZeroEncodedKeyStr) {
   KeyBuffer buf("a"s);
-  TerminateZeroEncodedKeyStr(&buf);
+  TerminateZeroEncodedKeyStr(buf);
   ASSERT_EQ(3, buf.size());
   ASSERT_EQ('a', buf[0]);
   ASSERT_EQ('\x0', buf[1]);
@@ -147,8 +150,9 @@ Status NaiveDecodeEncodedStr(Slice* slice, string* result) {
     if (*p == END_OF_STRING) {
       ++p;
       if (p == end) {
-        return STATUS(Corruption, StringPrintf("Encoded string ends with only one \\0x%02x ",
-                                               END_OF_STRING));
+        return STATUS_FORMAT(
+            Corruption, "Encoded string ends with only one \\0x$0 ",
+            HexString(static_cast<uint8_t>(END_OF_STRING), 2));
       }
       if (*p == END_OF_STRING) {
         // Found two END_OF_STRING characters, this is the end of the encoded string.
@@ -162,10 +166,13 @@ Status NaiveDecodeEncodedStr(Slice* slice, string* result) {
         }
         ++p;
       } else {
-        return STATUS(Corruption, StringPrintf(
+        return STATUS_FORMAT(
+            Corruption,
             "Invalid sequence in encoded string: "
-            R"#(\0x%02x\0x%02x (must be either \0x%02x\0x%02x or \0x%02x\0x%02x))#",
-            END_OF_STRING, *p, END_OF_STRING, END_OF_STRING, END_OF_STRING, END_OF_STRING_ESCAPE));
+            R"#(\0x$0\0x$1 (must be either \0x$0\0x$0 or \0x$0\0x$2))#",
+            HexString(static_cast<uint8_t>(END_OF_STRING), 2),
+            HexString(static_cast<uint8_t>(*p), 2),
+            HexString(static_cast<uint8_t>(END_OF_STRING_ESCAPE), 2));
       }
     } else {
       if (result != nullptr) {
@@ -346,7 +353,7 @@ TEST(DocKVUtilTest, ZeroEncodingPerf) {
       },
       [&buffer](const Slice& str) {
         buffer.clear();
-        AppendZeroEncodedStrToKey(str, &buffer);
+        AppendZeroEncodedStrToKey(str, buffer);
       }
   );
 }
@@ -372,7 +379,7 @@ TEST(DocKVUtilTest, ComplementZeroEncodingPerf) {
       },
       [&buffer](const Slice& str) {
         buffer.clear();
-        AppendComplementZeroEncodedStrToKey(str, &buffer);
+        AppendComplementZeroEncodedStrToKey(str, buffer);
       }
   );
 }

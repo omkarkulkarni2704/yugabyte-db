@@ -54,6 +54,7 @@
 #include "yb/tablet/tablet-test-util.h"
 #include "yb/tablet/tablet.h"
 
+#include "yb/util/format.h"
 #include "yb/util/status_log.h"
 #include "yb/util/test_macros.h"
 #include "yb/util/test_util.h"
@@ -88,7 +89,7 @@ class TabletPushdownTest : public YBTabletTest {
     for (int i = 0; i < nrows_; i++) {
       QLAddInt32HashValue(&req, i);
       QLAddInt32ColumnValue(&req, kFirstColumnId + 1, i * 10);
-      QLAddStringColumnValue(&req, kFirstColumnId + 2, StringPrintf("%08d", i));
+      QLAddStringColumnValue(&req, kFirstColumnId + 2, ZeroPadded(i, 8));
       ASSERT_OK_FAST(writer.Write(&req));
     }
   }
@@ -103,15 +104,17 @@ class TabletPushdownTest : public YBTabletTest {
     condition->set_op(QLOperator::QL_OP_AND);
     QLAddInt32Condition(condition, column_id, QL_OP_GREATER_THAN_EQUAL, lower);
     QLAddInt32Condition(condition, column_id, QL_OP_LESS_THAN_EQUAL, upper);
-    QLReadRequestResult result;
+    ThreadSafeArena arena;
+    QLReadRequestResult result(arena);
     TransactionMetadataPB transaction;
     QLAddColumns(schema_, {}, &req);
     WriteBuffer rows_data(1024);
     EXPECT_OK(tablet()->HandleQLReadRequest(
-        docdb::ReadOperationData::FromReadTime(read_time), req, transaction, &result, &rows_data));
+        docdb::ReadOperationData::FromReadTime(read_time), LWQLReadRequestPB(&arena, req),
+        LWTransactionMetadataPB(&arena, transaction), &result, &rows_data));
 
-    ASSERT_EQ(QLResponsePB::YQL_STATUS_OK, result.response.status())
-        << "Error: " << result.response.error_message();
+    ASSERT_EQ(QLResponsePB::YQL_STATUS_OK, result.response->status())
+        << "Error: " << result.response->error_message();
 
     auto row_block = qlexpr::CreateRowBlock(
         QLClient::YQL_CLIENT_CQL, schema_, rows_data.ToBuffer());

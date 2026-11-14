@@ -54,7 +54,7 @@ class AsyncClonePgSchema : public RetrySpecificTSRpcTask {
   AsyncClonePgSchema(
       Master* master, ThreadPool* callback_pool, const std::string& permanent_uuid,
       const std::string& source_db_name, const std::string& target_db_name, HybridTime restore_time,
-      const std::string& source_owner, const std::string& target_owner,
+      const std::string& target_owner,
       ClonePgSchemaCallbackType callback, MonoTime deadline);
 
   server::MonitoredTaskType type() const override {
@@ -77,7 +77,6 @@ class AsyncClonePgSchema : public RetrySpecificTSRpcTask {
  private:
   std::string source_db_name_;
   std::string target_db_name_;
-  std::string source_owner_;
   std::string target_owner_;
   HybridTime restore_ht_;
   tserver::ClonePgSchemaResponsePB resp_;
@@ -86,7 +85,7 @@ class AsyncClonePgSchema : public RetrySpecificTSRpcTask {
 
 class AsyncClearMetacache : public RetrySpecificTSRpcTask {
  public:
-  using ClearMetacacheCallbackType = std::function<Status()>;
+  using ClearMetacacheCallbackType = std::function<Status(Status)>;
   AsyncClearMetacache(
       Master* master, ThreadPool* callback_pool, const std::string& permanent_uuid,
       const std::string& namespace_id, ClearMetacacheCallbackType callback);
@@ -101,6 +100,7 @@ class AsyncClearMetacache : public RetrySpecificTSRpcTask {
 
  protected:
   void HandleResponse(int attempt) override;
+  void Finished(const Status& status) override;
   bool SendRequest(int attempt) override;
   // Not associated with a tablet.
   TabletId tablet_id() const override { return TabletId(); }
@@ -128,6 +128,7 @@ class AsyncEnableDbConns : public RetrySpecificTSRpcTask {
 
  protected:
   void HandleResponse(int attempt) override;
+  void Finished(const Status& status) override;
   bool SendRequest(int attempt) override;
   // Not associated with a tablet.
   TabletId tablet_id() const override { return TabletId(); }

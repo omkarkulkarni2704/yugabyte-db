@@ -46,17 +46,19 @@
 #undef max
 #endif
 
+// TODO: forward declarations should be moved to "yb/rocksdb/rocksdb_fwd.h".
 namespace yb {
 
 class MemTracker;
 class PriorityThreadPool;
+class PriorityThreadPoolToken;
+using PriorityThreadPoolTokenPtr = std::shared_ptr<PriorityThreadPoolToken>;
 
 }
 
 namespace rocksdb {
 
 class Arena;
-class BoundaryValuesExtractor;
 class Cache;
 class CompactionFilter;
 class CompactionFilterFactory;
@@ -101,6 +103,12 @@ enum CompressionType : char {
   kLZ4HCCompression = 0x5,
   // zstd format is not finalized yet so it's subject to changes.
   kZSTDNotFinalCompression = 0x40,
+};
+
+// This should be in sync with enum values of CompressionType
+constexpr CompressionType kAllCompressionTypes[] = {
+  kNoCompression, kSnappyCompression, kZlibCompression, kBZip2Compression,
+  kLZ4Compression, kLZ4HCCompression, kZSTDNotFinalCompression
 };
 
 enum CompactionStyle : char {
@@ -608,6 +616,15 @@ struct ColumnFamilyOptions {
   // Dynamically changeable through SetOptions() API
   bool disable_auto_compactions;
 
+  // Tiered storage: index into DBOptions::db_paths that memtable flushes and
+  // auto-compaction outputs are written to. Default 0 (home disk) is
+  // backward-compatible with non-tiered deployments.
+  // The reconcile worker sets this via SetOptions() under the DB mutex when
+  // migrating a tablet to a different storage tier.
+  //
+  // Dynamically changeable through SetOptions() API
+  uint32_t target_path_id = 0;
+
   // DEPRECATED
   // Does not have any effect.
   bool purge_redundant_kvs_while_flush;
@@ -829,6 +846,7 @@ struct ColumnFamilyOptions {
   void Dump(Logger* log) const;
 };
 
+// False defers a memtable; an error fails the flush without persisting any selected memtables.
 using MemTableFilter = std::function<yb::Result<bool>(const MemTable&, bool)>;
 
 using IteratorReplacer =
@@ -836,6 +854,9 @@ using IteratorReplacer =
 
 using CompactionContextFactory = std::function<CompactionContextPtr(
     CompactionFeed* feed, const CompactionContextOptions& options)>;
+
+using CompactionFileExcluder = std::function<bool(const FileMetaData&)>;
+using CompactionFileExcluderPtr = std::shared_ptr<CompactionFileExcluder>;
 
 struct DBOptions {
   // Some functions that make it easier to optimize RocksDB
@@ -1326,6 +1347,17 @@ struct DBOptions {
   // DEFAULT: false
   bool fail_if_options_file_error;
 
+  // If false, DB::Open / CreateColumnFamily / SetOptions do not write the OPTIONS file.
+  // Existing OPTIONS files are left alone; nothing in the DB reads them.
+  //
+  // DEFAULT: true
+  bool persist_options_file;
+
+  // If true, the DB keeps no WAL: every write behaves as with WriteOptions::disableWAL, no WAL
+  // file is created, and WAL files left by an earlier open are deleted without replay. Writes are
+  // durable only once flushed, so the caller must be able to recover unflushed ones itself.
+  bool disable_wal = false;
+
   // Initial value for seqno generator.
   // Used only during creation of new DB.
   SequenceNumber initial_seqno = 0;
@@ -1339,7 +1371,7 @@ struct DBOptions {
   // Function that check if file is not eligible for a compaction. Actively used by
   // File TTL expiration to check max file size for compaction.
   // Supported only for level0 of universal style compactions.
-  std::shared_ptr<std::function<bool(const FileMetaData&)>> exclude_from_compaction;
+  std::shared_ptr<CompactionFileExcluder> exclude_from_compaction;
 
   // Invoked after memtable switched.
   std::shared_ptr<std::function<MemTableFilter()>> mem_table_flush_filter_factory;
@@ -1353,8 +1385,11 @@ struct DBOptions {
   // This RocksDB instance root mem tracker.
   std::shared_ptr<yb::MemTracker> mem_tracker;
 
-  // Specific mem tracker for block based tables created by this RocksDB instance.
+  // Specific mem tracker for block based table readers created by this RocksDB instance.
   std::shared_ptr<yb::MemTracker> block_based_table_mem_tracker;
+
+  // Specific mem tracker for block based table builders created by this RocksDB instance.
+  std::shared_ptr<yb::MemTracker> block_based_table_builder_mem_tracker;
 
   // Adds ability to modify iterator created for SST file.
   // For instance some additional filtering could be added.
@@ -1423,25 +1458,17 @@ class ReadFileFilter {
   virtual ~ReadFileFilter() {}
 };
 
-// Cache filter key produced from user key by particular transformer.
-struct FilterKeyCache {
-  explicit FilterKeyCache(Slice user_key) : filter_key(user_key) {}
-
-  Slice filter_key;
-  const void* transformer = nullptr;
-
-  void Reset(Slice user_key) {
-    filter_key = user_key;
-    transformer = nullptr;
-  }
-};
-
 struct QueryOptions;
+
+// Opaque per-iterator cache of the last-resolved fixed-size bloom filter block.
+// Defined in table/block_based_table_reader.cc; only ever passed by pointer here.
+struct FilterBlockCache;
 
 class IteratorFilter {
  public:
   virtual bool Filter(
-      const QueryOptions& options, Slice user_key, FilterKeyCache* cache, void* context) const = 0;
+      const QueryOptions& options, Slice user_key, FilterKeyCache* filter_key_cache,
+      FilterBlockCache* filter_cache, void* context) const = 0;
 
  protected:
   virtual ~IteratorFilter() = default;
@@ -1631,6 +1658,16 @@ struct FlushOptions {
   static constexpr int64_t kNeverIgnore = std::numeric_limits<int64_t>::max();
 
   int64_t ignore_if_flushed_after_tick = kNeverIgnore;
+
+  // Best-effort tag for observability (listeners, EVENT_LOG_v1, schedule VLOG(2) in `db_impl.cc`).
+  // Production DocDB/tablet code must pass an explicit reason via `FlushOptions(FlushReason)` (see
+  // `listener.h`). Default `kUnknown` is for legacy RocksDB tests and callers that intentionally
+  // omit a reason (often `kTestOnly` in YB tests).
+  FlushReason flush_reason = FlushReason::kUnknown;
+
+  FlushOptions() = default;
+
+  explicit FlushOptions(FlushReason reason) : flush_reason(reason) {}
 };
 
 // Get options based on some guidelines. Now only tune parameter based on

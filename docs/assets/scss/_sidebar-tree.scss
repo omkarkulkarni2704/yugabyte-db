@@ -77,7 +77,7 @@
         width: 10px;
         color: #6d7c88;
         height: 10px;
-        font-family: $font-awesome-font-name;
+        font-family: $td-font-awesome-font-name;
         font-weight: 700;
         transition: margin-right 0.2s linear;
         font-size: 11px;
@@ -192,6 +192,17 @@
               display: none;
             }
           }
+
+          // Inline group labels (Aeon nav). The Products heading is a section and keeps the full row.
+          &:not(.section) {
+            min-height: 0;
+            margin-bottom: 0;
+
+            > a {
+              padding-top: 12px;
+              padding-bottom: 4px;
+            }
+          }
         }
 
         > li > a {
@@ -299,7 +310,7 @@
 
             &::before {
               content: "\f0da";
-              font-family: $font-awesome-font-name;
+              font-family: $td-font-awesome-font-name;
               font-weight: 700;
               color: #97a5b0;
             }

@@ -68,6 +68,8 @@ class SnapshotCoordinatorContext {
       const std::unordered_map<std::string, SysRowEntryType>& objects,
       const google::protobuf::RepeatedPtrField<TableIdentifierPB>& tables) = 0;
 
+  virtual Status CheckNoYsqlDdlVerificationInProgress(const NamespaceId& namespace_id) const = 0;
+
   virtual void CleanupHiddenObjects(
       const ScheduleMinRestoreTime& schedule_min_restore_time, const LeaderEpoch& epoch) = 0;
 
@@ -75,7 +77,7 @@ class SnapshotCoordinatorContext {
 
   virtual Status Submit(std::unique_ptr<tablet::Operation> operation, int64_t leader_term) = 0;
 
-  virtual void PrepareRestore() = 0;
+  virtual void PrepareRestore(const TxnSnapshotRestorationId& restoration_id) = 0;
 
   virtual rpc::Scheduler& Scheduler() = 0;
 
@@ -88,6 +90,16 @@ class SnapshotCoordinatorContext {
   virtual Result<scoped_refptr<TableInfo>> GetTableById(const TableId& table_id) const = 0;
 
   virtual void AddPendingBackFill(const TableId& id) = 0;
+
+  // Advance per-DB OID counters past any in-use OIDs (including hidden tables).
+  // Used after PITR restore to prevent OID collisions with hidden tables.
+  //
+  // Note: PITR does NOT need to invalidate tserver OID caches. The caches are
+  // only inconsistent with master's allocator after ysql_dump paths (backup/
+  // restore, clone) that pin OIDs via binary_upgrade_set_next_heap_relfilenode.
+  // PITR restores sys catalog state via Raft; all OIDs in tserver caches were
+  // issued by the master allocator and remain consistent.
+  virtual Status AdvanceOidCounters(const NamespaceId& namespace_id) = 0;
 
   virtual ~SnapshotCoordinatorContext() = default;
 

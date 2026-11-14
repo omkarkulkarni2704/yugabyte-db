@@ -17,13 +17,23 @@
 #include "yb/rocksdb/table/block_based_table_internal.h"
 #include "yb/rocksdb/table/iterator_wrapper.h"
 #include "yb/rocksdb/table/meta_blocks.h"
+#include "yb/util/flags.h"
 #include "yb/util/slice.h"
+#include "yb/util/status_format.h"
+
+DEFINE_RUNTIME_bool(rocksdb_multi_level_index_range_cache_enabled, true,
+    "Enable per-iterator caching of the bottom-level (leaf) index block's internal key range. "
+    "When the next Seek's target falls in the cached range, the top-level index and intermediate "
+    "levels Seek is skipped and only the bottom-level block is re-positioned.");
+TAG_FLAG(rocksdb_multi_level_index_range_cache_enabled, advanced);
 
 namespace rocksdb {
 
 using namespace std::placeholders;
 
 namespace {
+
+using BlockIterWrapper = IteratorWrapperBase<BlockIter, /* kSkipLastEntry = */ false>;
 
 class DataBlockAwareIndexInternalIteratorBase : public DataBlockAwareIndexInternalIterator {
  public:
@@ -57,7 +67,7 @@ class DataBlockAwareIndexInternalIteratorImpl : public DataBlockAwareIndexIntern
  public:
   DataBlockAwareIndexInternalIteratorImpl(
       std::unique_ptr<InternalIterator> index_internal_iterator,
-      std::unique_ptr<TwoLevelIteratorState> data_iterator_state)
+      std::unique_ptr<TwoLevelBlockIteratorState> data_iterator_state)
       : index_internal_iterator_(std::move(index_internal_iterator)),
         data_iterator_state_(std::move(data_iterator_state)) {}
 
@@ -84,7 +94,7 @@ class DataBlockAwareIndexInternalIteratorImpl : public DataBlockAwareIndexIntern
   }
 
   std::unique_ptr<InternalIterator> const index_internal_iterator_;
-  std::unique_ptr<TwoLevelIteratorState> const data_iterator_state_;
+  std::unique_ptr<TwoLevelBlockIteratorState> const data_iterator_state_;
 };
 
 } // namespace
@@ -107,8 +117,8 @@ Result<std::string> BinarySearchIndexReader::GetMiddleKey() const {
 }
 
 DataBlockAwareIndexInternalIterator* BinarySearchIndexReader::NewDataBlockAwareIterator(
-    BlockIter* iter, std::unique_ptr<TwoLevelIteratorState> index_iterator_state,
-    std::unique_ptr<TwoLevelIteratorState> data_iterator_state, bool) {
+    BlockIter* iter, std::unique_ptr<TwoLevelBlockIteratorState> index_iterator_state,
+    std::unique_ptr<TwoLevelBlockIteratorState> data_iterator_state, bool) {
   return new DataBlockAwareIndexInternalIteratorImpl(
       std::unique_ptr<InternalIterator>(
           NewIterator(iter, std::move(index_iterator_state), /* total_order_seek = */ true)),
@@ -206,34 +216,121 @@ Result<std::string> HashIndexReader::GetMiddleKey() const {
 }
 
 DataBlockAwareIndexInternalIterator* HashIndexReader::NewDataBlockAwareIterator(
-    BlockIter* iter, std::unique_ptr<TwoLevelIteratorState> index_iterator_state,
-    std::unique_ptr<TwoLevelIteratorState> data_iterator_state, bool) {
+    BlockIter* iter, std::unique_ptr<TwoLevelBlockIteratorState> index_iterator_state,
+    std::unique_ptr<TwoLevelBlockIteratorState> data_iterator_state, bool) {
   return new DataBlockAwareIndexInternalIteratorImpl(
       std::unique_ptr<InternalIterator>(
           NewIterator(iter, std::move(index_iterator_state), /* total_order_seek = */ true)),
       std::move(data_iterator_state));
 }
 
+// Helpers for MultiLevelIterator::GetMiddleKey()
+namespace {
+
+using BlockIteratorWrapper = IteratorWrapperBase<BlockIter, /* kSkipLastEntry = */ false>;
+using BlockBoundaryRestarts = std::pair<uint32_t, uint32_t>;
+
+// Get the bounding restarts of an index or data block, restricted to the inclusive bounds
+// [lower_bound_key, upper_bound_key]. Bounds are resolved at restart granularity: the
+// returned restarts are the ones holding the boundary entries, so with a restart interval greater
+// than 1 the first restart can start below lower_bound_key. Empty range (no key >= lower_bound_key,
+// or no key <= upper_bound_key) is signaled by second < first.
+Result<BlockBoundaryRestarts> GetBlockBoundaryRestarts(
+    BlockIter* block_iter, Slice lower_bound_key, Slice upper_bound_key = Slice{}) {
+  if (DCHECK_NOTNULL(block_iter)->GetNumRestarts() == 0) {
+    // Not possible to have less than 1 restart at all, refer to the BlockBuilder's constructor.
+    return STATUS(Corruption, "Restarts number cannot be zero, this might be a data corruption!");
+  }
+
+  if (VLOG_IS_ON(3)) {
+    for (uint i = 0; i < block_iter->GetNumRestarts(); ++i) {
+      block_iter->SeekToRestart(i);
+      VLOG_WITH_FUNC(3) << "Restart " << i << ": " << block_iter->key().ToDebugHexString();
+    }
+  }
+
+  // Seek to lowest key restart.
+  if (!lower_bound_key.empty()) {
+    VLOG_WITH_FUNC(3) << "Input low key: " << lower_bound_key.ToDebugHexString();
+    block_iter->Seek(lower_bound_key);
+  } else {
+    block_iter->SeekToFirst();
+  }
+
+  RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek to lower bound entry");
+  if (!block_iter->Valid()) {
+    // lower_bound_key exceeds every key in this block: nothing here qualifies.
+    return BlockBoundaryRestarts{1, 0};
+  }
+
+  BlockBoundaryRestarts restarts;
+  restarts.first = block_iter->GetCurrentRestart();
+
+  if (upper_bound_key.empty()) {
+    restarts.second = block_iter->GetNumRestarts() - 1;
+    VLOG_WITH_FUNC(3) << yb::Format(
+        "Bound: [$0, $1], qualifying entries: $2, total entries: $3", restarts.first,
+        restarts.second, 1 + restarts.second - restarts.first, 1 + restarts.second);
+    return restarts;
+  }
+
+  // Seek lands on the first entry >= upper_bound_key under the block's comparator, so the only
+  // question left is whether it *is* the bound -- and comparator-equality is byte-equality for
+  // internal keys, hence compare() != 0 rather than an icmp call. Past the end of the block, the
+  // whole block qualifies.
+  block_iter->Seek(upper_bound_key);
+  RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek to upper bound entry");
+  if (block_iter->Valid() && block_iter->key().compare(upper_bound_key) != 0) {
+    block_iter->Prev();
+    RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to step back from upper bound entry");
+    if (!block_iter->Valid()) {
+      // upper_bound_key precedes every key in this block: nothing here qualifies.
+      return BlockBoundaryRestarts{1, 0};
+    }
+  }
+  restarts.second = block_iter->Valid() ?
+    block_iter->GetCurrentRestart() : block_iter->GetNumRestarts() - 1;
+
+  VLOG_WITH_FUNC(3) << yb::Format(
+      "Bound: [$0, $1], qualifying entries: $2, total entries: $3", restarts.first, restarts.second,
+      1 + restarts.second - restarts.first, 1 + restarts.second);
+  return restarts;
+}
+
+Result<Slice> GetValueAtRestartIndex(BlockIter* block_iter, uint32_t restart_idx) {
+  DCHECK_NOTNULL(block_iter)->SeekToRestart(restart_idx);
+  RETURN_NOT_OK_PREPEND(block_iter->status(), "Failed to seek");
+  if (!block_iter->Valid()) {
+    return STATUS(InternalError, "Failed to seek");
+  }
+  return block_iter->value();
+}
+
+}  // namespace
 
 class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase {
  public:
   static constexpr auto kIterChainInitialCapacity = 4;
 
   MultiLevelIterator(
-      std::unique_ptr<TwoLevelIteratorState> index_iterator_state,
-      std::unique_ptr<TwoLevelIteratorState> data_iterator_state, InternalIterator* top_level_iter,
-      uint32_t num_levels, bool need_free_top_level_iter)
-      : index_iterator_state_(std::move(index_iterator_state)),
+      std::unique_ptr<TwoLevelBlockIteratorState> index_iterator_state,
+      std::unique_ptr<TwoLevelBlockIteratorState> data_iterator_state, BlockIter* top_level_iter,
+      const Block* top_level_index_block, uint32_t num_levels, bool need_free_top_level_iter,
+      const Comparator* comparator)
+      : num_levels_(num_levels),
+        index_iterator_state_(std::move(index_iterator_state)),
         data_iterator_state_(std::move(data_iterator_state)),
         iter_(num_levels),
         index_block_handle_(num_levels - 1),
         bottom_level_iter_(iter_.data() + (num_levels - 1)),
+        comparator_(comparator),
+        top_level_index_block_(DCHECK_NOTNULL(top_level_index_block)),
         need_free_top_level_iter_(need_free_top_level_iter) {
     iter_[0].Set(top_level_iter);
   }
 
   ~MultiLevelIterator() {
-    IteratorWrapper* iter = iter_.data() + (need_free_top_level_iter_ ? 0 : 1);
+    auto* iter = iter_.data() + (need_free_top_level_iter_ ? 0 : 1);
     while (iter <= bottom_level_iter_) {
       iter->DeleteIter(false /* arena_mode */);
       ++iter;
@@ -247,28 +344,59 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
       return Entry();
     }
 
-    return DoSeek(std::bind(&IteratorWrapper::Seek, std::placeholders::_1, target));
+    // Fast path: if `target` falls in the cached bottom-level (leaf) index block's [low, high]
+    // range, skip the Seek on all higher-level iterators and only re-position the bottom-level
+    // iterator. The bottom-level block stays loaded (its handle is unchanged in
+    // index_block_handle_), so this avoids the top-level index Seek and any intermediate-level
+    // Seeks. See BottomBlockRangeCache below for the invariants (P1/P2/P3) that make this correct.
+    if (FLAGS_rocksdb_multi_level_index_range_cache_enabled &&
+        bottom_block_range_cache_.Valid() &&
+        Valid()) {
+      DebugCheckPositioned();
+      DebugCheckCacheHighBound();
+      if (bottom_block_range_cache_.Contains(*comparator_, target)) {
+        bottom_level_iter_->Seek(target);
+        if (bottom_level_iter_->Valid()) {
+          bottommost_positioned_iter_ = bottom_level_iter_;
+          DebugCheckFastPathMatchesDoSeek(target);
+          return Entry();
+        }
+      }
+    }
+
+    const auto& result =
+        DoSeek(std::bind(&BlockIterWrapper::Seek, std::placeholders::_1, target));
+    // Only maintain the range cache when the fast path can actually use it. When the flag is off
+    // this skips the two key copies in PopulateBottomBlockRangeCacheAfterSeek on every Seek, so a
+    // disabled flag adds no overhead beyond the flag check itself. Correctness across a runtime
+    // toggle is preserved because the cache is only made valid here (now gated) and is invalidated
+    // by InitSubIterator on any block reload; a cache left valid while disabled still describes the
+    // loaded leaf.
+    if (FLAGS_rocksdb_multi_level_index_range_cache_enabled) {
+      PopulateBottomBlockRangeCacheAfterSeek(target);
+    }
+    return result;
   }
 
   const KeyValueEntry& SeekToFirst() override {
-    return DoSeek(std::bind(&IteratorWrapper::SeekToFirst, std::placeholders::_1));
+    return DoSeek(std::bind(&BlockIterWrapper::SeekToFirst, std::placeholders::_1));
   }
 
   const KeyValueEntry& SeekToLast() override {
-    return DoSeek(std::bind(&IteratorWrapper::SeekToLast, std::placeholders::_1));
+    return DoSeek(std::bind(&BlockIterWrapper::SeekToLast, std::placeholders::_1));
   }
 
   const KeyValueEntry& Next() override {
     return DoMove(
-        std::bind(&IteratorWrapper::Next, std::placeholders::_1),
-        std::bind(&IteratorWrapper::SeekToFirst, std::placeholders::_1)
+        std::bind(&BlockIterWrapper::Next, std::placeholders::_1),
+        std::bind(&BlockIterWrapper::SeekToFirst, std::placeholders::_1)
     );
   }
 
   const KeyValueEntry& Prev() override {
     return DoMove(
-        std::bind(&IteratorWrapper::Prev, std::placeholders::_1),
-        std::bind(&IteratorWrapper::SeekToLast, std::placeholders::_1)
+        std::bind(&BlockIterWrapper::Prev, std::placeholders::_1),
+        std::bind(&BlockIterWrapper::SeekToLast, std::placeholders::_1)
     );
   }
 
@@ -282,7 +410,7 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
 
   Status status() const override {
     if (bottommost_positioned_iter_) {
-      const IteratorWrapper* iter = iter_.data();
+      const auto* iter = iter_.data();
       while (iter <= bottommost_positioned_iter_ && iter->iter()) {
         if (!iter->status().ok()) {
           return iter->status();
@@ -293,11 +421,152 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     return status_;
   }
 
-  void SetSubIterator(IteratorWrapper* iter_wrapper, InternalIterator* iter) {
-    if (iter_wrapper->iter() != nullptr) {
-      SaveError(iter_wrapper->status());
+  uint64_t TEST_GetNumDoSeekCalls() const { return num_do_seek_calls_; }
+
+  // Find the approximate middle key within the inclusive bounds [lower_bound_key, upper_bound_key].
+  // Entries are considered at restart granularity, so the returned key can start slightly
+  // below lower_bound_key when the restart interval is greater than 1 (see
+  // GetBlockBoundaryRestarts).
+  // Algorithm:
+  //   1. Start with the sequence of entries from the top-level index block.
+  //   2. Repeat until a midpoint is found or no more levels remain:
+  //      - If the sequence has 3 or more entries, return the midpoint entry.
+  //      - If the sequence has exactly 2 entries and more levels remain, descend to their blocks
+  //        (main and aux), replace the sequence with entries from those blocks in order, and
+  //        continue.
+  //      - If the sequence has exactly 1 entry and more levels remain, descend to its block,
+  //        replace the sequence with entries from that block, and continue.
+  //      - If at the data block level with 1 or 2 entries, stop. Incomplete lets
+  //        BlockBasedTable::GetMiddleKey fall back to Block::GetMiddleKey.
+  //   3. Return Incomplete if no midpoint is found (empty range, or 1-2 data-level entries).
+  yb::Result<std::string> GetMiddleKey(
+      Slice lower_bound_key, Slice upper_bound_key = Slice{}) const override {
+    VLOG_WITH_FUNC(3) << "Total levels: " << num_levels_;
+
+    // Owners for child block iterators that we may descend to.
+    std::unique_ptr<BlockIter> main_block_iter_holder;
+    std::unique_ptr<BlockIter> aux_block_iter_holder;
+
+    // Use our own iterator over the top-level index block instead of iter_[0], so GetMiddleKey does
+    // not reposition the shared iterator chain and break invariant P1 (see BottomBlockRangeCache).
+    std::unique_ptr<BlockIter> top_level_iter_holder(
+        top_level_index_block_->NewIndexBlockIterator(comparator_));
+    BlockIter* top_level_iter = top_level_iter_holder.get();
+
+    // Iterate from index top-level (0) up to and including the data blocks level (num_levels_).
+    for (int64_t cur_level = 0; cur_level <= num_levels_; ++cur_level) {
+      VLOG_WITH_FUNC(3) << "Level: " << cur_level;
+      auto* main_block_iter = cur_level == 0 ? top_level_iter : main_block_iter_holder.get();
+      auto* aux_block_iter = aux_block_iter_holder.get();
+
+      // TODO(tsplit): This algorithm determines the middle key at the granularity of block
+      // restarts and not records. A restart may contain several records (restart interval). This
+      // may lead to a bad approximation of the middle record key when:
+      //   1. The index block restart interval is greater than the default of 1
+      //   2. The middle key is obtained from a data block, where the default interval is 16
+      // We should add checks for the index block restart interval and handle data blocks better.
+
+      // Find the bounding restarts for the main block. The main block should contain the lower
+      // bound (the index routed us here); if it does not qualify under the upper bound either
+      // (second < first), there is no midpoint in this range.
+      const auto main_bounds = VERIFY_RESULT(
+          GetBlockBoundaryRestarts(main_block_iter, lower_bound_key, upper_bound_key));
+      if (main_bounds.second < main_bounds.first) {
+        return STATUS(Incomplete, "No qualifying entries in range for middle key");
+      }
+      // Number of entries in the main block.
+      auto num_main_entries = main_bounds.second - main_bounds.first + 1;
+      // Number of entries in the main block + aux block.
+      auto num_total_entries = num_main_entries;
+
+      BlockBoundaryRestarts aux_bounds;
+      if (aux_block_iter) {
+        // The aux block sits entirely above the main block, so the lower bound is satisfied by
+        // construction but the upper bound is not -- counting the whole block would inflate
+        // num_total_entries and let the midpoint land above upper_bound_key.
+        aux_bounds =
+            VERIFY_RESULT(GetBlockBoundaryRestarts(aux_block_iter, Slice{}, upper_bound_key));
+        if (aux_bounds.second < aux_bounds.first) {
+          // Nothing in the aux block qualifies. Drop it so the midpoint selection and the descent
+          // below behave as if there were no aux block at all.
+          aux_block_iter = nullptr;
+        } else {
+          DCHECK_EQ(aux_bounds.first, 0);
+          num_total_entries += aux_bounds.second - aux_bounds.first + 1;
+        }
+      }
+
+      // If more than 2 restarts exist across the main and aux block, find the restart in the
+      // middle.
+      if (num_total_entries > 2) {
+        const auto policy = cur_level == num_levels_ ?
+            MiddlePointPolicy::kMiddleHigh : MiddlePointPolicy::kMiddleLow;
+        auto middle_idx = Block::GetMiddlePointIndex(num_total_entries, policy);
+        bool main_has_middle = middle_idx < num_main_entries;
+        BlockIter* block_iter;
+        uint32_t restart_idx;
+        Slice middle_key;
+        if (main_has_middle) {
+          block_iter = main_block_iter;
+          restart_idx = main_bounds.first + middle_idx;
+        } else {
+          block_iter = DCHECK_NOTNULL(aux_block_iter);
+          restart_idx = aux_bounds.first + middle_idx - num_main_entries;
+        }
+        block_iter->SeekToRestart(restart_idx);
+        middle_key = block_iter->key();
+        VLOG_WITH_FUNC(3) << yb::Format(
+            "Middle key found in $0 block: restart: $1, key: $2",
+            main_has_middle ? "main" : "aux", restart_idx, middle_key.ToDebugHexString());
+        return middle_key.ToBuffer();
+      }
+
+      // If at last level, we cannot descend further. num_total_entries is 1 or 2 here (the >2
+      // case already returned). Break so the function returns Incomplete; GetMiddleKey uses
+      // that to fall back to the data-block middle-key path.
+      if (cur_level == num_levels_) {
+        break;
+      }
+
+      // Descend to the next level.
+      if (num_total_entries == 2) {
+        // If exactly two restarts exist across the main and aux block, descend to the two
+        // corresponding child blocks and load them as main and aux.
+        std::string main_handle;
+        std::string aux_handle;
+        if (num_main_entries == 2) {
+          main_handle = VERIFY_RESULT(GetValueAtRestartIndex(main_block_iter, main_bounds.first));
+          aux_handle = VERIFY_RESULT(GetValueAtRestartIndex(main_block_iter, main_bounds.second));
+        } else if (num_main_entries == 1) {
+          main_handle = VERIFY_RESULT(GetValueAtRestartIndex(main_block_iter, main_bounds.first));
+          aux_handle = VERIFY_RESULT(GetValueAtRestartIndex(aux_block_iter, aux_bounds.first));
+        } else {
+          main_handle = VERIFY_RESULT(GetValueAtRestartIndex(aux_block_iter, aux_bounds.first));
+          aux_handle = VERIFY_RESULT(GetValueAtRestartIndex(aux_block_iter, aux_bounds.second));
+        }
+        auto& iterator_state =
+            cur_level == num_levels_ - 1 ? data_iterator_state_ : index_iterator_state_;
+        main_block_iter_holder.reset(iterator_state->NewSecondaryIterator(main_handle));
+        aux_block_iter_holder.reset(iterator_state->NewSecondaryIterator(aux_handle));
+      } else if (num_total_entries == 1) {
+        // If exactly one restart exists, descend to the corresponding child block.
+        auto& iterator_state =
+            cur_level == num_levels_ - 1 ? data_iterator_state_ : index_iterator_state_;
+        std::string main_handle;
+        if (num_main_entries == 1) {
+          main_handle = VERIFY_RESULT(GetValueAtRestartIndex(main_block_iter, main_bounds.first));
+        } else {
+          main_handle = VERIFY_RESULT(GetValueAtRestartIndex(aux_block_iter, aux_bounds.first));
+        }
+        main_block_iter_holder.reset(iterator_state->NewSecondaryIterator(main_handle));
+        aux_block_iter_holder.reset();
+      } else {
+        break;
+      }
     }
-    iter_wrapper->Set(iter);
+
+    // Reached via break: last level with fewer than 3 entries, or zero qualifying entries.
+    return STATUS(Incomplete, "Insufficient number of entries");
   }
 
  private:
@@ -305,9 +574,68 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     if (status_.ok() && !s.ok()) status_ = s;
   }
 
+  void SetSubIterator(BlockIterWrapper* iter_wrapper, BlockIter* iter) {
+    if (iter_wrapper->iter() != nullptr) {
+      SaveError(iter_wrapper->status());
+    }
+    iter_wrapper->Set(iter);
+  }
+
+  // Debug-only: verify invariant P1 (positioned) directly.
+  void DebugCheckPositioned() const {
+#ifndef NDEBUG
+    for (uint32_t level = 0; level + 1 < num_levels_; ++level) {
+      DCHECK(iter_[level].Valid()) << "P1 violated: level " << level << " is not positioned";
+      DCHECK(iter_[level].value() == Slice(index_block_handle_[level]))
+          << "P1 violated: level " << level << " entry does not lead to the loaded child block";
+    }
+#endif
+  }
+
+  // Debug-only: verify invariant P2 (high bound) directly.
+  void DebugCheckCacheHighBound() const {
+#ifndef NDEBUG
+    if (bottom_block_range_cache_.Valid()) {
+      // The cache should only be populated when num_levels_ >= 2.
+      DCHECK_GE(num_levels_, 2u);
+      bottom_block_range_cache_.DebugCheckHighBound(*comparator_, (bottom_level_iter_ - 1)->key());
+    }
+#endif
+  }
+
+  // Debug-only cross-check of a fast-path hit: a full DoSeek must land on exactly the same entry,
+  // and must not move any ancestor. When the checks pass this DoSeek is a state no-op (ancestors
+  // re-seek onto their current entries), so debug builds exercise the same post-Seek state as
+  // release.
+  void DebugCheckFastPathMatchesDoSeek([[maybe_unused]] Slice target) {
+#ifndef NDEBUG
+    boost::container::small_vector<std::string, kIterChainInitialCapacity> ancestor_keys;
+    for (uint32_t level = 0; level + 1 < num_levels_; ++level) {
+      ancestor_keys.push_back(iter_[level].key().ToString());
+    }
+    const auto fast_path_key = bottom_level_iter_->key().ToBuffer();
+    const auto fast_path_value = bottom_level_iter_->value().ToBuffer();
+    DoSeek(std::bind(&BlockIterWrapper::Seek, std::placeholders::_1, target));
+    // This DoSeek is a cross-check, not a real one - undo its increment so num_do_seek_calls_
+    // reflects release behavior (a fast-path hit performs zero DoSeek).
+    --num_do_seek_calls_;
+    DCHECK(Valid()) << "DoSeek disagrees with fast path: expected a valid entry";
+    DCHECK_EQ(fast_path_key, bottom_level_iter_->key().ToBuffer())
+        << "Fast-path key differs from DoSeek";
+    DCHECK_EQ(fast_path_value, bottom_level_iter_->value().ToBuffer())
+        << "Fast-path value differs from DoSeek";
+    for (uint32_t level = 0; level + 1 < num_levels_; ++level) {
+      DCHECK_EQ(ancestor_keys[level], iter_[level].key().ToString())
+          << "Ancestor moved at level " << level
+          << ": the skipped Seek was not a no-op, P1/P2/P3 reasoning is broken";
+    }
+#endif
+  }
+
   template <typename F>
   const KeyValueEntry& DoSeek(F seek_function) {
-    IteratorWrapper* iter = iter_.data();
+    ++num_do_seek_calls_;
+    auto* iter = iter_.data();
     seek_function(iter);
     bottommost_positioned_iter_ = iter;
     while (iter < bottom_level_iter_ && iter->Valid()) {
@@ -322,8 +650,10 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
   template <typename F1, typename F2>
   const KeyValueEntry& DoMove(F1 move_function, F2 lower_levels_init_function) {
     DCHECK(Valid());
+    DebugCheckPositioned();
+
     // First try to move iterator starting with bottom level.
-    IteratorWrapper* iter = bottom_level_iter_;
+    auto* iter = bottom_level_iter_;
     move_function(iter);
     while (!iter->Valid() && iter > iter_.data()) {
       --iter;
@@ -343,9 +673,9 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     return Entry();
   }
 
-  void InitSubIterator(IteratorWrapper* parent_iter) {
+  void InitSubIterator(BlockIterWrapper* parent_iter) {
     DCHECK(parent_iter->Valid());
-    IteratorWrapper* sub_iter = parent_iter + 1;
+    auto* sub_iter = parent_iter + 1;
     std::string* child_index_block_handle =
         index_block_handle_.data() + (parent_iter - iter_.data());
     Slice handle = parent_iter->value();
@@ -353,12 +683,35 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
         && handle.compare(*child_index_block_handle) == 0) {
       // wrapper is already set to iterator for this handle, no need to change.
     } else {
+      // A different sub-block is being loaded; the cached bottom-block range no longer applies
+      // (the parent chain or the leaf itself is moving). This is the single choke point where a
+      // sub-block is (re)loaded, so invalidating here keeps the cache coherent (invariant P2).
+      bottom_block_range_cache_.Invalidate();
       // TODO(index_iter): consider updating existing iterator rather than recreating, measure
       // potential perf impact.
-      InternalIterator* iter = index_iterator_state_->NewSecondaryIterator(handle);
+      auto* iter = index_iterator_state_->NewSecondaryIterator(handle);
       handle.CopyToBuffer(child_index_block_handle);
       SetSubIterator(sub_iter, iter);
     }
+  }
+
+  // Populate the range cache for the currently-loaded bottom-level (leaf) index block (see
+  // BottomBlockRangeCache and its P2/P3 invariants). `low` is the just-resolved target (which
+  // must be in this block since DoSeek landed on bottom_level_iter_ via it); `high` is the parent
+  // iterator's current index key - the largest key this leaf covers.
+  void PopulateBottomBlockRangeCacheAfterSeek(Slice target) {
+    if (num_levels_ < 2 || bottommost_positioned_iter_ != bottom_level_iter_) {
+      // Single level (nothing to skip), or DoSeek didn't reach the bottom level (e.g. an upper
+      // level was invalid). Cache nothing.
+      bottom_block_range_cache_.Invalidate();
+      return;
+    }
+    auto* parent_iter = bottom_level_iter_ - 1;  // iter_[num_levels_ - 2]
+    if (!parent_iter->Valid()) {
+      bottom_block_range_cache_.Invalidate();
+      return;
+    }
+    bottom_block_range_cache_.Populate(target, parent_iter->key());
   }
 
   std::unique_ptr<InternalIterator> GetCurrentDataBlockIterator() const override {
@@ -373,21 +726,105 @@ class MultiLevelIterator final : public DataBlockAwareIndexInternalIteratorBase 
     return std::unique_ptr<InternalIterator>(data_iterator_state_->NewSecondaryIterator(value()));
   }
 
+  uint32_t num_levels_;
   // We maintain separate states for data and index iterator in order to prevent data sequential
   // reads and index sequential reads resetting each other readahead state.
   // Such scenario happens when we sequentially read data and using Seek, for example during
   // sampling data for YSQL ANALYZE query execution.
-  std::unique_ptr<TwoLevelIteratorState> const index_iterator_state_;
-  std::unique_ptr<TwoLevelIteratorState> const data_iterator_state_;
-  boost::container::small_vector<IteratorWrapper, kIterChainInitialCapacity> iter_;
+  std::unique_ptr<TwoLevelBlockIteratorState> const index_iterator_state_;
+  std::unique_ptr<TwoLevelBlockIteratorState> const data_iterator_state_;
+  boost::container::small_vector<BlockIterWrapper, kIterChainInitialCapacity> iter_;
   // If iter_[level] holds non-nullptr, then "index_block_handle_[level-1]" holds the
   // handle passed to index_iterator_state_->NewSecondaryIterator to create iter_[level].
   boost::container::small_vector<std::string, kIterChainInitialCapacity - 1> index_block_handle_;
-  IteratorWrapper* const bottom_level_iter_;
+  BlockIterWrapper* const bottom_level_iter_;
+  // Internal key comparator used by this index's BlockIters; used to compare the seek target
+  // against the cached range bounds consistently with how DoSeek selects blocks.
+  const Comparator* const comparator_;
+  // Non-owning pointer to the top-level index block that iter_[0] iterates over (owned by the
+  // MultiLevelIndexReader, which outlives this iterator). GetMiddleKey builds its own iterator over
+  // it so it does not reposition iter_[0] and break invariant P1.
+  const Block* const top_level_index_block_;
   bool need_free_top_level_iter_;
   Status status_ = Status::OK();
-  IteratorWrapper* bottommost_positioned_iter_ = nullptr;
+  BlockIterWrapper* bottommost_positioned_iter_ = nullptr;
+
+  // Test-only counter of DoSeek calls
+  uint64_t num_do_seek_calls_ = 0;
+
+  // BottomBlockRangeCache holds the cached internal-key range [low, high] of the bottom-level index
+  // block loaded into bottom_level_iter_ at the moment Populate() was last called; it is valid
+  // until Invalidate() is called.
+  // The Seek fast path uses it to skip the upper-level Seeks: when the target belongs to a valid
+  // BottomBlockRangeCache it re-seeks only bottom_level_iter_.
+  //
+  // (1) MultiLevelIterator maintains the following invariants between external operations:
+  //   P1 (positioned):      If MultiLevelIterator::Valid(), every iterator above the bottom level
+  //                         is positioned on the entry that leads to the bottom-level index block
+  //                         currently loaded into bottom_level_iter_ (the loaded index leaf).
+  //   P2 (high bound):      If the cache is valid, `high` is the parent's index key for the
+  //                         currently loaded index leaf - the largest key that leaf covers. Holds
+  //                         at every instant, not just between operations: InitSubIterator - the
+  //                         single place a sub-block is (re)loaded - invalidates the cache before
+  //                         loading, and SetSubIterator is private so no reload can bypass it.
+  //   P3 (low bound):       If the cache is valid, `low` is a target that a DoSeek already
+  //                         resolved into the loaded index leaf. Established by
+  //                         PopulateBottomBlockRangeCacheAfterSeek.
+  //
+  // (2) Why the fast path is correct: Valid() and P1 give ancestors -> the loaded index leaf; P2
+  // gives the largest key that leaf covers; P3 gives that `low` resolves into it. Seek() returns
+  // the first entry >= target, so at every level every entry before the one chosen for `low` is
+  // < low, and any target in [low, high] selects those same index entries. Skipping the ancestor
+  // Seeks therefore keeps all invariants, and a later Next()/Prev() ascends over a consistent
+  // chain.
+  class BottomBlockRangeCache {
+   public:
+    bool Valid() const { return valid_; }
+
+    // Returns true iff `target` falls in [low, high]. Precondition: the cache is valid (callers
+    // gate on Valid() before reaching here).
+    bool Contains(const Comparator& c, Slice target) const {
+      DCHECK(valid_) << "BottomBlockRangeCache should be valid";
+      // High bound first: the common miss in a forward scan is target > high.
+      return c.Compare(target, high_internal_key_) <= 0 &&
+             c.Compare(target, low_internal_key_) >= 0;
+    }
+
+    void Populate(Slice low_internal_key, Slice high_internal_key) {
+      low_internal_key.CopyToBuffer(&low_internal_key_);
+      high_internal_key.CopyToBuffer(&high_internal_key_);
+      valid_ = true;
+    }
+
+    void Invalidate() { valid_ = false; }
+
+    // Debug-only check for invariant P2: the cached high bound must still equal the parent's index
+    // key.
+    void DebugCheckHighBound(const Comparator& c, Slice parent_index_key) const {
+      DCHECK(valid_) << "BottomBlockRangeCache should be valid";
+      DCHECK(c.Compare(parent_index_key, high_internal_key_) == 0)
+          << "range cache high bound no longer matches the parent's index key (P2 violated)";
+    }
+
+   private:
+    // The P3 lower bound. It is target-anchored and is never lowered, so only forward
+    // (non-decreasing) targets can hit the fast path.
+    std::string low_internal_key_;
+    // The P2 high bound - the parent's index key for the cached index leaf, i.e. the largest key
+    // it covers.
+    std::string high_internal_key_;
+    bool valid_ = false;
+  };
+  BottomBlockRangeCache bottom_block_range_cache_;
 };
+
+uint64_t TEST_MultiLevelIndexIteratorNumDoSeekCalls(
+    const DataBlockAwareIndexInternalIterator* iter) {
+  // `iter` must be a MultiLevelIterator (e.g. from MultiLevelIndexReader::NewDataBlockAwareIterator
+  // for a multi-level index). The downcast lives here because MultiLevelIterator is defined only in
+  // this translation unit.
+  return down_cast<const MultiLevelIterator*>(iter)->TEST_GetNumDoSeekCalls();
+}
 
 Result<std::unique_ptr<MultiLevelIndexReader>> MultiLevelIndexReader::Create(
     RandomAccessFileReader* file, const Footer& footer, const uint32_t num_levels,
@@ -402,7 +839,7 @@ Result<std::unique_ptr<MultiLevelIndexReader>> MultiLevelIndexReader::Create(
 }
 
 InternalIterator* MultiLevelIndexReader::NewIterator(
-    BlockIter* iter, std::unique_ptr<TwoLevelIteratorState> index_iterator_state,
+    BlockIter* iter, std::unique_ptr<TwoLevelBlockIteratorState> index_iterator_state,
     const bool) {
   return NewDataBlockAwareIterator(
       iter, std::move(index_iterator_state), /* data_iterator_state = */ nullptr,
@@ -410,13 +847,13 @@ InternalIterator* MultiLevelIndexReader::NewIterator(
 }
 
 DataBlockAwareIndexInternalIterator* MultiLevelIndexReader::NewDataBlockAwareIterator(
-    BlockIter* iter, std::unique_ptr<TwoLevelIteratorState> index_iterator_state,
-    std::unique_ptr<TwoLevelIteratorState> data_iterator_state, bool) {
-  InternalIterator* top_level_iter = top_level_index_block_->NewIndexBlockIterator(
+    BlockIter* iter, std::unique_ptr<TwoLevelBlockIteratorState> index_iterator_state,
+    std::unique_ptr<TwoLevelBlockIteratorState> data_iterator_state, bool) {
+  auto* top_level_iter = top_level_index_block_->NewIndexBlockIterator(
       comparator_.get(), iter, /* total_order_seek = */ true);
   return new MultiLevelIterator(
-      std::move(index_iterator_state), std::move(data_iterator_state), top_level_iter, num_levels_,
-      top_level_iter != iter);
+      std::move(index_iterator_state), std::move(data_iterator_state), top_level_iter,
+      top_level_index_block_.get(), num_levels_, top_level_iter != iter, comparator_.get());
 }
 
 Result<std::string> MultiLevelIndexReader::GetMiddleKey() const {

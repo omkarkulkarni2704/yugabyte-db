@@ -64,6 +64,32 @@ message CDCStreamInfoPB {
 
   // Field to store all the metadata related to a CDC stream.
   optional CDCStreamInfoOptionsPB cdc_stream_info_options = 14;
+
+  // This field controls if tables without primary key will be polled by the CDC
+  // stream.
+  optional bool allow_tables_without_primary_key = 15 [ default = false ];
+
+  // This field decides whether the slot will use pub refresh mechanism or mechanism to poll sys
+  // catalog tablet for detecting changes to publications.
+  optional bool detect_publication_changes_implicitly = 16 [default = false];
+
+  // This field decides whether the slot is an internal LISTEN/NOTIFY notifications stream.
+  optional bool is_notification_slot = 17 [default = false];
+
+  // See SysCDCStreamEntryPB.xcluster_use_target_applied_filter.
+  optional bool xcluster_use_target_applied_filter = 18 [default = false];
+
+  // See SysCDCStreamEntryPB.xcluster_is_wal_anchor.
+  optional bool xcluster_is_wal_anchor = 19 [default = false];
+
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_publications_bound_stream.
+  optional bool cdcsdk_ysql_publications_bound_stream = 20 [default = false];
+
+  // See SysCDCStreamEntryPB.cdcsdk_ysql_bound_publication_name.
+  optional string cdcsdk_ysql_bound_publication_name = 21;
+
+  // See SysCDCStreamEntryPB.xcluster_bootstrap_info.
+  optional XClusterStreamBootstrapInfoPB xcluster_bootstrap_info = 22;
 }
 
 message ValidateReplicationInfoRequestPB {
@@ -139,6 +165,15 @@ message IsObjectPartOfXReplResponsePB {
   // The error, if an error occurred with this request.
   optional MasterErrorPB error = 1;
   required bool is_object_part_of_xrepl = 2;
+}
+
+message IsNamespacePartOfCDCSDKRequestPB {
+  optional string namespace_id = 1;
+}
+
+message IsNamespacePartOfCDCSDKResponsePB {
+  optional MasterErrorPB error = 1;
+  optional bool is_namespace_part_of_cdcsdk = 2;
 }
 
 message GetCDCStreamRequestPB {
@@ -426,13 +461,16 @@ message IsSetupNamespaceReplicationWithBootstrapDoneResponsePB {
 message ProducerSplitTabletInfoPB {
   required bytes tablet_id = 1;
 
-  required bytes new_tablet1_id = 2;
+  // Fields describing a 2-way split.
+  required bytes DEPRECATED_new_tablet1_id = 2;
+  required bytes DEPRECATED_new_tablet2_id = 3;
+  required bytes DEPRECATED_split_partition_key = 4;
+  required bytes DEPRECATED_split_encoded_key = 5;
 
-  required bytes new_tablet2_id = 3;
-
-  required bytes split_partition_key = 4;
-
-  required bytes split_encoded_key = 5;
+  // Vectorized fields for an N-way split.
+  repeated bytes new_tablet_ids = 6;
+  repeated bytes split_partition_keys = 7;
+  repeated bytes split_encoded_keys = 8;
 }
 
 message UpdateConsumerOnProducerSplitRequestPB {
@@ -521,11 +559,23 @@ message InsertPackedSchemaForXClusterTargetRequestPB {
   // and we also need to specify the colocation_id.
   optional bytes table_id = 1;
   optional SchemaPB packed_schema = 2;
-  optional uint32 current_schema_version = 3;
+  optional uint32 current_consumer_schema_version = 3;
   optional uint32 colocation_id = 4;
 }
 
 message InsertPackedSchemaForXClusterTargetResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+message HandleNewSchemaForAutomaticXClusterTargetRequestPB {
+  optional bytes table_id = 1;
+  optional string replication_group_id = 2;
+  optional string stream_id = 3;
+  optional uint32 producer_schema_version = 4;
+  optional SchemaPB schema = 5;
+}
+
+message HandleNewSchemaForAutomaticXClusterTargetResponsePB {
   optional MasterErrorPB error = 1;
 }
 
@@ -579,6 +629,10 @@ message GetTableSchemaFromSysCatalogResponsePB {
 
   // Table schema version
   optional uint32 version = 3;
+
+  // Schema name of the table, fetched authoritatively from pg_namespace.
+  // Should only be used by CDC.
+  optional string pgschema_name = 4;
 }
 
 message XClusterReportNewAutoFlagConfigVersionRequestPB {
@@ -587,15 +641,6 @@ message XClusterReportNewAutoFlagConfigVersionRequestPB {
 }
 
 message XClusterReportNewAutoFlagConfigVersionResponsePB {
-  optional MasterErrorPB error = 1;
-}
-
-message YsqlBackfillReplicationSlotNameToCDCSDKStreamRequestPB {
-  optional bytes stream_id = 1;
-  optional string cdcsdk_ysql_replication_slot_name = 2;
-}
-
-message YsqlBackfillReplicationSlotNameToCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
 }
 
@@ -661,6 +706,30 @@ message XClusterEnsureSequenceUpdatesAreInWalResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message XClusterStopPersistingRequestPB {
+  repeated string namespace_ids = 1;
+}
+
+message XClusterStopPersistingResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+message XClusterStartPersistingRequestPB {
+  repeated string namespace_ids = 1;
+}
+
+message XClusterStartPersistingResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+message XClusterGetPersistenceBlockMapRequestPB {
+}
+
+message XClusterGetPersistenceBlockMapResponsePB {
+  optional MasterErrorPB error = 1;
+  optional SysPersistenceBlockMapEntryPB persistence_block_map = 2;
+}
+
 message GetXClusterStreamsRequestPB {
   required string replication_group_id = 1;
   required string namespace_id = 2;
@@ -672,6 +741,10 @@ message GetXClusterStreamsRequestPB {
   // Only one of the following fields should be set. If both are empty, return all tables.
   repeated TableInfo table_infos = 3;
   repeated bytes source_table_ids = 4;
+
+  // Creates a new stream if no stream is found and a WAL_ANCHOR stream exists for this table.
+  // Requires source_table_ids to be set as well.
+  optional bool create_stream_if_missing = 5;
 }
 
 message GetXClusterStreamsResponsePB {
@@ -759,6 +832,29 @@ message RepairOutboundXClusterReplicationGroupRemoveTableResponsePB {
   optional MasterErrorPB error = 1;
 }
 
+message DeleteXClusterWalAnchorStreamsRequestPB {
+  optional string replication_group_id = 1;
+  repeated bytes source_table_ids = 2;
+}
+
+message DeleteXClusterWalAnchorStreamsResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+// Sent by the tserver that ran BootstrapProducer, after it has written the checkpoints to
+// cdc_state.
+message RecordXClusterStreamBootstrapInfoRequestPB {
+  message StreamInfoPB {
+    optional bytes stream_id = 1;
+    repeated bytes checkpointed_tablet_ids = 2;
+  }
+  repeated StreamInfoPB streams = 1;
+}
+
+message RecordXClusterStreamBootstrapInfoResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
 message GetXClusterOutboundReplicationGroupsRequestPB {
   optional string namespace_id = 1;
 }
@@ -801,7 +897,8 @@ message GetUniverseReplicationInfoResponsePB {
   optional MasterErrorPB error = 1;
 
   optional XClusterReplicationType replication_type = 2;
-  optional string source_master_addresses = 3;
+  optional string DEPRECATED_source_master_addresses = 3;
+  repeated HostPortPB source_master_addrs = 7;
 
   message TableInfoPB {
     required string target_table_id = 1;
@@ -817,6 +914,28 @@ message GetUniverseReplicationInfoResponsePB {
 
   repeated DbScopedInfoPB db_scoped_infos = 5;
   optional bool automatic_ddl_mode = 6; // [default = false]
+}
+
+message PrepareReplicationSlotsForTransactionalDDLRequestPB {
+  // The replication slot to prepare. If not set, then all replication slots that detect
+  // publication changes implicitly are prepared.
+  optional string replication_slot_name = 1;
+}
+
+message PrepareReplicationSlotsForTransactionalDDLResponsePB {
+  message SlotPB {
+    optional string replication_slot_name = 1;
+  }
+
+  message SkippedSlotPB {
+    optional string replication_slot_name = 1;
+    optional string reason = 2;
+  }
+
+  optional MasterErrorPB error = 1;
+  // The prepared replication slots.
+  repeated SlotPB slots = 2;
+  repeated SkippedSlotPB skipped_slots = 3;
 }
 
 message DisableDynamicTableAdditionOnCDCSDKStreamRequestPB {
@@ -842,7 +961,31 @@ message ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB {
 
 message ValidateAndSyncCDCStateEntriesForCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
-  repeated string updated_tablet_entries = 2;
+  repeated string updated_tablet_entries = 2 [ deprecated = true ];
+  repeated string deleted_tablet_entries = 3;
+}
+
+message CleanupStaleCDCStreamsRequestPB {
+  optional bool dry_run = 1 [default = false];
+}
+
+message CleanupStaleCDCStreamsResponsePB {
+  message StaleEntryPB {
+    message TablePB {
+      optional bytes table_id = 1;
+      optional string table_name = 2;
+    }
+
+    optional string tablet_id = 1;
+    optional bytes stream_id = 2;
+    optional bytes colocated_table_id = 3;
+    optional string reason = 4;
+    repeated TablePB tables = 5;
+  }
+
+  optional MasterErrorPB error = 1;
+  repeated StaleEntryPB stale_entries = 2;
+  repeated StaleEntryPB deleted_entries = 3;
 }
 
 message RemoveTablesFromCDCSDKStreamRequestPB {
@@ -852,6 +995,24 @@ message RemoveTablesFromCDCSDKStreamRequestPB {
 
 message RemoveTablesFromCDCSDKStreamResponsePB {
   optional MasterErrorPB error = 1;
+}
+
+message XClusterFailoverRequestPB {
+  optional string replication_group_id = 1;
+}
+
+message XClusterFailoverResponsePB {
+  optional MasterErrorPB error = 1;
+}
+
+message IsXClusterFailoverDoneRequestPB {
+  optional string replication_group_id = 1;
+}
+
+message IsXClusterFailoverDoneResponsePB {
+  optional MasterErrorPB error = 1;
+  optional bool done = 2;
+  optional AppStatusPB failover_error = 3;
 }
 
 service MasterReplication {
@@ -867,6 +1028,8 @@ service MasterReplication {
   rpc ListCDCStreams(ListCDCStreamsRequestPB) returns (ListCDCStreamsResponsePB);
   rpc IsObjectPartOfXRepl(IsObjectPartOfXReplRequestPB)
       returns (IsObjectPartOfXReplResponsePB);
+  rpc IsNamespacePartOfCDCSDK(IsNamespacePartOfCDCSDKRequestPB)
+      returns (IsNamespacePartOfCDCSDKResponsePB);
   rpc GetCDCStream(GetCDCStreamRequestPB) returns (GetCDCStreamResponsePB);
   rpc GetCDCDBStreamInfo(GetCDCDBStreamInfoRequestPB) returns (GetCDCDBStreamInfoResponsePB);
   rpc UpdateCDCStream (UpdateCDCStreamRequestPB) returns (UpdateCDCStreamResponsePB);
@@ -908,6 +1071,9 @@ service MasterReplication {
       returns (InsertHistoricalColocatedSchemaPackingResponsePB);
   rpc InsertPackedSchemaForXClusterTarget(InsertPackedSchemaForXClusterTargetRequestPB)
       returns (InsertPackedSchemaForXClusterTargetResponsePB);
+  rpc HandleNewSchemaForAutomaticXClusterTarget(
+      HandleNewSchemaForAutomaticXClusterTargetRequestPB)
+      returns (HandleNewSchemaForAutomaticXClusterTargetResponsePB);
 
   rpc GetUniverseReplications(GetUniverseReplicationsRequestPB)
       returns (GetUniverseReplicationsResponsePB);
@@ -928,11 +1094,6 @@ service MasterReplication {
       XClusterReportNewAutoFlagConfigVersionRequestPB)
       returns (XClusterReportNewAutoFlagConfigVersionResponsePB);
 
-  // Backfill a replication slot name to an existing CDCSDK stream.
-  rpc YsqlBackfillReplicationSlotNameToCDCSDKStream(
-      YsqlBackfillReplicationSlotNameToCDCSDKStreamRequestPB)
-      returns (YsqlBackfillReplicationSlotNameToCDCSDKStreamResponsePB);
-
   // xClusterOutboundReplicationGroup RPCs.
   rpc XClusterCreateOutboundReplicationGroup(
       XClusterCreateOutboundReplicationGroupRequestPB)
@@ -950,6 +1111,12 @@ service MasterReplication {
       returns (IsXClusterBootstrapRequiredResponsePB);
   rpc XClusterEnsureSequenceUpdatesAreInWal(XClusterEnsureSequenceUpdatesAreInWalRequestPB)
       returns (XClusterEnsureSequenceUpdatesAreInWalResponsePB);
+  rpc XClusterStopPersisting(XClusterStopPersistingRequestPB)
+      returns (XClusterStopPersistingResponsePB);
+  rpc XClusterStartPersisting(XClusterStartPersistingRequestPB)
+      returns (XClusterStartPersistingResponsePB);
+  rpc XClusterGetPersistenceBlockMap(XClusterGetPersistenceBlockMapRequestPB)
+      returns (XClusterGetPersistenceBlockMapResponsePB);
   rpc GetXClusterStreams(GetXClusterStreamsRequestPB)
       returns (GetXClusterStreamsResponsePB);
   rpc RepairOutboundXClusterReplicationGroupAddTable(
@@ -958,6 +1125,10 @@ service MasterReplication {
   rpc RepairOutboundXClusterReplicationGroupRemoveTable(
       RepairOutboundXClusterReplicationGroupRemoveTableRequestPB)
       returns (RepairOutboundXClusterReplicationGroupRemoveTableResponsePB);
+  rpc DeleteXClusterWalAnchorStreams(DeleteXClusterWalAnchorStreamsRequestPB)
+      returns (DeleteXClusterWalAnchorStreamsResponsePB);
+  rpc RecordXClusterStreamBootstrapInfo(RecordXClusterStreamBootstrapInfoRequestPB)
+      returns (RecordXClusterStreamBootstrapInfoResponsePB);
   rpc GetXClusterOutboundReplicationGroups(
       GetXClusterOutboundReplicationGroupsRequestPB)
       returns (GetXClusterOutboundReplicationGroupsResponsePB);
@@ -985,7 +1156,18 @@ service MasterReplication {
   rpc ValidateAndSyncCDCStateEntriesForCDCSDKStream(
       ValidateAndSyncCDCStateEntriesForCDCSDKStreamRequestPB)
       returns (ValidateAndSyncCDCStateEntriesForCDCSDKStreamResponsePB);
+  rpc CleanupStaleCDCStreams(CleanupStaleCDCStreamsRequestPB)
+      returns (CleanupStaleCDCStreamsResponsePB);
+  rpc PrepareReplicationSlotsForTransactionalDDL(
+      PrepareReplicationSlotsForTransactionalDDLRequestPB)
+      returns (PrepareReplicationSlotsForTransactionalDDLResponsePB);
   // Introduced for bug (#22876, #22773)
   rpc RemoveTablesFromCDCSDKStream (RemoveTablesFromCDCSDKStreamRequestPB)
       returns (RemoveTablesFromCDCSDKStreamResponsePB);
+
+  rpc XClusterFailover(XClusterFailoverRequestPB)
+      returns (XClusterFailoverResponsePB);
+
+  rpc IsXClusterFailoverDone(IsXClusterFailoverDoneRequestPB)
+      returns (IsXClusterFailoverDoneResponsePB);
 }

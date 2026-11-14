@@ -46,7 +46,6 @@
 #include "yb/client/yb_table_name.h"
 
 #include "yb/gutil/strings/split.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/tools/data_gen_util.h"
 
@@ -110,7 +109,7 @@ static int WriteRandomDataToTable(int argc, char** argv) {
 
   LOG(INFO) << "Inserting random rows...";
   for (uint64_t record_id = 0; true; ++record_id) {
-    auto insert = table.NewInsertOp();
+    auto insert = table.NewInsertOp(session->arena());
     auto req = insert->mutable_request();
     GenerateDataForRow(schema, record_id, &random, req);
 

@@ -17,6 +17,9 @@
 #include "access/tupdesc.h"
 #include "nodes/bitmapset.h"
 
+/* YB includes */
+#include "nodes/parsenodes.h"
+
 
 /*
  * Name of relcache init file(s), used to speed up backend startup
@@ -114,7 +117,8 @@ extern Relation RelationBuildLocalRelation(const char *relname,
  * Routines to manage assignment of new relfilenode to a relation
  */
 extern void RelationSetNewRelfilenode(Relation relation, char persistence,
-									  bool yb_copy_split_options);
+									  bool yb_copy_split_options,
+									  YbOptSplit *preserved_index_split_options);
 extern void RelationAssumeNewRelfilenode(Relation relation);
 
 /*
@@ -153,6 +157,8 @@ extern PGDLLIMPORT bool criticalSharedRelcachesBuilt;
 
 /* YB */
 extern List *YbRelationGetFKeyReferencedByList(Relation relation);
+extern List *YbRelationGetUnConstifiedIndexExpressions(Relation relation);
+extern Node *YbRelationGetUnConstifiedIndexPredicate(Relation relation);
 extern void YbComputeIndexExprOrPredicateAttrs(Bitmapset **indexattrs,
 											   Relation indexDesc,
 											   const int Anum_pg_index,
@@ -170,5 +176,18 @@ extern bool YbSharedRelationIdNeedsGlobalImpact(Oid relationId);
 extern Relation YbRelationIdCacheLookup(Oid relid);
 
 extern long YbGetRelCachePreloads(void);
+extern long YbGetRelCacheInitFileRevalidated(void);
+extern long YbGetRelCacheInitFileRevalidationFailed(void);
+
+extern void YbPrefetchRequiredData(bool preload_rel_cache);
+
+/*
+ * Carry a connection that read the catalog at a version this node already had cached up to the
+ * version it would otherwise have read at, by applying the invalidation messages
+ * YbTryPrepareStaleCatalogPrefetch collected. Called once startup is past the point where
+ * removing a relcache entry is unsafe, and before anything reads the catalog for a decision
+ * that is never revisited.
+ */
+extern void YbFinishStaleCatalogPrefetch(void);
 
 #endif							/* RELCACHE_H */

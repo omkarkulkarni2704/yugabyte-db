@@ -1,4 +1,12 @@
     {
+        "schemaMappings": {
+          "PaginationResp": "api.v2.models.PaginationResp",
+          "TaskApiFilter": "com.yugabyte.yw.forms.filters.TaskApiFilter"
+        },
+        "importMappings": {
+          "PaginationResp": "api.v2.models.PaginationResp",
+          "TaskApiFilter": "com.yugabyte.yw.forms.filters.TaskApiFilter"
+        },
         "hideGenerationTimestamp": "true",
         "groupId": "com.yugabyte",
         "artifactId": "yugaware",
@@ -12,5 +20,9 @@
         "developerOrganization": "Yugabyte",
         "developerName": "Yugabyte",
         "developerEmail": "oss-maintainers@yugabyte.com",
-        "licenseName": "POLYFORM-FREE-TRIAL-LICENSE-1.0.0"
+        "licenseName": "POLYFORM-FREE-TRIAL-LICENSE-1.0.0",
+        "enumPropertyNaming": "legacy",
+        "removeEnumValuePrefix": true,
+        "useBeanValidation": true,
+        "useOneOfInterfaces": true
     }

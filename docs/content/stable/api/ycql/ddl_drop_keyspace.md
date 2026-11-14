@@ -7,6 +7,9 @@ menu:
   stable_api:
     parent: api-cassandra
     weight: 1260
+aliases:
+  - /stable/api/cassandra/ddl_drop_keyspace
+  - /stable/api/ycql/ddl_drop_keyspace
 type: docs
 ---
 
@@ -51,6 +54,6 @@ ycqlsh> DROP KEYSPACE IF EXISTS example;
 
 ## See also
 
-- [`ALTER KEYSPACE`](../ddl_alter_keyspace)
-- [`CREATE KEYSPACE`](../ddl_create_keyspace)
-- [`USE`](../ddl_use)
+- [ALTER KEYSPACE](../ddl_alter_keyspace)
+- [CREATE KEYSPACE](../ddl_create_keyspace)
+- [USE](../ddl_use)

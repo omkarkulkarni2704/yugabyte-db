@@ -13,7 +13,7 @@ import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.TaskExecutor;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
-import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
+import com.yugabyte.yw.commissioner.UserTaskDetails;
 import com.yugabyte.yw.commissioner.tasks.subtasks.AnsibleConfigureServers;
 import com.yugabyte.yw.commissioner.tasks.subtasks.webhook.DrConfigWebhookCall;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.AddExistingPitrToXClusterConfig;
@@ -33,6 +33,7 @@ import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterConfigSetSta
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterConfigSetup;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterConfigSync;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterDbReplicationSetup;
+import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterFailoverWithOnDemandSnapshot;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterRemoveNamespaceFromOutboundReplicationGroup;
 import com.yugabyte.yw.commissioner.tasks.subtasks.xcluster.XClusterRemoveNamespaceFromTargetUniverse;
 import com.yugabyte.yw.common.DrConfigStates;
@@ -55,6 +56,7 @@ import com.yugabyte.yw.forms.DrConfigTaskParams;
 import com.yugabyte.yw.forms.ITaskParams;
 import com.yugabyte.yw.forms.TableInfoForm.NamespaceInfoResp;
 import com.yugabyte.yw.forms.TableInfoForm.TableInfoResp;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UpgradeTaskParams;
 import com.yugabyte.yw.forms.XClusterConfigCreateFormData.BootstrapParams;
 import com.yugabyte.yw.forms.XClusterConfigTaskParams;
@@ -114,8 +116,9 @@ import org.yb.client.GetTableSchemaResponse;
 import org.yb.client.GetUniverseReplicationInfoResponse;
 import org.yb.client.GetXClusterOutboundReplicationGroupInfoResponse;
 import org.yb.client.IsSetupUniverseReplicationDoneResponse;
+import org.yb.client.ListCDCStreamsResponse;
 import org.yb.client.ListTablesResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 import org.yb.master.CatalogEntityInfo;
 import org.yb.master.MasterDdlOuterClass;
 import org.yb.master.MasterDdlOuterClass.ListTablesResponsePB.TableInfo;
@@ -142,6 +145,10 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   public static final String MINIMUN_VERSION_TRANSACTIONAL_XCLUSTER_SUPPORT = "2.18.1.0-b1";
   public static final int LOGICAL_CLOCK_NUM_BITS_IN_HYBRID_CLOCK = 12;
   public static final String TXN_XCLUSTER_SAFETIME_LAG_NAME = "consumer_safe_time_lag";
+  private static final Duration STREAM_STATE_RUNNING_POLL_INTERVAL = Duration.ofSeconds(1);
+  private static final Duration STREAM_STATE_RUNNING_INITIAL_CHECK_WINDOW = Duration.ofSeconds(10);
+  private static final Duration STREAM_STATE_RUNNING_MAX_BACKOFF_POLL_INTERVAL =
+      Duration.ofSeconds(30);
 
   public static final List<XClusterConfig.XClusterConfigStatusType>
       X_CLUSTER_CONFIG_MUST_DELETE_STATUS_LIST =
@@ -162,12 +169,32 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
               XClusterNamespaceConfig.Status.Updating,
               XClusterNamespaceConfig.Status.Bootstrapping);
 
-  // XCluster setup is not supported for system and matview tables.
+  // XCluster setup is not supported for system tables.
   public static final Set<RelationType> X_CLUSTER_SUPPORTED_TABLE_RELATION_TYPE_SET =
       ImmutableSet.of(
           RelationType.USER_TABLE_RELATION,
           RelationType.INDEX_TABLE_RELATION,
           RelationType.COLOCATED_PARENT_TABLE_RELATION);
+
+  // Matview tables are replicated only by xCluster configs in automatic DDL mode, and only on YBDB
+  // versions that support it. See XClusterUtil#isMatviewReplicationSupported.
+  public static final Set<RelationType> X_CLUSTER_MATVIEW_SUPPORTED_TABLE_RELATION_TYPE_SET =
+      ImmutableSet.<RelationType>builder()
+          .addAll(X_CLUSTER_SUPPORTED_TABLE_RELATION_TYPE_SET)
+          .add(RelationType.MATVIEW_TABLE_RELATION)
+          .build();
+
+  /**
+   * Returns the relation types that may take part in replication for a specific config.
+   *
+   * @param matviewSupported whether materialized views may be part of the config; see {@link
+   *     com.yugabyte.yw.common.XClusterUtil#isMatviewReplicationSupported(XClusterConfig)}
+   */
+  public static Set<RelationType> getSupportedTableRelationTypes(boolean matviewSupported) {
+    return matviewSupported
+        ? X_CLUSTER_MATVIEW_SUPPORTED_TABLE_RELATION_TYPE_SET
+        : X_CLUSTER_SUPPORTED_TABLE_RELATION_TYPE_SET;
+  }
 
   private static final Map<XClusterConfigStatusType, List<TaskType>> STATUS_TO_ALLOWED_TASKS =
       new HashMap<>();
@@ -225,6 +252,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig, TaskType.EditDrConfig));
     DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
         State.Failed, ImmutableList.of(TaskType.RestartDrConfig, TaskType.DeleteDrConfig));
+    DR_CONFIG_STATE_TO_ALLOWED_TASKS.put(
+        State.Paused,
+        List.of(
+            TaskType.RestartDrConfig,
+            TaskType.DeleteDrConfig,
+            TaskType.EditDrConfig,
+            TaskType.FailoverDrConfig,
+            TaskType.EditXClusterConfig));
   }
 
   public enum XClusterUniverseAction {
@@ -284,8 +319,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     return X_CLUSTER_CONFIG_MUST_DELETE_STATUS_LIST.contains(xClusterConfig.getStatus());
   }
 
+  /** Materialized views are not considered supported; see the overload taking matviewSupported. */
   public static boolean isXClusterSupported(
       MasterDdlOuterClass.ListTablesResponsePB.TableInfo tableInfo) {
+    return isXClusterSupported(tableInfo, false /* matviewSupported */);
+  }
+
+  public static boolean isXClusterSupported(
+      MasterDdlOuterClass.ListTablesResponsePB.TableInfo tableInfo, boolean matviewSupported) {
     // Tables ddl_queue and sequences_data are supported for xCluster, although they are system
     // tables.
     if (tableInfo.getRelationType() == RelationType.SYSTEM_TABLE_RELATION
@@ -293,14 +334,19 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             || tableInfo.getName().equals("sequences_data"))) {
       return true;
     }
-    if (!X_CLUSTER_SUPPORTED_TABLE_RELATION_TYPE_SET.contains(tableInfo.getRelationType())) {
+    if (!getSupportedTableRelationTypes(matviewSupported).contains(tableInfo.getRelationType())) {
       return false;
     }
     // We only pass colocated parent tables and not colocated child tables for xcluster.
     return !TableInfoUtil.isColocatedChildTable(tableInfo);
   }
 
+  /** Materialized views are not considered supported; see the overload taking matviewSupported. */
   public static boolean isXClusterSupported(TableInfoResp tableInfoResp) {
+    return isXClusterSupported(tableInfoResp, false /* matviewSupported */);
+  }
+
+  public static boolean isXClusterSupported(TableInfoResp tableInfoResp, boolean matviewSupported) {
     // Tables ddl_queue and sequences_data are supported for xCluster, although they are system
     // tables.
     if (tableInfoResp.relationType == RelationType.SYSTEM_TABLE_RELATION
@@ -308,7 +354,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             || tableInfoResp.tableName.equals("sequences_data"))) {
       return true;
     }
-    if (!X_CLUSTER_SUPPORTED_TABLE_RELATION_TYPE_SET.contains(tableInfoResp.relationType)) {
+    if (!getSupportedTableRelationTypes(matviewSupported).contains(tableInfoResp.relationType)) {
       return false;
     }
     // We only pass colocated parent tables and not colocated child tables for xcluster.
@@ -319,11 +365,12 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   }
 
   public static Map<Boolean, List<String>> getTableIdsPartitionedByIsXClusterSupported(
-      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList) {
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList,
+      boolean matviewSupported) {
     return tableInfoList.stream()
         .collect(
             Collectors.partitioningBy(
-                XClusterConfigTaskBase::isXClusterSupported,
+                tableInfo -> isXClusterSupported(tableInfo, matviewSupported),
                 Collectors.mapping(XClusterConfigTaskBase::getTableId, Collectors.toList())));
   }
 
@@ -379,7 +426,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     return allowedTaskTypes;
   }
 
-  public static String getProducerCertsDir(UUID providerUuid) {
+  private static String getProducerCertsDir(UUID providerUuid) {
     Provider provider = Provider.getOrBadRequest(providerUuid);
     // For Kubernetes universe, we must use the PV instead of home directory.
     return Paths.get(
@@ -390,8 +437,19 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
         .toString();
   }
 
-  public static String getProducerCertsDir(String providerUuid) {
-    return getProducerCertsDir(UUID.fromString(providerUuid));
+  public static String getProducerCertsDir(UniverseDefinitionTaskParams.UserIntent userIntent) {
+    Set<String> dirs = new HashSet<>();
+    for (UUID providerUUID : userIntent.getAllProviderUUIDs()) {
+      dirs.add(getProducerCertsDir(providerUUID));
+    }
+    if (dirs.isEmpty()) {
+      throw new IllegalArgumentException("No providers found to determine xCluster cert dir");
+    }
+    // For now we will limit multicloud universes to have the same yb_home across all providers.
+    if (dirs.size() > 1) {
+      throw new IllegalArgumentException("Cannot use providers with different cert dirs: " + dirs);
+    }
+    return dirs.iterator().next();
   }
 
   protected SubTaskGroup createXClusterConfigSetupTask(
@@ -472,6 +530,26 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   protected SubTaskGroup createSetReplicationPausedTask(
       XClusterConfig xClusterConfig, String status) {
     return createSetReplicationPausedTask(xClusterConfig, status.equals("Paused"));
+  }
+
+  /**
+   * Creates a subtask that initiates the DB-side XClusterFailover RPC and polls until the failover
+   * completes. This replaces the PITR-based failover path when on-demand failover is enabled.
+   */
+  protected SubTaskGroup createXClusterFailoverWithOnDemandSnapshotTask(
+      XClusterConfig xClusterConfig) {
+    SubTaskGroup subTaskGroup = createSubTaskGroup("XClusterFailoverWithOnDemandSnapshot");
+    XClusterFailoverWithOnDemandSnapshot.Params params =
+        new XClusterFailoverWithOnDemandSnapshot.Params();
+    params.setUniverseUUID(xClusterConfig.getTargetUniverseUUID());
+    params.xClusterConfig = xClusterConfig;
+
+    XClusterFailoverWithOnDemandSnapshot task =
+        createTask(XClusterFailoverWithOnDemandSnapshot.class);
+    task.initialize(params);
+    subTaskGroup.addSubTask(task);
+    getRunnableTask().addSubTaskGroup(subTaskGroup);
+    return subTaskGroup;
   }
 
   protected SubTaskGroup createXClusterConfigRenameTask(
@@ -741,17 +819,19 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * @param tableIds The ids of the tables to be bootstrapped
    */
   protected SubTaskGroup createBootstrapProducerTask(
-      XClusterConfig xClusterConfig, Collection<String> tableIds) {
-    SubTaskGroup subTaskGroup = createSubTaskGroup("BootstrapProducer");
+      XClusterConfig xClusterConfig, Collection<String> tableIds, TaskType updatingTask) {
+    SubTaskGroup subTaskGroup =
+        createSubTaskGroup(
+            "BootstrapProducer", UserTaskDetails.SubTaskGroupType.BootstrappingProducer);
     BootstrapProducer.Params bootstrapProducerParams = new BootstrapProducer.Params();
     bootstrapProducerParams.setUniverseUUID(xClusterConfig.getSourceUniverseUUID());
     bootstrapProducerParams.xClusterConfig = xClusterConfig;
     bootstrapProducerParams.tableIds = new ArrayList<>(tableIds);
+    bootstrapProducerParams.updatingTask = updatingTask;
 
     BootstrapProducer task = createTask(BootstrapProducer.class);
     task.initialize(bootstrapProducerParams);
     subTaskGroup.addSubTask(task);
-    subTaskGroup.setSubTaskGroupType(SubTaskGroupType.BootstrappingProducer);
     getRunnableTask().addSubTaskGroup(subTaskGroup);
     return subTaskGroup;
   }
@@ -807,7 +887,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
   public static CatalogEntityInfo.SysClusterConfigEntryPB getClusterConfig(
       YBClientService ybService, Universe universe) {
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       return getClusterConfig(client, universe.getUniverseUUID());
     } catch (Exception e) {
       log.error("Error getting cluster config for universe: " + universe.getUniverseUUID(), e);
@@ -815,8 +895,114 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     }
   }
 
+  protected void waitForTaskTableStreamsInActiveStatus(
+      XClusterConfig xClusterConfig, Universe sourceUniverse, Set<String> tableIds) {
+    Duration timeout =
+        confGetter.getConfForScope(
+            sourceUniverse, UniverseConfKeys.xclusterStreamRunningStatusWaitTimeout);
+    Map<String, String> tableIdToStreamId = xClusterConfig.getTableIdStreamIdMap(tableIds);
+    Map<String, String> streamIdToTableId = new HashMap<>();
+    for (Map.Entry<String, String> entry : tableIdToStreamId.entrySet()) {
+      String tableId = entry.getKey();
+      String streamId = entry.getValue();
+      if (Objects.isNull(streamId)) {
+        throw new RuntimeException(
+            String.format(
+                "Cannot verify stream status for table %s in xCluster config %s because stream id "
+                    + "is null",
+                tableId, xClusterConfig.getUuid()));
+      }
+      streamIdToTableId.put(streamId, tableId);
+    }
+
+    long startTime = System.currentTimeMillis();
+    int attempt = 1;
+    int backoffAttempt = 1;
+    Map<String, String> tableIdToState = new HashMap<>();
+    try (YBClientApi sourceClient = ybService.getUniverseClient(sourceUniverse)) {
+      while ((System.currentTimeMillis() - startTime) < timeout.toMillis()) {
+        Map<String, String> observedTableIdToState = new HashMap<>();
+        tableIds.forEach(tableId -> observedTableIdToState.put(tableId, "NOT_FOUND"));
+        try {
+          ListCDCStreamsResponse response =
+              sourceClient.listCDCStreams(
+                  null /* tableId */, null /* namespace */, null /* idType */);
+          if (response.hasError()) {
+            throw new RuntimeException(response.errorMessage());
+          }
+          for (CDCStreamInfo streamInfo : response.getStreams()) {
+            if (!isStreamInfoForXCluster(streamInfo)) {
+              continue;
+            }
+            String tableId = streamIdToTableId.get(streamInfo.getStreamId());
+            if (Objects.isNull(tableId)) {
+              continue;
+            }
+            String state =
+                streamInfo.getOptions() != null ? streamInfo.getOptions().get("state") : null;
+            observedTableIdToState.put(tableId, state);
+          }
+        } catch (Exception e) {
+          log.warn(
+              "Failed to fetch stream status for xCluster config {} (attempt {}): {}",
+              xClusterConfig.getUuid(),
+              attempt,
+              e.getMessage());
+        }
+
+        tableIdToState = observedTableIdToState;
+        if (areAllTaskTableStreamsActive(tableIdToState, tableIds)) {
+          return;
+        }
+        Duration elapsedTime = Duration.ofMillis(System.currentTimeMillis() - startTime);
+        long remainingWaitMillis = timeout.toMillis() - elapsedTime.toMillis();
+        if (remainingWaitMillis <= 0) {
+          break;
+        }
+        Duration waitDuration;
+        if (elapsedTime.compareTo(STREAM_STATE_RUNNING_INITIAL_CHECK_WINDOW) < 0) {
+          waitDuration = STREAM_STATE_RUNNING_POLL_INTERVAL;
+        } else {
+          long exponentialBackoffSeconds = 1L << Math.min(backoffAttempt, 30);
+          long boundedBackoffSeconds =
+              Math.min(
+                  exponentialBackoffSeconds,
+                  STREAM_STATE_RUNNING_MAX_BACKOFF_POLL_INTERVAL.getSeconds());
+          waitDuration = Duration.ofSeconds(boundedBackoffSeconds);
+          backoffAttempt++;
+        }
+        if (waitDuration.toMillis() > remainingWaitMillis) {
+          waitDuration = Duration.ofMillis(remainingWaitMillis);
+        }
+        waitFor(waitDuration);
+        attempt++;
+      }
+    } catch (Exception e) {
+      throw new RuntimeException(
+          String.format(
+              "Failed while waiting for stream status for xCluster config %s: %s",
+              xClusterConfig.getUuid(), e.getMessage()),
+          e);
+    }
+    throw new RuntimeException(
+        String.format(
+            "Timed out after %s waiting for streams to be in Running status for tableIds %s in "
+                + "xCluster config %s; latest states: %s",
+            timeout, tableIds, xClusterConfig.getUuid(), tableIdToState));
+  }
+
+  private boolean areAllTaskTableStreamsActive(
+      Map<String, String> tableIdToState, Set<String> tableIds) {
+    return tableIds.stream()
+        .allMatch(
+            tableId -> {
+              String state = tableIdToState.get(tableId);
+              return "Active".equalsIgnoreCase(state);
+            });
+  }
+
   public static CatalogEntityInfo.SysClusterConfigEntryPB getClusterConfig(
-      YBClient client, UUID universeUuid) throws Exception {
+      YBClientApi client, UUID universeUuid) throws Exception {
     GetMasterClusterConfigResponse clusterConfigResp = client.getMasterClusterConfig();
     if (clusterConfigResp.hasError()) {
       throw new RuntimeException(
@@ -1041,7 +1227,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                     .filter(tableIds::contains)
                     .collect(Collectors.toSet())));
     // In replication as target.
-    try (YBClient client = ybService.getUniverseClient(targetUniverse)) {
+    try (YBClientApi client = ybService.getUniverseClient(targetUniverse)) {
       CatalogEntityInfo.SysClusterConfigEntryPB clusterConfig =
           getClusterConfig(client, targetUniverse.getUniverseUUID());
       tableIdsInReplicationOnTargetUniverse.addAll(
@@ -1117,9 +1303,21 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
   public static boolean isStreamInfoForXCluster(CDCStreamInfo streamInfo) {
     Map<String, String> options = streamInfo.getOptions();
-    return options != null
-        && Objects.equals(options.get("record_format"), "WAL")
-        && Objects.equals(options.get("source_type"), "XCLUSTER");
+    if (options == null) {
+      return false;
+    }
+
+    if (!"WAL".equals(options.get("record_format"))) {
+      return false;
+    }
+
+    String sourceType = options.get("source_type");
+    if (sourceType != null) {
+      return "XCLUSTER".equals(sourceType);
+    }
+
+    // Backward compatibility.
+    return "CHANGE".equals(options.get("record_type"));
   }
 
   public static Map<String, String> getSourceTableIdTargetTableIdMap(
@@ -1142,7 +1340,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                 targetTablesInfoList.stream()
                     .filter(tableInfo -> tableInfo.getTableType().equals(tableType))
                     .collect(Collectors.toList()));
-    log.debug("targetNamespaceNameTablesInfoListMap is {}", targetNamespaceNameTablesInfoListMap);
+    log.trace("targetNamespaceNameTablesInfoListMap is {}", targetNamespaceNameTablesInfoListMap);
 
     groupByNamespaceName(requestedSourceTablesInfoList)
         .forEach(
@@ -1291,7 +1489,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       return Collections.emptyMap();
     }
     Map<String, GetTableSchemaResponse> tableSchemaMap = new HashMap<>();
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       for (String tableUuid : mainTableUuidList) {
         // To make sure there is no `-` in the table UUID.
         tableUuid = tableUuid.replace("-", "");
@@ -1426,12 +1624,12 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   public static List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> getTableInfoList(
       YBClientService ybService, Universe universe) {
     List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> tableInfoList;
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       ListTablesResponse listTablesResponse =
           client.getTablesList(
               null /* nameFilter */, false /* excludeSystemTables */, null /* namespace */);
       tableInfoList = listTablesResponse.getTableInfoList();
-      log.debug(
+      log.trace(
           "getTableInfoList for universe {} returned {}",
           universe.getUniverseUUID(),
           tableInfoList);
@@ -1592,10 +1790,13 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    *
    * @param sourceTableInfoList list of source universe table ids.
    * @param tableIdsInReplication table ids for source universe that are in xcluster replication.
+   * @param matviewSupported whether materialized views may be part of the config; see {@link
+   *     com.yugabyte.yw.common.XClusterUtil#isMatviewReplicationSupported(XClusterConfig)}
    */
   public static void validateSourceTablesInReplication(
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfoList,
-      Set<String> tableIdsInReplication) {
+      Set<String> tableIdsInReplication,
+      boolean matviewSupported) {
     XClusterConfigTaskBase.groupByNamespaceId(
             XClusterConfigTaskBase.filterTableInfoListByTableIds(
                 sourceTableInfoList, tableIdsInReplication))
@@ -1605,7 +1806,8 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                   sourceTableInfoList.stream()
                       .filter(
                           tableInfo ->
-                              XClusterConfigTaskBase.isXClusterSupported(tableInfo)
+                              XClusterConfigTaskBase.isXClusterSupported(
+                                      tableInfo, matviewSupported)
                                   && tableInfo
                                       .getNamespace()
                                       .getId()
@@ -1642,11 +1844,14 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
    * @param targetTableInfoList list of traget universe table ids.
    * @param tableIdsInReplication table infos for target universe that are in xcluster replication.
    * @param taskType task to pre-check for.
+   * @param matviewSupported whether materialized views may be part of the config; see {@link
+   *     com.yugabyte.yw.common.XClusterUtil#isMatviewReplicationSupported(XClusterConfig)}
    */
   public static void validateTargetTablesInReplication(
       List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> targetTableInfoList,
       Set<String> tableIdsInReplication,
-      CustomerTask.TaskType taskType) {
+      CustomerTask.TaskType taskType,
+      boolean matviewSupported) {
     Set<String> filteredTableIdsInReplication =
         tableIdsInReplication.stream()
             .filter(tableId -> !isTableIdForSequencesDataTable(tableId))
@@ -1665,7 +1870,8 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                     targetTableInfoList.stream()
                         .filter(
                             tableInfo ->
-                                XClusterConfigTaskBase.isXClusterSupported(tableInfo)
+                                XClusterConfigTaskBase.isXClusterSupported(
+                                        tableInfo, matviewSupported)
                                     && tableInfo
                                         .getNamespace()
                                         .getId()
@@ -2047,7 +2253,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       log.warn(
           "The target universe for the xCluster config {} is not found; ignoring gathering"
               + " replication stream statuses",
-          xClusterConfig);
+          xClusterConfig.getUuid());
       return;
     }
 
@@ -2055,6 +2261,22 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
     try {
       replicationClusterData =
           collectReplicationClusterData(ybClientService, xClusterConfig, timeoutMs, confGetter);
+      if (replicationClusterData.sourceTableInfoList == null) {
+        log.error(
+            "Error getting cluster details for xCluster config {}: Source({}) table info list is"
+                + " null",
+            xClusterConfig.getUuid(),
+            xClusterConfig.getSourceUniverseUUID());
+        return;
+      }
+      if (replicationClusterData.targetTableInfoList == null) {
+        log.error(
+            "Error getting cluster details for xCluster config {}: Target({}) table info list is"
+                + " null",
+            xClusterConfig.getUuid(),
+            xClusterConfig.getTargetUniverseUUID());
+        return;
+      }
       XClusterConfig.TableType tableType = xClusterConfig.getTableType();
       replicationClusterData.sourceTableInfoList =
           tableType.equals(XClusterConfig.TableType.YSQL)
@@ -2442,7 +2664,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
     executorService.submit(
         () -> {
-          try (YBClient client = ybClientService.getUniverseClient(targetUniverse)) {
+          try (YBClientApi client = ybClientService.getUniverseClient(targetUniverse)) {
             CatalogEntityInfo.SysClusterConfigEntryPB config =
                 getClusterConfig(client, targetUniverse.getUniverseUUID());
             data.setClusterConfig(config);
@@ -2505,7 +2727,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
     MoreExecutors.shutdownAndAwaitTermination(executorService, timeoutMs, TimeUnit.MILLISECONDS);
     if (confGetter.getGlobalConf(GlobalConfKeys.xClusterTableStatusLoggingEnabled)) {
-      log.info(
+      log.trace(
           "Replication cluster data collected for xCluster config {}: {}",
           xClusterConfig.getUuid(),
           data);
@@ -2691,6 +2913,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       @Nullable Set<MasterTypes.NamespaceIdentifierPB> sourceNamespaceInfoList,
       CatalogEntityInfo.SysClusterConfigEntryPB clusterConfig) {
     Universe sourceUniverse = Universe.getOrBadRequest(xClusterConfig.getSourceUniverseUUID());
+    boolean matviewSupported = XClusterUtil.isMatviewReplicationSupported(xClusterConfig);
 
     List<TableInfoResp> sourceUniverseTableInfoRespList =
         tableHandler.getTableInfoRespFromTableInfo(
@@ -2700,7 +2923,8 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             false /* excludeColocatedTables */,
             true /* includeColocatedParentTables */,
             true /* xClusterSupportedOnly */,
-            true /* includePostgresSystemTables */);
+            true /* includePostgresSystemTables */,
+            matviewSupported);
     Map<String, TableInfoResp> sourceTableIdTableInfoRespMap =
         sourceUniverseTableInfoRespList.stream()
             .collect(Collectors.toMap(TableInfoResp::getTableId, Function.identity()));
@@ -2751,7 +2975,8 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
             false /* excludeColocatedTables */,
             true /* includeColocatedParentTables */,
             true /* xClusterSupportedOnly */,
-            true /* includePostgresSystemTables */);
+            true /* includePostgresSystemTables */,
+            matviewSupported);
     Map<String, TableInfoResp> targetTableIdTableInfoRespMap =
         targetUniverseTableInfoRespList.stream()
             .collect(Collectors.toMap(TableInfoResp::getTableId, Function.identity()));
@@ -2986,10 +3211,11 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
       // All the tables that is xCluster supported and belong to the namespace that is in
       // replication but not in the tablesIdsInReplication are the tables that are not in
       // replication.
+      boolean matviewSupported = XClusterUtil.isMatviewReplicationSupported(xClusterConfig);
       tableIdsNotInReplication =
           allTables.stream()
               .filter(tableInfo -> namespaceIdsInReplication.contains(getNamespaceId(tableInfo)))
-              .filter(tableInfo -> isXClusterSupported(tableInfo))
+              .filter(tableInfo -> isXClusterSupported(tableInfo, matviewSupported))
               .filter(tableInfo -> !tablesIdsInReplication.contains(getTableId(tableInfo)))
               .map(tableInfo -> getTableId(tableInfo))
               .collect(Collectors.toSet());
@@ -3133,7 +3359,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
   public static Set<MasterTypes.NamespaceIdentifierPB> getNamespaces(
       YBClientService ybService, Universe universe, Set<String> dbIds) {
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       List<MasterTypes.NamespaceIdentifierPB> namespaces =
           client.getNamespacesList().getNamespacesList();
       if (CollectionUtils.isEmpty(dbIds)) {
@@ -3163,14 +3389,23 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
                 tableInfo -> getTableId(tableInfo), tableInfo -> tableInfo.getIndexedTableId()));
   }
 
+  /**
+   * Gathers the tables of the requested databases that can take part in replication.
+   *
+   * @param dbIds the source universe namespace ids whose tables are requested
+   * @param sourceTableInfoList all the table infos of the source universe
+   * @param matviewSupported whether materialized views may be part of the config; see {@link
+   *     com.yugabyte.yw.common.XClusterUtil#isMatviewReplicationSupported(XClusterConfig)}
+   */
   public static List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> getRequestedTableInfoList(
       Set<String> dbIds,
-      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfoList) {
+      List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> sourceTableInfoList,
+      boolean matviewSupported) {
     List<MasterDdlOuterClass.ListTablesResponsePB.TableInfo> requestedTableInfoList =
         sourceTableInfoList.stream()
             .filter(
                 tableInfo ->
-                    isXClusterSupported(tableInfo)
+                    isXClusterSupported(tableInfo, matviewSupported)
                         && dbIds.contains(tableInfo.getNamespace().getId().toStringUtf8()))
             .collect(Collectors.toList());
     Set<String> foundDbIds =
@@ -3298,7 +3533,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
 
   public static GetUniverseReplicationInfoResponse getUniverseReplicationInfo(
       YBClientService ybService, Universe universe, String replicationGroup) throws Exception {
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       return client.getUniverseReplicationInfo(replicationGroup);
     }
   }
@@ -3306,7 +3541,7 @@ public abstract class XClusterConfigTaskBase extends UniverseDefinitionTaskBase 
   public static GetXClusterOutboundReplicationGroupInfoResponse
       getXClusterOutboundReplicationGroupInfo(
           YBClientService ybService, Universe universe, String replicationGroup) throws Exception {
-    try (YBClient client = ybService.getUniverseClient(universe)) {
+    try (YBClientApi client = ybService.getUniverseClient(universe)) {
       return client.getXClusterOutboundReplicationGroupInfo(replicationGroup);
     }
   }

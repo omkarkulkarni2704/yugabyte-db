@@ -50,10 +50,10 @@
 #include "yb/gutil/callback.h"
 #include "yb/gutil/casts.h"
 #include "yb/gutil/map-util.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/util/alignment.h"
 #include "yb/util/debug/trace_event.h"
+#include "yb/util/drive_io_stats.h"
 #include "yb/util/env.h"
 #include "yb/util/errno.h"
 #include "yb/util/faststring.h"
@@ -140,7 +140,6 @@ using base::subtle::Atomic64;
 using base::subtle::Barrier_AtomicIncrement;
 using std::vector;
 using std::string;
-using strings::Substitute;
 
 static __thread uint64_t thread_local_id;
 static Atomic64 cur_thread_local_id_;
@@ -211,23 +210,6 @@ class ScopedFdCloser {
 #define STATUS_IO_ERROR(context, err_number) \
     STATUS_FROM_ERRNO_SPECIAL_EIO_HANDLING(context, err_number)
 
-static Status DoSync(int fd, const string& filename) {
-  ThreadRestrictions::AssertIOAllowed();
-  if (FLAGS_never_fsync) {
-    return Status::OK();
-  }
-  if (FLAGS_writable_file_use_fsync) {
-    if (fsync(fd) < 0) {
-      return STATUS_IO_ERROR(filename, errno);
-    }
-  } else {
-    if (fdatasync(fd) < 0) {
-      return STATUS_IO_ERROR(filename, errno);
-    }
-  }
-  return Status::OK();
-}
-
 static Status DoOpen(const string& filename, Env::CreateMode mode, int* fd, int extra_flags = 0) {
   ThreadRestrictions::AssertIOAllowed();
   int flags = O_RDWR;
@@ -244,7 +226,7 @@ static Status DoOpen(const string& filename, Env::CreateMode mode, int* fd, int 
     case Env::OPEN_EXISTING:
       break;
     default:
-      return STATUS(NotSupported, Substitute("Unknown create mode $0", mode));
+      return STATUS(NotSupported, Format("Unknown create mode $0", mode));
   }
 
   const int f = open(filename.c_str(), flags | extra_flags, 0644);
@@ -253,16 +235,6 @@ static Status DoOpen(const string& filename, Env::CreateMode mode, int* fd, int 
   }
   *fd = f;
   return Status::OK();
-}
-
-// Get logical on-disk file size using file descriptor.
-Result<uint64_t> GetLogicalFileSize(int fd, const string& filename) {
-  ThreadRestrictions::AssertIOAllowed();
-  struct stat st;
-  if (fstat(fd, &st) == -1) {
-    return STATUS_IO_ERROR(filename, errno);
-  }
-  return st.st_size;
 }
 
 template <class Extractor>
@@ -281,38 +253,38 @@ Result<struct statvfs> GetFilesystemStats(const std::string& path) {
   auto ret = statvfs(path.c_str(), &stat);
   if (ret != 0) {
     if (errno == EACCES) {
-      return STATUS_SUBSTITUTE(NotAuthorized,
+      return STATUS_FORMAT(NotAuthorized,
           "Caller doesn't have the required permission on a component of the path $0",
           path);
     } else if (errno == EIO) {
-      return STATUS_SUBSTITUTE(IOError,
+      return STATUS_FORMAT(IOError,
           "I/O error occurred while reading from '$0' filesystem",
           path);
     } else if (errno == ELOOP) {
-      return STATUS_SUBSTITUTE(InternalError,
+      return STATUS_FORMAT(InternalError,
           "Too many symbolic links while translating '$0' path",
           path);
     } else if (errno == ENAMETOOLONG) {
-      return STATUS_SUBSTITUTE(NotSupported,
+      return STATUS_FORMAT(NotSupported,
           "Path '$0' is too long",
           path);
     } else if (errno == ENOENT) {
-      return STATUS_SUBSTITUTE(NotFound,
+      return STATUS_FORMAT(NotFound,
           "File specified by path '$0' doesn't exist",
           path);
     } else if (errno == ENOMEM) {
       return STATUS(InternalError, "Insufficient memory");
     } else if (errno == ENOSYS) {
-      return STATUS_SUBSTITUTE(NotSupported,
+      return STATUS_FORMAT(NotSupported,
           "Filesystem for path '$0' doesn't support statvfs",
           path);
     } else if (errno == ENOTDIR) {
-      return STATUS_SUBSTITUTE(InvalidArgument,
+      return STATUS_FORMAT(InvalidArgument,
           "A component of the path '$0' is not a directory",
           path);
     } else {
-      return STATUS_SUBSTITUTE(InternalError,
-          "Failed to read information about filesystem for path '%s': errno=$0: $1",
+      return STATUS_FORMAT(InternalError,
+          "Failed to read information about filesystem for path '$0': errno=$1: $2",
           path,
           errno,
           ErrnoToString(errno));
@@ -321,226 +293,6 @@ Result<struct statvfs> GetFilesystemStats(const std::string& path) {
 
   return stat;
 }
-
-// Use non-memory mapped POSIX files to write data to a file.
-//
-// TODO (perf) investigate zeroing a pre-allocated allocated area in
-// order to further improve Sync() performance.
-class PosixWritableFile : public WritableFile {
- public:
-  PosixWritableFile(const std::string& fname, int fd, uint64_t file_size,
-                    bool sync_on_close)
-      : filename_(fname),
-        fd_(fd),
-        sync_on_close_(sync_on_close),
-        filesize_(file_size),
-        pre_allocated_size_(0),
-        pending_sync_(false) {}
-
-  ~PosixWritableFile() {
-    if (fd_ >= 0) {
-      WARN_NOT_OK(Close(), "Failed to close " + filename_);
-    }
-  }
-
-  Status Append(const Slice& data) override {
-    vector<Slice> data_vector;
-    data_vector.push_back(data);
-    return AppendVector(data_vector);
-  }
-
-  Status AppendSlices(const Slice* slices, size_t num) override {
-    ThreadRestrictions::AssertIOAllowed();
-    static const size_t kIovMaxElements = IOV_MAX;
-
-    Status s;
-    for (size_t i = 0; i < num && s.ok(); i += kIovMaxElements) {
-      size_t n = std::min(num - i, kIovMaxElements);
-      s = DoWritev(slices + i, n);
-    }
-
-    pending_sync_ = true;
-    return s;
-  }
-
-  Status PreAllocate(uint64_t size) override {
-    TRACE_EVENT1("io", "PosixWritableFile::PreAllocate", "path", filename_);
-    ThreadRestrictions::AssertIOAllowed();
-    uint64_t offset = std::max(filesize_, pre_allocated_size_);
-    if (PREDICT_FALSE(FLAGS_TEST_simulate_fs_without_fallocate)) {
-      YB_LOG_FIRST_N(WARNING, 1) << "Simulating a filesystem without fallocate() support";
-      return Status::OK();
-    }
-    if (fallocate(fd_, 0, offset, size) < 0) {
-      if (errno == EOPNOTSUPP) {
-        YB_LOG_FIRST_N(WARNING, 1) << "The filesystem does not support fallocate().";
-      } else if (errno == ENOSYS) {
-        YB_LOG_FIRST_N(WARNING, 1) << "The kernel does not implement fallocate().";
-      } else {
-        return STATUS_IO_ERROR(filename_, errno);
-      }
-      // We don't want to modify pre_allocated_size_ since nothing was pre-allocated.
-      return Status::OK();
-    }
-    pre_allocated_size_ = offset + size;
-    return Status::OK();
-  }
-
-  Status Close() override {
-    TRACE_EVENT1("io", "PosixWritableFile::Close", "path", filename_);
-    ThreadRestrictions::AssertIOAllowed();
-    if (FLAGS_TEST_skip_file_close) {
-      return Status::OK();
-    }
-    Status s;
-
-    // size_on_disk can be either pre_allocated_size_ or pre_allocated_size_ from
-    // previous writer. If we've allocated more space than we used, truncate to the
-    // actual size of the file and perform Sync().
-    uint64_t size_on_disk = lseek(fd_, 0, SEEK_END);
-    if (size_on_disk < 0) {
-       return STATUS_IO_ERROR(filename_, errno);
-    }
-    if (filesize_ < size_on_disk) {
-      if (ftruncate(fd_, filesize_) < 0) {
-        s = STATUS_IO_ERROR(filename_, errno);
-        pending_sync_ = true;
-      }
-    }
-
-    if (sync_on_close_) {
-      Status sync_status = Sync();
-      if (!sync_status.ok()) {
-        LOG(WARNING) << "Unable to Sync " << filename_ << ": " << sync_status;
-        if (s.ok()) {
-          s = sync_status;
-        }
-      }
-    }
-
-    if (close(fd_) < 0) {
-      if (s.ok()) {
-        s = STATUS_IO_ERROR(filename_, errno);
-      }
-    }
-
-    fd_ = -1;
-    return s;
-  }
-
-  Status Flush(FlushMode mode) override {
-    TRACE_EVENT1("io", "PosixWritableFile::Flush", "path", filename_);
-    ThreadRestrictions::AssertIOAllowed();
-    if (FLAGS_never_fsync) {
-      return Status::OK();
-    }
-#if defined(__linux__)
-    int flags = SYNC_FILE_RANGE_WRITE;
-    if (mode == FLUSH_SYNC) {
-      flags |= SYNC_FILE_RANGE_WAIT_AFTER;
-    }
-    if (sync_file_range(fd_, 0, 0, flags) < 0) {
-      return STATUS_IO_ERROR(filename_, errno);
-    }
-#else
-    if (fsync(fd_) < 0) {
-      return STATUS_IO_ERROR(filename_, errno);
-    }
-#endif
-    return Status::OK();
-  }
-
-  Status Sync() override {
-    TRACE_EVENT1("io", "PosixWritableFile::Sync", "path", filename_);
-    ThreadRestrictions::AssertIOAllowed();
-    LOG_SLOW_EXECUTION(WARNING, 1000, Substitute("sync call for $0", filename_)) {
-      if (pending_sync_) {
-        pending_sync_ = false;
-        RETURN_NOT_OK(DoSync(fd_, filename_));
-      }
-    }
-    return Status::OK();
-  }
-
-  uint64_t Size() const override {
-    return filesize_;
-  }
-
-  Result<uint64_t> SizeOnDisk() const override {
-    TRACE_EVENT1("io", "PosixWritableFile::SizeOnDisk", "path", filename_);
-    return GetLogicalFileSize(fd_, filename_);
-  }
-
-  const string& filename() const override { return filename_; }
-
- protected:
-    void UnwrittenRemaining(struct iovec** remaining_iov, ssize_t written, int* remaining_count) {
-      size_t bytes_to_consume = written;
-      do {
-        if (bytes_to_consume >= (*remaining_iov)->iov_len) {
-          bytes_to_consume -= (*remaining_iov)->iov_len;
-          (*remaining_iov)++;
-          (*remaining_count)--;
-        } else {
-          (*remaining_iov)->iov_len -= bytes_to_consume;
-          (*remaining_iov)->iov_base =
-              static_cast<uint8_t*>((*remaining_iov)->iov_base) + bytes_to_consume;
-          bytes_to_consume = 0;
-        }
-      } while (bytes_to_consume > 0);
-    }
-
-    const std::string filename_;
-    int fd_;
-    bool sync_on_close_;
-    uint64_t filesize_;
-    uint64_t pre_allocated_size_;
-    std::atomic<bool> pending_sync_;
-
- private:
-  Status DoWritev(const Slice* slices, size_t n) {
-    ThreadRestrictions::AssertIOAllowed();
-    DCHECK_LE(n, IOV_MAX);
-
-    struct iovec iov[n];
-    ssize_t nbytes = 0;
-
-    for (size_t i = 0; i < n; ++i) {
-      const Slice& data = slices[i];
-      iov[i].iov_base = const_cast<uint8_t*>(data.data());
-      iov[i].iov_len = data.size();
-      nbytes += data.size();
-    }
-
-    struct iovec* remaining_iov = iov;
-    int remaining_count = narrow_cast<int>(n);
-    ssize_t total_written = 0;
-
-    while (remaining_count > 0) {
-      ssize_t written = writev(fd_, remaining_iov, remaining_count);
-      if (PREDICT_FALSE(written == -1)) {
-        if (errno == EINTR || errno == EAGAIN) {
-          continue;
-        }
-        return STATUS_IO_ERROR(filename_, errno);
-      }
-
-      TrackStackTrace(StackTraceTrackingGroup::kWriteIO, written);
-      UnwrittenRemaining(&remaining_iov, written, &remaining_count);
-      total_written += written;
-    }
-
-    filesize_ += total_written;
-
-    if (PREDICT_FALSE(total_written != nbytes)) {
-      return STATUS_FORMAT(
-          IOError, "writev error: expected to write $0 bytes, wrote $1 bytes instead",
-          nbytes, total_written);
-    }
-
-    return Status::OK();
-  }
-};
 
 #if defined(__linux__)
 class PosixDirectIOWritableFile final : public PosixWritableFile {
@@ -607,13 +359,13 @@ class PosixDirectIOWritableFile final : public PosixWritableFile {
     }
     RETURN_NOT_OK(Sync());
     LOG(INFO) << "Closing file " << filename_ << " with " << block_ptr_vec_.size() << " blocks";
-    uint64_t size_on_disk = lseek(fd_, 0, SEEK_END);
+    off_t size_on_disk = lseek(fd_, 0, SEEK_END);
     if (size_on_disk < 0) {
        return STATUS_IO_ERROR(filename_, errno);
     }
     // size_on_disk can be filesize_, pre_allocated_size_, or pre_allocated_size_
     // from other previous writer.
-    if (real_size_ < size_on_disk) {
+    if (real_size_ < implicit_cast<size_t>(size_on_disk)) {
       LOG(INFO) << filename_ << ": Truncating file from size: " << filesize_
                 << " to size: " << real_size_
                 << ". Preallocated size: " << pre_allocated_size_
@@ -711,6 +463,7 @@ class PosixDirectIOWritableFile final : public PosixWritableFile {
     struct iovec* remaining_iov = iov;
     int remaining_blocks = narrow_cast<int>(blocks_to_write);
     ssize_t total_written = 0;
+    const auto start = MonoTime::Now();
 
     while (remaining_blocks > 0) {
       ssize_t written = pwritev(
@@ -728,10 +481,23 @@ class PosixDirectIOWritableFile final : public PosixWritableFile {
       total_written += written;
     }
 
+    if (drive_stats_) {
+      // RecordDirectWrite, not the buffered variant: this class overrides Sync() to be exactly
+      // this write and never reaches PosixWritableFile::Sync(), so nothing would ever come along
+      // to settle an unsynced-bytes debt. There is also nothing to settle - with O_DIRECT the
+      // bytes are on the device when pwritev returns.
+      //
+      // This is likewise the whole device cost on such a drive: no page cache in between and no
+      // fsync afterwards, so drive_write_time carries what drive_sync_time carries elsewhere.
+      // Bytes are block-padded, which is genuinely what reached the device.
+      drive_stats_->RecordDirectWrite(
+          static_cast<uint64_t>(total_written), MonoTime::Now() - start);
+    }
+
     if (PREDICT_FALSE(total_written != bytes_to_write)) {
       return STATUS(IOError,
-                    Substitute("pwritev error: expected to write $0 bytes, wrote $1 bytes instead",
-                               bytes_to_write, total_written));
+                    Format("pwritev error: expected to write $0 bytes, wrote $1 bytes instead",
+                           bytes_to_write, total_written));
     }
 
     filesize_ = next_write_offset_;
@@ -844,8 +610,8 @@ class PosixRWFile final : public RWFile {
 
     if (PREDICT_FALSE(written != implicit_cast<ssize_t>(data.size()))) {
       return STATUS(IOError,
-          Substitute("pwrite error: expected to write $0 bytes, wrote $1 bytes instead",
-                     data.size(), written));
+          Format("pwrite error: expected to write $0 bytes, wrote $1 bytes instead",
+                 data.size(), written));
     }
 
     pending_sync_ = true;
@@ -905,7 +671,7 @@ class PosixRWFile final : public RWFile {
   Status Sync() override {
     TRACE_EVENT1("io", "PosixRWFile::Sync", "path", filename_);
     ThreadRestrictions::AssertIOAllowed();
-    LOG_SLOW_EXECUTION(WARNING, 1000, Substitute("sync call for $0", filename())) {
+    LOG_SLOW_EXECUTION(WARNING, 1000, Format("sync call for $0", filename())) {
       if (pending_sync_) {
         pending_sync_ = false;
         RETURN_NOT_OK(DoSync(fd_, filename_));
@@ -996,12 +762,6 @@ static int LockOrUnlock(const std::string& fname,
   }
   return value;
 }
-
-class PosixFileLock : public FileLock {
- public:
-  int fd_;
-  std::string filename;
-};
 
 class PosixEnv : public Env {
  public:
@@ -1511,7 +1271,7 @@ class PosixEnv : public Env {
     if (sysinfo(&info) < 0) {
       return STATUS_IO_ERROR("sysinfo() failed", errno);
     }
-    LOG(INFO) << "Using memory limit from sysinfo(): " << info.totalram;
+    VLOG(1) << "Using memory limit from sysinfo(): " << info.totalram;
     *ram = info.totalram;
 
 #endif
@@ -1561,7 +1321,7 @@ class PosixEnv : public Env {
   }
 
   Status SetUlimit(int resource, ResourceLimit value) override {
-    return SetUlimit(resource, value, strings::Substitute("resource no. $0", resource));
+    return SetUlimit(resource, value, Format("resource no. $0", resource));
   }
 
   Status SetUlimit(
@@ -1638,6 +1398,16 @@ class PosixFileFactory : public FileFactory {
       const std::string& fname, std::unique_ptr<SequentialFile>* result) override {
     TRACE_EVENT1("io", "PosixEnv::NewSequentialFile", "path", fname);
     ThreadRestrictions::AssertIOAllowed();
+#if defined(__APPLE__)
+    // On macOS, use raw fd to avoid the ~32K stdio FILE* stream limit (SHRT_MAX in Apple's libc).
+    int fd = open(fname.c_str(), O_RDONLY);
+    if (fd < 0) {
+      return STATUS_IO_ERROR(fname, errno);
+    } else {
+      result->reset(new yb::PosixSequentialFile(fname, fd, yb::FileSystemOptions::kDefault));
+      return Status::OK();
+    }
+#else
     FILE* f = fopen(fname.c_str(), "r");
     if (f == nullptr) {
       return STATUS_IO_ERROR(fname, errno);
@@ -1645,6 +1415,7 @@ class PosixFileFactory : public FileFactory {
       result->reset(new yb::PosixSequentialFile(fname, f, yb::FileSystemOptions::kDefault));
       return Status::OK();
     }
+#endif // defined(__APPLE__)
   }
 
   Status NewRandomAccessFile(const std::string& fname,
@@ -1737,7 +1508,7 @@ class PosixFileFactory : public FileFactory {
                                     std::unique_ptr<WritableFile>* result) {
     uint64_t file_size = 0;
     if (opts.mode == PosixEnv::OPEN_EXISTING) {
-      uint64_t lseek_result;
+      off_t lseek_result;
       if (opts.initial_offset.has_value()) {
         lseek_result = lseek(fd, opts.initial_offset.value(), SEEK_SET);
       } else {

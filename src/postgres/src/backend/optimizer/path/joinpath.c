@@ -102,9 +102,15 @@ static void generate_mergejoin_paths(PlannerInfo *root,
 									 bool is_partial);
 
 /* YB declarations */
+static bool yb_join_splits_batched_rels(Relids batched_together,
+										Relids outerrelids);
 static bool yb_has_non_evaluable_bnl_clauses(Path *outer_path,
 											 Path *inner_path,
 											 List *rinfos);
+static bool yb_batched_clause_final_check(Path *outer_path,
+										  Path *inner_path,
+										  JoinPathExtraData *extra,
+										  Relids outerrelids);
 
 
 /*
@@ -782,10 +788,22 @@ try_nestloop_path(PlannerInfo *root,
 	 * The latter two steps are expensive enough to make this two-phase
 	 * methodology worthwhile.
 	 */
+	yb_init_bnl_workspace(&workspace, root, joinrel,
+						  outer_path, inner_path, pathkeys, jointype, extra);
 	initial_cost_nestloop(root, &workspace, jointype,
 						  outer_path, inner_path, extra);
 
-	if (add_path_precheck(joinrel,
+	/*
+	 * YB: Keep nested loops whose inputs contain a forced Gather past the
+	 * precheck so set_cheapest() has a Gather-bearing candidate to promote.
+	 */
+	bool		yb_force_px = (IsYugaByteEnabled() &&
+							   yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+							   required_outer == NULL &&
+							   (yb_path_contains_gather(outer_path) ||
+								yb_path_contains_gather(inner_path)));
+	if (yb_force_px ||
+		add_path_precheck(joinrel,
 						  workspace.startup_cost, workspace.total_cost,
 						  pathkeys, required_outer))
 	{
@@ -810,45 +828,14 @@ try_nestloop_path(PlannerInfo *root,
 			}
 		}
 
-		if (IsYugaByteEnabled() && YB_PATH_NEEDS_BATCHED_RELS(inner_path))
+		if (IsYugaByteEnabled() &&
+			!yb_batched_clause_final_check(outer_path,
+										   inner_path,
+										   extra,
+										   outerrelids))
 		{
-			/*
-			 * YB: Check to make sure this is a valid BNL.
-			 */
-			if (yb_has_non_evaluable_bnl_clauses(outer_path,
-												 inner_path,
-												 extra->restrictlist) ||
-				(yb_has_non_evaluable_bnl_clauses(outer_path,
-												  inner_path,
-												  inner_path->param_info
-												  ->ppi_clauses)))
-			{
-				bms_free(required_outer);
-				return;
-			}
-		}
-
-		if (IsYugaByteEnabled())
-		{
-			/*
-			 * YB: Check to see if there are any conflicting unbatched and batched
-			 * requirements.
-			 */
-			Relids		unbatched = bms_union(YB_PATH_REQ_OUTER_UNBATCHED(inner_path),
-											  YB_PATH_REQ_OUTER_UNBATCHED(outer_path));
-			Relids		batched = bms_union(YB_PATH_REQ_OUTER_BATCHED(outer_path),
-											YB_PATH_REQ_OUTER_BATCHED(inner_path));
-			bool		yb_is_nl_batched = bms_overlap(YB_PATH_REQ_OUTER_BATCHED(inner_path),
-													   outerrelids);
-
-			if (bms_overlap(unbatched, batched) ||
-				(yb_is_nl_batched && bms_overlap(unbatched, outerrelids)))
-			{
-				bms_free(required_outer);
-				bms_free(unbatched);
-				bms_free(batched);
-				return;
-			}
+			bms_free(required_outer);
+			return;
 		}
 
 		add_path(joinrel, (Path *)
@@ -886,6 +873,8 @@ try_partial_nestloop_path(PlannerInfo *root,
 {
 	JoinCostWorkspace workspace;
 
+	Relids		yb_outerrelids = outer_path->parent->relids;
+
 	/*
 	 * If the inner path is parameterized, the parameterization must be fully
 	 * satisfied by the proposed outer path.  Parameterized partial paths are
@@ -911,12 +900,16 @@ try_partial_nestloop_path(PlannerInfo *root,
 
 		if (!bms_is_subset(inner_paramrels, outerrelids))
 			return;
+
+		yb_outerrelids = outerrelids;
 	}
 
 	/*
 	 * Before creating a path, get a quick lower bound on what it is likely to
 	 * cost.  Bail out right away if it looks terrible.
 	 */
+	yb_init_bnl_workspace(&workspace, root, joinrel,
+						  outer_path, inner_path, pathkeys, jointype, extra);
 	initial_cost_nestloop(root, &workspace, jointype,
 						  outer_path, inner_path, extra);
 	if (!add_partial_path_precheck(joinrel, workspace.total_cost, pathkeys))
@@ -936,6 +929,15 @@ try_partial_nestloop_path(PlannerInfo *root,
 		 */
 		if (!inner_path)
 			return;
+	}
+
+	if (IsYugaByteEnabled() &&
+		!yb_batched_clause_final_check(outer_path,
+									   inner_path,
+									   extra,
+									   yb_outerrelids))
+	{
+		return;
 	}
 
 	/* Might be good enough to be worth trying, so let's try it. */
@@ -1155,7 +1157,17 @@ try_hashjoin_path(PlannerInfo *root,
 	initial_cost_hashjoin(root, &workspace, jointype, hashclauses,
 						  outer_path, inner_path, extra, false);
 
-	if (add_path_precheck(joinrel,
+	/*
+	 * YB: Keep hash joins whose inputs contain a forced Gather past the
+	 * precheck so set_cheapest() has a Gather-bearing candidate to promote.
+	 */
+	bool		yb_force_px = (IsYugaByteEnabled() &&
+							   yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+							   required_outer == NULL &&
+							   (yb_path_contains_gather(outer_path) ||
+								yb_path_contains_gather(inner_path)));
+	if (yb_force_px ||
+		add_path_precheck(joinrel,
 						  workspace.startup_cost, workspace.total_cost,
 						  NIL, required_outer))
 	{
@@ -1221,7 +1233,14 @@ try_partial_hashjoin_path(PlannerInfo *root,
 	 */
 	initial_cost_hashjoin(root, &workspace, jointype, hashclauses,
 						  outer_path, inner_path, extra, parallel_hash);
-	if (!add_partial_path_precheck(joinrel, workspace.total_cost, NIL))
+
+	/* YB: Keep Parallel Hash Join partial paths past the precheck. */
+	bool		yb_force_px = (IsYugaByteEnabled() &&
+							   yb_test_force_parallel != YB_FORCE_PARALLEL_OFF &&
+							   parallel_hash);
+
+	if (!yb_force_px &&
+		!add_partial_path_precheck(joinrel, workspace.total_cost, NIL))
 		return;
 
 	/* Might be good enough to be worth trying, so let's try it. */
@@ -2513,6 +2532,25 @@ select_mergejoin_clauses(PlannerInfo *root,
 }
 
 /*
+ * yb_join_splits_batched_rels
+ *	  Would a join over outerrelids batch only part of a set of outer relations
+ *	  that have to be batched together?
+ *
+ * One batch index addresses every batched value in a batched expression, so a
+ * join that supplies some members of such a set and leaves the rest to another
+ * join pairs slot i of one batch with slot i of another.  That yields the
+ * diagonal of the two batches rather than their cross product, and the rows
+ * the diagonal misses are lost.  Supplying none of the set is fine; a join
+ * further up takes it whole.
+ */
+static bool
+yb_join_splits_batched_rels(Relids batched_together, Relids outerrelids)
+{
+	return (bms_overlap(batched_together, outerrelids) &&
+			!bms_is_subset(batched_together, outerrelids));
+}
+
+/*
  * A batched clause can be non_evaluable if it requires input relations
  * A and B on its outer side but And B are not joined together in the context
  * of this clause.
@@ -2524,6 +2562,11 @@ select_mergejoin_clauses(PlannerInfo *root,
  * and S = {1,3} then we cannot join O to I as I will not receieve a cross
  * product of relations 1 and 3. On the other hand, if O had relations {1,3,4},
  * the join would be acceptable.
+ *
+ * It is only handed this join's restriction clauses and I's ppi_clauses, and
+ * ppi_clauses is NIL once I is a joinrel, so a clause evaluated inside I
+ * escapes it.  yb_batched_clause_final_check feeds the same test from
+ * yb_ppi_batched_groups, which carries S across those joins.
  */
 static bool
 yb_has_non_evaluable_bnl_clauses(Path *outer_path, Path *inner_path,
@@ -2544,14 +2587,76 @@ yb_has_non_evaluable_bnl_clauses(Path *outer_path, Path *inner_path,
 		if (!batched_rinfo)
 			continue;
 
-		Relids		right_relids = batched_rinfo->right_relids;
+		Relids		right_relids = bms_intersect(batched_rinfo->right_relids,
+												 req_batched_rels);
 
-		right_relids = bms_intersect(right_relids, req_batched_rels);
-		if (bms_overlap(right_relids, outer_relids) &&
-			!bms_is_subset(right_relids, outer_relids))
-		{
+		if (yb_join_splits_batched_rels(right_relids, outer_relids))
 			return true;
-		}
 	}
 	return false;
+}
+
+/*
+ * yb_batched_clause_final_check
+ *	  Perform final checks on evaluability and batching consistency of the
+ *    clauses before adding the BNL path.
+ *    Returns true if batching is possible, otherwise return false.
+ */
+static bool
+yb_batched_clause_final_check(Path *outer_path,
+							  Path *inner_path,
+							  JoinPathExtraData *extra,
+							  Relids outerrelids)
+{
+	if (YB_PATH_NEEDS_BATCHED_RELS(inner_path))
+	{
+		ListCell   *lc;
+
+		/*
+		 * Check to make sure this is a valid BNL.
+		 */
+		if (yb_has_non_evaluable_bnl_clauses(outer_path,
+											 inner_path,
+											 extra->restrictlist) ||
+			(yb_has_non_evaluable_bnl_clauses(outer_path,
+											  inner_path,
+											  inner_path->param_info
+											  ->ppi_clauses)))
+		{
+			return false;
+		}
+
+		/*
+		 * The same rule fed from the inner path's groups, for a clause the
+		 * lists above can no longer reach.  Only the inner path's groups
+		 * matter: an outer path's group names relations supplied from above
+		 * this join, which this join cannot split.
+		 */
+		foreach(lc, YB_PATH_BATCHED_GROUPS(inner_path))
+		{
+			if (yb_join_splits_batched_rels((Relids) lfirst(lc), outerrelids))
+				return false;
+		}
+	}
+
+	/*
+	 * Check to see if there are any conflicting unbatched and batched
+	 * requirements.
+	 */
+	Relids		unbatched = bms_union(YB_PATH_REQ_OUTER_UNBATCHED(inner_path),
+									  YB_PATH_REQ_OUTER_UNBATCHED(outer_path));
+	Relids		batched = bms_union(YB_PATH_REQ_OUTER_BATCHED(outer_path),
+									YB_PATH_REQ_OUTER_BATCHED(inner_path));
+	bool		yb_is_nl_batched = bms_overlap(YB_PATH_REQ_OUTER_BATCHED(inner_path),
+											   outerrelids);
+
+	if (bms_overlap(unbatched, batched) ||
+		(yb_is_nl_batched && bms_overlap(unbatched, outerrelids)))
+	{
+		bms_free(unbatched);
+		bms_free(batched);
+		return false;
+	}
+
+	return true;
 }

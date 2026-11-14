@@ -2,20 +2,22 @@
 
 package com.yugabyte.yw.forms;
 
-import static com.yugabyte.yw.common.Util.getYbaVersion;
-
 import com.fasterxml.jackson.annotation.JsonIgnore;
-import com.fasterxml.jackson.annotation.JsonProperty;
 import com.yugabyte.yw.models.helpers.TaskType;
 import io.swagger.annotations.ApiModelProperty;
 import java.util.UUID;
 
 public class AbstractTaskParams implements ITaskParams {
 
-  @JsonProperty private String platformVersion = getYbaVersion();
-
   @ApiModelProperty(value = "Previous task UUID of a retry")
   private UUID previousTaskUUID;
+
+  @ApiModelProperty(
+      value =
+          "UUID of the first task in the retry/rollback chain (clean universe state). Carried"
+              + " forward on retries and rollbacks. Distinct from previousTaskUUID, which is the"
+              + " immediate predecessor used for runtimeInfo inherit.")
+  private UUID originalTaskUUID;
 
   @ApiModelProperty(value = "Error message")
   private String errorString = null;
@@ -40,13 +42,19 @@ public class AbstractTaskParams implements ITaskParams {
     return previousTaskUUID;
   }
 
+  @Override
+  public void setOriginalTaskUUID(UUID originalTaskUUID) {
+    this.originalTaskUUID = originalTaskUUID;
+  }
+
+  @Override
+  public UUID getOriginalTaskUUID() {
+    return originalTaskUUID;
+  }
+
   @JsonIgnore
   @Override
   public UUID getTargetUuid(TaskType taskType) {
     return null;
-  }
-
-  public String getPlatformVersion() {
-    return this.platformVersion;
   }
 }

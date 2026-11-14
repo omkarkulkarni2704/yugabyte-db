@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_index
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_index/
 type: docs
 ---
 
@@ -86,6 +88,6 @@ Indexes:
 
 ## See also
 
-- [`CREATE INDEX`](../ddl_create_index)
-- [`INSERT`](../dml_insert)
-- [`SELECT`](../dml_select/)
+- [CREATE INDEX](../ddl_create_index)
+- [INSERT](../dml_insert)
+- [SELECT](../dml_select/)

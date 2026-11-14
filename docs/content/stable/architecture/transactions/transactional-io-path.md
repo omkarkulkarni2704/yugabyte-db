@@ -3,6 +3,8 @@ title: Transactional I/O path
 headerTitle: Transactional I/O path
 linkTitle: Transactional I/O path
 description: Learn how YugabyteDB manages the write path of a transaction.
+aliases:
+  - /architecture/transactions/transactional-io-path/
 menu:
   stable:
     identifier: architecture-transactional-io-path
@@ -50,6 +52,8 @@ It makes sense to select a transaction status tablet in a way such that the tran
 Provisional records are written to tablets containing the rows that need to be modified. These provisional records contain the transaction ID, the values that need to be written, and the provisional hybrid timestamp, which is not the final commit timestamp and will in general be different for different provisional records within the same transaction. In contrast, there is only one commit hybrid timestamp for the entire transaction.
 
 As the provisional records are written, it is possible to encounter conflicts with other transactions. In this case, the transaction would have to be aborted and restarted. These restarts still happen transparently to the client up to a certain number of retries.
+
+When a transaction creates or rebuilds a table and then writes into it, YugabyteDB can skip this step. See [Skip intents optimization](../skip-intents/).
 
 ### Commit the transaction
 

@@ -15,6 +15,8 @@
 #include <stdarg.h>
 
 #include <fstream>
+#include <string>
+#include <string_view>
 
 #include "catalog/pg_type_d.h"
 
@@ -23,14 +25,17 @@
 #include "yb/common/entity_ids.h"
 #include "yb/common/init.h"
 #include "yb/common/pgsql_error.h"
+#include "yb/common/retryable_request.h"
 #include "yb/common/transaction_error.h"
 #include "yb/common/wire_protocol.h"
 
+#include "yb/dockv/doc_key.h"
 #include "yb/dockv/partition.h"
 
 #include "yb/gutil/stringprintf.h"
 
 #include "yb/util/bytes_formatter.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/debug-util.h"
 #include "yb/util/enums.h"
 #include "yb/util/env.h"
@@ -48,6 +53,9 @@
 using std::string;
 DEFINE_test_flag(string, process_info_dir, string(),
                  "Directory where all postgres process will writes their PIDs and executable name");
+DECLARE_bool(enable_object_locking_for_table_locks);
+DECLARE_bool(ysql_enable_auto_analyze_infra);
+DECLARE_bool(ysql_enable_auto_analyze);
 
 namespace yb::pggate {
 
@@ -168,18 +176,14 @@ class StatusWrapper {
 
 YBPgErrorCode FetchErrorCode(YbcStatus s) {
   StatusWrapper wrapper(s);
-  const uint8_t* pg_err_ptr = wrapper->ErrorData(PgsqlErrorTag::kCategory);
-  // If we have PgsqlError explicitly set, we decode it
-  YBPgErrorCode result = pg_err_ptr != nullptr ? PgsqlErrorTag::Decode(pg_err_ptr)
-                                               : YBPgErrorCode::YB_PG_INTERNAL_ERROR;
+  auto result = PgsqlError::ValueFromStatus(*wrapper).value_or(YBPgErrorCode::YB_PG_INTERNAL_ERROR);
 
   // If there's a schema version mismatch, we need to return the status code 40001.
   // When we get a schema version mismatch, DocDB will set the PgsqlResponsePB::RequestStatus
   // to PGSQL_STATUS_SCHEMA_VERSION_MISMATCH. Note that this is a separate field from the above
   // PgsqlErrorTag.
-  const uint8_t* pgsql_err_ptr = wrapper->ErrorData(PgsqlRequestStatusTag::kCategory);
-  if (PgsqlRequestStatusTag::Decode(pgsql_err_ptr) ==
-      PgsqlResponsePB::PGSQL_STATUS_SCHEMA_VERSION_MISMATCH) {
+  if (const auto pgsql_err = PgsqlRequestStatus::ValueFromStatus(*wrapper);
+      pgsql_err && *pgsql_err == PgsqlResponsePB::PGSQL_STATUS_SCHEMA_VERSION_MISMATCH) {
     LOG_IF(DFATAL, result != YBPgErrorCode::YB_PG_INTERNAL_ERROR)
         << "Expected schema version mismatch error to be YB_PG_INTERNAL_ERROR, got "
         << ToString(result);
@@ -189,36 +193,33 @@ YBPgErrorCode FetchErrorCode(YbcStatus s) {
   // If the error is the default generic YB_PG_INTERNAL_ERROR (as we also set in AsyncRpc::Failed)
   // then we try to deduce it from a transaction error.
   if (result == YBPgErrorCode::YB_PG_INTERNAL_ERROR) {
-    const uint8_t* txn_err_ptr = wrapper->ErrorData(TransactionErrorTag::kCategory);
-    if (txn_err_ptr != nullptr) {
-      switch (TransactionErrorTag::Decode(txn_err_ptr)) {
-        case TransactionErrorCode::kNone:
-          break;
-        case TransactionErrorCode::kAborted:
-          result = YBPgErrorCode::YB_PG_YB_TXN_ABORTED;
-          break;
-        case TransactionErrorCode::kReadRestartRequired:
-          result = YBPgErrorCode::YB_PG_YB_RESTART_READ;
-          break;
-        case TransactionErrorCode::kConflict:
-          result = YBPgErrorCode::YB_PG_YB_TXN_CONFLICT;
-          break;
-        case TransactionErrorCode::kSnapshotTooOld:
-          result = YBPgErrorCode::YB_PG_SNAPSHOT_TOO_OLD;
-          break;
-        case TransactionErrorCode::kDeadlock:
-          result = YBPgErrorCode::YB_PG_YB_DEADLOCK;
-          break;
-        case TransactionErrorCode::kSkipLocking:
-          result = YBPgErrorCode::YB_PG_YB_TXN_SKIP_LOCKING;
-          break;
-        case TransactionErrorCode::kLockNotFound:
-          result = YBPgErrorCode::YB_PG_YB_TXN_LOCK_NOT_FOUND;
-          break;
-        default:
-          result = YBPgErrorCode::YB_PG_YB_TXN_ERROR;
-          break;
-      }
+    switch (TransactionError::ValueFromStatus(*wrapper).value_or(TransactionErrorCode::kNone)) {
+      case TransactionErrorCode::kNone:
+        break;
+      case TransactionErrorCode::kAborted:
+        result = YBPgErrorCode::YB_PG_YB_TXN_ABORTED;
+        break;
+      case TransactionErrorCode::kReadRestartRequired:
+        result = YBPgErrorCode::YB_PG_YB_RESTART_READ;
+        break;
+      case TransactionErrorCode::kConflict:
+        result = YBPgErrorCode::YB_PG_YB_TXN_CONFLICT;
+        break;
+      case TransactionErrorCode::kSnapshotTooOld:
+        result = YBPgErrorCode::YB_PG_SNAPSHOT_TOO_OLD;
+        break;
+      case TransactionErrorCode::kDeadlock:
+        result = YBPgErrorCode::YB_PG_YB_DEADLOCK;
+        break;
+      case TransactionErrorCode::kSkipLocking:
+        result = YBPgErrorCode::YB_PG_YB_TXN_SKIP_LOCKING;
+        break;
+      case TransactionErrorCode::kLockNotFound:
+        result = YBPgErrorCode::YB_PG_YB_TXN_LOCK_NOT_FOUND;
+        break;
+      default:
+        result = YBPgErrorCode::YB_PG_YB_TXN_ERROR;
+        break;
     }
   }
   return result;
@@ -236,7 +237,17 @@ const char* NoPrefixName(Enum value) {
   return name + 1;
 }
 
-} // anonymous namespace
+YbcUpdateInitPostgresMetricsFn update_init_postgres_metrics_fn = nullptr;
+
+Slice YBCStatusMsg(YbcStatus s) {
+  return StatusWrapper(s)->message();
+}
+
+const char* YBCPAllocNonEmptyStdString(std::string_view s) {
+  return s.empty() ? nullptr : YBCPAllocStdString(s);
+}
+
+} // namespace
 
 extern "C" {
 
@@ -255,16 +266,28 @@ bool YBCStatusIsUnknownSession(YbcStatus s) {
          FetchErrorCode(s) == YBPgErrorCode::YB_PG_CONNECTION_DOES_NOT_EXIST;
 }
 
-bool YBCStatusIsDuplicateKey(YbcStatus s) {
-  return StatusWrapper(s)->IsAlreadyPresent();
-}
-
 bool YBCStatusIsSnapshotTooOld(YbcStatus s) {
   return FetchErrorCode(s) == YBPgErrorCode::YB_PG_SNAPSHOT_TOO_OLD;
 }
 
+// The tserver response cache did not serve this read: either it was asked under lookup_only for
+// an entry it does not hold, or it sent the caller away from a fill already under way.
+bool YBCStatusIsResponseCacheMiss(YbcStatus s) {
+  return StatusWrapper(s)->IsIncomplete();
+}
+
 bool YBCStatusIsTryAgain(YbcStatus s) {
   return StatusWrapper(s)->IsTryAgain();
+}
+
+bool YBCStatusIsTimedOut(YbcStatus s) {
+  return StatusWrapper(s)->IsTimedOut();
+}
+
+bool YBCStatusIsRetryableRequestTooOld(YbcStatus s) {
+  StatusWrapper wrapper(s);
+  return wrapper->IsExpired() &&
+         MinRunningRequestIdStatusData::ValueFromStatus(*wrapper).has_value();
 }
 
 bool YBCStatusIsAlreadyPresent(YbcStatus s) {
@@ -275,8 +298,8 @@ bool YBCStatusIsReplicationSlotLimitReached(YbcStatus s) {
   return StatusWrapper(s)->IsReplicationSlotLimitReached();
 }
 
-bool YBCStatusIsFatalError(YbcStatus s) {
-  return YBCStatusIsUnknownSession(s);
+bool YBCStatusIsNotSupported(YbcStatus s) {
+  return StatusWrapper(s)->IsNotSupported();
 }
 
 uint32_t YBCStatusPgsqlError(YbcStatus s) {
@@ -287,51 +310,36 @@ void YBCFreeStatus(YbcStatus s) {
   FreeYBCStatus(s);
 }
 
-const char* YBCStatusFilename(YbcStatus s) {
-  return YBCPAllocStdString(StatusWrapper(s)->file_name());
-}
-
-int YBCStatusLineNumber(YbcStatus s) {
-  return StatusWrapper(s)->line_number();
-}
-
-const char* YBCStatusFuncname(YbcStatus s) {
-  const std::string funcname_str =
-    FuncNameTag::Decode(StatusWrapper(s)->ErrorData(FuncNameTag::kCategory));
-  return funcname_str.empty() ? nullptr : YBCPAllocStdString(funcname_str);
-}
-
-size_t YBCStatusMessageLen(YbcStatus s) {
-  return StatusWrapper(s)->message().size();
+YbcStatusErrorLocationInfo YBCStatusErrorLocation(YbcStatus s) {
+  StatusWrapper status{s};
+  return {
+      YBCPAllocNonEmptyStdString(status->file_name()),
+      status->line_number(),
+      YBCPAllocNonEmptyStdString(FuncName::ValueFromStatus(*status).value_or(std::string{}))};
 }
 
 const char* YBCStatusMessageBegin(YbcStatus s) {
-  return StatusWrapper(s)->message().cdata();
+  return YBCStatusMsg(s).cdata();
 }
 
 const char* YBCMessageAsCString(YbcStatus s) {
-  size_t msg_size = YBCStatusMessageLen(s);
-  char* msg_buf = static_cast<char*>(YBCPAlloc(msg_size + 1));
-  memcpy(msg_buf, YBCStatusMessageBegin(s), msg_size);
-  msg_buf[msg_size] = 0;
-  return msg_buf;
+  return YBCPAllocStdString(YBCStatusMsg(s));
 }
 
 unsigned int YBCStatusRelationOid(YbcStatus s) {
-  return RelationOidTag::Decode(StatusWrapper(s)->ErrorData(RelationOidTag::kCategory));
+  return RelationOid(*StatusWrapper(s)).value();
 }
 
 const char** YBCStatusArguments(YbcStatus s, size_t* nargs) {
   const char** result = nullptr;
-  const std::vector<std::string>& args = PgsqlMessageArgsTag::Decode(
-      StatusWrapper(s)->ErrorData(PgsqlMessageArgsTag::kCategory));
+  const auto args = PgsqlMessageArgs::ValueFromStatus(*StatusWrapper(s));
   if (nargs) {
-    *nargs = args.size();
+    *nargs = args ? args->size() : 0;
   }
-  if (!args.empty()) {
+  if (args && !args->empty()) {
     size_t i = 0;
-    result = static_cast<const char**>(YBCPAlloc(args.size() * sizeof(const char*)));
-    for (const std::string& arg : args) {
+    result = static_cast<const char**>(YBCPAlloc(args->size() * sizeof(const char*)));
+    for (const auto& arg : *args) {
       result[i++] = YBCPAllocStdString(arg);
     }
   }
@@ -340,10 +348,22 @@ const char** YBCStatusArguments(YbcStatus s, size_t* nargs) {
 
 YbcStatus YBCInit(const char* argv0,
                   YbcPallocFn palloc_fn,
-                  YbcCstringToTextWithLenFn cstring_to_text_with_len_fn) {
+                  YbcCstringToTextWithLenFn cstring_to_text_with_len_fn,
+                  YbcSwitchMemoryContextFn switch_mem_context_fn,
+                  YbcCreateMemoryContextFn create_mem_context_fn,
+                  YbcDeleteMemoryContextFn delete_mem_context_fn) {
   YBCSetPAllocFn(palloc_fn);
   if (cstring_to_text_with_len_fn) {
     YBCSetCStringToTextWithLenFn(cstring_to_text_with_len_fn);
+  }
+  if (switch_mem_context_fn) {
+    YBCSetSwitchMemoryContextFn(switch_mem_context_fn);
+  }
+  if (create_mem_context_fn) {
+    YBCSetCreateMemoryContextFn(create_mem_context_fn);
+  }
+  if (delete_mem_context_fn) {
+    YBCSetDeleteMemoryContextFn(delete_mem_context_fn);
   }
   auto status = InitGFlags(argv0);
   if (status.ok() && !FLAGS_TEST_process_info_dir.empty()) {
@@ -510,6 +530,24 @@ uint32_t YBCWaitEventForWaitingOnTServer() {
   return std::to_underlying(ash::WaitStateCode::kWaitingOnTServer);
 }
 
+YbcAshAuxKind YBCGetWaitEventAuxKind(uint32_t wait_event_info) {
+  static constexpr uint32_t kWaitEventMask = (1 << YB_ASH_COMPONENT_POSITION) - 1;
+  switch (static_cast<ash::WaitStateCode>(wait_event_info & kWaitEventMask)) {
+    case ash::WaitStateCode::kWaitingOnTServer:
+      return YB_ASH_AUX_PGGATE_RPC;
+    case ash::WaitStateCode::kCatalogRead: [[fallthrough]];
+    case ash::WaitStateCode::kCatalogWrite: [[fallthrough]];
+    case ash::WaitStateCode::kStorageFlush: [[fallthrough]];
+    case ash::WaitStateCode::kTableRead: [[fallthrough]];
+    case ash::WaitStateCode::kTableWrite: [[fallthrough]];
+    case ash::WaitStateCode::kIndexRead: [[fallthrough]];
+    case ash::WaitStateCode::kIndexWrite:
+      return YB_ASH_AUX_RELATION_OID;
+    default:
+      return YB_ASH_AUX_NONE;
+  }
+}
+
 // Get a random integer between a and b
 int YBCGetRandomUniformInt(int a, int b) {
   return RandomUniformInt<int>(a, b);
@@ -534,7 +572,10 @@ int YBCGetCircularBufferSizeInKiBs() {
 }
 
 const char* YBCGetPggateRPCName(uint32_t pggate_rpc_enum_value) {
-  return NoPrefixName(static_cast<ash::PggateRPC>(pggate_rpc_enum_value));
+  // A sample may catch a backend between the aux and the wait event write, so
+  // check for safety
+  const auto rpc = static_cast<ash::PggateRPC>(pggate_rpc_enum_value);
+  return ash::ToCString(rpc) ? NoPrefixName(rpc) : "";
 }
 
 uint32_t YBCAshNormalizeComponentForTServerEvents(uint32_t code, bool component_bits_set) {
@@ -868,10 +909,6 @@ const char *YBCGetOutFuncName(YbcPgOid typid) {
   }
 }
 
-namespace {
-YbcUpdateInitPostgresMetricsFn update_init_postgres_metrics_fn = nullptr;
-}  // namespace
-
 void
 YBCSetUpdateInitPostgresMetricsFn(YbcUpdateInitPostgresMetricsFn update_init_postgres_metrics) {
   CHECK_NOTNULL(update_init_postgres_metrics);
@@ -889,12 +926,63 @@ void YBCUpdateInitPostgresMetrics() {
 
 uint16_t YBCDecodeMultiColumnHashLeftBound(const char* partition_key, size_t key_len) {
   yb::Slice slice(partition_key, key_len);
-  return dockv::PartitionSchema::DecodeMultiColumnHashLeftBound(slice);
+  return dockv::PartitionSchema::DecodePartitionKeyStartAsHashLeftBoundInclusive(slice);
 }
 
 uint16_t YBCDecodeMultiColumnHashRightBound(const char* partition_key, size_t key_len) {
   yb::Slice slice(partition_key, key_len);
-  return dockv::PartitionSchema::DecodeMultiColumnHashRightBound(slice);
+  return CHECK_RESULT(
+      dockv::PartitionSchema::DecodePartitionKeyEndAsHashRightBoundInclusive(slice));
+}
+
+// Decodes a range-sharded tablet's partition key into a string of the form
+// "[v1, v2, ...]". Values are rendered in DocDB representation via
+// KeyEntryValue::ToString() -- i.e., types like timestamp, date, numeric, and
+// uuid appear in their internal/encoded form rather than the PostgreSQL output
+// representation (e.g., timestamps as int64 microseconds since epoch, not 'YYYY-MM-DD
+// HH:MM:SS'). This matches what the master UI's tablet listing showcases.
+// Memory is allocated via palloc; the caller owns the returned buffer.
+// Returns nullptr for empty keys or on decode failure.
+char* YBCDecodeRangePartitionKey(const char* partition_key, size_t key_len) {
+  if (partition_key == nullptr || key_len == 0) {
+    return nullptr;
+  }
+
+  yb::Slice slice(partition_key, key_len);
+  dockv::DocKey doc_key;
+  auto decode_result = doc_key.DecodeFrom(
+      slice, dockv::DocKeyPart::kWholeDocKey, dockv::AllowSpecial::kTrue);
+  if (!decode_result.ok()) {
+    LOG(WARNING) << "Failed to decode range partition key: " << decode_result.status();
+    return nullptr;
+  }
+
+  return YBCPAllocStdString(ToString(doc_key.range_group()));
+}
+
+// False until PG makes the first YBCSetObjectLockingForCurrTxn() call of the backend from
+// StartTransaction. pggate only reads it inside a transaction, so the is_using_table_locks it sends
+// to the tserver never comes from the unset value: PgTxnManager reads it through
+// IsTableLockingEnabledForCurrentTxn() from BeginTransaction onwards, and the sequence RPCs are
+// only issued while a statement runs. The PG side does read it earlier, at least from
+// YBCIsLegacyModeForCatalogOps during sys table prefetching, where
+// YBCIsSysTablePrefetchingStarted() forces legacy mode anyway.
+static bool object_locking_for_curr_txn = false;
+
+void YBCSetObjectLockingForCurrTxn(bool enabled) {
+  object_locking_for_curr_txn = enabled;
+}
+
+bool YBCIsObjectLockingLatchedForCurrTxn() {
+  return object_locking_for_curr_txn;
+}
+
+bool YBCIsObjectLockingEnabled() {
+  return FLAGS_enable_object_locking_for_table_locks && YBCIsObjectLockingLatchedForCurrTxn();
+}
+
+bool YBCIsAutoAnalyzeEnabled() {
+  return FLAGS_ysql_enable_auto_analyze_infra && FLAGS_ysql_enable_auto_analyze;
 }
 
 } // extern "C"

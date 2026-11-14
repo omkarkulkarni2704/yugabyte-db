@@ -26,21 +26,22 @@ class ShardedVectorIndex : public VectorIndexIf<Vector, DistanceResult> {
  public:
   using Base = VectorIndexIf<Vector, DistanceResult>;
 
-  ShardedVectorIndex(const VectorIndexFactory<Vector, DistanceResult>& factory,
-                     size_t num_shards)
+  ShardedVectorIndex(const VectorIndexTraitsPtr<Vector, DistanceResult>& index_traits,
+                     size_t num_shards, StoreVectorPayload store_vector_payload)
       : indexes_(num_shards), round_robin_counter_(0) {
     for (auto& index : indexes_) {
-      index = factory(FactoryMode::kCreate);
+      index = index_traits->Create(FactoryMode::kCreate, store_vector_payload);
     }
   }
 
   // Reserve capacity across all shards (each shard gets an equal portion, rounded up).
   Status Reserve(
-      size_t num_vectors, size_t max_concurrent_inserts, size_t max_concurrent_reads) override {
+      size_t num_vectors, size_t max_concurrent_inserts, size_t max_concurrent_reads,
+      rocksdb::Cache::ReservationMode reservation_mode) override {
     size_t capacity_per_shard = (num_vectors + indexes_.size() - 1) / indexes_.size();  // Round up
     for (auto& index : indexes_) {
       RETURN_NOT_OK(index->Reserve(
-          capacity_per_shard, max_concurrent_inserts, max_concurrent_reads));
+          capacity_per_shard, max_concurrent_inserts, max_concurrent_reads, reservation_mode));
     }
     return Status::OK();
   }
@@ -57,15 +58,25 @@ class ShardedVectorIndex : public VectorIndexIf<Vector, DistanceResult> {
         [](size_t sum, const auto& index) { return sum + index->Capacity(); });
   }
 
+  size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
+    if (indexes_.empty() || bytes_limit == 0) {
+      return 0;
+    }
+    // The byte budget is shared across all shards, so each shard gets an equal slice. Since
+    // the shards are homogeneous, asking one shard about its slice and multiplying back gives
+    // the same answer as summing per-shard counts.
+    return indexes_[0]->EstimateNumVectorsForBytes(bytes_limit / indexes_.size()) * indexes_.size();
+  }
+
   size_t Dimensions() const override {
     CHECK(!indexes_.empty());
     return indexes_[0]->Dimensions();
   }
 
   // Insert a vector into the current shard using round-robin.
-  Status Insert(VectorId vector_id, const Vector& vector) override {
+  Status Insert(VectorId vector_id, const Vector& vector, Slice payload) override {
     size_t current_index = round_robin_counter_.fetch_add(1) % indexes_.size();
-    return indexes_[current_index]->Insert(vector_id, vector);
+    return indexes_[current_index]->Insert(vector_id, vector, payload);
   }
 
   // Retrieve a vector from any shard.
@@ -79,15 +90,10 @@ class ShardedVectorIndex : public VectorIndexIf<Vector, DistanceResult> {
     return Vector();  // Return an empty vector if not found.
   }
 
-  // TODO(vector_index): define begin and end methods to iterate over all shareded indexes.
-  std::unique_ptr<AbstractIterator<std::pair<VectorId, Vector>>> BeginImpl() const override {
+  // TODO(vector_index): chain the iterators of all shards, this returns only the first shard's.
+  std::unique_ptr<VectorIndexIterator<Vector>> CreateIterator() const override {
     CHECK(!indexes_.empty());
-    return indexes_[0]->BeginImpl();
-  }
-
-  std::unique_ptr<AbstractIterator<std::pair<VectorId, Vector>>> EndImpl() const override {
-    CHECK(!indexes_.empty());
-    return indexes_[0]->EndImpl();
+    return indexes_[0]->CreateIterator();
   }
 
   // Search for the closest vectors across all shards.
@@ -141,6 +147,34 @@ class ShardedVectorIndex : public VectorIndexIf<Vector, DistanceResult> {
  private:
   std::vector<VectorIndexIfPtr<Vector, DistanceResult>> indexes_;
   std::atomic<size_t> round_robin_counter_;  // Atomic counter for thread-safe round-robin insertion
+};
+
+// Traits that create ShardedVectorIndex instances over the specified underlying traits.
+template<IndexableVectorType Vector, ValidDistanceResultType DistanceResult>
+class ShardedVectorIndexTraits : public VectorIndexTraitsIf<Vector, DistanceResult> {
+ public:
+  ShardedVectorIndexTraits(
+      VectorIndexTraitsPtr<Vector, DistanceResult> index_traits, size_t num_shards)
+      : index_traits_(std::move(index_traits)), num_shards_(num_shards) {}
+
+  VectorIndexIfPtr<Vector, DistanceResult> Create(
+      FactoryMode mode, StoreVectorPayload store_vector_payload) const override {
+    return std::make_shared<ShardedVectorIndex<Vector, DistanceResult>>(
+        index_traits_, num_shards_, store_vector_payload);
+  }
+
+  DistanceResult Distance(const Vector& lhs, const Vector& rhs) const override {
+    return index_traits_->Distance(lhs, rhs);
+  }
+
+  size_t EstimateNumVectorsForBytes(size_t bytes_limit) const override {
+    // The byte budget is shared across all shards, see ShardedVectorIndex.
+    return index_traits_->EstimateNumVectorsForBytes(bytes_limit / num_shards_) * num_shards_;
+  }
+
+ private:
+  const VectorIndexTraitsPtr<Vector, DistanceResult> index_traits_;
+  const size_t num_shards_;
 };
 
 }  // namespace yb::vector_index

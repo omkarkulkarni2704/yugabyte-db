@@ -87,8 +87,15 @@ class TSLocalLockManager {
   //
   // There is no 1:1 mapping that exists among lock and unlock requests. A txn can acquire different
   // lock modes on a key multiple times, and will unlock them all with a single unlock rpc.
-  Status ReleaseObjectLocks(
+  Result<docdb::TxnBlockedTableLockRequests> ReleaseObjectLocks(
       const tserver::ReleaseObjectLockRequestPB& req, CoarseTimePoint deadline);
+
+  void WaitForLockersAsync(
+      const google::protobuf::RepeatedPtrField<docdb::ObjectLockPB>& object_locks,
+      CoarseTimePoint deadline,
+      StdStatusCallback&& callback,
+      const TransactionId& background_txn_id = TransactionId::Nil(),
+      const TabletId& background_txn_status_tablet = "");
 
   void TrackDeadlineForGlobalAcquire(
       const TransactionId& txn_id, const SubTransactionId& subtxn_id,
@@ -99,8 +106,10 @@ class TSLocalLockManager {
       const std::shared_ptr<master::ReleaseObjectLocksGlobalRequestPB>& release_req);
 
   void Start(docdb::LocalWaitingTxnRegistry* waiting_txn_registry);
+  void EnableSharedLockState();
 
   void Shutdown();
+  void StartShutdown();
 
   void DumpLocksToHtml(std::ostream& out);
 
@@ -113,11 +122,17 @@ class TSLocalLockManager {
   void PopulateObjectLocks(
       google::protobuf::RepeatedPtrField<ObjectLockInfoPB>* object_lock_infos);
 
+  void UpdateStatusTablet(TransactionId txn_id, const TabletId& status_tablet);
+
   size_t TEST_GrantedLocksSize();
   size_t TEST_WaitingLocksSize();
   void TEST_MarkBootstrapped();
   std::unordered_map<docdb::ObjectLockPrefix, docdb::LockState>
-      TEST_GetLockStateMapForTxn(const TransactionId& txn) const;
+      TEST_GetLockStateMapForTxn(TransactionId txn) const;
+  TabletId TEST_GetStatusTabletForTxn(TransactionId txn) const;
+  std::optional<CoarseTimePoint> TEST_MaxDeadlineForTxn(
+      const TransactionId& txn_id, std::optional<SubTransactionId> subtxn_id);
+  void TEST_ConsumePendingSharedLockRequests();
   bool IsShutdownInProgress() const;
 
  private:

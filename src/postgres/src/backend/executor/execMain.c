@@ -82,6 +82,12 @@ ExecutorEnd_hook_type ExecutorEnd_hook = NULL;
 /* Hook for plugin to get control in ExecCheckRTPerms() */
 ExecutorCheckPerms_hook_type ExecutorCheckPerms_hook = NULL;
 
+/*
+ * YB: Flag to indicate if the session stats should be refreshed
+ * before the execution of the query
+ */
+bool		yb_refresh_stats_before_exec = true;
+
 /* decls for local routines only used within this module */
 static void InitPlan(QueryDesc *queryDesc, int eflags);
 static void CheckValidRowMarkRel(Relation rel, RowMarkType markType);
@@ -93,7 +99,6 @@ static void ExecutePlan(QueryDesc *queryDesc,
 						uint64 numberTuples,
 						ScanDirection direction,
 						DestReceiver *dest);
-static bool ExecCheckRTEPerms(RangeTblEntry *rte);
 static bool ExecCheckRTEPermsModified(Oid relOid, Oid userid,
 									  Bitmapset *modifiedCols,
 									  AclMode requiredPerms);
@@ -105,8 +110,16 @@ static char *ExecBuildSlotValueDescription(Relation rel,
 										   int maxfieldlen);
 static void EvalPlanQualStart(EPQState *epqstate, Plan *planTree);
 
+/* YB declarations */
+static void ybOscRejectNestedTableAccess(PlannedStmt *plannedstmt);
+
 /* end of local decls */
 
+static bool
+YbIsReadAheadAllowed()
+{
+	return XactIsoLevel != XACT_SERIALIZABLE;
+}
 
 /* ----------------------------------------------------------------
  *		ExecutorStart
@@ -155,9 +168,15 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	EState	   *estate;
 	MemoryContext oldcontext;
 
+	if (yb_test_sleep_before_executor_start_ms > 0)
+		pg_usleep(yb_test_sleep_before_executor_start_ms * 1000);
+
 	/* sanity checks: queryDesc must not be started already */
 	Assert(queryDesc != NULL);
 	Assert(queryDesc->estate == NULL);
+
+	if (yb_enable_pg_stat_statements_docdb_metrics)
+		YbSetMetricsCaptureTypeIfUnset(YB_YQL_METRICS_CAPTURE_PGSS_METRICS);
 
 	/*
 	 * If the transaction is read-only, we need to check if any writes are
@@ -185,6 +204,35 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate = CreateExecutorState();
 	queryDesc->estate = estate;
+
+	/* YB: An online schema change backfill chunk reads at its fixed backfill time. */
+	if (yb_backfill_timestamp != 0)
+	{
+		estate->yb_exec_params.backfill_read_time = yb_backfill_timestamp;
+	}
+
+	/*
+	 * YB: The online schema change backfill's tablet scope, resume point and
+	 * out_param belong only to the chunk's own INSERT ... SELECT, which is the
+	 * first executor started while they are set.  An executor nested under it
+	 * must not get them, or it would be limited to the source tablet and would
+	 * overwrite the chunk's resume key.
+	 */
+	if (yb_osc_backfill_partition_key != NULL)
+	{
+		if (yb_osc_backfill_outer_started)
+			ybOscRejectNestedTableAccess(queryDesc->plannedstmt);
+		else
+		{
+			yb_osc_backfill_outer_started = true;
+
+			estate->yb_exec_params.partition_key = yb_osc_backfill_partition_key;
+			if (yb_osc_backfill_bfinstr != NULL)
+				estate->yb_exec_params.bfinstr = yb_osc_backfill_bfinstr;
+			if (yb_osc_backfill_out_param != NULL)
+				estate->yb_exec_params.out_param = yb_osc_backfill_out_param;
+		}
+	}
 
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
@@ -272,10 +320,6 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	InitPlan(queryDesc, eflags);
 
 	MemoryContextSwitchTo(oldcontext);
-
-	/* YB: Refresh the session stats before the start of the query */
-	if (yb_enable_pg_stat_statements_rpc_stats)
-		YbRefreshSessionStatsBeforeExecution();
 }
 
 /* ----------------------------------------------------------------
@@ -315,6 +359,18 @@ ExecutorRun(QueryDesc *queryDesc,
 			ScanDirection direction, uint64 count,
 			bool execute_once)
 {
+	/*
+	 * YB: Refresh session stats only once per query.
+	 * Securing YbRefreshSessionStatsBeforeExecution() behind yb_refresh_stats_before_exec
+	 * to avoid redundant refreshes for queries with multiple ExecutorRun calls
+	 * in case of triggers, foreign key checks, etc.
+	 */
+	if (yb_refresh_stats_before_exec)
+	{
+		YbRefreshSessionStatsBeforeExecution();
+		yb_refresh_stats_before_exec = false;
+	}
+
 	if (ExecutorRun_hook)
 		(*ExecutorRun_hook) (queryDesc, direction, count, execute_once);
 	else
@@ -338,6 +394,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 
 	Assert(estate != NULL);
 	Assert(!(estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY));
+
+	YBOnExecutorOperationBegin();
 
 	if (IsYugaByteEnabled())
 		YBBeginOperationsBuffering();
@@ -389,6 +447,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 		InstrStopNode(queryDesc->totaltime, estate->es_processed);
 
 	MemoryContextSwitchTo(oldcontext);
+
+	YBOnExecutorOperationEnd(queryDesc);
 }
 
 /* ----------------------------------------------------------------
@@ -431,6 +491,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	/* This should be run once and only once per Executor instance */
 	Assert(!estate->es_finished);
 
+	YBOnExecutorOperationBegin();
+
 	/* Switch into per-query memory context */
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
@@ -457,6 +519,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	MemoryContextSwitchTo(oldcontext);
 
 	estate->es_finished = true;
+
+	YBOnExecutorOperationEnd(queryDesc);
 }
 
 /* ----------------------------------------------------------------
@@ -529,6 +593,8 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	queryDesc->planstate = NULL;
 	queryDesc->totaltime = NULL;
 	queryDesc->yb_query_stats = NULL;
+	if (yb_enable_pg_stat_statements_docdb_metrics)
+		YbSetMetricsCaptureType(YB_YQL_METRICS_CAPTURE_NONE);
 }
 
 /* ----------------------------------------------------------------
@@ -612,7 +678,7 @@ ExecCheckRTPerms(List *rangeTable, bool ereport_on_violation)
  * ExecCheckRTEPerms
  *		Check access permissions for a single RTE.
  */
-static bool
+bool
 ExecCheckRTEPerms(RangeTblEntry *rte)
 {
 	AclMode		requiredPerms;
@@ -772,6 +838,40 @@ ExecCheckRTEPermsModified(Oid relOid, Oid userid, Bitmapset *modifiedCols,
 		}
 	}
 	return true;
+}
+
+/*
+ * YB: Reject a statement nested under an online schema change backfill chunk
+ * if it accesses a user table.
+ *
+ * Such a statement comes from a function called by the transform or from an
+ * RI trigger on the target.  It still runs with yb_backfill_timestamp set, so
+ * it would read at the fixed backfill time and write non-transactionally.
+ * Catalog and temp relations are allowed so that ordinary function bodies
+ * keep working.
+ */
+static void
+ybOscRejectNestedTableAccess(PlannedStmt *plannedstmt)
+{
+	ListCell   *l;
+
+	foreach(l, plannedstmt->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(l);
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (IsCatalogRelationOid(rte->relid) ||
+			isTempNamespace(get_rel_namespace(rte->relid)))
+			continue;
+
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("statement nested in an online schema change copy may not access table \"%s\"",
+						get_rel_name(rte->relid)),
+				 errdetail("The transform function may not read from or write to tables, "
+						   "and the target table may not have constraints that query other tables.")));
+	}
 }
 
 /*
@@ -1641,6 +1741,7 @@ ExecutePlan(QueryDesc *queryDesc,
 	bool		use_parallel_mode;
 	TupleTableSlot *slot;
 	uint64		current_tuple_count;
+	bool		yb_read_ahead_allowed = false;
 
 	/*
 	 * initialize local variables
@@ -1662,12 +1763,30 @@ ExecutePlan(QueryDesc *queryDesc,
 	if (queryDesc->already_executed || numberTuples != 0)
 		use_parallel_mode = false;
 	else
+	{ /* YB: Account for read-ahead logic */
 		use_parallel_mode = queryDesc->plannedstmt->parallelModeNeeded;
+		yb_read_ahead_allowed = IsYugaByteEnabled() && YbIsReadAheadAllowed();
+	}
+
+	/*
+	 * YB: Block parallel mode if a DDL was executed in the transaction block.
+	 * This is required until we stop forcing legacy catalog mode for parallel
+	 * workers (see YBCIsLegacyModeForCatalogOps). In legacy mode,
+	 * workers can't see uncommitted catalog writes done by previous DDLs
+	 * in the same transaction block: for example, they would run the old body of
+	 * a function that the block replaced.
+	 * TODO(#36825): drop this.
+	 */
+	if (use_parallel_mode && YBGetDdlUseRegularTransactionBlock())
+		use_parallel_mode = false;
+
 	queryDesc->already_executed = true;
 
 	estate->es_use_parallel_mode = use_parallel_mode;
 	if (use_parallel_mode)
 		EnterParallelMode();
+
+	estate->yb_read_ahead_allowed = yb_read_ahead_allowed;
 
 	/*
 	 * Loop until we've processed the proper number of tuples from the plan.
@@ -1966,39 +2085,40 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 		int			natts = tupdesc->natts;
 		int			attrChk;
 
+		/*
+		 * YB: When the plan does not fetch the target tuple (e.g. the
+		 * single-row UPDATE path), unmodified columns are absent from the
+		 * slot, so the NOT NULL check below must skip them.  Skip only for
+		 * UPDATE and DELETE: an INSERT has no target tuple to fetch, and the
+		 * inserted tuple is always complete.  Any future operation (e.g.
+		 * MERGE) must opt in deliberately.
+		 */
+		bool		yb_skip_unmodified = (mtstate &&
+										  (mtstate->operation == CMD_UPDATE ||
+										   mtstate->operation == CMD_DELETE) &&
+										  mtstate->yb_skip_fetch_target_tuple);
+		Bitmapset  *yb_modifiedCols = NULL;
+
+		if (yb_skip_unmodified)
+			yb_modifiedCols = bms_union(ExecGetInsertedCols(resultRelInfo,
+															estate),
+										ExecGetUpdatedCols(resultRelInfo,
+														   estate));
+
 		for (attrChk = 1; attrChk <= natts; attrChk++)
 		{
 			Form_pg_attribute att = TupleDescAttr(tupdesc, attrChk - 1);
 
-			/*
-			 * YB: Below we check if attribute belongs to the modified columns
-			 * for the NOT NULL constraint and if so, performs single-row
-			 * updates. Thus modified columns must be calculated beforehand.
-			 */
-			if (resultRelInfo->ri_RootResultRelInfo)
-			{
-				ResultRelInfo *rootrel = resultRelInfo->ri_RootResultRelInfo;
-
-				modifiedCols = bms_union(ExecGetInsertedCols(rootrel, estate),
-										 ExecGetUpdatedCols(rootrel, estate));
-			}
-			else
-			{
-				modifiedCols = bms_union(ExecGetInsertedCols(resultRelInfo, estate),
-										 ExecGetUpdatedCols(resultRelInfo, estate));
-			}
-
-			bool		att_in_modified_cols = bms_is_member(att->attnum - YBGetFirstLowInvalidAttributeNumber(rel),
-															 modifiedCols);
-
-			if (mtstate && !mtstate->yb_fetch_target_tuple && !att_in_modified_cols)
+			if (yb_skip_unmodified &&
+				!bms_is_member(att->attnum -
+							   YBGetFirstLowInvalidAttributeNumber(rel),
+							   yb_modifiedCols))
 			{
 				/*
 				 * Without a target tuple, we only know the values of the
 				 * modified columns. But in this case it is safe to skip the
 				 * unmodified columns anyway.
 				 */
-				bms_free(modifiedCols);
 				continue;
 			}
 
@@ -2053,8 +2173,9 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
 						 val_desc ? errdetail("Failing row contains %s.", val_desc) : 0,
 						 errtablecol(orig_rel, attrChk)));
 			}
-			bms_free(modifiedCols);
 		}
+
+		bms_free(yb_modifiedCols);
 	}
 
 	if (rel->rd_rel->relchecks > 0)

@@ -33,13 +33,17 @@
 #include "executor/instrument.h"
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
+#include "nodes/primnodes.h"
+#include "storage/lock.h"
 #include "tcop/utility.h"
 #include "utils/guc.h"
 #include "utils/relcache.h"
 #include "utils/resowner.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
+#include "utils/uuid.h"
 #include "yb/yql/pggate/util/ybc_util.h"
+#include "yb/yql/pggate/ybc_dist_trace.h"
 #include "yb/yql/pggate/ybc_pg_typedefs.h"
 #include "yb_ysql_conn_mgr_helper.h"
 
@@ -104,16 +108,23 @@ extern bool YbGetNeedInvalidateAllTableCache();
 extern bool YbCanTryInvalidateTableCacheEntry();
 
 extern void YbUpdateCatalogCacheVersion(uint64_t catalog_cache_version);
+extern void YbUpdateCatalogCacheVersionNoPgStat(uint64_t catalog_cache_version);
 extern void YbResetNewCatalogVersion();
 extern void YbSetNewCatalogVersion(uint64_t new_version);
 
 extern void YbSetLogicalClientCacheVersion(uint64_t logical_client_cache_version);
+extern void YbResetLogicalClientCacheVersion();
 
-extern void SendLogicalClientCacheVersionToFrontend();
+extern void YbSendLogicalClientCacheVersionToFrontend();
+extern void YbSendMasterLogicalClientVersionToFrontend();
 
 extern void YbResetCatalogCacheVersion();
 
-extern uint64_t YbGetLastKnownCatalogCacheVersion();
+extern bool YbIsCatalogPinnedToReadTime();
+
+extern void YbSetObjectLockingForCurrTxn();
+
+extern bool YbIsHistoricalCatalogRead();
 
 extern YbcPgLastKnownCatalogVersionInfo YbGetCatalogCacheVersionForTablePrefetching();
 
@@ -128,7 +139,25 @@ typedef enum YbGeolocationDistance
 	UNKNOWN_DISTANCE
 } YbGeolocationDistance;
 
-extern YbGeolocationDistance get_tablespace_distance(Oid tablespaceoid);
+extern YbGeolocationDistance get_geolocation_distance(Oid tablespaceoid);
+
+/**
+ * Returns a null-terminated string representing the name of the
+ * cloud this process is running on.
+ */
+extern const char *YBGetCurrentCloud();
+
+/**
+ * Returns a null-terminated string representing the region this
+ * process is running on.
+ */
+extern const char *YBGetCurrentRegion();
+
+/**
+ * Returns a null-terminated string representing the zone this
+ * process is running on.
+ */
+extern const char *YBGetCurrentZone();
 
 /*
  * Checks whether YugaByte functionality is enabled within PostgreSQL.
@@ -140,9 +169,39 @@ extern YbGeolocationDistance get_tablespace_distance(Oid tablespaceoid);
 extern bool IsYugaByteEnabled();
 
 extern bool yb_enable_docdb_tracing;
+extern bool yb_enable_pg_subscription;
+extern bool yb_enable_spi_dist_tracing;
+
 extern bool yb_read_from_followers;
 extern bool yb_follower_reads_behavior_before_fixing_20482;
 extern int32_t yb_follower_read_staleness_ms;
+
+/*
+ * Set by yb_backfill_online_schema_change_chunk for the duration of one call.
+ *
+ *   yb_backfill_timestamp - hybrid time at which reads and writes run, and
+ *       writes become non-transactional backfill writes; zero when inactive.
+ *   yb_osc_backfill_partition_key - hex partition_key_start of the one
+ *       tablet the chunk's scan is limited to.
+ *   yb_osc_backfill_bfinstr - hex PgsqlBackfillSpecPB carrying the resume
+ *       key and row limit of that scan.
+ *   yb_osc_backfill_out_param - receives the backfill spec that the scan
+ *       returns, with the key to resume at.
+ *   yb_osc_backfill_outer_started - set once the chunk's own statement has
+ *       started, so standard_ExecutorStart can tell nested executors apart.
+ */
+struct YbPgExecOutParam;
+extern uint64_t yb_backfill_timestamp;
+extern char *yb_osc_backfill_partition_key;
+extern char *yb_osc_backfill_bfinstr;
+extern struct YbPgExecOutParam *yb_osc_backfill_out_param;
+extern bool yb_osc_backfill_outer_started;
+
+/*
+ * Parsed span context from the yb_dist_tracecontext GUC.
+ * Allocated in TopMemoryContext to ensure it persists across query executions.
+ */
+extern YbcOtelSpanContext yb_guc_remote_span_ctx;
 
 /*
  * Iterate over databases and execute a given code snippet.
@@ -171,10 +230,9 @@ extern int32_t yb_follower_read_staleness_ms;
 	}
 
 /*
- * Given a relation, checks whether the relation is supported in YugaByte mode.
+ * Given a relation kind, checks whether the relation is supported in YugaByte
+ * mode.
  */
-extern void CheckIsYBSupportedRelation(Relation relation);
-
 extern void CheckIsYBSupportedRelationByKind(char relkind);
 
 /*
@@ -212,8 +270,6 @@ extern bool IsRealYBColumn(Relation rel, int attrNum);
  * Returns whether a relation's attribute is a YB system column.
  */
 extern bool IsYBSystemColumn(int attrNum);
-
-extern void YBReportFeatureUnsupported(const char *err_msg);
 
 extern AttrNumber YBGetFirstLowInvalidAttributeNumber(Relation relation);
 
@@ -258,6 +314,14 @@ extern bool YBRelHasOldRowTriggers(Relation rel, CmdType operation);
 extern bool YBRelHasSecondaryIndices(Relation relation);
 
 /*
+ * Check if upsert (blind write) is unsafe on the given relation.
+ * Blind writes skip reading the old row, which means secondary index
+ * entries are updated incorrectly, triggers fire incorrectly, and
+ * foreign key cascades are skipped.
+ */
+extern bool YBIsUpsertUnsafeOnRel(Relation relation);
+
+/*
  * Whether to route BEGIN / COMMIT / ROLLBACK to YugaByte's distributed
  * transactions.
  */
@@ -292,10 +356,29 @@ extern bool YBIsDBCatalogVersionMode();
  */
 extern bool YBIsDBLogicalClientVersionMode();
 
+typedef enum YbObjectLockMode
+{
+	PG_OBJECT_LOCK_MODE,
+	YB_OBJECT_LOCK_DISABLED,
+	YB_OBJECT_LOCK_ENABLED
+} YbObjectLockMode;
+/*
+ * Whether object locking is enabled for the cluster (via the TServer regular
+ * gflag enable_object_locking_for_table_locks).
+ */
+extern YbObjectLockMode YBGetObjectLockMode();
+
 /*
  * Whether we need to preload additional catalog tables.
  */
 extern bool YbNeedAdditionalCatalogTables();
+
+/* yb_test_catalog_preload_cache_list, implemented in relcache.c. */
+extern bool yb_check_test_catalog_preload_cache_list(char **newval, void **extra,
+													 GucSource source);
+extern void yb_assign_test_catalog_preload_cache_list(const char *newval,
+													  void *extra);
+extern bool YbCatalogPreloadCacheListIsSet(void);
 
 /*
  * Since DDL metadata in master DocDB and postgres system tables is not modified
@@ -359,12 +442,6 @@ extern void YBCSetActiveSubTransaction(SubTransactionId id);
 extern void YBCRollbackToSubTransaction(SubTransactionId id);
 
 /*
- * Return true if we want to allow PostgreSQL's own locking. This is needed
- * while system tables are still managed by PostgreSQL.
- */
-extern bool YBIsPgLockingEnabled();
-
-/*
  * Get the type ID of a real or virtual attribute (column).
  * Returns InvalidOid if the attribute number is invalid.
  */
@@ -417,12 +494,6 @@ void		YbSetConnectedToTemplateDb();
 bool		YbIsConnectedToTemplateDb();
 
 /*
- * Converts the PostgreSQL error level as listed in elog.h to a string. Always
- * returns a static const char string.
- */
-const char *YBPgErrorLevelToString(int elevel);
-
-/*
  * Get the database name for a relation id (accounts for system databases and
  * shared relations)
  */
@@ -436,16 +507,17 @@ const char *YBCGetSchemaName(Oid schemaoid);
 /*
  * Get the real database id of a relation. For shared relations
  * (which are meant to be accessible from all databases), it will be template1.
+ * Note that relations in yb_system database are also meant to be accessible by
+ * all databases. Naturally, for these relations, it will be yb_system.
  */
 Oid			YBCGetDatabaseOid(Relation rel);
 Oid			YBCGetDatabaseOidByRelid(Oid relid);
-Oid			YBCGetDatabaseOidFromShared(bool relisshared);
+extern Oid	YBCGetDatabaseOidFromShared(bool relisshared, bool belongs_to_yb_system_db);
 
 /*
  * Raise an unsupported feature error with the given message and
  * linking to the referenced issue (if any).
  */
-void		YBRaiseNotSupported(const char *msg, int issue_no);
 void		YBRaiseNotSupportedSignal(const char *msg, int issue_no, int signal_level);
 
 /*
@@ -455,14 +527,17 @@ extern double PowerWithUpperLimit(double base, int exponent, double upper_limit)
 
 /*
  * Return whether to use wholerow junk attribute for YB relations.
+ *
+ * For a leaf in an inheritance/partition hierarchy, the answer also depends
+ * on transition-table triggers on the root.  Callers that already have the
+ * root open should pass it as root_relation; otherwise pass NULL (and open
+ * the root themselves if the no-root answer is insufficient).  This function
+ * never opens or closes a relation.
  */
-extern bool YbWholeRowAttrRequired(Relation relation, CmdType operation);
+extern bool YbWholeRowAttrRequired(Relation relation, Relation root_relation,
+								   CmdType operation);
 
-/*
- * Return whether the returning list for an UPDATE statement is a subset of the columns being
- * updated by the UPDATE query.
- */
-bool		YbReturningListSubsetOfUpdatedCols(Relation rel, Bitmapset *updatedCols, List *returningList);
+extern Oid YbSystemDbOid();
 
 /* ------------------------------------------------------------------------------ */
 /* YB GUC variables. */
@@ -488,6 +563,9 @@ extern int	yb_index_state_flags_update_delay;
  */
 extern bool yb_enable_expression_pushdown;
 
+/* Enables pushing INSERT ON CONFLICT DO NOTHING resolution to DocDB. */
+extern bool yb_enable_ioc_do_nothing_pushdown;
+
 /*
  * Enables distinct pushdown.
  * If true, send supported DISTINCT operations to DocDB
@@ -501,18 +579,19 @@ extern bool yb_enable_distinct_pushdown;
 extern bool yb_enable_index_aggregate_pushdown;
 
 /*
+ * If true, secondary indexes are extended with decodable PK columns, enabling
+ * Index Only Scans that decode PK values from ybidxbasectid without reading
+ * the base table.
+ */
+extern bool yb_enable_primary_key_decode_from_index;
+
+/*
  * YSQL guc variable that is used to enable the use of Postgres's selectivity
  * functions and YSQL table statistics.
  * e.g. 'SET yb_enable_optimizer_statistics = true'
  * See also the corresponding entries in guc.c.
  */
 extern bool yb_enable_optimizer_statistics;
-
-/*
- * If true then condition rechecking is bypassed at YSQL if the condition is
- * bound to DocDB.
- */
-extern bool yb_bypass_cond_recheck;
 
 /*
  * Enables nonbreaking DDL mode in which a DDL statement is not considered as
@@ -558,6 +637,29 @@ extern bool yb_disable_wait_for_backends_catalog_version;
 extern bool yb_enable_base_scans_cost_model;
 
 /*
+ * When enabled, the planner warms the catalog cache with all of a relation's
+ * pg_statistic rows in a single batched RPC (instead of one point lookup per
+ * column) the first time the relation is planned in a backend.
+ */
+extern bool yb_prefetch_column_statistics;
+
+/*
+ * Enables update of reltuples in pg_class for the base table and index after
+ * creating the index.
+ */
+extern bool yb_enable_update_reltuples_after_create_index;
+
+/*
+ * Enables the following index backfill scan optimizations:
+ * - column projection (reads only the columns needed for the index)
+ * - predicate pushdown for partial indexes (pushes the predicate to DocDB)
+ * If true, index build/backfill reads only the columns needed for the index
+ * (column projection) and pushes partial index predicates down to the base table
+ * scan (predicate pushdown), reducing read RPCs.
+ */
+extern bool yb_enable_index_backfill_scan_optimization;
+
+/*
  * Total timeout for waiting for backends to have up-to-date catalog version.
  */
 extern int	yb_wait_for_backends_catalog_version_timeout;
@@ -586,9 +688,25 @@ extern bool yb_enable_saop_pushdown;
 extern int	yb_toast_catcache_threshold;
 
 /*
+ * Maximum number of tuples in a preloaded catalog cache for which a
+ * list-cache miss can be answered by scanning the local cache instead of
+ * doing an RPC.  Set to 0 to disable the optimization entirely.
+ */
+extern int	yb_catcache_list_from_preloaded_limit;
+
+/*
  * Configure size of the parallel range in requests for parallel keys.
  */
 extern int	yb_parallel_range_size;
+
+/*
+ * Disables parallel query for the SELECT planned by DDLs (CREATE TABLE AS,
+ * SELECT INTO, CREATE/REFRESH MATERIALIZED VIEW, COPY (query) TO, and
+ * EXPLAIN [ANALYZE] CREATE TABLE AS). Enabled by default because parallel
+ * query in these DDLs has not been QA tested in YugabyteDB; set to off as an
+ * escape hatch to restore upstream PostgreSQL behavior.
+ */
+extern bool yb_disable_parallel_query_in_ddl;
 
 /*
  * INSERT ON CONFLICT batching read batch size.
@@ -601,9 +719,21 @@ extern int	yb_insert_on_conflict_read_batch_size;
 extern bool yb_enable_fkey_catcache;
 
 /*
+ * Enable batched DocDB lookup for foreign key constraint check when types
+ * mismatch. The batch size is controlled by ysql_session_max_batch_size.
+ */
+extern bool yb_enable_fkey_batched_docdb_lookup_when_types_mismatch;
+
+/*
  * Enable the nop alter role statement optimization.
  */
 extern bool yb_enable_nop_alter_role_optimization;
+
+/*
+ * Skip rebuild of expression and partial indexes during ALTER COLUMN ... TYPE
+ * when the table is not rewritten.
+ */
+extern bool yb_alter_type_reuse_expr_and_partial_indexes;
 
 /*
  * Compatibility option to ignore FREEZE with COPY FROM.
@@ -613,6 +743,17 @@ extern bool yb_ignore_freeze_with_copy;
 /* ------------------------------------------------------------------------------ */
 /* GUC variables needed by YB via their YB pointers. */
 extern int	StatementTimeout;
+
+
+/*
+ * Enable the skip intents write optimization.
+ */
+extern bool yb_enable_new_relation_fastpath_write;
+
+/*
+ * Enable the skip intents write optimization in transaction blocks.
+ */
+extern bool yb_enable_new_relation_fastpath_write_in_txn_blocks;
 
 /* ------------------------------------------------------------------------------ */
 /* YB Debug utils. */
@@ -637,15 +778,58 @@ extern bool yb_debug_original_backtrace_format;
 extern bool yb_debug_log_internal_restarts;
 
 /*
+ * Tracks whether a non-atomic (in-procedure) COMMIT has been executed during
+ * the current top-level query. This is used to prevent unsafe retries of
+ * CALL/DO statements: once a COMMIT has been performed inside a stored
+ * procedure or DO block, retrying the entire statement from scratch would
+ * re-execute already-committed work, potentially causing duplicates or other
+ * incorrect behavior.
+ *
+ * Set to true in _SPI_commit() and reset at the start of each top-level query
+ * in yb_exec_query_wrapper().
+ */
+extern bool yb_is_non_atomic_commit_done;
+
+/*
+ * When true, allows the query layer to retry CALL/DO statements even after a
+ * non-atomic (in-procedure) COMMIT has been executed. This can lead to
+ * re-execution of already-committed work, but is provided as a safety valve
+ * for customers who depend on the old retry behavior.
+ *
+ * Default: false (safe behavior -- retries are blocked after in-procedure
+ * COMMIT).
+ */
+extern bool yb_enable_retry_after_non_atomic_commit;
+
+extern char *yb_extra_commands_to_retry_string;
+extern bool *yb_extra_commands_to_retry;
+
+extern char *yb_extra_commands_to_retry_in_proc_string;
+extern bool *yb_extra_commands_to_retry_in_proc;
+
+/*
  * Relaxes some internal sanity checks for system catalogs to allow creating them.
  */
 extern bool yb_test_system_catalogs_creation;
 
 /*
- * If set to true, next DDL operation (only creating a relation for now) will fail,
- * resetting this back to false.
+ * Sleep before executing a statement.
+ * Can be used to simulate race conditions where catalog is updated between
+ * planning and execution.
  */
-extern bool yb_test_fail_next_ddl;
+extern int yb_test_sleep_before_executor_start_ms;
+
+/*
+ * If set to non-zero, next DDL operation will fail with the specified error level:
+ * 0 = disabled (default), 1 = ERROR, 2 = FATAL, 3 = PANIC, 4 = crash.
+ * Resets to 0 after triggering.
+ */
+extern int yb_test_fail_next_ddl;
+extern bool yb_test_fail_stale_catalog_message_check;
+extern bool yb_enable_stale_catalog_prefetch;
+
+/* Test fault injection: fail drop after heap_drop_with_catalog. */
+extern bool yb_test_fail_drop_after_heap_drop;
 
 /*
  * If set to true,the next DDL will update the catalog in force mode which
@@ -655,6 +839,21 @@ extern bool yb_force_catalog_update_on_next_ddl;
 
 /* If set to true, all drop commands will fail. */
 extern bool yb_test_fail_all_drops;
+
+/*
+ * If set to true, a manual ANALYZE does not reset the auto-analyze mutation
+ * counters, reverting to the pre-reset behavior. Test only.
+ */
+extern bool yb_test_analyze_dont_reset_mutations;
+
+/*
+ * If set to true, force invalidation of every base relation's index relcache
+ * entries between add_base_rels_to_query() and make_one_rel() in
+ * query_planner().  Used by tests to deterministically expose lazy-loading
+ * bugs where planner code reads relcache fields (e.g. rd_indexprs) that get
+ * reset by a mid-planning invalidation.
+ */
+extern bool yb_test_invalidate_relcache_in_planner;
 
 /*
  * If set to true, next increment catalog version operation will fail and
@@ -689,6 +888,17 @@ extern char *yb_test_fail_index_state_change;
 extern char *yb_default_replica_identity;
 
 /*
+ * GUC variable to pass a W3C traceparent for distributed tracing.
+ */
+extern char *yb_dist_tracecontext;
+
+/*
+ * Fraction (0 to 1) of protocol cycles without a traceparent that start a
+ * distributed trace of their own; 0 disables sampling.
+ */
+extern double yb_dist_trace_sample_rate;
+
+/*
  * If set to true, any DDLs that rewrite tables/indexes will fail after
  * the new table is created.
  */
@@ -699,9 +909,6 @@ extern bool yb_test_fail_table_rewrite_after_creation;
  * executing the next top level statement.
  */
 extern bool yb_test_preload_catalog_tables;
-
-/* GUC variable yb_test_stay_in_global_catalog_version_mode. */
-extern bool yb_test_stay_in_global_catalog_version_mode;
 
 /*
  * If set to true, any DDLs that rewrite tables/indexes will not drop the
@@ -731,6 +938,12 @@ extern int	yb_test_delay_after_applying_inval_message_ms;
 extern int	yb_test_delay_set_local_tserver_inval_message_ms;
 
 /*
+ * If > 0, GRANT/REVOKE on a relation sleeps for this many ms between reading
+ * its pg_class row and writing it back.
+ */
+extern int	yb_test_delay_relation_grant_update_ms;
+
+/*
  * If > 0, sleep for this many ms before committing the DDL
  */
 extern double yb_test_delay_next_ddl;
@@ -741,11 +954,19 @@ extern double yb_test_delay_next_ddl;
 extern int	yb_test_reset_retry_counts;
 
 /*
+ * If set to true, the walsender sends a keepalive after every decoded record.
+ */
+extern bool yb_test_walsender_keepalive_after_each_record;
+
+/*
  * Denotes whether DDL operations touching DocDB system catalog will be rolled
  * back upon failure. These two GUC variables are used together. See comments
  * for the gflag --ysql_enable_ddl_atomicity_infra in common_flags.cc.
 */
 extern bool yb_enable_ddl_atomicity_infra;
+
+/* Enable shared replication origin write tagging. */
+extern bool yb_enable_replication_origin_shared;
 
 /*
  * Allow to return to the client SQL status codes defined by YugabyteDB (YBxxx).
@@ -774,6 +995,8 @@ extern bool yb_enable_inplace_index_update;
  */
 extern bool yb_enable_advisory_locks;
 
+extern bool yb_enable_colocated_tables_with_tablespaces;
+
 /*
  * Enable invalidation messages.
  */
@@ -782,10 +1005,63 @@ extern bool yb_enable_invalidate_table_cache_entry;
 extern int	yb_invalidation_message_expiration_secs;
 extern int	yb_max_num_invalidation_messages;
 
+extern int	yb_ddl_wait_for_master_prefetch_drain_ms;
+
+/*
+ * Mirrors YsqlCatalogPrefetchLoadPB in master_heartbeat.proto, naming every value it can carry
+ * even where the code only compares against some of them. The master sends a value in the
+ * heartbeat response, the tserver stores it in this node's shared memory, and backends read it
+ * from there.
+ */
+typedef enum YbCatalogPrefetchLoad
+{
+	YB_CATALOG_PREFETCH_LOAD_UNKNOWN = 0,
+	YB_CATALOG_PREFETCH_LOAD_LOW = 1,
+	YB_CATALOG_PREFETCH_LOAD_BUSY = 2,
+	YB_CATALOG_PREFETCH_LOAD_SUPER_BUSY = 3,
+} YbCatalogPrefetchLoad;
+
+extern void YbWaitForMasterCatalogPrefetchDrain(void);
+
+/*
+ * Enable parallel query for different relation sharding types
+ */
+extern bool	yb_enable_parallel_scan_colocated;
+extern bool	yb_enable_parallel_scan_hash_sharded;
+extern bool	yb_enable_parallel_scan_range_sharded;
+extern bool	yb_enable_parallel_scan_system;
+
+/*
+ * Test-only GUC for exercising parallel plan code paths.
+ */
+typedef enum YbForceParallel
+{
+	YB_FORCE_PARALLEL_OFF = 0,
+	YB_FORCE_PARALLEL_PREFER = 1,
+	YB_FORCE_PARALLEL_FORCE = 2,
+} YbForceParallel;
+
+extern int	yb_test_force_parallel;
+
 /*
  * If set to true, all DDL statements will cause the catalog version to increment.
  */
-extern bool yb_make_all_ddl_statements_incrementing;
+extern bool yb_test_make_all_ddl_statements_incrementing;
+
+/*
+ * If set to true, all DDL statements will cause the catalog version to increment.
+ * Unlike yb_test_make_all_ddl_statements_incrementing, this controls ONLY the
+ * version incrementing behavior.
+ */
+extern bool yb_always_increment_catalog_version_on_ddl;
+
+/*
+ * If set to true, negative catcache entries are enabled. A negative cache entry
+ * is created when a lookup returns no result. Unlike
+ * yb_test_make_all_ddl_statements_incrementing, this controls ONLY the negative
+ * caching behavior.
+ */
+extern bool yb_enable_negative_catcache_entries;
 
 typedef struct YBUpdateOptimizationOptions
 {
@@ -805,8 +1081,8 @@ extern bool yb_whitelist_extra_stmts_for_pl_speculative_execution;
 extern bool yb_enable_docdb_vector_type;
 
 /*
- * GUC to allow user to silence the error saying that advisory locks are not
- * supported.
+ * Deprecated no-op; kept so existing postgresql.conf / init scripts that set this
+ * parameter still load. Advisory locking ignores this variable (see lockfuncs.c).
  */
 extern bool yb_silence_advisory_locks_not_supported_error;
 
@@ -815,12 +1091,23 @@ extern bool yb_silence_advisory_locks_not_supported_error;
  */
 extern bool yb_xcluster_automatic_mode_target_ddl;
 
+extern bool yb_xcluster_invalid_index_ddl_check;
+
+extern bool yb_enable_xcluster_analyze_replication;
+
 extern bool yb_user_ddls_preempt_auto_analyze;
 
 /*
-* If true, enable RPC execution time stats for pg_stat_statements.
+ * If true, enable RPC execution time stats for pg_stat_statements.
  */
 extern bool yb_enable_pg_stat_statements_rpc_stats;
+
+extern bool yb_enable_global_views;
+
+/*
+ * If true, enable DocDB metrics collection for pg_stat_statements.
+ */
+extern bool yb_enable_pg_stat_statements_docdb_metrics;
 
 /*
  * See also ybc_util.h which contains additional such variable declarations for
@@ -834,18 +1121,11 @@ extern bool yb_enable_pg_stat_statements_rpc_stats;
 extern const char *YBDatumToString(Datum datum, Oid typid);
 
 /*
- * Get a string representation of a tuple (row) given its tuple description (schema).
- */
-extern const char *YbHeapTupleToString(HeapTuple tuple, TupleDesc tupleDesc);
-
-/*
  * Get a string representation of a tuple (row) given its tuple description
  * (schema) and is_omitted values.
  *
- * Logical Replication specific version of the general utility function
- * YbHeapTupleToString. This function also logs the is_omitted values which
- * indicates attributes which were omitted due to the value of the replica
- * identity.
+ * This function also logs the is_omitted values which indicates attributes
+ * which were omitted due to the value of the replica identity.
  */
 extern const char *YbHeapTupleToStringWithIsOmitted(HeapTuple tuple,
 													TupleDesc tupleDesc,
@@ -857,9 +1137,6 @@ extern const char *YbSlotToString(TupleTableSlot *slot);
 extern const char *YbSlotToStringWithIsOmitted(TupleTableSlot *slot,
 											   bool *is_omitted);
 
-/* Get a string representation of a bitmapset (for debug purposes only!) */
-extern const char *YbBitmapsetToString(Bitmapset *bms);
-
 /*
  * Checks if the master thinks initdb has already been done.
  */
@@ -869,10 +1146,27 @@ extern bool YBIsDdlTransactionBlockEnabled();
 extern int	YBGetDdlNestingLevel();
 extern NodeTag YBGetCurrentStmtDdlNodeTag();
 extern bool YBIsCurrentStmtDdl();
+extern bool YBCurrentStmtCannotIncrementCatalogVersion();
 extern CommandTag YBGetCurrentStmtDdlCommandTag();
+extern CommandTag YBGetTopLevelStmtDdlCommandTag();
+extern CommandTag YBGetGlobalDdlCommandTag();
+extern CommandTag YBGetBreakingDdlCommandTag();
 extern bool YBGetDdlUseRegularTransactionBlock();
-extern void YBSetDdlOriginalNodeAndCommandTag(NodeTag nodeTag,
-											  CommandTag commandTag);
+
+/*
+ * Snapshot of the current top-level DDL statement identity. Used to preserve
+ * and restore state across intermediate commits (YbCommitTransactionCommandIntermediate).
+ */
+typedef struct YbDdlOriginalStmtState
+{
+	NodeTag		node_tag;
+	CommandTag	command_tag;
+	bool		is_analyze;
+	bool		is_top_level_ddl_active;
+} YbDdlOriginalStmtState;
+
+extern void YBGetDdlOriginalStmtState(YbDdlOriginalStmtState *state);
+extern void YBSetDdlOriginalStmtState(const YbDdlOriginalStmtState *state);
 extern void YbSetIsGlobalDDL();
 extern void YbIncrementPgTxnsCommitted();
 extern bool YbTrackPgTxnInvalMessagesForAnalyze();
@@ -924,8 +1218,32 @@ void		YBAddModificationAspects(YbDdlMode mode);
 extern void YBBeginOperationsBuffering();
 extern void YBEndOperationsBuffering();
 extern void YBResetOperationsBuffering();
-extern void YBFlushBufferedOperations(YbcFlushDebugContext *debug_context);
+extern void YBFlushBufferedOperations(YbcFlushDebugContext debug_context);
 extern void YBAdjustOperationsBuffering(int multiple);
+
+struct QueryDesc;
+/* Called at the start of every ExecutorRun and ExecutorFinish. */
+extern void YBOnExecutorOperationBegin();
+/*
+ * Called at the end of every ExecutorRun and ExecutorFinish. At the top
+ * level, saves DocDB stats onto queryDesc for pg_stat_statements.
+ */
+extern void YBOnExecutorOperationEnd(struct QueryDesc *queryDesc);
+/* True for the outermost ExecutorRun/ExecutorFinish. */
+extern bool YBIsTopLevelExecutorOperation();
+
+/* Called at the start of every tracked ProcessUtility call. */
+extern void YBOnUtilityOperationBegin();
+/*
+ * Called at the end of every tracked ProcessUtility call. At the top
+ * level, saves DocDB stats into the YBGetUtilityOperationStats() slot.
+ */
+extern void YBOnUtilityOperationEnd();
+/* DocDB stats from the last top-level utility (for pg_stat_statements). */
+extern YbInstrumentation *YBGetUtilityOperationStats();
+
+/* Resets executor/utility nesting counters and stats after a failed transaction. */
+extern void YBResetOperationTracking();
 
 bool		YBEnableTracing();
 bool		YBReadFromFollowersEnabled();
@@ -968,7 +1286,8 @@ typedef enum YbTableDistribution
 	YB_HASH_SHARDED,
 	YB_RANGE_SHARDED
 } YbTableDistribution;
-YbTableDistribution YbGetTableDistribution(Oid relid);
+extern YbTableDistribution YbGetTableDistribution(Relation rel);
+extern YbTableDistribution YbGetTableDistributionById(Oid relid);
 
 /*
  * Check whether the given libc locale is supported in YugaByte mode.
@@ -991,6 +1310,7 @@ extern void YbTestGucBlockWhileIntNotEqual(int *actual, int expected,
 extern void YbTestGucFailIfStrEqual(char *actual, const char *expected);
 
 extern int	YbGetNumberOfFunctionOutputColumns(Oid func_oid);
+extern int  YbGetNumberOfFunctionInputParameters(Oid func_oid);
 
 char	   *YBDetailSorted(char *input);
 
@@ -1067,20 +1387,19 @@ extern const uint32 yb_funcs_safe_for_mixed_mode_pushdown[];
 extern const uint32 yb_pushdown_funcs_to_constify[];
 
 /*
+ * List of SQL standard time/date functions that are evaluated once per
+ * statement and pushed down as constants.
+ */
+extern const SQLValueFunctionOp yb_pushdown_sqlvaluefunctions[];
+
+/*
  * Number of functions in the lists above.
  */
 extern const int yb_funcs_safe_for_pushdown_count;
 extern const int yb_funcs_unsafe_for_pushdown_count;
 extern const int yb_funcs_safe_for_mixed_mode_pushdown_count;
 extern const int yb_pushdown_funcs_to_constify_count;
-
-/**
- * Use the YB_PG_PDEATHSIG environment variable to set the signal to be sent to
- * the current process in case the parent process dies. This is Linux-specific
- * and can only be done from the child process (the postmaster process). The
- * parent process here is yb-master or yb-tserver.
- */
-void		YBSetParentDeathSignal();
+extern const int yb_pushdown_sqlvaluefunctions_count;
 
 /**
  * Given a relation, return it's relfilenode OID. In YB, the relfilenode OID
@@ -1115,11 +1434,13 @@ void		YbCheckUnsupportedSystemColumns(int attnum, const char *colname, RangeTblE
  */
 void		YbRegisterSysTableForPrefetching(int sys_table_id);
 void		YbTryRegisterCatalogVersionTableForPrefetching();
+extern void	YbTryRegisterLogicalClientVersionTableForPrefetching();
 
-/*
- * Returns true if the relation is a non-system relation in the same region.
- */
-bool		YBCIsRegionLocal(Relation rel);
+YbcPgTableLocalityInfo
+YbBuildTableLocalityInfo(Relation rel);
+
+YbcPgTableLocalityInfo
+YbBuildSystemTableLocalityInfo(Oid sys_rel_oid);
 
 /*
  * Return NULL for all non-range-partitioned tables.
@@ -1145,7 +1466,20 @@ extern void assign_yb_xcluster_consistency_level(const char *newval,
 void		YbUpdateSessionStats(YbInstrumentation *yb_instr);
 
 extern bool check_yb_read_time(char **newval, void **extra, GucSource source);
+extern bool YbCanResetYbReadTime(const char *reset_val, int elevel);
 extern void assign_yb_read_time(const char *newval, void *extra);
+extern bool check_yb_read_time_skip_catalog(bool *newval, void **extra,
+											GucSource source);
+extern void assign_yb_read_time_skip_catalog(bool newval, void *extra);
+extern void YbHandleReadTimeSnapshotTooOld(void);
+extern void YbCheckReadTimeTooOld(Node *parsetree);
+
+extern uint64_t yb_origination_time;
+extern void YbRefreshOriginationTime(void);
+extern bool yb_check_origination_time_override(char **newval, void **extra,
+											   GucSource source);
+extern void yb_assign_origination_time_override(const char *newval,
+												void *extra);
 
 /* GUC assign hook for max_replication_slots */
 extern void yb_assign_max_replication_slots(int newval, void *extra);
@@ -1186,11 +1520,25 @@ extern bool YbIsCommitStatsCollectionEnabled();
  */
 extern void YbRecordCommitLatency(uint64_t latency_us);
 
+/*
+ * Returns the running total of main table rows scanned by DocDB for this
+ * session.  Unlike the number of rows returned to the query layer, this
+ * includes rows that DocDB filtered out while evaluating a pushed down
+ * expression.
+ */
+extern uint64_t YbGetTableRowsScanned();
+
 /**
  * Update the global flag indicating what metric changes to capture and return
  * from the tserver to PG.
  */
 void		YbSetMetricsCaptureType(YbcPgMetricsCaptureType metrics_capture);
+
+/*
+ * Update the global flag indicating what metric changes to capture and return
+ * from the tserver to PG only if the flag is YB_YQL_METRICS_CAPTURE_NONE.
+ */
+ extern void YbSetMetricsCaptureTypeIfUnset(YbcPgMetricsCaptureType metrics_capture);
 
 /*
  * If the tserver gflag --ysql_disable_server_file_access is set to
@@ -1200,11 +1548,8 @@ extern void YBCheckServerAccessIsAllowed();
 
 void		YbSetCatalogCacheVersion(YbcPgStatement handle, uint64_t version);
 
-extern void YbMaybeSetNonSystemTablespaceOid(YbcPgStatement handle, Relation rel);
-
 uint64_t	YbGetSharedCatalogVersion();
 uint32_t	YbGetNumberOfDatabases();
-bool		YbCatalogVersionTableInPerdbMode();
 
 /*
  * This function maps the user intended row-level lock policy i.e., "pg_wait_policy" of
@@ -1238,16 +1583,6 @@ LockWaitPolicy YBGetDocDBWaitPolicy(LockWaitPolicy pg_wait_policy);
 
 const char *yb_fetch_current_transaction_priority(void);
 
-void		GetStatusMsgAndArgumentsByCode(const uint32_t pg_err_code, YbcStatus s,
-										   const char **msg_buf, size_t *msg_nargs,
-										   const char ***msg_args,
-										   const char **detail_buf,
-										   size_t *detail_nargs,
-										   const char ***detail_args,
-										   const char **detail_log_buf,
-										   size_t *detail_log_nargs,
-										   const char ***detail_log_args);
-
 bool		YbIsBatchedExecution();
 void		YbSetIsBatchedExecution(bool value);
 
@@ -1257,79 +1592,70 @@ bool		YbIsColumnPartOfKey(Relation rel, const char *column_name);
 /* Get a relation's split options. */
 YbOptSplit *YbGetSplitOptions(Relation rel);
 
+/*
+ * Convert split_points List to a string representation.
+ * The format is "((val1, val2), (val3, val4), ...)" where each inner
+ * parenthesized list is a split point.
+ * Returns NULL if split_points is NIL.
+ */
+char	   *YbSplitPointsToString(List *split_points);
+
+/*
+ * Parse a yb_presplit reloption string back to a YbOptSplit structure.
+ * The format can be:
+ *   - A number (e.g., "5") for SPLIT INTO N TABLETS
+ *   - Split points (e.g., "((100),(200))") for SPLIT AT VALUES
+ *   - A full SPLIT clause (e.g., "SPLIT INTO 5 TABLETS")
+ * Returns NULL if the string is NULL or empty.  Syntax errors are
+ * reported via ereport.
+ */
+YbOptSplit *YbParsePresplitString(const char *presplit_str);
+
+/*
+ * validate_cb for the yb_presplit string reloption.  Validates syntax by
+ * running the value through YbParsePresplitString.
+ */
+extern void YbValidatePresplitReloption(const char *value);
+
+/*
+ * Validate that a yb_presplit string is compatible with `rel`'s partitioning
+ * kind (hash vs range).  Caller is expected to have already validated syntax
+ * (e.g. via the reloption validate_cb).  ereport(ERROR) on mismatch.
+ */
+extern void YbValidatePresplitForRelation(Relation rel, const char *presplit_str);
+
+/*
+ * Convert a YbOptSplit structure to a yb_presplit reloption string.
+ * Returns NULL if split_options is NULL.
+ */
+char	   *YbSplitOptionsToPresplitString(YbOptSplit *split_options);
+
+/*
+ * Reconcile a statement's SPLIT clause and yb_presplit reloption so that both
+ * representations agree before the relation is created.  See the function
+ * comment in pg_yb_utils.c for the detailed contract.  Used by both CREATE
+ * TABLE and CREATE INDEX paths.
+ */
+extern void YbSyncSplitOptionsAndPresplit(YbOptSplit **split_options,
+										  List **options);
+
+extern void HandleYBStatusAtErrorLevelImpl(YbcStatus status, int elevel, const char *text_domain,
+											 const char *filename, int lineno, const char *funcname);
+
 #define HandleYBStatus(status) \
 	HandleYBStatusAtErrorLevel(status, ERROR)
 
 /*
  * Macro to convert DocDB Status to Postgres error.
- * It is generally based on the ereport macro, it makes a sequence of errxxx()
- * function calls, where errstart() comes the first and errfinish() the last.
- *
- * The error location info (file name, line number, function name) comes from
- * the status, so we need lower level access, that's why we can not use ereport
- * here. Also we don't need ereport's flexibility, as we support transfer of
- * limited subset of Postgres error fields.
- *
- * We require the compiler to support __builtin_constant_p.
  */
-#ifdef HAVE__BUILTIN_CONSTANT_P
 #define HandleYBStatusAtErrorLevel(status, elevel) \
 	do \
 	{ \
 		AssertMacro(!IsMultiThreadedMode()); \
 		YbcStatus _status = (status); \
 		if (_status) \
-		{ \
-			const int adjusted_elevel = YBCStatusIsFatalError(_status) ? FATAL : elevel; \
-			const uint32_t pg_err_code = YBCStatusPgsqlError(_status); \
-			const char *filename = YBCStatusFilename(_status); \
-			int lineno = YBCStatusLineNumber(_status); \
-			const char *funcname = YBCStatusFuncname(_status); \
-			const char *msg_buf = NULL; \
-			const char *detail_buf = NULL; \
-			const char *detail_log_buf = NULL; \
-			size_t msg_nargs = 0; \
-			size_t detail_nargs = 0; \
-			size_t detail_log_nargs = 0; \
-			const char **msg_args = NULL; \
-			const char **detail_args = NULL; \
-			const char **detail_log_args = NULL; \
-			GetStatusMsgAndArgumentsByCode(pg_err_code, _status, \
-										   &msg_buf, &msg_nargs, &msg_args, \
-										   &detail_buf, &detail_nargs, \
-										   &detail_args, &detail_log_buf, \
-										   &detail_log_nargs, \
-										   &detail_log_args); \
-			YBCFreeStatus(_status); \
-			if (errstart(adjusted_elevel, TEXTDOMAIN)) \
-			{ \
-				AssertMacro(msg_buf); \
-				yb_errmsg_from_status(msg_buf, msg_nargs, msg_args); \
-				if (detail_buf) \
-					yb_errdetail_from_status(detail_buf, detail_nargs, detail_args); \
-				if (detail_log_buf) \
-					yb_errdetail_log_from_status(detail_log_buf, \
-												 detail_log_nargs, \
-												 detail_log_args); \
-				errcode(pg_err_code); \
-				errhidecontext(true); \
-				if (yb_debug_log_docdb_error_backtrace) \
-					errbacktrace(); \
-				yb_errlocation_from_status(filename, lineno, funcname); \
-				errfinish(__FILE__, __LINE__, PG_FUNCNAME_MACRO); \
-				if (__builtin_constant_p(elevel) && (elevel) >= ERROR) \
-					pg_unreachable(); \
-			} \
-			else \
-			{ \
-				if (filename) \
-					pfree((void*) filename); \
-				if (funcname) \
-					pfree((void*) funcname); \
-			} \
-		} \
+			HandleYBStatusAtErrorLevelImpl(_status, elevel, TEXTDOMAIN, __FILE__, __LINE__, PG_FUNCNAME_MACRO); \
 	} while (0)
-#endif
 
 /*
  * Increments a tally of sticky objects (TEMP TABLES/WITH HOLD CURSORS)
@@ -1347,6 +1673,8 @@ extern void decrement_sticky_object_count();
  * Check if there exists a database object that requires a sticky connection.
  */
 extern bool YbIsStickyConnection(int *change);
+
+extern bool YbHasReplicationOriginSetup(void);
 
 /*
  * Creates a shallow copy of the pointer list.
@@ -1372,7 +1700,8 @@ extern void YbATCopyPrimaryKeyToCreateStmt(Relation rel,
 										   CreateStmt *create_stmt);
 
 extern void YbIndexSetNewRelfileNode(Relation indexRel, Oid relfileNodeId,
-									 bool yb_copy_split_options);
+									 bool yb_copy_split_options,
+									 YbOptSplit *preserved_index_split_options);
 
 /*
  * Returns the ordering type for a primary key. By default, the first element of
@@ -1386,6 +1715,8 @@ extern const char *YbGetRedactedQueryString(const char *query, int *redacted_que
 /* Check if optimizations for UPDATE queries have been enabled. */
 extern bool YbIsUpdateOptimizationEnabled();
 
+extern bool YbIsIocPushdownEnabled(OnConflictAction action);
+
 extern void YbRelationSetNewRelfileNode(Relation rel, Oid relfileNodeId,
 										bool yb_copy_split_options,
 										bool is_truncate);
@@ -1394,6 +1725,22 @@ extern Relation YbGetRelationWithOverwrittenReplicaIdentity(Oid relid,
 															char replident);
 
 extern void YBCUpdateYbReadTimeAndInvalidateRelcache(uint64_t read_time);
+
+extern void YBCSetHistoricalReadContext(uint64_t read_time_ht,
+										uint64_t in_txn_limit_ht,
+										const char *docdb_txn_id,
+										const uint32_t *aborted_subtxn_set,
+										int aborted_subtxn_set_size);
+
+extern void YBCInvalidateCachesForHistoricalReadContext(void);
+
+extern void YBCSetHistoricalReadContextAndInvalidateCaches(uint64_t read_time_ht,
+															 uint64_t in_txn_limit_ht,
+															 const char *docdb_txn_id,
+															 const uint32_t *aborted_subtxn_set,
+															 int aborted_subtxn_set_size);
+
+extern void YBCResetHistoricalReadContextAndInvalidateRelcache(void);
 
 extern void YBCResetYbReadTimeAndInvalidateRelcache();
 
@@ -1413,13 +1760,14 @@ extern bool YbSkipPgSnapshotManagement();
 extern YbOptionalReadPointHandle YbBuildCurrentReadPointHandle();
 extern void YbUseSnapshotReadTime(uint64_t read_time);
 extern YbOptionalReadPointHandle YbRegisterSnapshotReadTime(uint64_t read_time);
-extern YbOptionalReadPointHandle YbResetTransactionReadPoint();
+extern YbOptionalReadPointHandle YbResetTransactionReadPoint(bool is_catalog_snapshot);
 
 extern bool YbUseFastBackwardScan();
 
 extern bool YbIsYsqlConnMgrWarmupModeEnabled();
 
 extern bool YbIsAuthBackend();
+extern bool YbIsAuthPassthroughControlBackend();
 
 extern bool YbIsYsqlConnMgrEnabled();
 
@@ -1444,7 +1792,13 @@ extern Oid	YbGetDatabaseOidToIncrementCatalogVersion();
 
 extern bool yb_default_collation_resolved;
 
+/*
+ * Whether every message in the lists is one this backend knows how to apply. Looks only at the
+ * message bytes, so a caller can ask before it has anything to apply them to.
+ */
+extern bool YbCanApplyInvalidationMessages(YbcCatalogMessageLists *message_lists);
 extern bool YbApplyInvalidationMessages(YbcCatalogMessageLists *message_lists);
+extern void YbUpdatePggateTableCacheAfterApply(void);
 
 extern bool YbInvalidationMessagesTableExists();
 
@@ -1453,6 +1807,12 @@ extern bool yb_is_calling_internal_sql_for_ddl;
 extern char *YbGetPotentiallyHiddenOidText(Oid oid);
 
 extern void YbWaitForSharedCatalogVersionToCatchup(uint64_t version);
+
+/* Whether this backend is authenticating on connection manager's behalf. */
+extern bool YbIsPerformingConnMgrAuth();
+
+/* The admission priority to ask the master for when prefetching ahead of authentication. */
+extern YbcPgSysTablePrefetchKind YbAuthPrefetchKind();
 
 extern bool YbIsInvalidationMessageEnabled();
 
@@ -1479,10 +1839,129 @@ typedef enum YbTxnError
 	YB_TXN_CONFLICT_KIND_COUNT, /* Must be last value of this enum */
 } YbTxnError;
 
+typedef enum
+{
+	YB_QPM_TRACK_NONE,
+	YB_QPM_TRACK_TOP,
+	YB_QPM_TRACK_ALL
+} YbQpmTrackEnum;
+
+typedef enum
+{
+	YB_QPM_SIMPLE_CLOCK_LRU,
+	YB_QPM_TRUE_LRU
+} YbCacheReplacementAlgorithmEnum;
+
+typedef struct YbQpmConfiguration
+{
+	int track;
+	int cache_replacement_algorithm;
+	int max_cache_size;
+	bool track_catalog_queries;
+	int plan_format;
+	bool verbose_plans;
+	bool compress_text;
+	bool show_max_exec_params;
+} YbQpmConfiguration;
+
+extern YbQpmConfiguration yb_qpm_configuration;
+
 extern void YbResetRetryCounts();
 extern void YbIncrementRetryCount(YbTxnError kind);
 extern uint64_t YbGetRetryCount(YbTxnError kind);
 extern uint64_t YbGetTotalRetryCount();
 extern YbTxnError YbSqlErrorCodeToTransactionError(int sqlerrcode);
+
+extern bool YbCatalogPreloadRequired();
+extern bool YbUseMinimalCatalogCachesPreload();
+
+extern YbcPgStatement YbNewSample(Relation rel, int targrows, double rstate_w,
+																	uint64_t rand_state_s0, uint64_t rand_state_s1);
+
+extern YbcPgStatement YbNewSelect(Relation rel, const YbcPgPrepareParameters *prepare_params);
+
+extern YbcPgStatement YbNewUpdateForDb(Oid db_oid, Relation rel,
+									  YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewUpdate(Relation rel, YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewDelete(Relation rel, YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewInsertForDb(Oid db_oid, Relation rel,
+									   YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewInsert(Relation rel, YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewInsertBlock(Relation rel, YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewTruncateColocated(Relation rel,
+											 YbcPgTransactionSetting transaction_setting);
+
+extern YbcPgStatement YbNewTruncateColocatedIgnoreNotFound(Relation rel,
+														   YbcPgTransactionSetting transaction_setting);
+extern YbcPgSkipIntentsOptimizationInfo YbGetSkipIntentsOptimizationInfoWrite(Relation rel);
+extern void YbEnableSkipIntentsForNewTransaction();
+extern void YbMaybeDisableSkipIntentsForCDCSDK(Oid database_oid);
+
+extern const unsigned char *YbGetLocalTServerUuid();
+extern void YbUCharToUuid(const unsigned char *in, pg_uuid_t *out);
+
+typedef enum
+{
+	YB_TRACEPARENT_OK,
+	YB_TRACEPARENT_NO_COMMENT,
+	YB_TRACEPARENT_NO_FIELD,
+	YB_TRACEPARENT_WRONG_SIZE,
+	YB_TRACEPARENT_MISSING_OPEN_QUOTE,
+	YB_TRACEPARENT_MISSING_CLOSE_QUOTE
+} YbTraceparentResult;
+
+extern const char *YbGetTraceparentResultErrmsg(YbTraceparentResult result);
+
+extern YbTraceparentResult YbGetTraceparentFromTraceContext(const char *trace_context,
+															size_t trace_context_len,
+															char *traceparent_out);
+extern bool YBHasSkippedIntentsWrite();
+
+/*
+ * Returns true if 'relid' is a foreign table whose foreign server has
+ * server_type = 'federatedYugabyteDB'.
+ */
+extern bool yb_is_federated_yb_foreign_table(Oid relid);
+
+/*
+ * If 'ft_relid' is a federatedYugabyteDB foreign table, resolve the local
+ * relation named by its schema_name/table_name options and return its OID.
+ * Returns InvalidOid if the table is not federated or the relation is not
+ * found locally.
+ */
+extern Oid	YbGetFederatedForeignTableBackingRelid(Oid ft_relid);
+
+struct PlannerInfo;
+struct RelOptInfo;
+struct RangeTblEntry;
+extern void YbAddFederatedPartitionTserverUuid(struct PlannerInfo *root,
+											  Index rti,
+											  const char *tserver_uuid);
+extern const char *YbGetFederatedPartitionTserverUuid(const struct PlannerInfo *root,
+													  Index rti);
+
+extern void YbInvalidatePlannerRelcache(struct PlannerInfo *root);
+
+extern void YbHandleConflictError(Relation rel, LockWaitPolicy wait_policy);
+
+extern void HandleExplicitRowLockStatus(YbcPgExplicitRowLockStatus status);
+
+/*
+ * YB: db_oid namespace for internal advisory locks. InvalidOid cannot collide
+ * with user advisory locks, which always use MyDatabaseId.
+ */
+#define YB_INTERNAL_ADVISORY_LOCK_DB_OID	InvalidOid
+
+/* YB: classid for replication slot advisory locks. */
+#define ADVISORY_LOCK_CLASSID_REPL_SLOT	2
+
+extern YbcAdvisoryLockId GetYBAdvisoryLockId(LOCKTAG tag);
+extern bool HandleStatusIgnoreSkipLocking(YbcStatus status);
 
 #endif							/* PG_YB_UTILS_H */

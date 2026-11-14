@@ -1,4 +1,4 @@
--- Test yb_make_all_ddl_statements_incrementing GUC.
+-- Test yb_test_make_all_ddl_statements_incrementing GUC.
 -- All of the following DDL statements should increment current_version.
 \set template1_db_oid 1
 \set db_oid 'CASE WHEN (select count(*) from pg_yb_catalog_version) = 1 THEN :template1_db_oid ELSE (SELECT oid FROM pg_database WHERE datname = \'yugabyte\') END'
@@ -9,6 +9,11 @@ SET yb_non_ddl_txn_for_sys_tables_allowed TO on;
 UPDATE pg_yb_catalog_version SET current_version = 10000,
     last_breaking_version = 10000 WHERE db_oid = :db_oid;
 RESET yb_non_ddl_txn_for_sys_tables_allowed;
+-- Wait for the master->tserver heartbeat (and the tserver's shared-memory update) so this
+-- backend picks up the new version on its next query. The in-backend cache-refresh fallback
+-- still handles this race, but the sleep avoids the noisy "catalog snapshot used for this
+-- transaction has been invalidated" retry round-trip that would otherwise occur.
+SELECT pg_sleep(2);
 -- Build a SQL query that works with per-database catalog version mode enabled
 -- or disabled.
 \set display_catalog_version 'SELECT current_version, last_breaking_version FROM pg_yb_catalog_version WHERE db_oid = :db_oid'
@@ -59,7 +64,7 @@ ALTER TABLE temp_to_drop_guc ADD COLUMN val int;
 DROP TABLE temp_to_drop_guc;
 :display_catalog_version;
 
--- Additional DDLs that should increment under yb_make_all_ddl_statements_incrementing=true.
+-- Additional DDLs that should increment under yb_test_make_all_ddl_statements_incrementing=true.
 CREATE OPERATOR ==# (
     LEFTARG = int,
     RIGHTARG = int,

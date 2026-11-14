@@ -15,7 +15,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.net.HostAndPort;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
-import com.yugabyte.yw.common.NodeUniverseManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.services.config.YbClientConfig;
@@ -32,7 +31,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.yb.client.IsInitDbDoneResponse;
 import org.yb.client.UpgradeYsqlResponse;
-import org.yb.client.YBClient;
+import org.yb.client.YBClientApi;
 
 @Slf4j
 public class RunYsqlUpgrade extends UniverseTaskBase {
@@ -48,19 +47,12 @@ public class RunYsqlUpgrade extends UniverseTaskBase {
   public static final String USE_SINGLE_CONNECTION_PARAM =
       "yb.upgrade.single_connection_ysql_upgrade";
 
-  private static final String USE_SINGLE_CONNECTION_ARG = "use_single_connection";
-
-  private final NodeUniverseManager nodeUniverseManager;
-
   private final YbClientConfigFactory ybClientConfigFactory;
 
   @Inject
   protected RunYsqlUpgrade(
-      BaseTaskDependencies baseTaskDependencies,
-      NodeUniverseManager nodeUniverseManager,
-      YbClientConfigFactory ybClientConfigFactory) {
+      BaseTaskDependencies baseTaskDependencies, YbClientConfigFactory ybClientConfigFactory) {
     super(baseTaskDependencies);
-    this.nodeUniverseManager = nodeUniverseManager;
     this.ybClientConfigFactory = ybClientConfigFactory;
   }
 
@@ -110,7 +102,8 @@ public class RunYsqlUpgrade extends UniverseTaskBase {
                 ysqlUpgradeAdminOperationTimeoutMs,
                 confGetter.getGlobalConf(GlobalConfKeys.ybcAdminOperationTimeoutMs)));
 
-    try (YBClient client = ybService.getClientWithConfig(clientConfig)) {
+    try (YBClientApi client =
+        ybService.getClientWithConfig(clientConfig.withClientCertOf(universe))) {
       validateAndUpgrade(client, universe);
     } catch (Exception e) {
       log.error("{} hit error : {}", getName(), e.getMessage());
@@ -118,7 +111,7 @@ public class RunYsqlUpgrade extends UniverseTaskBase {
     }
   }
 
-  private void validateAndUpgrade(YBClient client, Universe universe) {
+  private void validateAndUpgrade(YBClientApi client, Universe universe) {
     boolean useSingleConnection =
         confGetter.getConfForScope(universe, UniverseConfKeys.singleConnectionYsqlUpgrade);
     int numAttempts = 0;
@@ -202,8 +195,8 @@ public class RunYsqlUpgrade extends UniverseTaskBase {
    * Tries to find alive tserver in same region as the master leader region. If not,
    *   will try to find an alive tserver in any region.
    */
-  private NodeDetails findAliveTServer(YBClient client, Universe universe) {
-    NodeDetails masterLeaderNode = universe.getMasterLeaderNode();
+  private NodeDetails findAliveTServer(YBClientApi client, Universe universe) {
+    NodeDetails masterLeaderNode = universe.getMasterLeaderNodeOrThrow();
     String masterLeaderRegion = masterLeaderNode.getRegion();
     NodeDetails aliveTServer = null;
 

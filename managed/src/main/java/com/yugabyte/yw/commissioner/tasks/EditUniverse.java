@@ -11,19 +11,24 @@
 package com.yugabyte.yw.commissioner.tasks;
 
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.cloud.CloudAPI;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
+import com.yugabyte.yw.commissioner.tasks.subtasks.ManageLoadBalancerGroup;
 import com.yugabyte.yw.common.PlacementInfoUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.utils.CapacityReservationUtil;
+import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseTaskParams.CommunicationPorts;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.ManagedLoadBalancerState;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -42,13 +47,18 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @Abortable
 @Retryable
+@CanRollback
 public class EditUniverse extends EditUniverseTaskBase {
   private final AtomicBoolean dedicatedNodesChanged = new AtomicBoolean();
   private final AtomicBoolean primaryRFChanged = new AtomicBoolean();
 
+  private final CloudAPI.Factory cloudAPIFactory;
+
   @Inject
-  protected EditUniverse(BaseTaskDependencies baseTaskDependencies) {
+  protected EditUniverse(
+      BaseTaskDependencies baseTaskDependencies, CloudAPI.Factory cloudAPIFactory) {
     super(baseTaskDependencies);
+    this.cloudAPIFactory = cloudAPIFactory;
   }
 
   @Override
@@ -57,6 +67,36 @@ public class EditUniverse extends EditUniverseTaskBase {
     if (isFirstTry) {
       // Verify the task params.
       verifyParams(UniverseOpType.EDIT);
+      validateManagedLoadBalancerChanges();
+    }
+  }
+
+  // Here, not in the handlers: the v2 edit skips UniverseCRUDHandler's checks.
+  private void validateManagedLoadBalancerChanges() {
+    Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
+    Cluster primaryAfterEdit =
+        taskParams().getPrimaryCluster() != null
+            ? taskParams().getPrimaryCluster()
+            : universe.getUniverseDetails().getPrimaryCluster();
+    CommunicationPorts currentPorts = universe.getUniverseDetails().communicationPorts;
+    CommunicationPorts ports =
+        taskParams().communicationPorts != null ? taskParams().communicationPorts : currentPorts;
+    for (Cluster cluster : taskParams().clusters) {
+      Cluster current = universe.getCluster(cluster.uuid);
+      if (current == null) {
+        continue;
+      }
+      ManagedLoadBalancerUtil.validateEditedCluster(
+          universe, primaryAfterEdit, current, cluster, confGetter, cloudAPIFactory);
+      // The edit ensures the load balancers with these ports last, after the rollback checkpoint.
+      List<Integer> forwarded =
+          ManageLoadBalancerGroup.getForwardedPorts(cluster.userIntent, ports);
+      if (ManagedLoadBalancerUtil.isEnabled(cluster)
+          && (!ManagedLoadBalancerUtil.isEnabled(current)
+              || !forwarded.equals(
+                  ManageLoadBalancerGroup.getForwardedPorts(current.userIntent, currentPorts)))) {
+        ManagedLoadBalancerUtil.validatePorts(universe, cluster, forwarded, cloudAPIFactory);
+      }
     }
   }
 
@@ -65,12 +105,32 @@ public class EditUniverse extends EditUniverseTaskBase {
     addBasicPrecheckTasks();
     prevState = Universe.getOrBadRequest(universe.getUniverseUUID()).getUniverseDetails();
     if (isFirstTry()) {
-      configureTaskParams(universe);
+      configureTaskParams(universe, false /* moveMastersFirst */);
+    }
+    createComprehensivePrecheckTasks(universe);
+    if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {
+      Cluster primaryCluster = taskParams().getPrimaryCluster();
+      createTablespaceValidationOnRemoveTask(primaryCluster.uuid);
     }
   }
 
+  // Saved at freeze: the GCP proxy rebind writes gflags from the saved universe.
+  @Override
   protected void freezeUniverseInTxn(Universe universe) {
     super.freezeUniverseInTxn(universe);
+    UniverseDefinitionTaskParams details = universe.getUniverseDetails();
+    for (Cluster cluster : taskParams().clusters) {
+      Cluster saved = details.getClusterByUuid(cluster.uuid);
+      if (saved != null) {
+        if (!ManagedLoadBalancerUtil.isEnabled(saved)
+            && ManagedLoadBalancerUtil.isEnabled(cluster)) {
+          ManagedLoadBalancerUtil.nameTakeoversOnZones(cluster, saved);
+        }
+        saved.userIntent.setManagedLoadBalancer(cluster.userIntent.getManagedLoadBalancer());
+      }
+    }
+    universe.setUniverseDetails(details);
   }
 
   @Override
@@ -84,19 +144,21 @@ public class EditUniverse extends EditUniverseTaskBase {
     boolean deleteCapacityReservation = false;
     String errorMessage = null;
     try {
-      Consumer<Universe> retryCallback = null;
-      if (Universe.getOrBadRequest(taskParams().getUniverseUUID())
-          .getUniverseDetails()
-          .autoRollbackPerformed) {
-        // Need to write nodes to universe since there was a rollback.
-        retryCallback = univ -> updateUniverseNodesAndSettings(univ, taskParams(), false);
-      }
+      Consumer<Universe> retryCallback =
+          (univ) -> {
+            if (univ.getUniverseDetails().autoRollbackPerformed) {
+              updateUniverseNodesAndSettings(univ, taskParams(), false);
+            }
+          };
       universe =
           lockAndFreezeUniverseForUpdate(
               taskParams().getUniverseUUID(),
               taskParams().expectedUniverseVersion,
               this::freezeUniverseInTxn,
               retryCallback);
+      // A YBC throttle update may run while this edit is failed, and a retry reuses the first
+      // params, so take the universe's ybcFlags on every run.
+      taskParams().copyYbcFlagsFrom(universe.getUniverseDetails());
       if (taskParams().getPrimaryCluster() != null) {
         dedicatedNodesChanged.set(
             taskParams().getPrimaryCluster().userIntent.dedicatedNodes
@@ -116,6 +178,26 @@ public class EditUniverse extends EditUniverseTaskBase {
                   Comparator.<Cluster, Integer>comparing(
                       c -> c.clusterType == ClusterType.PRIMARY ? -1 : c.index))
               .collect(Collectors.toList());
+      // Before VM creation and tserver restarts, so that a cloud permission error fails the edit
+      // first. This creates the load balancers of new regions and reconciles the existing ones.
+      for (Cluster cluster : clusters) {
+        createEnsureManagedLoadBalancerTasks(cluster);
+      }
+      // GCP proxies need 0.0.0.0 once the LB is on. A retry rechecks every node: the last attempt
+      // may have saved the state and stopped mid-rebind.
+      ManagedLoadBalancerState lbState =
+          universe.getUniverseDetails().getManagedLoadBalancerState();
+      createRebindProxiesTasks(
+          clusters.stream()
+              .filter(ManagedLoadBalancerUtil::isEnabled)
+              .filter(
+                  c ->
+                      !isFirstTry()
+                          || lbState == null
+                          || lbState.getLoadBalancers().stream()
+                              .noneMatch(lb -> lb.getClusterUuid().equals(c.uuid)))
+              .map(c -> c.uuid)
+              .collect(Collectors.toSet()));
       Set<NodeDetails> nodesToProvision =
           PlacementInfoUtil.getNodesToProvision(taskParams().nodeDetailsSet);
       if (!nodesToProvision.isEmpty()) {
@@ -131,7 +213,8 @@ public class EditUniverse extends EditUniverseTaskBase {
         // Updating cluster in memory
         universe
             .getUniverseDetails()
-            .upsertCluster(cluster.userIntent, cluster.placementInfo, cluster.uuid);
+            .upsertCluster(
+                cluster.userIntent, cluster.getPartitions(), cluster.placementInfo, cluster.uuid);
         if (cluster.clusterType == ClusterType.PRIMARY && dedicatedNodesChanged.get()) {
           updateGFlagsForTservers(cluster, universe);
         }
@@ -141,9 +224,16 @@ public class EditUniverse extends EditUniverseTaskBase {
             cluster,
             getNodesInCluster(cluster.uuid, addedMasters),
             getNodesInCluster(cluster.uuid, removedMasters),
-            cluster.userIntent.providerType == CloudType.onprem /* force destroy servers */);
+            forceDestroyOnlyOnOnprem(universe),
+            false /* moveMastersFirst */);
         // Updating placement info and userIntent in DB
         createUpdateUniverseIntentTask(cluster);
+        if (ManagedLoadBalancerUtil.isEnabled(cluster)
+            && ManagedLoadBalancerUtil.usesOwnLoadBalancer(cluster)) {
+          // Planning above reads lbName from params, so only the saved copy is cleared.
+          createUpdateUniverseFieldsTask(
+              u -> ManagedLoadBalancerUtil.clearTakenOverNames(u.getCluster(cluster.uuid)));
+        }
       }
       if (deleteCapacityReservation) {
         createDeleteCapacityReservationTask();
@@ -152,6 +242,11 @@ public class EditUniverse extends EditUniverseTaskBase {
           && !Objects.equals(
               universe.getUniverseDetails().communicationPorts, taskParams().communicationPorts)) {
         createUpdateUniverseCommunicationPortsTask(taskParams().communicationPorts);
+        // The load balancers were reconciled above with the old ports.
+        for (Cluster cluster : clusters) {
+          createEnsureManagedLoadBalancerTasks(cluster);
+        }
+        createManageLoadBalancerTasks(createLoadBalancerMap(taskParams(), null, null, null));
       }
       if (primaryRFChanged.get()) {
         createMasterLeaderStepdownTask();
@@ -163,6 +258,24 @@ public class EditUniverse extends EditUniverseTaskBase {
       // real. Then that down TServer will timeout this task and universe expansion will fail.
       createWaitForTServerHeartBeatsTask().setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
 
+      // Re-configure cross-cloud federated IAM if the universe is already federated, so nodes added
+      // or changed by this edit match. Keyed off the persisted flag (not the provider) to avoid a
+      // mixed state.
+      if (isUniverseFederationConfigured()) {
+        for (Cluster cluster : taskParams().clusters) {
+          createConfigureCloudFederationTasks(
+              cluster.userIntent, taskParams().getNodesInCluster(cluster.uuid), true);
+        }
+      }
+
+      // A full move leaves only nodes it added. Only here, after the old nodes are gone, are they
+      // all the nodes left, so the move may decide the universe's node_exporter scheme.
+      if (taskParams().nodeDetailsSet.stream()
+          .filter(n -> n.state != NodeDetails.NodeState.ToBeRemoved)
+          .allMatch(n -> n.state == NodeDetails.NodeState.ToBeAdded)) {
+        createUpdateNodeExporterTlsTask(universe);
+      }
+
       // Marks the update of this universe as a success only if all the tasks before it succeeded.
       createMarkUniverseUpdateSuccessTasks()
           .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
@@ -171,7 +284,7 @@ public class EditUniverse extends EditUniverseTaskBase {
     } catch (Throwable t) {
       errorMessage = t.getMessage();
       log.error("Error executing task {} with error='{}'.", getName(), t.getMessage(), t);
-      clearCapacityReservationOnError(t, Universe.getOrBadRequest(universe.getUniverseUUID()));
+      clearCapacityReservationOnError(t, Universe.getOrBadRequest(taskParams().getUniverseUUID()));
       throw t;
     } finally {
       releaseReservedNodes();
@@ -220,6 +333,16 @@ public class EditUniverse extends EditUniverseTaskBase {
     }
     UniverseDefinitionTaskParams taskParams = taskParams();
     if (dedicatedNodesChanged || taskParams.isRunOnlyPrechecks()) {
+      return false;
+    }
+    // This restores only nodes; RollbackEditUniverse also undoes the managed load balancer setting
+    // saved at freeze and the state of a partial ensure.
+    if (taskParams.clusters.stream()
+        .anyMatch(
+            c ->
+                prevState.getClusterByUuid(c.uuid) != null
+                    && ManagedLoadBalancerUtil.isTurnedOnOrOff(
+                        prevState.getClusterByUuid(c.uuid), c))) {
       return false;
     }
     try {

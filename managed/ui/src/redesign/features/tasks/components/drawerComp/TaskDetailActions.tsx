@@ -14,12 +14,16 @@ import { useDispatch } from 'react-redux';
 import { useToggle } from 'react-use';
 import { useTranslation } from 'react-i18next';
 import { makeStyles } from '@material-ui/core';
+
+import { ApiPermissionMap } from '@app/redesign/features/rbac/ApiAndUserPermMapping';
+import { RbacValidator } from '@app/redesign/features/rbac/common/RbacApiPermValidator';
 import { YBButton, YBModal } from '../../../../components';
 import TaskDiffModal from '../TaskDiffModal';
 import { fetchCustomerTasks } from '../../../../../actions/tasks';
 import { fetchUniverseInfo, fetchUniverseInfoResponse } from '../../../../../actions/universe';
-import { abortTask, retryTasks } from './api';
-import { doesTaskSupportsDiffData } from '../../TaskUtils';
+import { abortTask } from './api';
+import { useTaskActionMutations } from '../../hooks/useTaskActionMutations';
+import { doesTaskSupportsDiffData, getTaskUniverseUuid } from '../../TaskUtils';
 import { TaskDrawerCompProps } from './dtos';
 import { TaskState } from '../../dtos';
 
@@ -35,6 +39,7 @@ const useStyles = makeStyles(() => ({
 export const TaskDetailActions: FC<TaskDrawerCompProps> = ({ currentTask }) => {
   const [showAbortConfirmationModal, toggleAbortConfirmationModal] = useToggle(false);
   const [showRetryConfirmationModal, toggleRetryConfirmationModal] = useToggle(false);
+  const [showRollbackConfirmationModal, toggleRollbackConfirmationModal] = useToggle(false);
   const [showTaskDiffModal, toggleTaskDiffModal] = useToggle(false);
 
   const { t } = useTranslation('translation', {
@@ -45,26 +50,22 @@ export const TaskDetailActions: FC<TaskDrawerCompProps> = ({ currentTask }) => {
 
   const dispatch = useDispatch();
 
+  // The drawer is mounted globally, so the task can target a backup / provider / schedule rather
+  // than a universe. Only treat targetUUID as a universe when the target says it is one.
+  const taskUniverseUuid = getTaskUniverseUuid(currentTask);
+
   // we should refresh the universe info after retrying the task, else the old task banner will be shown
   const refreshUniverse = () => {
-    return dispatch(fetchUniverseInfo(currentTask.targetUUID) as any).then((response: any) => {
+    if (!taskUniverseUuid) return;
+    return dispatch(fetchUniverseInfo(taskUniverseUuid) as any).then((response: any) => {
       return dispatch(fetchUniverseInfoResponse(response.payload));
     });
   };
 
-  const doRetryTask = useMutation(() => retryTasks(currentTask?.id), {
-    onSuccess: () => {
-      toast.success(t('messages.taskRetrySuccess'));
-    },
-    onError: () => {
-      toast.error(t('messages.taskRetryFailed'));
-    },
-    onSettled: () => {
-      toggleRetryConfirmationModal(false);
-      refreshUniverse();
-      dispatch(fetchCustomerTasks());
-    }
-  });
+  const { retryTaskMutation, rollbackTaskMutation } = useTaskActionMutations(
+    currentTask.id,
+    taskUniverseUuid
+  );
 
   const doabortTask = useMutation(() => abortTask(currentTask?.id), {
     onSuccess: () => {
@@ -104,6 +105,25 @@ export const TaskDetailActions: FC<TaskDrawerCompProps> = ({ currentTask }) => {
           {t('retry')}
         </YBButton>
       )}
+      {currentTask?.canRollback && (
+        <RbacValidator
+          accessRequiredOn={{
+            onResource: currentTask?.targetUUID,
+            ...ApiPermissionMap.ROLLBACK_TASKS
+          }}
+          isControl
+        >
+          <YBButton
+            variant="secondary"
+            onClick={() => {
+              toggleRollbackConfirmationModal(true);
+            }}
+            data-testid="rollback-task"
+          >
+            {t('rollback')}
+          </YBButton>
+        </RbacValidator>
+      )}
       {currentTask?.abortable && currentTask?.status !== TaskState.ABORT && (
         <YBButton
           variant="secondary"
@@ -123,7 +143,20 @@ export const TaskDetailActions: FC<TaskDrawerCompProps> = ({ currentTask }) => {
       <RetryConfirmModal
         visible={showRetryConfirmationModal}
         onClose={() => toggleRetryConfirmationModal(false)}
-        onSubmit={() => doRetryTask.mutate()}
+        onSubmit={() =>
+          retryTaskMutation.mutate(undefined, {
+            onSettled: () => toggleRetryConfirmationModal(false)
+          })
+        }
+      />
+      <RollbackConfirmModal
+        visible={showRollbackConfirmationModal}
+        onClose={() => toggleRollbackConfirmationModal(false)}
+        onSubmit={() =>
+          rollbackTaskMutation.mutate(undefined, {
+            onSettled: () => toggleRollbackConfirmationModal(false)
+          })
+        }
       />
       <TaskDiffModal
         visible={showTaskDiffModal}
@@ -179,6 +212,31 @@ export const RetryConfirmModal: FC<ConfirmationModalProps> = ({ visible, onClose
       title={t('messages.retryConfirmTitle')}
     >
       {t('messages.retryConfirmMsg')}
+    </YBModal>
+  );
+};
+
+export const RollbackConfirmModal: FC<ConfirmationModalProps> = ({
+  visible,
+  onClose,
+  onSubmit
+}) => {
+  const { t } = useTranslation('translation', {
+    keyPrefix: 'taskDetails.actions'
+  });
+
+  if (!visible) return null;
+  return (
+    <YBModal
+      open={visible}
+      onClose={onClose}
+      onSubmit={onSubmit}
+      submitLabel={t('rollback')}
+      cancelLabel={t('cancel', { keyPrefix: 'common' })}
+      size="xs"
+      title={t('messages.rollbackConfirmTitle')}
+    >
+      {t('messages.rollbackConfirmMsg')}
     </YBModal>
   );
 };

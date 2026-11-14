@@ -33,22 +33,30 @@ public class RuntimeConfigChangeNotifier {
 
   @Inject
   public RuntimeConfigChangeNotifier(
+      AccessLogExcludeListener accessLogExcludeListener,
+      LogWSRequestsListener logWSRequestsListener,
       MetricCollectionLevelListener metricCollectionLevelListener,
       MonitoredMountRootsListener monitoredMountRootsListener,
       UseNewRbacAuthzListener useNewRbacAuthzListener,
       BootstrapRequiredRpcPoolMaxThreadListener bootstrapRequiredRpcPoolMaxThreadListener,
       CpuUsageIntervalListener cpuUsageIntervalListener,
-      MetricsScrapeIntervalStandbyListener metricsScrapeIntervalStandbyListener) {
+      MetricsScrapeIntervalStandbyListener metricsScrapeIntervalStandbyListener,
+      NodeExporterEnabledListener nodeExporterEnabledListener,
+      PaActiveTableMetricsListener paActiveTableMetricsListener) {
     List<String> refreshableClients = AppConfigHelper.getRefreshableClients();
     for (String wsClientKey : refreshableClients) {
       addListener(new WSClientKeyListener(wsClientKey));
     }
+    addListener(accessLogExcludeListener);
+    addListener(logWSRequestsListener);
     addListener(metricCollectionLevelListener);
     addListener(monitoredMountRootsListener);
     addListener(useNewRbacAuthzListener);
     addListener(bootstrapRequiredRpcPoolMaxThreadListener);
     addListener(cpuUsageIntervalListener);
     addListener(metricsScrapeIntervalStandbyListener);
+    addListener(nodeExporterEnabledListener);
+    addListener(paActiveTableMetricsListener);
   }
 
   public void notifyListeners(UUID scopeUUID, String path) {

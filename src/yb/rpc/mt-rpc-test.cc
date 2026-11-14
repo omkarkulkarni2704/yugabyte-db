@@ -35,7 +35,6 @@
 #include <gtest/gtest.h>
 
 #include "yb/gutil/stl_util.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/rpc/proxy.h"
 #include "yb/rpc/rpc-test-base.h"
@@ -43,6 +42,7 @@
 #include "yb/rpc/yb_rpc.h"
 
 #include "yb/util/countdown_latch.h"
+#include "yb/util/format.h"
 #include "yb/util/metrics.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/status_log.h"
@@ -118,7 +118,7 @@ TEST_F(MultiThreadedRpcTest, TestShutdownDuringService) {
   scoped_refptr<yb::Thread> threads[kNumThreads];
   Status statuses[kNumThreads];
   for (int i = 0; i < kNumThreads; i++) {
-    ASSERT_OK(yb::Thread::Create("test", strings::Substitute("t$0", i),
+    ASSERT_OK(yb::Thread::Create("test", Format("t$0", i),
       &MultiThreadedRpcTest::HammerServer, this, server_addr,
       CalculatorServiceMethods::AddMethod(), &statuses[i], &threads[i]));
   }
@@ -196,15 +196,14 @@ TEST_F(MultiThreadedRpcTest, TestBlowOutServiceQueue) {
 
   std::unique_ptr<ServiceIf> service(new GenericCalculatorService());
   auto service_name = service->service_name();
-  ThreadPool thread_pool(ThreadPoolOptions {
-    .name = "bogus_pool",
-    .max_workers = 0
-  });
-  scoped_refptr<ServicePool> service_pool(new ServicePool(kMaxConcurrency,
-                                                          &thread_pool,
-                                                          &server_messenger->scheduler(),
-                                                          std::move(service),
-                                                          metric_entity()));
+  ThreadPoolPtr thread_pool = std::make_shared<ThreadPool>(
+      ThreadPoolOptions {
+        .name = "bogus_pool",
+        .max_workers = 0
+      });
+  scoped_refptr<ServicePool> service_pool(new ServicePool(
+      kMaxConcurrency, [thread_pool](auto) { return thread_pool; },
+      &server_messenger->scheduler(), std::move(service), metric_entity()));
   ASSERT_OK(server_messenger->RegisterService(service_name, service_pool));
   ASSERT_OK(server_messenger->StartAcceptor());
 
@@ -212,7 +211,7 @@ TEST_F(MultiThreadedRpcTest, TestBlowOutServiceQueue) {
   Status status[3];
   CountDownLatch latch(1);
   for (int i = 0; i < 3; i++) {
-    ASSERT_OK(yb::Thread::Create("test", strings::Substitute("t$0", i),
+    ASSERT_OK(yb::Thread::Create("test", Format("t$0", i),
       &MultiThreadedRpcTest::SingleCall, this, HostPort::FromBoundEndpoint(server_addr),
       CalculatorServiceMethods::AddMethod(), &status[i], &latch, &threads[i]));
   }
@@ -224,7 +223,7 @@ TEST_F(MultiThreadedRpcTest, TestBlowOutServiceQueue) {
   // The rest would time out after 10 sec, but we help them along.
   server_messenger->UnregisterAllServices();
   service_pool->Shutdown();
-  thread_pool.Shutdown();
+  thread_pool->Shutdown();
   server_messenger->Shutdown();
 
   for (const auto& thread : threads) {
@@ -275,7 +274,7 @@ TEST_F(MultiThreadedRpcTest, TestShutdownWithIncomingConnections) {
   std::vector<scoped_refptr<yb::Thread>> threads;
   for (int i = 0; i < 8; i++) {
     scoped_refptr<yb::Thread> new_thread;
-    CHECK_OK(yb::Thread::Create("test", strings::Substitute("t$0", i),
+    CHECK_OK(yb::Thread::Create("test", Format("t$0", i),
         &HammerServerWithTCPConns, server_addr, &new_thread));
     threads.push_back(new_thread);
   }

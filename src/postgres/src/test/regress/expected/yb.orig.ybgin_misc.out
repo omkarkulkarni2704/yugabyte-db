@@ -2,6 +2,14 @@
 -- Yugabyte-owned test on ybgin index access method for things not covered
 -- elsewhere.
 --
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set filename :abs_srcdir '/yb_commands/parameterized_query.sql'
+\i :filename
+\set _echo_parameterized_query :ECHO
+\set ECHO none
+\set P1 ':explain'
+\set P2
+\set explain 'EXPLAIN (costs off)'
 -- Always choose index scan.
 SET enable_seqscan = off;
 SET yb_test_ybgin_disable_cost_factor = 0.5;
@@ -13,8 +21,13 @@ CREATE INDEX ON jsonbs USING ybgin (j);
 --
 -- tsvector
 INSERT INTO vectors (v) VALUES ('a b c i k'), ('abc j k');
-EXPLAIN (costs off)
-UPDATE vectors SET v = ts_delete(v, '{c, j}'::text[]) WHERE v @@ 'k';
+SELECT $$
+:P UPDATE vectors SET v = ts_delete(v, '{c, j}'::text[]) WHERE v @@ 'k';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) UPDATE vectors SET v = ts_delete(v, '{c, j}'::text[]) WHERE v @@ 'k';
                    QUERY PLAN                    
 -------------------------------------------------
  Update on vectors
@@ -33,8 +46,13 @@ SELECT v FROM vectors WHERE v @@ 'k' ORDER BY i;
 DELETE FROM vectors WHERE v @@ 'k';
 -- jsonb
 INSERT INTO jsonbs (j) VALUES ('[4,7,"sh",3,"du"]'), ('{"du":[7,9], "sh":13}');
-EXPLAIN (costs off)
-UPDATE jsonbs SET j = j - 'sh' WHERE j ? 'du';
+SELECT $$
+:P UPDATE jsonbs SET j = j - 'sh' WHERE j ? 'du';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) UPDATE jsonbs SET j = j - 'sh' WHERE j ? 'du';
                   QUERY PLAN                   
 -----------------------------------------------
  Update on jsonbs
@@ -95,8 +113,13 @@ INSERT INTO vectors (v) VALUES
     (E'\x7F\x7F\x7Fa'),
     (E'\x7F\x7F\x7F\x7F'),
     (E'\x7F\x7F');
-EXPLAIN (costs off)
-SELECT v FROM vectors WHERE v @@ E'\x7F\x7F\x7F:*' ORDER BY i;
+SELECT $$
+:P SELECT v FROM vectors WHERE v @@ E'\x7F\x7F\x7F:*' ORDER BY i;
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT v FROM vectors WHERE v @@ E'\x7F\x7F\x7F:*' ORDER BY i;
                         QUERY PLAN                        
 ----------------------------------------------------------
  Sort
@@ -113,8 +136,13 @@ SELECT v FROM vectors WHERE v @@ E'\x7F\x7F\x7F:*' ORDER BY i;
  '\x7F\x7F\x7F\x7F'
 (3 rows)
 
-EXPLAIN (costs off)
-DELETE FROM vectors WHERE v @@ E'\x7F:*';
+SELECT $$
+:P DELETE FROM vectors WHERE v @@ E'\x7F:*';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) DELETE FROM vectors WHERE v @@ E'\x7F:*';
                     QUERY PLAN                    
 --------------------------------------------------
  Delete on vectors
@@ -234,8 +262,13 @@ DELETE FROM vectors WHERE v @@ E'\x7F:*';
 -- Three ways to query tsvectors containing both of two specific words.
 --
 -- AND inside tsquery
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a & bb';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a & bb';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a & bb';
                    QUERY PLAN                   
 ------------------------------------------------
  Index Scan using vectors_v_idx on vectors
@@ -250,8 +283,13 @@ SELECT * FROM vectors WHERE v @@ 'a & bb';
 (2 rows)
 
 -- AND between '@@' ops
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a' and v @@ 'bb';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a' and v @@ 'bb';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' and v @@ 'bb';
                               QUERY PLAN                              
 ----------------------------------------------------------------------
  Index Scan using vectors_v_idx on vectors
@@ -263,8 +301,13 @@ ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one scan key: got 2.
 HINT:  Consider rewriting the query with INTERSECT and UNION.
 -- INTERSECT between '@@' selects
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 'bb';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 'bb';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 'bb';
                                  QUERY PLAN                                  
 -----------------------------------------------------------------------------
  SetOp Intersect
@@ -290,8 +333,13 @@ SELECT * FROM vectors WHERE v @@ 'a' INTERSECT SELECT * FROM vectors WHERE v @@ 
 -- Three ways to query tsvectors containing at least one of two specific words.
 --
 -- OR inside tsquery
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a | c';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a | c';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a | c';
                   QUERY PLAN                   
 -----------------------------------------------
  Index Scan using vectors_v_idx on vectors
@@ -302,8 +350,13 @@ SELECT * FROM vectors WHERE v @@ 'a | c';
 ERROR:  unsupported ybgin index scan
 DETAIL:  ybgin index method cannot use more than one required scan entry: got 2.
 -- OR between '@@' ops
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
                                QUERY PLAN                               
 ------------------------------------------------------------------------
  Seq Scan on vectors
@@ -319,8 +372,13 @@ SELECT * FROM vectors WHERE v @@ 'a' or v @@ 'c';
 (3 rows)
 
 -- UNION between '@@' selects
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
                               QUERY PLAN                               
 -----------------------------------------------------------------------
  Unique
@@ -345,8 +403,13 @@ SELECT * FROM vectors WHERE v @@ 'a' UNION SELECT * FROM vectors WHERE v @@ 'c';
 -- Complicated query
 --
 -- Top-level disjunction where the last item is simple
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ '((a & e) | (ccc & ccd)) & o';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ '((a & e) | (ccc & ccd)) & o';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ '((a & e) | (ccc & ccd)) & o';
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  Index Scan using vectors_v_idx on vectors
@@ -360,8 +423,13 @@ SELECT * FROM vectors WHERE v @@ '((a & e) | (ccc & ccd)) & o';
 (1 row)
 
 -- Top-level disjunction where the last item is complex
-EXPLAIN (costs off)
-SELECT * FROM vectors WHERE v @@ 'o & ((a & e) | (ccc & ccd))';
+SELECT $$
+:P SELECT * FROM vectors WHERE v @@ 'o & ((a & e) | (ccc & ccd))';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM vectors WHERE v @@ 'o & ((a & e) | (ccc & ccd))';
                                   QUERY PLAN                                   
 -------------------------------------------------------------------------------
  Index Scan using vectors_v_idx on vectors
@@ -429,8 +497,13 @@ CREATE TABLE garrays (i serial PRIMARY KEY, a int[]) TABLEGROUP g;
 INSERT INTO garrays (a) VALUES ('{11, 22}');
 CREATE INDEX ON garrays USING ybgin (a);
 INSERT INTO garrays (a) VALUES ('{22, 33}'), ('{33, 11}');
-EXPLAIN (costs off)
-SELECT * FROM garrays WHERE a && '{11}';
+SELECT $$
+:P SELECT * FROM garrays WHERE a && '{11}';
+$$ AS query \gset
+\i :run_query
+\set _echo_run_query :ECHO
+\set ECHO none
+EXPLAIN (costs off) SELECT * FROM garrays WHERE a && '{11}';
                 QUERY PLAN                 
 -------------------------------------------
  Index Scan using garrays_a_idx on garrays

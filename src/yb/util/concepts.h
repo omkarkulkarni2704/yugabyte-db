@@ -13,10 +13,10 @@
 
 #pragma once
 
+#include <concepts>
 #include <type_traits>
 
 namespace yb {
-
 namespace concepts::internal {
 
 template <class, class>
@@ -40,5 +40,23 @@ concept TemplateType = requires (const T& t) { concepts::internal::TemplateTypeH
 
 template <class T, template <class...> class... Tmpls>
 concept AnyOfTemplateTypes = (... || TemplateType<T, Tmpls>);
+
+template <class T>
+concept ContainerType = requires (const T& t) {
+  typename T::value_type;
+  typename T::iterator;
+  typename T::const_iterator;
+  t.begin();
+  t.end();
+  t.cbegin();
+  t.cend();
+  t.empty();
+};
+
+template <class Container, class T>
+concept ContainerOf = ContainerType<Container> && std::same_as<typename Container::value_type, T>;
+
+template <class T>
+concept MoveOnlyType = std::move_constructible<T> && !std::copy_constructible<T>;
 
 } // namespace yb

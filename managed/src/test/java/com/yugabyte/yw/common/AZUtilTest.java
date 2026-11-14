@@ -3,8 +3,10 @@ package com.yugabyte.yw.common;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doReturn;
@@ -24,6 +26,7 @@ import com.azure.storage.blob.models.BlobItemProperties;
 import com.azure.storage.blob.models.BlobProperties;
 import com.azure.storage.blob.models.BlobStorageException;
 import com.yugabyte.yw.common.AZUtil.CloudLocationInfoAzure;
+import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
@@ -32,9 +35,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import junitparams.JUnitParamsRunner;
@@ -48,6 +53,7 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
+import org.yb.ybc.CloudStoreSpec;
 
 @RunWith(JUnitParamsRunner.class)
 public class AZUtilTest {
@@ -62,6 +68,8 @@ public class AZUtilTest {
     MockitoAnnotations.openMocks(this);
     when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.numCloudYbaBackupsRetention)))
         .thenReturn(2);
+    when(mockConfGetter.getGlobalConf(eq(GlobalConfKeys.allowYbaRestoreWithOldBackup)))
+        .thenReturn(false);
     when(mockBlobContainerClient.getBlobClient(any())).thenReturn(mockBlobClient);
   }
 
@@ -241,7 +249,7 @@ public class AZUtilTest {
       azData.backupLocation = "https://test-account.blob.core.windows.net/test-container/backup";
       when(mockAZUtil.getSplitLocationValue(any())).thenCallRealMethod();
       mockedStaticAZUtil
-          .when(() -> AZUtil.createBlobContainerClient(any(), any(), any()))
+          .when(() -> AZUtil.createBlobContainerClient(anyString(), anyString(), anyString()))
           .thenReturn(mockBlobContainerClient);
 
       // Mock the listBlobs method to throw exception
@@ -424,7 +432,7 @@ public class AZUtilTest {
   }
 
   @Test
-  public void testDownloadYbaBackup() throws Exception {
+  public void testDownloadYbaBackupOldFailure() throws Exception {
     try (MockedStatic<AZUtil> mockedStaticAZUtil = mockStatic(AZUtil.class)) {
       // Setup test data
       CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
@@ -459,13 +467,133 @@ public class AZUtilTest {
           .thenReturn(OffsetDateTime.of(2025, 3, 26, 12, 0, 0, 0, ZoneOffset.UTC));
       blobs.add(backupBlob1);
 
+      // Create a mock Page
+      PagedIterable<BlobItem> mockPage = mock(PagedIterable.class);
+      when(mockPage.iterator()).thenReturn(blobs.iterator());
+      when(mockBlobContainerClient.listBlobs(any(), any())).thenReturn(mockPage);
+
+      assertThrows(
+          "YB Anywhere restore is not allowed when backup file is more than 1 day old, enable"
+              + " runtime flag yb.yba_backup.allow_restore_with_old_backup to continue",
+          PlatformServiceException.class,
+          () -> {
+            mockAZUtil.downloadYbaBackup(azData, "test-backup-dir", tempBackupPath);
+          });
+    }
+  }
+
+  @Test
+  public void testDownloadYbaBackupNoBackupsFound() throws Exception {
+    try (MockedStatic<AZUtil> mockedStaticAZUtil = mockStatic(AZUtil.class)) {
+      CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
+      azData.azureSasToken = "test-token";
+      azData.backupLocation =
+          "https://test-account.blob.core.windows.net/test-container/backup/cloudPath";
+      when(mockAZUtil.getSplitLocationValue(any())).thenCallRealMethod();
+
+      mockedStaticAZUtil
+          .when(
+              () ->
+                  AZUtil.createBlobContainerClient(
+                      eq("https://test-account.blob.core.windows.net"),
+                      any(),
+                      eq("test-container")))
+          .thenReturn(mockBlobContainerClient);
+
+      Path tempBackupPath = Files.createTempDirectory("test-backup");
+      tempBackupPath.toFile().deleteOnExit();
+
+      PagedIterable<BlobItem> mockPage = mock(PagedIterable.class);
+      when(mockPage.iterator()).thenReturn(Collections.emptyIterator());
+      when(mockBlobContainerClient.listBlobs(any(), any())).thenReturn(mockPage);
+
+      assertThrows(
+          "Could not find YB Anywhere backup in Azure container",
+          PlatformServiceException.class,
+          () -> mockAZUtil.downloadYbaBackup(azData, "test-backup-dir", tempBackupPath));
+    }
+  }
+
+  @Test
+  public void testDownloadYbaBackupNoMatchingBackup() throws Exception {
+    try (MockedStatic<AZUtil> mockedStaticAZUtil = mockStatic(AZUtil.class)) {
+      CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
+      azData.azureSasToken = "test-token";
+      azData.backupLocation =
+          "https://test-account.blob.core.windows.net/test-container/backup/cloudPath";
+      when(mockAZUtil.getSplitLocationValue(any())).thenCallRealMethod();
+
+      mockedStaticAZUtil
+          .when(
+              () ->
+                  AZUtil.createBlobContainerClient(
+                      eq("https://test-account.blob.core.windows.net"),
+                      any(),
+                      eq("test-container")))
+          .thenReturn(mockBlobContainerClient);
+
+      Path tempBackupPath = Files.createTempDirectory("test-backup");
+      tempBackupPath.toFile().deleteOnExit();
+
+      List<BlobItem> blobs = new ArrayList<>();
+      BlobItem nonBackupBlob = mock(BlobItem.class);
+      when(nonBackupBlob.getName()).thenReturn("backup/cloudPath/test-backup-dir/readme.txt");
+      blobs.add(nonBackupBlob);
+
+      PagedIterable<BlobItem> mockPage = mock(PagedIterable.class);
+      when(mockPage.iterator()).thenReturn(blobs.iterator());
+      when(mockBlobContainerClient.listBlobs(any(), any())).thenReturn(mockPage);
+
+      assertThrows(
+          "Could not find YB Anywhere backup in Azure container",
+          PlatformServiceException.class,
+          () -> mockAZUtil.downloadYbaBackup(azData, "test-backup-dir", tempBackupPath));
+    }
+  }
+
+  @Test
+  public void testDownloadYbaBackup() throws Exception {
+    try (MockedStatic<AZUtil> mockedStaticAZUtil = mockStatic(AZUtil.class)) {
+      // Setup test data
+      CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
+      azData.azureSasToken = "test-token";
+      azData.backupLocation =
+          "https://test-account.blob.core.windows.net/test-container/backup/cloudPath";
+      when(mockAZUtil.getSplitLocationValue(any())).thenCallRealMethod();
+
+      // Verify container name parsing
+      mockedStaticAZUtil
+          .when(
+              () ->
+                  AZUtil.createBlobContainerClient(
+                      eq("https://test-account.blob.core.windows.net"),
+                      any(),
+                      eq("test-container")))
+          .thenReturn(mockBlobContainerClient);
+
+      // Create a temporary directory for the backup
+      Path tempBackupPath = Files.createTempDirectory("test-backup");
+      tempBackupPath.toFile().deleteOnExit();
+
+      // Create mock blobs for backup files
+      List<BlobItem> blobs = new ArrayList<>();
+
+      BlobItem backupBlob1 = mock(BlobItem.class);
+      when(backupBlob1.getName())
+          .thenReturn("backup/cloudPath/test-backup-dir/backup_2025-03-27_11-00-00.tgz");
+      BlobItemProperties mockProperties = mock(BlobItemProperties.class);
+      when(backupBlob1.getProperties()).thenReturn(mockProperties);
+      when(mockProperties.getLastModified())
+          .thenReturn(OffsetDateTime.now().minus(2, ChronoUnit.HOURS));
+      blobs.add(backupBlob1);
+
       BlobItem backupBlob2 = mock(BlobItem.class);
       when(backupBlob2.getName())
           .thenReturn("backup/cloudPath/test-backup-dir/backup_2025-03-27_12-00-00.tgz");
       BlobItemProperties mockProperties2 = mock(BlobItemProperties.class);
       when(backupBlob2.getProperties()).thenReturn(mockProperties2);
       when(mockProperties2.getLastModified())
-          .thenReturn(OffsetDateTime.of(2025, 3, 27, 12, 0, 0, 0, ZoneOffset.UTC));
+          .thenReturn(OffsetDateTime.now().minus(1, ChronoUnit.HOURS));
       blobs.add(backupBlob2);
 
       BlobItem backupBlob3 = mock(BlobItem.class);
@@ -578,7 +706,9 @@ public class AZUtilTest {
     CloudLocationInfoAzure cLInfo =
         mockAZUtil.new CloudLocationInfoAzure(azureUrl, bucket, cloudPath);
     doReturn(cLInfo).when(mockAZUtil).getCloudLocationInfo(any(), any(), any());
-    doReturn(mockBlobContainerClient).when(mockAZUtil).createBlobContainerClient(any(), any());
+    doReturn(mockBlobContainerClient)
+        .when(mockAZUtil)
+        .createBlobContainerClient(any(CustomerConfigStorageAzureData.class), anyString());
     UUID randomFile = UUID.randomUUID();
     when(mockAZUtil.getRandomUUID()).thenReturn(randomFile);
     mockAZUtil.validate(azData, new ArrayList<>());
@@ -586,5 +716,45 @@ public class AZUtilTest {
     verify(mockBlobContainerClient, atLeast(1)).getBlobClient(fileNameCaptor.capture());
     String expectedFileName = "sub/dir/" + randomFile.toString() + ".txt";
     assertEquals(expectedFileName, fileNameCaptor.getValue());
+  }
+
+  @Test
+  public void testCreateCloudStoreSpecPassesAzureClientIdToYbcWhenPresent() {
+    CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
+    azData.useAzureIam = true;
+    azData.azureClientId = "test-client-id";
+    azData.backupLocation = "https://test-account.blob.core.windows.net/test-container/backup";
+    String azureUrl = "https://test-account.blob.core.windows.net";
+    String bucket = "test-container";
+    CloudLocationInfoAzure cLInfo = mockAZUtil.new CloudLocationInfoAzure(azureUrl, bucket, "");
+    doReturn(cLInfo).when(mockAZUtil).getCloudLocationInfo(any(), any(), any());
+
+    CloudStoreSpec spec =
+        mockAZUtil.createCloudStoreSpec(
+            YbcBackupUtil.DEFAULT_REGION_STRING, "common-dir", null, azData, null);
+
+    Map<String, String> creds = spec.getCredsMap();
+    assertEquals("true", creds.get(AZUtil.YBC_USE_AZURE_IAM_FIELDNAME));
+    assertEquals("test-client-id", creds.get(AZUtil.YBC_AZURE_CLIENT_ID_FIELDNAME));
+    assertEquals(azureUrl, creds.get(AZUtil.YBC_AZURE_STORAGE_END_POINT_FIELDNAME));
+  }
+
+  @Test
+  public void testCreateCloudStoreSpecOmitsAzureClientIdWhenAbsent() {
+    CustomerConfigStorageAzureData azData = new CustomerConfigStorageAzureData();
+    azData.useAzureIam = true;
+    azData.backupLocation = "https://test-account.blob.core.windows.net/test-container/backup";
+    String azureUrl = "https://test-account.blob.core.windows.net";
+    String bucket = "test-container";
+    CloudLocationInfoAzure cLInfo = mockAZUtil.new CloudLocationInfoAzure(azureUrl, bucket, "");
+    doReturn(cLInfo).when(mockAZUtil).getCloudLocationInfo(any(), any(), any());
+
+    CloudStoreSpec spec =
+        mockAZUtil.createCloudStoreSpec(
+            YbcBackupUtil.DEFAULT_REGION_STRING, "common-dir", null, azData, null);
+
+    Map<String, String> creds = spec.getCredsMap();
+    assertEquals("true", creds.get(AZUtil.YBC_USE_AZURE_IAM_FIELDNAME));
+    assertFalse(creds.containsKey(AZUtil.YBC_AZURE_CLIENT_ID_FIELDNAME));
   }
 }

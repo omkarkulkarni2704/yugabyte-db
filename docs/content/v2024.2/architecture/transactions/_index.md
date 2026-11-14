@@ -66,8 +66,8 @@ To learn how YugabyteDB handles conflicts between concurrent transactions, see [
 
 As with PostgreSQL, YugabyteDB provides various row-level lock modes to control concurrent access to data in tables. These modes can be used for application-controlled locking in cases where MVCC does not provide the desired behavior.
 
-{{<lead link="../../explore/transactions/explicit-locking">}}
-To learn about the different locking mechanism, see [Explicit locking](../../explore/transactions/explicit-locking).
+{{<lead link="concurrency-control/">}}
+To learn about the different locking mechanisms, see [Concurrency control](concurrency-control/).
 {{</lead>}}
 
 ## Transaction priorities
@@ -83,7 +83,7 @@ To learn how YugabyteDB decides which transactions should be aborted in case of 
 Read Committed is the isolation level in which, clients do not need to retry or handle serialization errors (40001) in application logic.
 
 {{<lead link="read-committed/">}}
-To understand how Read committed is implement and how to use it, see [Read committed](read-committed/).
+To understand how Read committed is implemented and how to use it, see [Read committed](read-committed/).
 {{</lead>}}
 
 ## Read restart error

@@ -20,14 +20,15 @@ import com.yugabyte.yw.commissioner.Commissioner;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.tasks.PauseUniverse;
 import com.yugabyte.yw.commissioner.tasks.ResumeUniverse;
+import com.yugabyte.yw.commissioner.tasks.UpdateOOMServiceState;
 import com.yugabyte.yw.commissioner.tasks.upgrade.PauseKubernetesUniverse;
 import com.yugabyte.yw.commissioner.tasks.upgrade.ResumeKubernetesUniverse;
 import com.yugabyte.yw.common.PlatformServiceException;
 import com.yugabyte.yw.common.Util;
-import com.yugabyte.yw.common.config.CustomerConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.kms.util.EncryptionAtRestUtil;
 import com.yugabyte.yw.common.operator.KubernetesResourceDetails;
+import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
 import com.yugabyte.yw.forms.AdditionalServicesStateData;
 import com.yugabyte.yw.forms.AlertConfigFormData;
 import com.yugabyte.yw.forms.EncryptionAtRestKeyParams;
@@ -146,7 +147,9 @@ public class UniverseActionsHandler {
     }
     UniverseDefinitionTaskParams.Cluster primaryCluster =
         universe.getUniverseDetails().getPrimaryCluster();
-    if (!primaryCluster.userIntent.providerType.equals(Common.CloudType.kubernetes)) {
+    if (!Util.getSingleProvider(primaryCluster)
+        .getCloudCode()
+        .equals(Common.CloudType.kubernetes)) {
       throw new PlatformServiceException(
           Http.Status.BAD_REQUEST, "Only applicable for k8s universes.");
     }
@@ -198,7 +201,7 @@ public class UniverseActionsHandler {
         universe.getUniverseUUID());
 
     // Determine if the universe is Kubernetes-based
-    boolean isKubernetes = isKubernetesUniverse(universe);
+    boolean isKubernetes = Util.isKubernetesBasedUniverse(universe);
 
     // Create the Commissioner task to pause the universe.
     TaskType taskType;
@@ -272,7 +275,7 @@ public class UniverseActionsHandler {
         universe.getUniverseUUID());
 
     // Determine if the universe is Kubernetes-based
-    boolean isKubernetes = isKubernetesUniverse(universe);
+    boolean isKubernetes = Util.isKubernetesBasedUniverse(universe);
     ObjectMapper mapper =
         Json.mapper()
             .copy()
@@ -353,6 +356,10 @@ public class UniverseActionsHandler {
         "Update load balancer config, universe: {} [ {} ] ",
         universe.getName(),
         universe.getUniverseUUID());
+    for (UniverseDefinitionTaskParams.Cluster cluster : taskParams.clusters) {
+      ManagedLoadBalancerUtil.validateNoLbNames(
+          universe.getUniverseDetails().getPrimaryCluster(), cluster);
+    }
     // Set existing LB config
     taskParams.setExistingLBs(universe.getUniverseDetails().clusters);
     // Task to update LB config
@@ -381,10 +388,12 @@ public class UniverseActionsHandler {
 
   public UUID updateAdditionalServicesState(
       Customer customer, Universe universe, AdditionalServicesStateData data) {
-    boolean enableEarlyoomFeature =
-        runtimeConfGetter.getConfForScope(customer, CustomerConfKeys.enableEarlyoomFeature);
-    if (!enableEarlyoomFeature) {
-      throw new PlatformServiceException(BAD_REQUEST, "Earlyoom feature is disabled");
+    UpdateOOMServiceState.EarlyoomEnablementState earlyoomEnablementState =
+        UpdateOOMServiceState.getEarlyoomEnablementState(
+            runtimeConfGetter, universe.getUniverseDetails(), customer);
+    if (!earlyoomEnablementState.isInstallationPossible()) {
+      throw new PlatformServiceException(
+          BAD_REQUEST, "Earlyoom installation is not possible for universe");
     }
     LOG.info(
         "Update additional services state: {} {}  ", universe.getUniverseUUID(), Json.toJson(data));
@@ -410,12 +419,5 @@ public class UniverseActionsHandler {
         universe.getUniverseUUID(),
         universe.getName());
     return taskUUID;
-  }
-
-  // Helper method to determine if the universe is Kubernetes-based
-  private boolean isKubernetesUniverse(Universe universe) {
-    UniverseDefinitionTaskParams.Cluster primaryCluster =
-        universe.getUniverseDetails().getPrimaryCluster();
-    return primaryCluster.userIntent.providerType.equals(Common.CloudType.kubernetes);
   }
 }

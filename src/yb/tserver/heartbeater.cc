@@ -35,20 +35,14 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
-#include <mutex>
 #include <ostream>
 #include <string>
 #include <vector>
 
 #include "yb/common/common_flags.h"
-#include "yb/common/entity_ids.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/version_info.h"
 #include "yb/common/wire_protocol.h"
-
-#include "yb/gutil/bind.h"
-#include "yb/gutil/ref_counted.h"
-#include "yb/gutil/thread_annotations.h"
 
 #include "yb/master/master_heartbeat.proxy.h"
 #include "yb/master/master_rpc.h"
@@ -57,24 +51,20 @@
 #include "yb/rpc/rpc_fwd.h"
 
 #include "yb/server/hybrid_clock.h"
-#include "yb/server/server_base.proxy.h"
 
 #include "yb/tserver/master_leader_poller.h"
 #include "yb/tserver/service_util.h"
 #include "yb/tserver/tablet_server.h"
 #include "yb/tserver/ts_tablet_manager.h"
+#include "yb/tserver/tserver_cgroup_manager.h"
 
-#include "yb/util/async_util.h"
-#include "yb/util/callsite_profiling.h"
+#include "yb/util/cgroups.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
 #include "yb/util/net/net_util.h"
 #include "yb/util/slice.h"
-#include "yb/util/status_format.h"
-#include "yb/util/status_log.h"
 #include "yb/util/status.h"
-#include "yb/util/thread.h"
-#include "yb/util/threadpool.h"
+#include "yb/util/status_format.h"
 
 using namespace std::literals;
 
@@ -96,6 +86,9 @@ DEFINE_test_flag(bool, tserver_disable_heartbeat, false, "Should heartbeat be di
 DEFINE_test_flag(bool, tserver_disable_catalog_refresh_on_heartbeat, false,
     "When set, disable trigger of catalog cache refresh from tserver-master heartbeat path.");
 
+DECLARE_bool(enable_db_history_retention_pins);
+DECLARE_bool(skip_fields_moved_to_xcluster_guarded_info);
+
 using yb::master::GetLeaderMasterRpc;
 using yb::rpc::RpcController;
 using std::shared_ptr;
@@ -108,12 +101,11 @@ class HeartbeatPoller : public MasterLeaderPollerInterface {
   HeartbeatPoller(
       TabletServer& server, MasterLeaderFinder& finder,
       std::vector<std::unique_ptr<HeartbeatDataProvider>>&& data_providers);
-  ~HeartbeatPoller() = default;
+  ~HeartbeatPoller() override = default;
   Status Poll() override;
   MonoDelta IntervalToNextPoll(int32_t consecutive_failures) override;
   void Init() override;
   void ResetProxy() override;
-  std::string category() override;
   std::string name() override;
   const std::string& LogPrefix() const override;
 
@@ -149,7 +141,7 @@ class Heartbeater::Impl {
   void operator=(const Impl& other) = delete;
 
   Status Start();
-  Status Stop();
+  void Shutdown();
   void TriggerASAP();
 
   void set_master_addresses(server::MasterAddressesPtr master_addresses) {
@@ -179,11 +171,15 @@ Heartbeater::Heartbeater(
 }
 
 Heartbeater::~Heartbeater() {
-  WARN_NOT_OK(Stop(), "Unable to stop heartbeater thread");
+  Shutdown();
 }
 
 Status Heartbeater::Start() { return impl_->Start(); }
-Status Heartbeater::Stop() { return impl_->Stop(); }
+
+void Heartbeater::Shutdown() {
+  return impl_->Shutdown();
+}
+
 void Heartbeater::TriggerASAP() { impl_->TriggerASAP(); }
 
 void Heartbeater::set_master_addresses(server::MasterAddressesPtr master_addresses) {
@@ -212,10 +208,18 @@ Heartbeater::Impl::Impl(
                       << AsString(master_addresses);
 }
 
-Status Heartbeater::Impl::Start() { return poll_scheduler_.Start(); }
+Status Heartbeater::Impl::Start() {
+  Cgroup* cgroup = nullptr;
+#ifdef __linux__
+  if (server_.cgroup_manager()) {
+    cgroup = server_.cgroup_manager()->SystemHighCgroup();
+  }
+#endif
+  return poll_scheduler_.Start(cgroup);
+}
 
-Status Heartbeater::Impl::Stop() {
-  return poll_scheduler_.Stop();
+void Heartbeater::Impl::Shutdown() {
+  poll_scheduler_.Shutdown();
 }
 
 void Heartbeater::Impl::TriggerASAP() {
@@ -259,11 +263,8 @@ Status HeartbeatPoller::Poll() {
 
   if (!proxy_) {
     VLOG_WITH_PREFIX(1) << "No valid master proxy. Connecting...";
-
-    auto hostport = VERIFY_RESULT(finder_.UpdateMasterLeaderHostPort(
+    proxy_ = VERIFY_RESULT(finder_.CreateProxy<master::MasterHeartbeatProxy>(
         MonoDelta::FromMilliseconds(FLAGS_heartbeat_rpc_timeout_ms)));
-    LOG_WITH_PREFIX(INFO) << "Connected to a leader master server at " << hostport;
-    proxy_ = master::MasterHeartbeatProxy(&server_.proxy_cache(), hostport);
   }
 
   for (;;) {
@@ -296,10 +297,6 @@ void HeartbeatPoller::Init() {
 }
 
 void HeartbeatPoller::ResetProxy() { proxy_ = std::nullopt; }
-
-std::string HeartbeatPoller::category() {
-  return "heartbeater";
-}
 
 std::string HeartbeatPoller::name() {
   return "heartbeat";
@@ -343,10 +340,20 @@ Status HeartbeatPoller::TryHeartbeat() {
   tablet_report.set_is_incremental(!full_report_seq_no_);
   req.set_num_live_tablets(server_.tablet_manager()->GetNumLiveTablets());
   req.set_leader_count(server_.tablet_manager()->GetLeaderCount());
-  if (FLAGS_ysql_enable_db_catalog_version_mode) {
+  {
     auto fingerprint = server_.GetCatalogVersionsFingerprint();
     if (fingerprint.has_value()) {
       req.set_ysql_db_catalog_versions_fingerprint(*fingerprint);
+    }
+  }
+
+  // Load local database history retention pins onto heartbeat for
+  // master to aggregate and calculate global history retention pins
+  if (FLAGS_enable_db_history_retention_pins) {
+    auto* pins = req.mutable_ts_ysql_db_oldest_pinned_read_times();
+    pins->clear();
+    for (const auto& [db_oid, pin] : server_.GetYsqlDbOldestPinnedReadTimes()) {
+      (*pins)[db_oid].set_db_level_oldest_read_time(pin.ToPB());
     }
   }
 
@@ -449,15 +456,63 @@ Status HeartbeatPoller::TryHeartbeat() {
       RETURN_NOT_OK(server_.SetUniverseKeyRegistry(resp.universe_key_registry()));
     }
 
-    server_.set_oid_cache_invalidations_count(resp.oid_cache_invalidations_count());
+    if (!resp.has_xcluster_guarded_info() && !FLAGS_skip_fields_moved_to_xcluster_guarded_info) {
+      // To handle upgrades promoting auto flag skip_fields_moved_to_xcluster_guarded_info, before
+      // the flag is promoted we apply (here and in XClusterHandleMasterHeartbeatResponse below) the
+      // now deprecated fields that were moved into XClusterGuardedInfoPB unless the new
+      // XClusterGuardedInfoPB structure is present.  That is, we never apply both a deprecated
+      // field and its replacement in xcluster_guarded_info from the same heartbeat response.
+      //
+      // Put another way, during the upgrade master may be sending both the deprecated fields and
+      // the xcluster_guarded_info or just the deprecated fields.  We want to apply only one of
+      // them, giving preference to the new xcluster_guarded_info if present.
+      server_.UpdateOidCacheInvalidationsCount(resp.deprecated_oid_cache_invalidations_count());
+    }
 
-    RETURN_NOT_OK(server_.XClusterHandleMasterHeartbeatResponse(resp));
+    RETURN_NOT_OK(server_.ClusterConfigHandleMasterHeartbeatResponse(resp));
+
+    // Heartbeat responses requesting re-registration are sent before master fills in any
+    // xCluster-guarded information (or a lease), so keep our current copy and lease, if any.
+    if (!resp.needs_reregister()) {
+      // Compute the xCluster-guarded information lease expiration from the duration granted by the
+      // master, anchored to the MonoTime recorded when this heartbeat request was sent.
+      MonoTime lease_expiration_time;
+      if (resp.has_xcluster_guarded_lease_duration_ms()) {
+        lease_expiration_time =
+            start_time + MonoDelta::FromMilliseconds(resp.xcluster_guarded_lease_duration_ms());
+      }
+
+      // Update the xCluster-guarded information lease after updating our copy of the
+      // information with fresh info.  This ensures that when a TServer (re-)acquires a lease, it
+      // has xCluster-guarded information at least as current as when that lease was
+      // issued.
+      if (resp.has_xcluster_guarded_info()) {
+        server_.ApplyXClusterGuardedInfoIfNewer(resp.xcluster_guarded_info());
+      }
+      RETURN_NOT_OK(server_.XClusterHandleMasterHeartbeatResponse(resp, lease_expiration_time));
+    }
+
+    if (resp.leader_blacklisted_tservers_with_no_leaders_size() > 0) {
+      // Mark the tservers as followers if they are leader-blacklisted. When the tserver gets
+      // removed from the blacklist, we don't receive any reset signal from the master. The
+      // meta cache would eventually figure out when a peer sends the latest consensus config
+      // or it makes a GatTabletLocations call to the master.
+      std::vector<std::string> blacklisted_uuids(
+          resp.leader_blacklisted_tservers_with_no_leaders().begin(),
+          resp.leader_blacklisted_tservers_with_no_leaders().end());
+      server_.MarkTServersAsFollowers(blacklisted_uuids);
+    }
 
     // At this point we know resp is a successful heartbeat response from the master so set it as
     // the last heartbeat response. This invalidates resp so we should use last_hb_response_ instead
     // below (hence using the nested scope for resp until here).
     last_hb_response_.Swap(&resp);
     heartbeat_rtt_ = end_time.GetDeltaSince(start_time);
+  }
+
+  // The master rejects ysql lease requests from a tablet server until it registers.
+  if (req.has_registration() && !last_hb_response_.needs_reregister()) {
+    server_.TriggerYSQLLeaseRefresh();
   }
 
   if (last_hb_response_.has_cluster_uuid() && !last_hb_response_.cluster_uuid().empty()) {
@@ -484,13 +539,15 @@ Status HeartbeatPoller::TryHeartbeat() {
     full_report_seq_no_.reset();
   }
 
+  // Applied even when the response does not carry the field, which an old master's never does:
+  // the default is UNKNOWN, so masters rolled back to a version that does not report load stop
+  // the pacing instead of freezing it at the last level the new ones reported.
+  server_.SetYsqlCatalogPrefetchLoad(last_hb_response_.ysql_catalog_prefetch_load());
+
   // Update the master's YSQL catalog version (i.e. if there were schema changes for YSQL objects).
-  // We only check --enable_ysql when --ysql_enable_db_catalog_version_mode=true
-  // to keep the logic backward compatible.
-  if (FLAGS_ysql_enable_db_catalog_version_mode && FLAGS_enable_ysql &&
+  if (FLAGS_enable_ysql &&
       PREDICT_TRUE(!FLAGS_TEST_tserver_disable_catalog_refresh_on_heartbeat)) {
-    // We never expect rolling gflag change of --ysql_enable_db_catalog_version_mode. In per-db
-    // mode, we do not use ysql_catalog_version.
+    // In per-db catalog version mode (the only supported mode) we never use ysql_catalog_version.
     DCHECK(!last_hb_response_.has_ysql_catalog_version());
     if (last_hb_response_.has_db_catalog_version_data()) {
       if (FLAGS_log_ysql_catalog_versions) {
@@ -528,58 +585,31 @@ Status HeartbeatPoller::TryHeartbeat() {
       //   ignored by the heartbeat service at the master side.
       VLOG_WITH_FUNC(2) << "got no master catalog version data";
     }
-  } else {
-    if (last_hb_response_.has_ysql_catalog_version()) {
-      DCHECK(!last_hb_response_.has_db_catalog_version_data());
-      if (FLAGS_log_ysql_catalog_versions) {
-        VLOG_WITH_FUNC(1) << "got master catalog version: "
-                          << last_hb_response_.ysql_catalog_version()
-                          << ", breaking version: "
-                          << (last_hb_response_.has_ysql_last_breaking_catalog_version()
-                              ? Format("$0", last_hb_response_.ysql_last_breaking_catalog_version())
-                              : "(none)");
-      }
-      if (last_hb_response_.has_ysql_last_breaking_catalog_version()) {
-        server_.SetYsqlCatalogVersion(last_hb_response_.ysql_catalog_version(),
-                                       last_hb_response_.ysql_last_breaking_catalog_version());
-      } else {
-        /* Assuming all changes are breaking if last breaking version not explicitly set. */
-        server_.SetYsqlCatalogVersion(last_hb_response_.ysql_catalog_version(),
-                                       last_hb_response_.ysql_catalog_version());
-      }
-    } else if (last_hb_response_.has_db_catalog_version_data() &&
-               PREDICT_TRUE(!FLAGS_TEST_tserver_disable_catalog_refresh_on_heartbeat)) {
-      // --ysql_enable_db_catalog_version_mode is still false on this tserver but master
-      // already has --ysql_enable_db_catalog_version_mode=true. This can happen during
-      // rolling upgrade from an old release where this gflag defaults to false to a new
-      // release where this gflag defaults to true: the change of this gflag from false
-      // to true happens on master first.
-      // This can also happen when such an upgrade is rolled back: where yb-tservers are
-      // first rolled back so the gflag changes to false before yb-masters.
-      // Here we take care of both cases in the same way: extracting the global catalog
-      // versions from last_hb_response_.db_catalog_version_data().
-      if (FLAGS_log_ysql_catalog_versions) {
-        VLOG_WITH_FUNC(1) << "got master db catalog version data: "
-                          << last_hb_response_.db_catalog_version_data().ShortDebugString()
-                          << " db inval messages: "
-                          << tserver::CatalogInvalMessagesDataDebugString(last_hb_response_);
-      }
-      const auto& version_data = last_hb_response_.db_catalog_version_data();
-
-      // The upgrade of the pg_yb_catalog_version table to one row per database happens in
-      // the finalization phase of cluster upgrade, at that time all the tservers should have
-      // completed rolling upgrade and have --ysql_enable_db_catalog_version_mode=true.
-      // Since we still have FLAGS_ysql_enable_db_catalog_version_mode=false, the table
-      // must still only have one row for template1.
-      DCHECK_EQ(version_data.db_catalog_versions_size(), 1);
-      DCHECK_EQ(version_data.db_catalog_versions(0).db_oid(), kTemplate1Oid);
-
-      server_.SetYsqlCatalogVersion(version_data.db_catalog_versions(0).current_version(),
-                                     version_data.db_catalog_versions(0).last_breaking_version());
+  } else if (last_hb_response_.has_ysql_catalog_version()) {
+    // YSQL is disabled on this tserver but the master sent back the legacy single shared
+    // ysql_catalog_version field; record it so the tserver still tracks it.
+    DCHECK(!last_hb_response_.has_db_catalog_version_data());
+    if (FLAGS_log_ysql_catalog_versions) {
+      VLOG_WITH_FUNC(1) << "got master catalog version: "
+                        << last_hb_response_.ysql_catalog_version()
+                        << ", breaking version: "
+                        << (last_hb_response_.has_ysql_last_breaking_catalog_version()
+                            ? Format("$0", last_hb_response_.ysql_last_breaking_catalog_version())
+                            : "(none)");
+    }
+    if (last_hb_response_.has_ysql_last_breaking_catalog_version()) {
+      server_.SetYsqlCatalogVersion(last_hb_response_.ysql_catalog_version(),
+                                     last_hb_response_.ysql_last_breaking_catalog_version());
+    } else {
+      /* Assuming all changes are breaking if last breaking version not explicitly set. */
+      server_.SetYsqlCatalogVersion(last_hb_response_.ysql_catalog_version(),
+                                     last_hb_response_.ysql_catalog_version());
     }
   }
 
   RETURN_NOT_OK(server_.tablet_manager()->UpdateSnapshotsInfo(last_hb_response_.snapshots_info()));
+
+  server_.UpdateClusterYsqlDbOldestPinnedReadTimes(last_hb_response_);
 
   if (last_hb_response_.has_transaction_tables_version()) {
     server_.UpdateTransactionTablesVersion(last_hb_response_.transaction_tables_version());
@@ -599,7 +629,7 @@ Status HeartbeatPoller::SetupRegistration(master::TSRegistrationPB* reg) {
   reg->Clear();
   RETURN_NOT_OK(server_.GetRegistration(reg->mutable_common()));
   auto* resources = reg->mutable_resources();
-  resources->set_core_count(base::NumCPUs());
+  resources->set_core_count(NumEffectiveCPUs());
   int64_t tablet_overhead_limit = yb::tserver::ComputeTabletOverheadLimit();
   if (tablet_overhead_limit > 0) {
     resources->set_tablet_overhead_ram_in_bytes(tablet_overhead_limit);

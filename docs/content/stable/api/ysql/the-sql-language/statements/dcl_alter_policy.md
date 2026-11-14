@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: dcl_alter_policy
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/dcl_alter_policy/
 type: docs
 ---
 
@@ -52,6 +54,6 @@ yugabyte=# ALTER POLICY p1 ON table_foo TO PUBLIC;
 
 ## See also
 
-- [`CREATE POLICY`](../dcl_create_policy)
-- [`DROP POLICY`](../dcl_drop_policy)
-- [`ALTER TABLE`](../ddl_alter_table)
+- [CREATE POLICY](../dcl_create_policy)
+- [DROP POLICY](../dcl_drop_policy)
+- [ALTER TABLE](../ddl_alter_table)

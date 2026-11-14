@@ -343,6 +343,7 @@ _outPlannedStmt(StringInfo str, const PlannedStmt *node)
 	WRITE_LOCATION_FIELD(stmt_location);
 	WRITE_INT_FIELD(stmt_len);
 	WRITE_INT_FIELD(yb_num_referenced_relations);
+	WRITE_UINT64_FIELD(ybPlanId);
 }
 
 /*
@@ -371,6 +372,7 @@ _outPlanInfo(StringInfo str, const Plan *node)
 	WRITE_STRING_FIELD(ybInheritedHintAlias);
 	WRITE_BOOL_FIELD(ybIsHinted);
 	WRITE_BOOL_FIELD(ybHasHintedUid);
+	WRITE_BOOL_FIELD(ybReadAheadCapable);
 }
 
 /*
@@ -382,6 +384,10 @@ _outScanInfo(StringInfo str, const Scan *node)
 	_outPlanInfo(str, (const Plan *) node);
 
 	WRITE_UINT_FIELD(scanrelid);
+
+	/* YB */
+	WRITE_STRING_FIELD(ybScannedObjectName);
+	WRITE_NODE_FIELD(ybOptions);
 }
 
 /*
@@ -459,6 +465,7 @@ _outModifyTable(StringInfo str, const ModifyTable *node)
 	WRITE_NODE_FIELD(yb_skip_entities);
 	WRITE_NODE_FIELD(yb_update_affected_entities);
 	WRITE_BOOL_FIELD(no_row_trigger);
+	WRITE_BOOL_FIELD(ybInsertOnConflictPushdownPossible);
 }
 
 static void
@@ -615,6 +622,7 @@ _outIndexScan(StringInfo str, const IndexScan *node)
 	WRITE_NODE_FIELD(yb_rel_pushdown.quals);
 	WRITE_NODE_FIELD(yb_rel_pushdown.colrefs);
 	WRITE_INT_FIELD(yb_distinct_prefixlen);
+	WRITE_NODE_FIELD(yb_merge_scan_info);
 	WRITE_ENUM_FIELD(yb_lock_mechanism, YbLockMechanism);
 }
 
@@ -634,6 +642,8 @@ _outIndexOnlyScan(StringInfo str, const IndexOnlyScan *node)
 	WRITE_NODE_FIELD(yb_pushdown.quals);
 	WRITE_NODE_FIELD(yb_pushdown.colrefs);
 	WRITE_INT_FIELD(yb_distinct_prefixlen);
+	WRITE_NODE_FIELD(yb_merge_scan_info);
+	WRITE_INT_FIELD(yb_num_decoded_pk_cols);
 }
 
 static void
@@ -852,6 +862,7 @@ _outYbBatchedNestLoop(StringInfo str, const YbBatchedNestLoop *node)
 
 	_outJoinPlanInfo(str, (const Join *) node);
 	WRITE_NODE_FIELD(nl.nestParams);
+	WRITE_INT_FIELD(first_batch_size);
 	WRITE_INT_FIELD(num_hashClauseInfos);
 	appendStringInfoString(str, " :hashOps");
 	for (int i = 0; i < node->num_hashClauseInfos; i++)
@@ -860,6 +871,13 @@ _outYbBatchedNestLoop(StringInfo str, const YbBatchedNestLoop *node)
 	appendStringInfoString(str, " :innerHashAttNos");
 	for (int i = 0; i < node->num_hashClauseInfos; i++)
 		appendStringInfo(str, " %d", node->hashClauseInfos[i].innerHashAttNo);
+
+	appendStringInfoString(str, " :innerHashExprs");
+	for (int i = 0; i < node->num_hashClauseInfos; i++)
+	{
+		appendStringInfoString(str, " ");
+		outNode(str, node->hashClauseInfos[i].innerHashExpr);
+	}
 
 	appendStringInfoString(str, " :outerParamExprs");
 	for (int i = 0; i < node->num_hashClauseInfos; i++)
@@ -1069,6 +1087,9 @@ _outHash(StringInfo str, const Hash *node)
 	WRITE_INT_FIELD(skewColumn);
 	WRITE_BOOL_FIELD(skewInherit);
 	WRITE_FLOAT_FIELD(rows_total, "%.0f");
+
+	/* YB */
+	WRITE_STRING_FIELD(ybSkewTableName);
 }
 
 static void
@@ -2414,6 +2435,9 @@ _outNestPath(StringInfo str, const NestPath *node)
 	WRITE_NODE_TYPE("NESTPATH");
 
 	_outJoinPathInfo(str, (const JoinPath *) node);
+
+	/* YB */
+	WRITE_INT_FIELD(yb_first_batch_size);
 }
 
 static void
@@ -4092,6 +4116,39 @@ _outYbUpdateAffectedEntities(StringInfo str, const YbUpdateAffectedEntities *nod
 	WRITE_BITMAPSET_FIELD(matrix.data);
 }
 
+static void
+_outYbMergeScanInfo(StringInfo str, const YbMergeScanInfo *node)
+{
+	WRITE_NODE_TYPE("YBMERGESCANINFO");
+
+	WRITE_NODE_FIELD(stream_cols);
+	WRITE_NODE_FIELD(sort_cols);
+}
+
+static void
+_outYbMergeScanStreamColInfo(StringInfo str,
+							 const YbMergeScanStreamColInfo *node)
+{
+	WRITE_NODE_TYPE("YBMERGESCANSTREAMCOLINFO");
+
+	WRITE_NODE_FIELD(clause);
+	WRITE_INT_FIELD(indexcol);
+	WRITE_INT_FIELD(num_elems);
+	WRITE_BOOL_FIELD(derived);
+}
+
+static void
+_outYbSortInfo(StringInfo str, const YbSortInfo *node)
+{
+	WRITE_NODE_TYPE("YBSORTINFO");
+
+	WRITE_INT_FIELD(numCols);
+	WRITE_ATTRNUMBER_ARRAY(sortColIdx, node->numCols);
+	WRITE_OID_ARRAY(sortOperators, node->numCols);
+	WRITE_OID_ARRAY(collations, node->numCols);
+	WRITE_BOOL_ARRAY(nullsFirst, node->numCols);
+}
+
 /*
  * outNode -
  *	  converts a Node into ascii string and append it to 'str'
@@ -4818,6 +4875,9 @@ outNode(StringInfo str, const void *obj)
 			case T_PartitionRangeDatum:
 				_outPartitionRangeDatum(str, obj);
 				break;
+			case T_YbPartitionPruneStepFuncOp:
+				_outYbPartitionPruneStepFuncOp(str, obj);
+				break;
 			case T_YbExprColrefDesc:
 				_outYbExprColrefDesc(str, obj);
 				break;
@@ -4826,6 +4886,15 @@ outNode(StringInfo str, const void *obj)
 				break;
 			case T_YbUpdateAffectedEntities:
 				_outYbUpdateAffectedEntities(str, obj);
+				break;
+			case T_YbMergeScanInfo:
+				_outYbMergeScanInfo(str, obj);
+				break;
+			case T_YbMergeScanStreamColInfo:
+				_outYbMergeScanStreamColInfo(str, obj);
+				break;
+			case T_YbSortInfo:
+				_outYbSortInfo(str, obj);
 				break;
 
 			default:

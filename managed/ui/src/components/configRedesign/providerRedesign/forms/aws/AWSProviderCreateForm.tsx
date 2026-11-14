@@ -10,13 +10,13 @@ import { Box, FormHelperText, Typography } from '@material-ui/core';
 import { FormProvider, SubmitHandler, useForm } from 'react-hook-form';
 import { array, mixed, object, string } from 'yup';
 import { yupResolver } from '@hookform/resolvers/yup';
-import { useSelector } from 'react-redux';
 import { toast } from 'react-toastify';
 import { useTranslation } from 'react-i18next';
 
 import {
   OptionProps,
   RadioGroupOrientation,
+  YBButton as YBRedesignedButton,
   YBInputField,
   YBRadioGroupField,
   YBToggleField
@@ -43,6 +43,7 @@ import { RegionList } from '../../components/RegionList';
 import { DeleteRegionModal } from '../../components/DeleteRegionModal';
 import { NTPConfigField } from '../../components/NTPConfigField';
 import {
+  useIsProviderValidationEnabled,
   addItem,
   constructAccessKeysCreatePayload,
   deleteItem,
@@ -64,11 +65,9 @@ import { RegionOperation } from '../configureRegion/constants';
 import { NTP_SERVER_REGEX } from '../constants';
 import { AWSProviderCredentialType, VPC_SETUP_OPTIONS } from './constants';
 import { YBBanner, YBBannerVariant } from '../../../../common/descriptors';
-import { YBButton as YBRedesignedButton } from '../../../../../redesign/components';
 import { isAxiosError, isYBPBeanValidationError } from '../../../../../utils/errorHandlingUtils';
 import { getInvalidFields, useValidationStyles } from './utils';
-
-import { YBPError, YBPStructuredError } from '../../../../../redesign/helpers/dtos';
+import { CloudType, YBPError, YBPStructuredError } from '../../../../../redesign/helpers/dtos';
 import { AWSAvailabilityZoneMutation, AWSRegionMutation, YBProviderMutation } from '../../types';
 import { RbacValidator } from '../../../../../redesign/features/rbac/common/RbacApiPermValidator';
 import {
@@ -80,6 +79,13 @@ import { ApiPermissionMap } from '../../../../../redesign/features/rbac/ApiAndUs
 import { LinuxVersionCatalog } from '../../components/linuxVersionCatalog/LinuxVersionCatalog';
 import { ImageBundle } from '../../../../../redesign/features/universe/universe-form/utils/dto';
 import { SshPrivateKeyFormField } from '../../components/SshPrivateKeyField';
+import {
+  buildFederationPayload,
+  CloudAccessHeading,
+  CrossCloudFederatedIamFields,
+  FEDERATED_IAM_VALIDATION,
+  useIsCrossCloudFederatedIamUiEnabled
+} from '../components/CrossCloudFederatedIamFields';
 
 interface AWSProviderCreateFormProps {
   createInfraProvider: CreateInfraProvider;
@@ -89,6 +95,12 @@ interface AWSProviderCreateFormProps {
 export interface AWSProviderCreateFormFieldValues {
   accessKeyId: string;
   dbNodePublicInternetAccess: boolean;
+  federationGcsCredentialFile?: File;
+  federationGcsEnabled?: boolean;
+  federationGcsAudience?: string;
+  federationS3Enabled?: boolean;
+  federationS3RoleArn?: string;
+  federationS3Audience?: string;
   enableHostedZone: boolean;
   hostedZoneId: string;
   ntpServers: string[];
@@ -132,6 +144,7 @@ const YB_IMAGE_TYPE_OPTIONS: OptionProps[] = [
 ];
 
 const VALIDATION_SCHEMA = object().shape({
+  ...FEDERATED_IAM_VALIDATION,
   providerName: string()
     .required('Provider Name is required.')
     .matches(
@@ -187,16 +200,23 @@ export const AWSProviderCreateForm = ({
   const [regionSelection, setRegionSelection] = useState<CloudVendorRegionField>();
   const [regionOperation, setRegionOperation] = useState<RegionOperation>(RegionOperation.ADD);
   const [isForceSubmitting, setIsForceSubmitting] = useState<boolean>(false);
-  const featureFlags = useSelector((state: any) => state.featureFlags);
   const [
     quickValidationErrors,
     setQuickValidationErrors
   ] = useState<QuickValidationErrorKeys | null>(null);
   const validationClasses = useValidationStyles();
   const { t } = useTranslation();
+  const { isRuntimeConfigLoading, isValidationEnabled } = useIsProviderValidationEnabled(
+    CloudType.aws
+  );
 
   const defaultValues: Partial<AWSProviderCreateFormFieldValues> = {
     dbNodePublicInternetAccess: true,
+    federationGcsEnabled: false,
+    federationGcsAudience: '',
+    federationS3Enabled: false,
+    federationS3RoleArn: '',
+    federationS3Audience: '',
     enableHostedZone: false,
     ntpServers: [] as string[],
     ntpSetupType: NTPSetupType.CLOUD_VENDOR,
@@ -215,12 +235,13 @@ export const AWSProviderCreateForm = ({
   });
 
   const hostInfoQuery = useQuery(hostInfoQueryKey.ALL, () => api.fetchHostInfo());
+  const isFederatedIamUiEnabled = useIsCrossCloudFederatedIamUiEnabled();
 
   const isOsPatchingEnabled = IsOsPatchingEnabled();
 
   const sshConfigureMsg = ConfigureSSHDetailsMsg();
 
-  if (hostInfoQuery.isLoading || hostInfoQuery.isIdle) {
+  if (hostInfoQuery.isLoading || hostInfoQuery.isIdle || isRuntimeConfigLoading) {
     return <YBLoading />;
   }
   if (hostInfoQuery.isError) {
@@ -235,13 +256,13 @@ export const AWSProviderCreateForm = ({
     error: Error | AxiosError<YBPStructuredError | YBPError>
   ) => {
     if (
-      featureFlags.test.enableAWSProviderValidation &&
+      isValidationEnabled &&
       isAxiosError<YBPStructuredError | YBPError>(error) &&
       isYBPBeanValidationError(error) &&
       error.response?.data.error
     ) {
       // Handle YBBeanValidationError
-      const { errorSource, ...validationErrors } = error.response?.data.error;
+      const { errorSource, ...validationErrors } = error.response?.data.error ?? {};
       const invalidFields = validationErrors ? getInvalidFields(validationErrors) : [];
       if (invalidFields) {
         setQuickValidationErrors(validationErrors ?? null);
@@ -297,9 +318,9 @@ export const AWSProviderCreateForm = ({
   };
   const onFormValidateAndSubmit: SubmitHandler<AWSProviderCreateFormFieldValues> = async (
     formValues
-  ) => await onFormSubmit(formValues, !!featureFlags.test.enableAWSProviderValidation);
+  ) => await onFormSubmit(formValues, isValidationEnabled);
   const onFormForceSubmit: SubmitHandler<AWSProviderCreateFormFieldValues> = async (formValues) =>
-    await onFormSubmit(formValues, !!featureFlags.test.enableAWSProviderValidation, true);
+    await onFormSubmit(formValues, isValidationEnabled, true);
 
   const showAddRegionFormModal = () => {
     setRegionSelection(undefined);
@@ -383,10 +404,20 @@ export const AWSProviderCreateForm = ({
               infoTitle="Cloud Info"
               infoContent="Enter your cloud credentials and specify how Yugabyte should leverage cloud services."
             >
+              <CloudAccessHeading
+                infoTitle="Access to AWS"
+                infoContent="Choose how YugabyteDB Anywhere authenticates to this AWS account to create and manage universe nodes."
+              >
+                Access to AWS
+              </CloudAccessHeading>
               <FormField>
                 <FieldLabel
-                  infoTitle="Credential Type"
-                  infoContent="For public cloud Providers YBA creates compute instances, and therefore requires sufficient permissions to do so."
+                  // With the preview on, this help moves to the "Access to AWS" heading.
+                  {...(!isFederatedIamUiEnabled && {
+                    infoTitle: 'Credential Type',
+                    infoContent:
+                      'For public cloud Providers YBA creates compute instances, and therefore requires sufficient permissions to do so.'
+                  })}
                 >
                   Credential Type
                 </FieldLabel>
@@ -434,6 +465,11 @@ export const AWSProviderCreateForm = ({
                   />
                 </FormField>
               )}
+              <CrossCloudFederatedIamFields
+                control={formMethods.control}
+                isFormDisabled={isFormDisabled}
+                providerCloud="aws"
+              />
             </FieldGroup>
             <FieldGroup
               heading="Regions"
@@ -578,7 +614,7 @@ export const AWSProviderCreateForm = ({
                 <NTPConfigField isDisabled={isFormDisabled} providerCode={ProviderCode.AWS} />
               </FormField>
             </FieldGroup>
-            {!!featureFlags.test.enableAWSProviderValidation && !!quickValidationErrors && (
+            {isValidationEnabled && !!quickValidationErrors && (
               <YBBanner variant={YBBannerVariant.DANGER}>
                 <Typography variant="body1">Fields failed validation:</Typography>
                 <ul className={validationClasses.errorList}>
@@ -605,15 +641,13 @@ export const AWSProviderCreateForm = ({
               </YBBanner>
             )}
             {(formMethods.formState.isValidating || formMethods.formState.isSubmitting) && (
-              <SubmitInProgress
-                isValidationEnabled={!!featureFlags.test.enableAWSProviderValidation}
-              />
+              <SubmitInProgress isValidationEnabled={isValidationEnabled} />
             )}
           </Box>
           <Box marginTop="16px">
             <YBButton
               btnText={
-                featureFlags.test.enableAWSProviderValidation
+                isValidationEnabled
                   ? 'Validate and Save Configuration'
                   : 'Create Provider Configuration'
               }
@@ -699,7 +733,8 @@ const constructProviderPayload = async (
             awsAccessKeyID: formValues.accessKeyId,
             awsAccessKeySecret: formValues.secretAccessKey
           }),
-          ...(formValues.enableHostedZone && { awsHostedZoneId: formValues.hostedZoneId })
+          ...(formValues.enableHostedZone && { awsHostedZoneId: formValues.hostedZoneId }),
+          ...buildFederationPayload(formValues)
         }
       },
       ntpServers: formValues.ntpServers,

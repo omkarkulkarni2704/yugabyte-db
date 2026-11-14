@@ -2,8 +2,9 @@ import { Region } from '../../../../../features/universe/universe-form/utils/dto
 import {
   FAULT_TOLERANCE_TYPE,
   NODE_COUNT,
+  REGIONS_BY_PROVIDER,
   REGIONS_FIELD,
-  REPLICATION_FACTOR,
+  RESILIENCE_FACTOR,
   RESILIENCE_FORM_MODE,
   RESILIENCE_TYPE,
   SINGLE_AVAILABILITY_ZONE
@@ -15,7 +16,7 @@ export enum ResilienceType {
 }
 export enum ResilienceFormMode {
   GUIDED = 'Guided',
-  FREE_FORM = 'FreeForm'
+  EXPERT_MODE = 'Expert Mode'
 }
 
 export enum FaultToleranceType {
@@ -29,7 +30,9 @@ export interface ResilienceAndRegionsProps {
   [RESILIENCE_TYPE]: ResilienceType;
   [RESILIENCE_FORM_MODE]: ResilienceFormMode;
   [REGIONS_FIELD]: Region[];
-  [REPLICATION_FACTOR]: number;
+  /** Multi Guided + Expert — form field; persisted to placementsByProvider. */
+  [REGIONS_BY_PROVIDER]?: Record<string, Region[]>;
+  [RESILIENCE_FACTOR]: number;
   [FAULT_TOLERANCE_TYPE]: FaultToleranceType;
   [NODE_COUNT]: number;
   [SINGLE_AVAILABILITY_ZONE]?: string;

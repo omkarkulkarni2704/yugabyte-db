@@ -17,6 +17,7 @@
 
 #include <boost/logic/tribool.hpp>
 
+#include "yb/common/cdr_metadata.h"
 #include "yb/common/constants.h"
 #include "yb/common/hybrid_time.h"
 #include "yb/common/pgsql_protocol.pb.h"
@@ -48,7 +49,7 @@ YB_DEFINE_ENUM(ValueRefType, (kPb)(kValueType));
 // Also it contains various options for this value.
 class ValueRef {
  public:
-  explicit ValueRef(const QLValuePB& value_pb,
+  explicit ValueRef(const QLValueMsg& value_pb,
                     SortingType sorting_type = SortingType::kNotSpecified,
                     bfql::TSOpcode write_instruction = bfql::TSOpcode::kScalarInsert)
       : value_pb_(&value_pb), sorting_type_(sorting_type), write_instruction_(write_instruction),
@@ -56,7 +57,7 @@ class ValueRef {
         value_type_(dockv::ValueEntryType::kInvalid) {
   }
 
-  explicit ValueRef(const QLValuePB& value_pb,
+  explicit ValueRef(const QLValueMsg& value_pb,
                     const ValueRef& value_ref)
       : value_pb_(&value_pb), sorting_type_(value_ref.sorting_type_),
         write_instruction_(value_ref.write_instruction_),
@@ -64,7 +65,7 @@ class ValueRef {
         value_type_(dockv::ValueEntryType::kInvalid) {
   }
 
-  explicit ValueRef(const QLValuePB& value_pb,
+  explicit ValueRef(const QLValueMsg& value_pb,
                     dockv::ListExtendOrder list_extend_order)
       : value_pb_(&value_pb), sorting_type_(SortingType::kNotSpecified),
         write_instruction_(bfql::TSOpcode::kScalarInsert),
@@ -78,14 +79,13 @@ class ValueRef {
 
   // TODO(AR) the following members are not initialized: value_pb_, value_type_, sorting_type_,
   //          write_instruction_, list_extend_order_.
-  explicit ValueRef(std::reference_wrapper<const Slice> encoded_value)
-      : encoded_value_(&encoded_value.get()) {}
+  explicit ValueRef(std::reference_wrapper<const Slice> encoded_value);
 
   // TODO(AR) the following members are not initialized: write_instruction_, list_extend_order_.
   explicit ValueRef(std::reference_wrapper<const dockv::DocVectorValue> vector_value,
                     SortingType sorting_type = SortingType::kNotSpecified);
 
-  const QLValuePB& value_pb() const {
+  const QLValueMsg& value_pb() const {
     return *value_pb_;
   }
 
@@ -142,7 +142,7 @@ class ValueRef {
   std::string ToString() const;
 
  private:
-  const QLValuePB* value_pb_;
+  const QLValueMsg* value_pb_;
   SortingType sorting_type_;
   bfql::TSOpcode write_instruction_;
   dockv::ListExtendOrder list_extend_order_;
@@ -201,7 +201,7 @@ class DocWriteBatch {
       const dockv::DocPath& doc_path,
       const dockv::ValueControlFields& control_fields,
       const ValueRef& value,
-      std::unique_ptr<IntentAwareIterator> intent_iter);
+      IntentAwareIteratorPtr intent_iter);
 
   Status SetPrimitive(
       const dockv::DocPath& doc_path,
@@ -271,6 +271,15 @@ class DocWriteBatch {
       rocksdb::QueryId query_id = rocksdb::kDefaultQueryId,
       UserTimeMicros user_timestamp = dockv::ValueControlFields::kInvalidTimestamp);
 
+  // Sets the origin and source commit time of the replication apply this batch belongs to, taken
+  // from the enclosing write request. Called once per batch, only for a replication apply, so both
+  // values are valid; a local write does not call it.
+  void SetCdrMetadata(const CdrMetadata& cdr_metadata);
+
+  const dockv::ValueControlFields& RowControlFields() const { return row_control_fields_; }
+
+  bool IsCdrEnabled() const { return cdr_enabled_; }
+
   void Clear();
   bool IsEmpty() const { return put_batch_.empty() && lock_batch_.empty(); }
 
@@ -325,11 +334,27 @@ class DocWriteBatch {
 
   void DeleteVectorId(const vector_index::VectorId& id) {
     delete_vector_ids_.Append(id.AsSlice());
+    has_vector_deletion_ = true;
+  }
+
+  // Records a deleted or replaced vector of a table which writes no reverse mapping, so there is no
+  // id to tombstone, but the tablet still learns that its vector indexes keep deleted vectors.
+  void MarkVectorDeletion() {
+    has_vector_deletion_ = true;
   }
 
   void SetIncludesPk(bool pk_is_known) {
     pk_is_known_ = pk_is_known;
   }
+
+  Status TEST_SetPrimitive(
+      const dockv::DocPath& doc_path,
+      const QLValuePB& value);
+
+  Status TEST_SetPrimitive(
+      const dockv::DocPath& doc_path,
+      const dockv::ValueControlFields& control_fields,
+      const QLValuePB& value);
 
  private:
   struct LazyIterator;
@@ -393,7 +418,11 @@ class DocWriteBatch {
 
   MonoDelta ttl_;
   ValueBuffer delete_vector_ids_;
+  bool has_vector_deletion_ = false;
   boost::tribool pk_is_known_ = boost::indeterminate;
+
+  bool cdr_enabled_;
+  dockv::ValueControlFields row_control_fields_;
 };
 
 // A helper handler for converting a RocksDB write batch to a string.

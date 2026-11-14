@@ -17,7 +17,10 @@
 
 #include "yb/tablet/tablet_fwd.h"
 
+#include "yb/util/net/net_util.h"
+
 namespace yb {
+class Cgroup;
 namespace cdc {
 
 class CDCServiceContext {
@@ -38,6 +41,21 @@ class CDCServiceContext {
   virtual const std::string& permanent_uuid() const = 0;
 
   virtual Result<uint32> GetAutoFlagsConfigVersion() const = 0;
+
+  // Returns the HostPort for RPC connections to the local server.
+  // Uses DesiredHostPort logic with the local server's cloud info to ensure
+  // endpoint verification succeeds with DNS-based server addresses.
+  virtual Result<HostPort> GetDesiredHostPortForLocal() const = 0;
+
+  // Whether each local peer should update its own retention barriers independently.
+  // When false, the leader propagates retention barriers to all peers.
+  virtual bool ShouldLocalPeerUpdateOwnBarriers() const = 0;
+
+#ifdef __linux__
+  // Returns the system-high cgroup for moving latency-sensitive threads into.
+  // Returns nullptr when QoS cgroup management is not enabled.
+  virtual Cgroup* SystemHighCgroup() const { return nullptr; }
+#endif
 
   virtual ~CDCServiceContext() = default;
 };

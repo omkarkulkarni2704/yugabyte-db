@@ -54,7 +54,6 @@
 #include "yb/consensus/consensus.proxy.h"
 
 #include "yb/gutil/ref_counted.h"
-#include "yb/gutil/strings/substitute.h"
 #include "yb/gutil/type_traits.h"
 
 #include "yb/integration-tests/cluster_verifier.h"
@@ -97,8 +96,8 @@ struct TypeDescriptor;
 
 template<>
 struct TypeDescriptor<KeyTypeWrapper<yb::DataType::BINARY>> {
-  static void AddHashValue(QLWriteRequestPB* req, int value) {
-    QLAddBinaryHashValue(req, StringPrintf("%016x", value));
+  static void AddHashValue(QLWriteRequestMsg* req, int value) {
+    QLAddBinaryHashValue(req, HexString(static_cast<uint32_t>(value), 16));
   }
 
   static int64_t GetIntVal(const QLValue& value) {
@@ -108,8 +107,8 @@ struct TypeDescriptor<KeyTypeWrapper<yb::DataType::BINARY>> {
 
 template<>
 struct TypeDescriptor<KeyTypeWrapper<yb::DataType::STRING>> {
-  static void AddHashValue(QLWriteRequestPB* req, int value) {
-    QLAddStringHashValue(req, StringPrintf("%016x", value));
+  static void AddHashValue(QLWriteRequestMsg* req, int value) {
+    QLAddStringHashValue(req, HexString(static_cast<uint32_t>(value), 16));
   }
 
   static int64_t GetIntVal(const QLValue& value) {
@@ -119,7 +118,7 @@ struct TypeDescriptor<KeyTypeWrapper<yb::DataType::STRING>> {
 
 template<>
 struct TypeDescriptor<int64_t> {
-  static void AddHashValue(QLWriteRequestPB* req, int64_t value) {
+  static void AddHashValue(QLWriteRequestMsg* req, int64_t value) {
     QLAddInt64HashValue(req, value);
   }
 
@@ -130,7 +129,7 @@ struct TypeDescriptor<int64_t> {
 
 template<>
 struct TypeDescriptor<int32_t> {
-  static void AddHashValue(QLWriteRequestPB* req, int32_t value) {
+  static void AddHashValue(QLWriteRequestMsg* req, int32_t value) {
     QLAddInt32HashValue(req, value);
   }
 
@@ -141,7 +140,7 @@ struct TypeDescriptor<int32_t> {
 
 template<>
 struct TypeDescriptor<int16_t> {
-  static void AddHashValue(QLWriteRequestPB* req, int16_t value) {
+  static void AddHashValue(QLWriteRequestMsg* req, int16_t value) {
     QLAddInt16HashValue(req, value);
   }
 
@@ -152,7 +151,7 @@ struct TypeDescriptor<int16_t> {
 
 template<>
 struct TypeDescriptor<int8_t> {
-  static void AddHashValue(QLWriteRequestPB* req, int8_t value) {
+  static void AddHashValue(QLWriteRequestMsg* req, int8_t value) {
     QLAddInt8HashValue(req, value);
   }
 
@@ -311,7 +310,7 @@ class AllTypesItest : public YBTest {
   }
 
   Status GenerateRow(YBSession* session, int split_idx, int row_idx) {
-    auto insert = table_.NewInsertOp();
+    auto insert = table_.NewInsertOp(session->arena());
     setup_.GenerateRowKey(insert.get(), split_idx, row_idx);
     int int_val = (split_idx * setup_.GetRowsPerTablet()) + row_idx;
     auto req = insert->mutable_request();
@@ -319,7 +318,7 @@ class AllTypesItest : public YBTest {
     table_.AddInt16ColumnValue(req, "int16_val", int_val);
     table_.AddInt32ColumnValue(req, "int32_val", int_val);
     table_.AddInt64ColumnValue(req, "int64_val", int_val);
-    std::string content = StringPrintf("hello %010x", int_val);
+    std::string content = Format("hello $0", HexString(static_cast<uint32_t>(int_val), 10));
     table_.AddStringColumnValue(req, "string_val", content);
     table_.AddBoolColumnValue(req, "bool_val", int_val % 2);
     table_.AddBinaryColumnValue(req, "binary_val", content);
@@ -367,7 +366,7 @@ class AllTypesItest : public YBTest {
     ASSERT_EQ(static_cast<int16_t>(expected_int_val), row.column(2).int16_value());
     ASSERT_EQ(static_cast<int32_t>(expected_int_val), row.column(3).int32_value());
     ASSERT_EQ(expected_int_val, row.column(4).int64_value());
-    string content = StringPrintf("hello %010" PRIx64, expected_int_val);
+    string content = Format("hello $0", HexString(static_cast<uint64_t>(expected_int_val), 10));
     ASSERT_EQ(content, row.column(5).string_value());
     ASSERT_EQ(content, row.column(6).binary_value());
     ASSERT_EQ(expected_int_val % 2, row.column(7).bool_value());

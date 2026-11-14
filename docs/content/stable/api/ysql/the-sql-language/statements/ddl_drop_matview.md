@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_matview
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_matview/
 type: docs
 ---
 
@@ -53,5 +55,5 @@ yugabyte=# DROP MATERIALIZED VIEW m1 CASCADE; -- succeeds
 
 ## See also
 
-- [`CREATE MATERIALIZED VIEW`](../ddl_create_matview)
-- [`REFRESH MATERIALIZED VIEW`](../ddl_refresh_matview)
+- [CREATE MATERIALIZED VIEW](../ddl_create_matview)
+- [REFRESH MATERIALIZED VIEW](../ddl_refresh_matview)

@@ -10,7 +10,9 @@
 // or implied.  See the License for the specific language governing permissions and limitations
 // under the License.
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <unordered_set>
 
@@ -19,7 +21,6 @@
 
 #include "yb/client/meta_cache.h"
 #include "yb/client/session.h"
-#include "yb/client/table_info.h"
 #include "yb/client/yb_op.h"
 #include "yb/client/yb_table_name.h"
 
@@ -27,6 +28,7 @@
 #include "yb/common/common.pb.h"
 #include "yb/common/common_fwd.h"
 #include "yb/common/common_types.pb.h"
+#include "yb/common/constants.h"
 #include "yb/common/entity_ids.h"
 #include "yb/common/entity_ids_types.h"
 #include "yb/common/ql_type.h"
@@ -43,17 +45,19 @@
 #include "yb/dockv/reader_projection.h"
 
 #include "yb/gutil/casts.h"
-#include "yb/gutil/strings/substitute.h"
 
 #include "yb/master/async_rpc_tasks.h"
 #include "yb/master/async_snapshot_tasks.h"
 #include "yb/master/catalog_entity_info.h"
 #include "yb/master/catalog_entity_info.pb.h"
+#include "yb/master/catalog_loaders.h"
 #include "yb/master/catalog_manager-internal.h"
 #include "yb/master/catalog_manager.h"
+#include "yb/master/catalog_manager_util.h"
 #include "yb/master/encryption_manager.h"
 #include "yb/master/master.h"
 #include "yb/master/master_backup.pb.h"
+#include "yb/master/master_client.pb.h"
 #include "yb/master/master_ddl.pb.h"
 #include "yb/master/master_error.h"
 #include "yb/master/master_heartbeat.pb.h"
@@ -75,10 +79,12 @@
 #include "yb/tablet/tablet_peer.h"
 #include "yb/tablet/tablet_snapshots.h"
 
+#include "yb/util/condition_variable.h"
 #include "yb/util/flags.h"
 #include "yb/util/format.h"
 #include "yb/util/logging.h"
 #include "yb/util/monotime.h"
+#include "yb/util/mutex.h"
 #include "yb/util/oid_generator.h"
 #include "yb/util/scope_exit.h"
 #include "yb/util/status.h"
@@ -99,7 +105,6 @@ using std::unordered_map;
 using std::unordered_set;
 using std::vector;
 
-using strings::Substitute;
 
 DECLARE_int32(master_rpc_timeout_ms);
 
@@ -107,14 +112,13 @@ DEPRECATE_FLAG(bool, enable_transaction_snapshots, "08_2024");
 
 DEPRECATE_FLAG(bool, allow_consecutive_restore, "10_2022");
 
-DEFINE_RUNTIME_bool(
-    enable_namespace_snapshot_workflow, true,
+DEFINE_RUNTIME_bool(enable_namespace_snapshot_workflow, true,
     "Enable namespace-based snapshot creation based on namespace_id. Can be disabled to fallback "
     "to the old snapshot creation workflow where client provides the set of tables to collect as "
     "part of snapshot");
 
 DEFINE_test_flag(double, crash_during_sys_catalog_restoration, 0.0,
-                 "Probability of crash during the RESTORE_SYS_CATALOG phase.");
+    "Probability of crash during the RESTORE_SYS_CATALOG phase.");
 
 DEFINE_test_flag(bool, import_snapshot_failed, false,
     "Return a error from ImportSnapshotMeta RPC for testing the RPC failure.");
@@ -133,25 +137,51 @@ DEFINE_RUNTIME_uint32(default_snapshot_retention_hours, 24,
     "Number of hours for which to keep the snapshot around. Only used if no value was provided "
     "by the client when creating the snapshot.");
 
-DEFINE_RUNTIME_bool(
-    import_snapshot_using_table_name, false,
+DEFINE_RUNTIME_bool(import_snapshot_using_table_name, false,
     "Use the old workflow of import snapshot where table names in backup/restore sides are used to "
     "build the mappings between tables in backup and restore side. This flag can be enabled as a "
     "safety button in case restore using relfilenode fails.");
 
-DEFINE_RUNTIME_AUTO_bool(
-    enable_export_snapshot_using_relfilenode, kExternal, false, true,
+DEFINE_RUNTIME_AUTO_bool(enable_export_snapshot_using_relfilenode, kExternal, false, true,
     "Enable exporting snapshots with the new format version = 3 that uses relfilenodes.");
+
+DECLARE_bool(enable_ysql);
+DECLARE_string(initial_sys_catalog_snapshot_path);
+DECLARE_bool(cdcsdk_use_dropped_table_list_for_cleanup);
+DECLARE_bool(enable_db_history_retention_pins);
+DECLARE_bool(enable_table_rewrite_for_cdcsdk_table);
+DECLARE_int32(db_history_retention_pin_max_txn_age_sec);
+DECLARE_int32(timestamp_syscatalog_history_retention_interval_sec);
+
 namespace yb {
 
 using google::protobuf::RepeatedPtrField;
 
 using rpc::RpcContext;
 using pb_util::ParseFromSlice;
-using client::internal::RemoteTabletServer;
 using client::internal::RemoteTabletPtr;
 
 namespace master {
+
+namespace {
+Status PrepareVectorIndexesIfNecessary(
+    CatalogManager& catalog_manager, const TableInfoPtr& table, bool is_clone,
+    const LeaderEpoch& epoch);
+
+// Import keeps the snapshot's vector index options, so reject a snapshot with a deprecated backend
+// before the import creates its objects, instead of restoring tablets that fail to open. For YSQL
+// restore and clone, the schema dump has already created the database and its tables by then.
+Status ValidateSnapshotVectorIndexBackends(const SnapshotInfoPB& snapshot_pb) {
+  for (const auto& backup_entry : snapshot_pb.backup_entries()) {
+    const auto& entry = backup_entry.entry();
+    if (entry.type() == SysRowEntryType::TABLE) {
+      RETURN_NOT_OK(ValidateVectorIndexBackend(
+          entry.id(), VERIFY_RESULT(ParseFromSlice<SysTablesEntryPB>(entry.data()))));
+    }
+  }
+  return Status::OK();
+}
+}  // namespace
 
 Result<TableDescription> TableWithTabletsEntries::DescribeTable(
     const TableId& table_id, const NamespaceInfoPtr& namespace_info) const {
@@ -349,7 +379,6 @@ Status CatalogManager::AddTableAndTabletEntriesToPB(
 Result<SysRowEntries> CatalogManager::CollectEntriesFromActiveSysCatalog(
     const google::protobuf::RepeatedPtrField<TableIdentifierPB>& table_identifiers,
     CollectFlags flags) {
-  RETURN_NOT_OK(CheckIsLeaderAndReady());
   std::unordered_set<NamespaceId> namespaces;
   auto tables = VERIFY_RESULT(CollectTables(table_identifiers, flags, &namespaces));
   return CollectEntriesInternal(flags, tables, &namespaces);
@@ -358,7 +387,6 @@ Result<SysRowEntries> CatalogManager::CollectEntriesFromActiveSysCatalog(
 Result<SysRowEntries> CatalogManager::CollectEntriesAsOfTime(
     const NamespaceId& namespace_id, CollectFlags flags, HybridTime read_time,
     CoarseTimePoint deadline) {
-  RETURN_NOT_OK(CheckIsLeaderAndReady());
   std::unordered_set<NamespaceId> namespaces;
 
   // CollectTables (used in CollectEntriesFromActiveSysCatalog) gets the set of tables from the
@@ -450,6 +478,8 @@ Result<std::vector<TableDescription>> CatalogManager::CollectTablesAsOfTime(
   // TODO (mhaddad): GH-28290 Tracks the namespace anchoring issue.
   auto namespace_info = VERIFY_RESULT(FindNamespaceById(namespace_id));
   const bool ns_colocated = namespace_info->colocated();
+  // todo(zdrudi): there's potentially a bug here. colocation + tablespaces, w/ backup/restore might
+  // expose this.
   std::optional<TableId> colocation_parent_table_id;
 
   auto process_table = [&](const Slice& table_id_slice, const Slice& metadata_slice) -> Status {
@@ -496,12 +526,14 @@ Result<std::vector<TableDescription>> CatalogManager::CollectTablesAsOfTime(
     const auto tablet_id = tablet_id_slice.ToString();
     SysTabletsEntryPB tablet_pb =
         VERIFY_RESULT(pb_util::ParseFromSlice<SysTabletsEntryPB>(metadata_slice));
-
-    if (tablet_pb.state() != SysTabletsEntryPB::RUNNING) {
+    // TODO(Yamen): Handle split tablet issue GH-29059.
+    if (tablet_pb.state() == SysTabletsEntryPB::DELETED ||
+        tablet_pb.state() == SysTabletsEntryPB::REPLACED) {
       return Status::OK();
     }
 
-    if (tables_to_tablets.contains(tablet_pb.table_id())) {
+    if (tables_to_tablets.contains(tablet_pb.table_id()) &&
+        tablet_pb.split_tablet_ids_size() == 0) {
       VLOG_WITH_PREFIX_AND_FUNC(2) << "Including tablet " << tablet_id << " for table "
                                    << tablet_pb.table_id() << " as of time " << read_time;
       tables_to_tablets[tablet_pb.table_id()].tablets_entries.push_back(
@@ -566,12 +598,12 @@ Status CatalogManager::CreateTransactionAwareSnapshot(
   // 2. The user did not specify any Ttl value explicitly.
   int32_t retention_duration_hours = req.has_retention_duration_hours()
                                          ? req.retention_duration_hours()
-                                         : GetAtomicFlag(&FLAGS_default_snapshot_retention_hours);
+                                         : FLAGS_default_snapshot_retention_hours;
   TEST_SYNC_POINT("YBBackupTestWithColocationParam::CreateSnapshotReceived");
 
   // When only the namespace_id is specified, the master snapshot coordinator collects the snapshot
   // entries as of the snapshot_hybrid_time
-  if (GetAtomicFlag(&FLAGS_enable_namespace_snapshot_workflow) && req.tables_size() == 1) {
+  if (FLAGS_enable_namespace_snapshot_workflow && req.tables_size() == 1) {
     const auto& filter = req.tables(0);
     if (filter.table_name().empty() && filter.table_id().empty() && filter.has_namespace_() &&
         filter.namespace_().has_id() && filter.namespace_().database_type() == YQL_DATABASE_PGSQL) {
@@ -591,8 +623,14 @@ Status CatalogManager::CreateTransactionAwareSnapshot(
   return Status::OK();
 }
 
-Status CatalogManager::ListSnapshots(const ListSnapshotsRequestPB* req,
-                                     ListSnapshotsResponsePB* resp) {
+Status CatalogManager::ListSnapshots(
+    const ListSnapshotsRequestPB* req, ListSnapshotsResponsePB* resp) {
+  return ListSnapshotsInternal(req, resp);
+}
+
+Status CatalogManager::ListSnapshotsInternal(
+    const ListSnapshotsRequestPB* req, ListSnapshotsResponsePB* resp,
+    bool skip_missing_tables) {
   auto txn_snapshot_id = TryFullyDecodeTxnSnapshotId(req->snapshot_id());
   if (req->prepare_for_backup() && !txn_snapshot_id) {
     return STATUS(
@@ -604,19 +642,20 @@ Status CatalogManager::ListSnapshots(const ListSnapshotsRequestPB* req,
   bool include_ddl_in_progress_tables =
       req->has_include_ddl_in_progress_tables() ? req->include_ddl_in_progress_tables() : false;
   if (req->prepare_for_backup()) {
-    RETURN_NOT_OK(RepackSnapshotsForBackup(resp, include_ddl_in_progress_tables));
+    RETURN_NOT_OK(
+        RepackSnapshotsForBackup(resp, include_ddl_in_progress_tables, skip_missing_tables));
   }
 
   return Status::OK();
 }
 
 Status CatalogManager::RepackSnapshotsForBackup(
-    ListSnapshotsResponsePB* resp, bool include_ddl_in_progress_tables) {
+    ListSnapshotsResponsePB* resp, bool include_ddl_in_progress_tables, bool skip_missing_tables) {
   SharedLock lock(mutex_);
   TRACE("Acquired catalog manager lock");
   // Repack & extend the backup row entries.
   for (SnapshotInfoPB& snapshot : *resp->mutable_snapshots()) {
-    auto format_version = GetAtomicFlag(&FLAGS_enable_export_snapshot_using_relfilenode) &&
+    auto format_version = FLAGS_enable_export_snapshot_using_relfilenode &&
                                   include_ddl_in_progress_tables
                               ? kUseRelfilenodeFormatVersion
                               : kUseBackupRowEntryFormatVersion;
@@ -629,15 +668,13 @@ Status CatalogManager::RepackSnapshotsForBackup(
 
     unordered_set<TableId> tables_to_skip;
     for (SysRowEntry& entry : *sys_entry.mutable_entries()) {
-      BackupRowEntryPB* const backup_entry = snapshot.add_backup_entries();
-
       // Setup BackupRowEntryPB fields.
       // Set BackupRowEntryPB::pg_schema_name for YSQL table to disambiguate in case tables
       // in different schema have same name.
+      std::optional<string> pg_schema_name_to_set;
       if (entry.type() == SysRowEntryType::TABLE) {
         // Skip repacking the special table sequences_data as sequences are backed up in ysql_dump
         if (entry.id() == kPgSequencesDataTableId) {
-          snapshot.mutable_backup_entries()->RemoveLast();
           // Keep track of table so we skip its tablets as well. Note, since tablets always
           // follow their table in sys_entry, we don't need to check previous tablet entries.
           tables_to_skip.insert(entry.id());
@@ -646,6 +683,13 @@ Status CatalogManager::RepackSnapshotsForBackup(
         TRACE("Looking up table");
         scoped_refptr<TableInfo> table_info = tables_->FindTableOrNull(entry.id());
         if (table_info == nullptr) {
+          if (skip_missing_tables) {
+            LOG(INFO) << Format(
+                "While repacking a snapshot couldn't find snapshotted table $0 in memory, skipping",
+                entry.id());
+            tables_to_skip.insert(entry.id());
+            continue;
+          }
           return STATUS(
               InvalidArgument, "Table not found by ID", entry.id(),
               MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
@@ -678,7 +722,6 @@ Status CatalogManager::RepackSnapshotsForBackup(
             if (res.status().IsNotFound() &&
                 MasterError(res.status()) == MasterErrorPB::DOCDB_TABLE_NOT_COMMITTED) {
               LOG(WARNING) << "Skipping backup of table " << table_info->id() << " : " << res;
-              snapshot.mutable_backup_entries()->RemoveLast();
               // Keep track of table so we skip its tablets as well. Note, since tablets
               // always follow their table in sys_entry, we don't need to check previous
               // tablet entries.
@@ -691,7 +734,45 @@ Status CatalogManager::RepackSnapshotsForBackup(
           }
           const string pg_schema_name = res.get();
           VLOG(1) << "PG Schema: " << pg_schema_name << " for table " << table_info->ToString();
-          backup_entry->set_pg_schema_name(pg_schema_name);
+          // If this DocDB table is an index, check pg_index.indisvalid as of the snapshot time and
+          // skip exporting invalid indexes.
+          if (table_info->is_index()) {
+            const auto oids = VERIFY_RESULT(table_info->GetPgTableAllOids());
+            const bool is_valid = VERIFY_RESULT(GetYsqlManager().GetPgIndexStatus(
+                oids.database_oid, oids.pg_table_oid, "indisvalid", snapshot_hybrid_time));
+            if (!is_valid) {
+              LOG(INFO) << "Skipping backup of invalid index table " << table_info->id();
+              // Keep track of table so we skip its tablets as well. Note, since tablets
+              // always follow their table in sys_entry, we don't need to check previous
+              // tablet entries.
+              tables_to_skip.insert(table_info->id());
+              continue;
+            }
+          }
+          pg_schema_name_to_set = pg_schema_name;
+
+          // Repair schema version skew between the snapshotted SysTablesEntryPB and the current
+          // in-memory state. The snapshot coordinator may have captured an older schema version
+          // for the table while tablets later advanced to a newer version due to an ALTER TABLE
+          // that raced with CREATE_ON_TABLET snapshot operations. At restore time, we rely on
+          // the invariant that the latest schema version in the snapshot is at least as large as
+          // the schema versions persisted on tablets. To restore this invariant for backups, if
+          // the in-memory schema version is greater than the snapshotted version, override the
+          // version fields in the snapshotted SysTablesEntryPB.
+          SysTablesEntryPB snapshotted_table_pb =
+              VERIFY_RESULT(ParseFromSlice<SysTablesEntryPB>(entry.data()));
+          const auto current_version = l->pb.version();
+          const auto snapshotted_version = snapshotted_table_pb.version();
+          if (current_version > snapshotted_version) {
+            LOG(INFO) << Format(
+                "Overriding snapshotted schema version for table $0 from $1 to $2 "
+                "during snapshot repack for backup",
+                table_info->id(), snapshotted_version, current_version);
+            snapshotted_table_pb.set_version(current_version);
+            std::string serialized;
+            snapshotted_table_pb.AppendToString(&serialized);
+            entry.set_data(serialized);
+          }
         }
       } else if (!tables_to_skip.empty() && entry.type() == SysRowEntryType::TABLET) {
         // Note: Ordering here is important, we expect tablet entries only after their table entry.
@@ -699,12 +780,14 @@ Status CatalogManager::RepackSnapshotsForBackup(
         if (tables_to_skip.contains(meta.table_id())) {
           LOG(WARNING) << "Skipping backup of tablet " << entry.id() << " since its table "
                        << meta.table_id() << " was skipped.";
-          snapshot.mutable_backup_entries()->RemoveLast();
           continue;
         }
       }
 
-      // Init BackupRowEntryPB::entry.
+      BackupRowEntryPB* const backup_entry = snapshot.add_backup_entries();
+      if (pg_schema_name_to_set.has_value()) {
+        backup_entry->set_pg_schema_name(*pg_schema_name_to_set);
+      }
       backup_entry->mutable_entry()->Swap(&entry);
     }
 
@@ -743,70 +826,10 @@ Status CatalogManager::RestoreSnapshot(
   }
   LOG(INFO)
       << "Servicing RestoreSnapshot request: " << txn_snapshot_id
-      << (ht ? Format(" to restore to time ", ht) : "");
+      << (ht ? Format(" to restore to time $0 ", ht) : "");
   TxnSnapshotRestorationId id = VERIFY_RESULT(
       master_->snapshot_coordinator().Restore(txn_snapshot_id, ht, epoch.leader_term));
   resp->set_restoration_id(id.data(), id.size());
-  return Status::OK();
-}
-
-Status CatalogManager::RestoreEntry(
-    const SysRowEntry& entry, const SnapshotId& snapshot_id, const LeaderEpoch& epoch) {
-  switch (entry.type()) {
-    case SysRowEntryType::NAMESPACE: { // Restore NAMESPACES.
-      TRACE("Looking up namespace");
-      scoped_refptr<NamespaceInfo> ns = FindPtrOrNull(namespace_ids_map_, entry.id());
-      if (ns == nullptr) {
-        // Restore Namespace.
-        // TODO: implement
-        LOG(INFO) << "Restoring: NAMESPACE id = " << entry.id();
-
-        return STATUS(NotSupported, Substitute(
-            "Not implemented: restoring namespace: id=$0", entry.type()));
-      }
-      break;
-    }
-    case SysRowEntryType::TABLE: { // Restore TABLES.
-      TRACE("Looking up table");
-      scoped_refptr<TableInfo> table = tables_->FindTableOrNull(entry.id());
-      if (table == nullptr) {
-        // Restore Table.
-        // TODO: implement
-        LOG(INFO) << "Restoring: TABLE id = " << entry.id();
-
-        return STATUS(NotSupported, Substitute(
-            "Not implemented: restoring table: id=$0", entry.type()));
-      }
-      break;
-    }
-    case SysRowEntryType::TABLET: { // Restore TABLETS.
-      TRACE("Looking up tablet");
-      TabletInfoPtr tablet = FindPtrOrNull(*tablet_map_, entry.id());
-      if (tablet == nullptr) {
-        // Restore Tablet.
-        // TODO: implement
-        LOG(INFO) << "Restoring: TABLET id = " << entry.id();
-
-        return STATUS(NotSupported, Substitute(
-            "Not implemented: restoring tablet: id=$0", entry.type()));
-      } else {
-        TRACE("Locking tablet");
-        auto l = tablet->LockForRead();
-
-        LOG(INFO) << "Sending RestoreTabletSnapshot to tablet: " << tablet->ToString();
-        // Send RestoreSnapshot requests to all TServers (one tablet - one request).
-        auto task = CreateAsyncTabletSnapshotOp(
-            tablet, snapshot_id, tserver::TabletSnapshotOpRequestPB::RESTORE_ON_TABLET,
-            epoch, TabletSnapshotOperationCallback());
-        ScheduleTabletSnapshotOp(task);
-      }
-      break;
-    }
-    default:
-      return STATUS_FORMAT(
-          InternalError, "Unexpected entry type in the snapshot: $0", entry.type());
-  }
-
   return Status::OK();
 }
 
@@ -816,7 +839,7 @@ Status CatalogManager::AbortSnapshotRestore(
   auto txn_restoration_id = TryFullyDecodeTxnSnapshotRestorationId(req->restoration_id());
 
   if (txn_restoration_id) {
-    LOG(INFO) << Substitute(
+    LOG(INFO) << Format(
         "Servicing AbortSnapshotRestore request. restoration id: $0, request: $1",
         txn_restoration_id.ToString(), req->ShortDebugString());
     return master_->snapshot_coordinator().AbortRestore(
@@ -838,6 +861,88 @@ Status CatalogManager::DeleteSnapshot(
   return master_->snapshot_coordinator().Delete(
       txn_snapshot_id, epoch.leader_term, rpc->GetClientDeadline());
 }
+
+// Aggregates the AsyncAddTableToTablet RPCs scheduled during ImportSnapshot's secondary-table
+// rewiring path and lets DoImportSnapshotMeta block on their completion before returning.
+//
+// Lifecycle:
+//   1. Constructed once per ImportSnapshot with a baseline outstanding count of 1, so the wait
+//      can never wake with outstanding_ == 0 before MarkAllScheduled() runs (even if every task
+//      happens to complete in between scheduling individual tasks).
+//   2. AddTask() is called once per task to obtain a callback. Callback is called exactly once per
+//      task when it reaches a terminal state. The first non-OK status is captured as the aggregate
+//      failure.
+//   3. After every ImportTableEntry call has had a chance to schedule its RPCs,
+//      DoImportSnapshotMeta calls MarkAllScheduled() to drop the baseline; the condition variable
+//      is notified once every scheduled task has reported completion.
+//   4. WaitFor(deadline) blocks the caller until outstanding_ reaches 0 or the deadline elapses;
+//      on deadline expiry it returns a TimedOut status, otherwise it returns the captured first
+//      failure (or OK if every task succeeded).
+class ImportSnapshotAddTableToTabletWaiter {
+ public:
+  ImportSnapshotAddTableToTabletWaiter() = default;
+
+  void MarkAllScheduled() {
+    MutexLock lock(mutex_);
+    if (--outstanding_ == 0) {
+      cv_.Broadcast();
+    }
+  }
+
+  Status WaitFor(CoarseTimePoint deadline) {
+    MutexLock lock(mutex_);
+    while (outstanding_ != 0) {
+      if (!cv_.WaitUntil(MonoTime::FromDuration(deadline.time_since_epoch()))) {
+        return STATUS(
+            TimedOut,
+            "Timed out waiting for AddTableToTablet RPCs scheduled by ImportSnapshot to complete");
+      }
+    }
+    return first_failure_;
+  }
+
+  // Registers an outstanding task with `waiter` and returns the completion callback to bind to
+  // that task. The returned callable is idempotent: invoking it more than once is safe and only
+  // the first call is observed by OnTaskCompleted. This lets the same callback be both wired into
+  // the task's terminal-state hook (e.g. AsyncAddTableToTablet's UnregisterAsyncTaskCallback) and
+  // invoked manually if the task is dropped before it ever reaches a terminal state (e.g. a
+  // ScheduleTask submit failure in a future task-base change).
+  static std::function<void(const Status&)> AddTask(
+      const std::shared_ptr<ImportSnapshotAddTableToTabletWaiter>& waiter) {
+    auto index = waiter->RegisterTask();
+    return [waiter, index](const Status& s) { waiter->OnTaskCompleted(s, index); };
+  }
+
+ private:
+  size_t RegisterTask() {
+    MutexLock lock(mutex_);
+    ++outstanding_;
+    auto index = task_completed_.size();
+    task_completed_.push_back(false);
+    return index;
+  }
+
+  void OnTaskCompleted(const Status& s, size_t index) {
+    MutexLock lock(mutex_);
+    if (task_completed_[index]) {
+      return;
+    }
+    task_completed_[index] = true;
+    if (!s.ok() && first_failure_.ok()) {
+      first_failure_ = s;
+    }
+    if (--outstanding_ == 0) {
+      cv_.Broadcast();
+    }
+  }
+
+  mutable Mutex mutex_;
+  ConditionVariable cv_{&mutex_};
+  // Baseline of 1 keeps cv_ from waking with outstanding_ == 0 until MarkAllScheduled() is called.
+  size_t outstanding_ GUARDED_BY(mutex_) = 1;
+  Status first_failure_ GUARDED_BY(mutex_);
+  std::vector<bool> task_completed_ GUARDED_BY(mutex_);
+};
 
 Status CatalogManager::DoImportSnapshotMeta(
       const SnapshotInfoPB& snapshot_pb,
@@ -867,9 +972,14 @@ Status CatalogManager::DoImportSnapshotMeta(
         MasterError(MasterErrorPB::SNAPSHOT_FAILED));
   }
 
+  RETURN_NOT_OK(ValidateSnapshotVectorIndexBackends(snapshot_pb));
+
   bool is_clone = clone_target_namespace_name.has_value();
   bool use_relfilenode =
       UseRelfilenodeForTableMatch(snapshot_pb) && !FLAGS_import_snapshot_using_table_name;
+  // Tracks AsyncAddTableToTablet RPCs scheduled during PHASES 3/4 so we can block here on their
+  // completion before returning to the caller.
+  auto add_table_waiter = std::make_shared<ImportSnapshotAddTableToTabletWaiter>();
   // PHASE 1: Recreate namespaces, create type's & table's meta data.
   RETURN_NOT_OK(ImportSnapshotPreprocess(
       snapshot_pb, epoch, clone_target_namespace_name, namespace_map, type_map, tables_data));
@@ -880,14 +990,23 @@ Status CatalogManager::DoImportSnapshotMeta(
   // PHASE 3: Recreate ONLY tables.
   RETURN_NOT_OK(ImportSnapshotCreateAndWaitForTables(
       snapshot_pb, *namespace_map, *type_map, epoch, is_clone, use_relfilenode, tables_data,
-      deadline));
+      add_table_waiter, deadline));
 
   // PHASE 4: Recreate ONLY indexes.
   RETURN_NOT_OK(ImportSnapshotCreateIndexes(
-      snapshot_pb, *namespace_map, *type_map, epoch, is_clone, use_relfilenode, tables_data));
+      snapshot_pb, *namespace_map, *type_map, epoch, is_clone, use_relfilenode, tables_data,
+      add_table_waiter));
 
   // PHASE 5: Restore tablets.
   RETURN_NOT_OK(ImportSnapshotProcessTablets(snapshot_pb, use_relfilenode, tables_data));
+
+  // All AsyncAddTableToTablet calls (if any) have been dispatched by now. Drop the baseline and
+  // block until they finish (or the import deadline elapses). Failures are surfaced as an error
+  // status from ImportSnapshot so YBC can fail rather than report success-with-broken-table.
+  add_table_waiter->MarkAllScheduled();
+  RETURN_NOT_OK_PREPEND(
+      add_table_waiter->WaitFor(deadline),
+      "AddTableToTablet RPC scheduled by ImportSnapshot did not complete");
 
   ImportSnapshotRemoveInvalidTables(use_relfilenode, tables_data);
 
@@ -899,6 +1018,28 @@ Status CatalogManager::DoImportSnapshotMeta(
       }
     }
   }
+  // Restores (backup/restore and clone) first replay a ysql_dump script, which assigns pg_class and
+  // pg_type OIDs explicitly (binary-upgrade mode), bypassing the OID allocator.  Objects that still
+  // need new OIDs during the replay (e.g., CHECK constraints) make the TServer reserve and cache a
+  // chunk of OIDs that can overlap those explicit OIDs.  Unless that chunk is discarded, the
+  // TServer can later allocate one of these OIDs from it, possibly leading to a collision with one
+  // of the explicit OIDs already in use.  (Postgres normally detects and avoids collisions with
+  // OIDs in use in its catalog tables but it cannot detect collisions with OIDs being used for
+  // hidden DocDB tables.)  AdvanceOidCounters above moved master's counters past every OID in use,
+  // so chunks fetched after this invalidation are safe.
+  //
+  // Invalidating the OID cache forces the TServer to refresh its OID cache on the next heartbeat
+  // it receives from the master.
+  RETURN_NOT_OK(InvalidateTserverOidCaches());
+  // We deliberately do not wait for the invalidation to reach every TServer (e.g., via
+  // PropagateXClusterGuardedInfo): that would make restores and clones fail, or stall for up to the
+  // xCluster-guarded lease duration, whenever a TServer has died recently.  Only TServers that
+  // allocated OIDs in the new database before AdvanceOidCounters can hold a stale chunk for it.
+  // For a clone that is just the TServer that replayed the dump, since the database does not accept
+  // other connections until the clone completes; for a backup restore it is in practice the same.
+  // That TServer was just in use and gets the invalidation with its next heartbeat; until then, a
+  // DDL that allocates a hidden table's OID fails.  This is both unlikely and not particularly
+  // harmful, so we prefer to avoid the chance of failing/stalling restores and clones.
 
   if (PREDICT_FALSE(FLAGS_TEST_import_snapshot_failed)) {
     const string msg = "ImportSnapshotMeta interrupted due to test flag";
@@ -957,6 +1098,8 @@ Status CatalogManager::ImportSnapshotPreprocess(
       case SysRowEntryType::CLONE_STATE: FALLTHROUGH_INTENDED;
       case SysRowEntryType::TSERVER_REGISTRATION: FALLTHROUGH_INTENDED;
       case SysRowEntryType::OBJECT_LOCK_ENTRY: FALLTHROUGH_INTENDED;
+      case SysRowEntryType::HISTORY_RETENTION_PIN: FALLTHROUGH_INTENDED;
+      case SysRowEntryType::PERSISTENCE_BLOCK_MAP: FALLTHROUGH_INTENDED;
       case SysRowEntryType::UNKNOWN:
         FATAL_INVALID_ENUM_VALUE(SysRowEntryType, entry.type());
     }
@@ -973,6 +1116,12 @@ Status CatalogManager::ImportSnapshotPreprocess(
           if (data.old_table_id.empty()) {
             data.old_table_id = entry.id();
             data.table_entry_pb = VERIFY_RESULT(ParseFromSlice<SysTablesEntryPB>(entry.data()));
+            // Mark tables undergoing DDL at backup time to skip schema validation at import.
+            if (data.table_entry_pb.ysql_ddl_txn_verifier_state_size() > 0) {
+            data.validate_schema = false;
+            LOG_WITH_FUNC(INFO) << "Marking table " << data.old_table_id
+                                << " to skip schema validation due to DDL verifier state.";
+            }
             if (backup_entry.has_pg_schema_name()) {
               data.pg_schema_name = backup_entry.pg_schema_name();
             }
@@ -987,11 +1136,7 @@ Status CatalogManager::ImportSnapshotPreprocess(
               }
               const NamespaceId new_namespace_id = ns_it->second.new_namespace_id;
               bool legacy_colocated_database;
-              {
-                SharedLock lock(mutex_);
-                legacy_colocated_database = (colocated_db_tablets_map_.find(new_namespace_id)
-                                             != colocated_db_tablets_map_.end());
-              }
+              legacy_colocated_database = IsColocatedNamespace(new_namespace_id);
               if (!legacy_colocated_database) {
                 // Colocation migration.
                 // Check if the default tablegroup exists.
@@ -1050,13 +1195,15 @@ Status CatalogManager::ImportSnapshotProcessUDTypes(const SnapshotInfoPB& snapsh
   return Status::OK();
 }
 
-Status CatalogManager::ImportSnapshotCreateIndexes(const SnapshotInfoPB& snapshot_pb,
-                                                   const NamespaceMap& namespace_map,
-                                                   const UDTypeMap& type_map,
-                                                   const LeaderEpoch& epoch,
-                                                   bool is_clone,
-                                                   bool use_relfilenode,
-                                                   ExternalTableSnapshotDataMap* tables_data) {
+Status CatalogManager::ImportSnapshotCreateIndexes(
+    const SnapshotInfoPB& snapshot_pb,
+    const NamespaceMap& namespace_map,
+    const UDTypeMap& type_map,
+    const LeaderEpoch& epoch,
+    bool is_clone,
+    bool use_relfilenode,
+    ExternalTableSnapshotDataMap* tables_data,
+    const std::shared_ptr<ImportSnapshotAddTableToTabletWaiter>& add_table_waiter) {
   // Create ONLY INDEXES.
   for (const BackupRowEntryPB& backup_entry : snapshot_pb.backup_entries()) {
     const SysRowEntry& entry = backup_entry.entry();
@@ -1068,7 +1215,8 @@ Status CatalogManager::ImportSnapshotCreateIndexes(const SnapshotInfoPB& snapsho
         // Assume this is an invalid index that wasn't part of the ysql_dump instead of failing the
         // import here.
         auto s = ImportTableEntry(
-            namespace_map, type_map, epoch, is_clone, use_relfilenode, tables_data, &data);
+            namespace_map, type_map, epoch, is_clone, use_relfilenode, tables_data, &data,
+            add_table_waiter);
         if (s.IsInvalidArgument() && MasterError(s) == MasterErrorPB::OBJECT_NOT_FOUND) {
             // Defer the removal from the tables_data map until we go through all tablets, so we can
             // verify that the only tablets missing tables belong to invalid indexes.
@@ -1090,7 +1238,9 @@ Status CatalogManager::ImportSnapshotCreateIndexes(const SnapshotInfoPB& snapsho
 Status CatalogManager::ImportSnapshotCreateAndWaitForTables(
     const SnapshotInfoPB& snapshot_pb, const NamespaceMap& namespace_map, const UDTypeMap& type_map,
     const LeaderEpoch& epoch, bool is_clone, bool use_relfilenode,
-    ExternalTableSnapshotDataMap* tables_data, CoarseTimePoint deadline) {
+    ExternalTableSnapshotDataMap* tables_data,
+    const std::shared_ptr<ImportSnapshotAddTableToTabletWaiter>& add_table_waiter,
+    CoarseTimePoint deadline) {
   std::queue<TableId> pending_creates;
   for (const auto& backup_entry : snapshot_pb.backup_entries()) {
     const SysRowEntry& entry = backup_entry.entry();
@@ -1112,7 +1262,7 @@ Status CatalogManager::ImportSnapshotCreateAndWaitForTables(
       // being created on the tservers.
       RETURN_NOT_OK(ImportTableEntry(
           namespace_map, type_map, epoch, true /* is_clone */, use_relfilenode, tables_data,
-          &data));
+          &data, add_table_waiter));
     } else {
       // If we are at the limit, wait for the oldest table to be created
       // so that we can send create request for the current table.
@@ -1126,7 +1276,7 @@ Status CatalogManager::ImportSnapshotCreateAndWaitForTables(
       // Ready to send request for this table now.
       RETURN_NOT_OK(ImportTableEntry(
           namespace_map, type_map, epoch, false /* is_clone */, use_relfilenode, tables_data,
-          &data));
+          &data, add_table_waiter));
       pending_creates.push(data.new_table_id);
     }
   }
@@ -1308,13 +1458,14 @@ Status CatalogManager::ImportSnapshotMeta(const ImportSnapshotMetaRequestPB* req
   return Status::OK();
 }
 
-Result<SnapshotInfoPB> CatalogManager::GetSnapshotInfoForBackup(const TxnSnapshotId& snapshot_id) {
+Result<SnapshotInfoPB> CatalogManager::GetSnapshotInfoForClone(const TxnSnapshotId& snapshot_id) {
   ListSnapshotsRequestPB req;
   ListSnapshotsResponsePB resp;
   req.set_snapshot_id(snapshot_id.data(), snapshot_id.size());
   req.set_prepare_for_backup(true);
   RETURN_NOT_OK_PREPEND(
-      ListSnapshots(&req, &resp), Format("Failed to list snapshot: $0", snapshot_id));
+      ListSnapshotsInternal(&req, &resp, /* skip_missing_tables */ true),
+      Format("Failed to list snapshot: $0", snapshot_id));
   if (resp.snapshots().size() < 1) {
     return STATUS_FORMAT(InvalidArgument, "Unknown snapshot: $0", snapshot_id);
   }
@@ -1329,7 +1480,7 @@ Result<SnapshotInfoPB> CatalogManager::GetSnapshotInfoForBackup(const TxnSnapsho
   return snapshot_info;
 }
 
-Result<std::pair<SnapshotInfoPB, std::unordered_set<TabletId>>>
+Result<CatalogManagerIf::CloneSnapshotInfo>
 CatalogManager::GenerateSnapshotInfoFromScheduleForClone(
     const SnapshotScheduleId& snapshot_schedule_id, HybridTime read_time,
     CoarseTimePoint deadline) {
@@ -1356,7 +1507,7 @@ CatalogManager::GenerateSnapshotInfoFromScheduleForClone(
   // Get the SnapshotInfoPB, save the set of tablets it contained, and clear backup_entries.
   // backup_entries will be repopulated with the set of tablets that were running at read_time
   // later when reading from DocDB as of read_time.
-  auto snapshot_info = VERIFY_RESULT(GetSnapshotInfoForBackup(snapshot_id));
+  auto snapshot_info = VERIFY_RESULT(GetSnapshotInfoForClone(snapshot_id));
   std::unordered_set<TabletId> snapshotted_tablets;
   for (auto& backup_entry : snapshot_info.backup_entries()) {
     if (backup_entry.entry().type() == SysRowEntryType::TABLET) {
@@ -1371,8 +1522,9 @@ CatalogManager::GenerateSnapshotInfoFromScheduleForClone(
   snapshot_info.mutable_entry()->clear_previous_snapshot_hybrid_time();
 
   // Set backup_entries based on what entries were running in the sys catalog as of read_time.
-  *snapshot_info.mutable_backup_entries() = VERIFY_RESULT(
+  auto backup_entries = VERIFY_RESULT(
       GetBackupEntriesAsOfTime(snapshot_id, source_ns_id, read_time));
+  *snapshot_info.mutable_backup_entries() = std::move(backup_entries.backup_entries);
   VLOG_WITH_FUNC(1) << Format("snapshot_info returned: $0", snapshot_info.ShortDebugString());
 
   // Compute the set of tablets that were running as of read_time but were not snapshotted because
@@ -1384,10 +1536,13 @@ CatalogManager::GenerateSnapshotInfoFromScheduleForClone(
       not_snapshotted_tablets.insert(backup_entry.entry().id());
     }
   }
-  return std::make_pair(std::move(snapshot_info), std::move(not_snapshotted_tablets));
+  return CatalogManagerIf::CloneSnapshotInfo{
+      std::move(snapshot_info),
+      std::move(not_snapshotted_tablets),
+      std::move(backup_entries.replication_info_and_num_tablets)};
 }
 
-Result<RepeatedPtrField<BackupRowEntryPB>> CatalogManager::GetBackupEntriesAsOfTime(
+Result<CatalogManager::BackupEntriesAndTabletLimitInfo> CatalogManager::GetBackupEntriesAsOfTime(
     const TxnSnapshotId& snapshot_id, const NamespaceId& source_ns_id, HybridTime read_time) {
   // Open a temporary on-the-side DocDB for the sys.catalog using the data files of snapshot_id and
   // read sys.catalog data as of export_time to get the list of tablets that were running at that
@@ -1435,31 +1590,42 @@ Result<RepeatedPtrField<BackupRowEntryPB>> CatalogManager::GetBackupEntriesAsOfT
   // Stores SysTablesEntry and its SysTabletsEntries to order the tablets of each table by
   // partitions' start keys.
   std::map<TableId, TableWithTabletsEntries> tables_to_tablets;
-  std::optional<std::string> colocation_parent_table_id;
-  bool found_colocated_user_table = false;
+  std::unordered_map<std::string, bool> colocated_parent_tables;
   docdb::DocRowwiseIterator tables_iter = docdb::DocRowwiseIterator(
       projection, doc_read_cntxt, TransactionOperationContext(), doc_db,
       docdb::ReadOperationData::FromSingleReadTime(read_time), db_pending_op);
   RETURN_NOT_OK(EnumerateSysCatalog(
       &tables_iter, doc_read_cntxt.schema(), SysRowEntryType::TABLE,
-      [&source_ns_id, &tables_to_tablets, &colocation_parent_table_id, &found_colocated_user_table](
+      [&source_ns_id, &tables_to_tablets, &colocated_parent_tables](
           const Slice& id, const Slice& data) -> Status {
         auto pb = VERIFY_RESULT(pb_util::ParseFromSlice<SysTablesEntryPB>(data));
-        if (pb.namespace_id() == source_ns_id && pb.state() == SysTablesEntryPB::RUNNING &&
+        // Skip including tables in PREPARING state, even though they are normally considered
+        // running because their tablets are not all created, so they are not ready to be cloned.
+        // The table is also not committed in PG while it is still PREPARING.
+        if (pb.namespace_id() == source_ns_id &&
+            (pb.state() == SysTablesEntryPB::RUNNING || pb.state() == SysTablesEntryPB::ALTERING) &&
             pb.hide_state() == SysTablesEntryPB_HideState_VISIBLE &&
             !pb.schema().table_properties().is_ysql_catalog_table()) {
-          VLOG_WITH_FUNC(1) << "Found SysTablesEntryPB: " << pb.ShortDebugString();
+          if (pb.state() == SysTablesEntryPB::ALTERING) {
+            // This should be fixed after #28814.
+            return STATUS_FORMAT(
+                IllegalState, "Table $0 is in altering state (cloning to a time when a DDL is in "
+                "progress is not supported yet. See GitHub issue #28814.)", id.ToBuffer());
+          }
+          VLOG_WITH_FUNC(1) << "Included SysTablesEntryPB: " << pb.ShortDebugString();
           const auto id_str = id.ToBuffer();
           if (pb.colocated()) {
             if (IsColocationParentTableId(id_str)) {
-              colocation_parent_table_id = id_str;
+              colocated_parent_tables.try_emplace(id_str, false);
             } else {
-              found_colocated_user_table = true;
+              colocated_parent_tables[pb.parent_table_id()] = true;
             }
           }
           // Tables and tablets will be added to backup entries at the end.
           tables_to_tablets.insert(std::make_pair(
               id_str, TableWithTabletsEntries(pb, SysTabletsEntriesWithIds())));
+        } else {
+          VLOG_WITH_FUNC(2) << "Skipped SysTablesEntryPB: " << pb.ShortDebugString();
         }
         return Status::OK();
       }));
@@ -1475,38 +1641,50 @@ Result<RepeatedPtrField<BackupRowEntryPB>> CatalogManager::GetBackupEntriesAsOfT
         // We always clone the set of active children as of the snapshot time. If tablet splits
         // occurred between the restore time and snapshot time, this means we will have more
         // children after the clone than were present at clone time, but:
-        // 1. The children still contain the correct data because history retention is preserved
+        // 1. The children still contain the correct data because history retention is preserved.
         // 2. This allows us to clone from a snapshot instead of active rocksdb (like we do for
         //    cloning deleted tables), which is safer because it is more targeted.
         // Ignore DELETED / REPLACED tablets since they would otherwise cause partition conflicts
         // when running ImportSnapshot.
         if (tables_to_tablets.contains(pb.table_id()) && pb.split_tablet_ids_size() == 0 &&
             pb.state() != SysTabletsEntryPB::DELETED && pb.state() != SysTabletsEntryPB::REPLACED) {
-          VLOG_WITH_FUNC(1) << "Found SysTabletsEntryPB: " << pb.ShortDebugString();
+          VLOG_WITH_FUNC(1) << "Included SysTabletsEntryPB: " << pb.ShortDebugString();
           tables_to_tablets[pb.table_id()].tablets_entries.push_back(
               std::make_pair(id.ToBuffer(), pb));
+        } else {
+          VLOG_WITH_FUNC(2) << "Skipped SysTabletsEntryPB: " << pb.ShortDebugString();
         }
         return Status::OK();
       }));
   // Order SysTabletsEntries in each SysTableEntry by partition start_key as CreateTable relies on
   // the order of tablets.
-  for (auto& sys_table_entry : tables_to_tablets) {
-    sys_table_entry.second.OrderTabletsByPartitions();
+  std::vector<std::pair<ReplicationInfoPB, int>> replication_info_and_num_tablets;
+  for (auto& [table_id, table_with_tablets] : tables_to_tablets) {
+    table_with_tablets.OrderTabletsByPartitions();
+    // Populate the replication info for the tablet limit pre-checks.
+    auto table_ptr = GetTableInfo(table_id);
+    if (!table_ptr) {
+      return STATUS_FORMAT(NotFound, "Failed to get table info for table $0", table_id);
+    }
+    replication_info_and_num_tablets.push_back({
+        GetTableReplicationInfoWithDefault(table_ptr),
+        table_with_tablets.tablets_entries.size()});
   }
   // Populate the backup_entries with SysTablesEntry and SysTabletsEntry.
-  // Start with the colocation_parent_table_id if the database is colocated.
-  if (colocation_parent_table_id) {
-    // Only create the colocated parent table if there are colocated user tables.
-    if (found_colocated_user_table) {
-      tables_to_tablets[colocation_parent_table_id.value()].AddToBackupEntries(
-          colocation_parent_table_id.value(), backup_entries);
+  // Start with all colocated parent tables that have children.
+  // The import snapshot flow is broken if colocated children preceed their parents.
+  for (const auto& [parent_table_id, has_child] : colocated_parent_tables) {
+    if (has_child) {
+      tables_to_tablets[parent_table_id].AddToBackupEntries(
+          parent_table_id, backup_entries);
     }
-    tables_to_tablets.erase(colocation_parent_table_id.value());
+    tables_to_tablets.erase(parent_table_id);
   }
   for (auto& sys_table_entry : tables_to_tablets) {
     sys_table_entry.second.AddToBackupEntries(sys_table_entry.first, backup_entries);
   }
-  return backup_entries;
+  return BackupEntriesAndTabletLimitInfo{
+      std::move(backup_entries), std::move(replication_info_and_num_tablets)};
 }
 
 Status CatalogManager::GetFullUniverseKeyRegistry(const GetFullUniverseKeyRegistryRequestPB* req,
@@ -1552,7 +1730,7 @@ Status CatalogManager::IsEncryptionEnabled(const IsEncryptionEnabledRequestPB* r
 Status CatalogManager::ImportNamespaceEntry(
     const SysRowEntry& entry,
     const LeaderEpoch& epoch,
-    const std::optional<string>& clone_target_namespace_name,
+    const std::optional<std::string>& clone_target_namespace_name,
     NamespaceMap* namespace_map) {
   LOG_IF(DFATAL, entry.type() != SysRowEntryType::NAMESPACE)
       << "Unexpected entry type: " << entry.type();
@@ -1562,65 +1740,48 @@ Status CatalogManager::ImportNamespaceEntry(
   ns_data.db_type = GetDatabaseType(meta);
 
   TRACE("Looking up namespace");
-  // First of all try to find the namespace by ID. It will work if we are restoring the backup
-  // on the original cluster where the backup was created.
-  scoped_refptr<NamespaceInfo> ns;
-  {
-    SharedLock lock(mutex_);
-    ns = FindPtrOrNull(namespace_ids_map_, entry.id());
-  }
-
+  // For backup/restore, we first try to find the namespace by ID. This will succeed if we are
+  // restoring the backup in-place on the original cluster where the backup was created. This is
+  // actually deprecated behaviour as of 2026/02/24.
+  //
+  // For clones, we must find the clone source namespace by ID.
+  auto ns_result = FindNamespaceById(entry.id());
   bool is_clone = clone_target_namespace_name.has_value();
-  bool found_matching_ns_by_id = ns != nullptr &&
-                                 ns->name() == meta.name() &&
-                                 ns->state() == SysNamespaceEntryPB::RUNNING;
-  if (found_matching_ns_by_id && !is_clone) {
+  bool found_running_ns_by_id =
+      ns_result.ok() && (*ns_result)->state() == SysNamespaceEntryPB::RUNNING;
+  if (!is_clone && found_running_ns_by_id && (*ns_result)->name() == meta.name()) {
     ns_data.new_namespace_id = entry.id();
     return Status::OK();
   }
 
-  if (is_clone && !found_matching_ns_by_id) {
+  if (is_clone && !found_running_ns_by_id) {
+    // We cannot clone successfully if we didn't find the source namespace.
     return STATUS_FORMAT(
         IllegalState, "Could not find running namespace $0 to clone from.", meta.name());
   }
 
-  // If the namespace was not found by ID, it's ok on a new cluster OR if the namespace was
-  // deleted and created again. In both cases the namespace can be found by NAME.
+  // For backup/restore, at this point we haven't found the namespace. We need to find it by name
+  // (YSQL) / create it (YCQL).
+  //
+  // For clone, we've found the source namespace of the clone and now we need to find (YSQL) /
+  // create (YCQL) the target namespace.
+  const std::string& new_namespace_name = is_clone ? *clone_target_namespace_name : meta.name();
   if (ns_data.db_type == YQL_DATABASE_PGSQL) {
     // YSQL database must be created via external call. Find it by name.
-    std::string new_namespace_name;
-    if (is_clone) {
-      new_namespace_name = *clone_target_namespace_name;
-    } else {
-      new_namespace_name = meta.name();
-    }
-    {
-      SharedLock lock(mutex_);
-      ns = FindPtrOrNull(namespace_names_mapper_[ns_data.db_type], new_namespace_name);
-    }
-    if (ns == nullptr) {
-      const string msg = Format("YSQL database must exist: $0", new_namespace_name);
+    ns_result = FindNamespaceByName(ns_data.db_type, new_namespace_name);
+    if (!ns_result.ok() || (*ns_result)->state() != SysNamespaceEntryPB::RUNNING) {
+      const std::string msg =
+          !ns_result.ok() ? Format("YSQL database must exist: $0", new_namespace_name)
+                          : Format("Found YSQL database must be running: $0", new_namespace_name);
       LOG_WITH_FUNC(WARNING) << msg;
       return STATUS(InvalidArgument, msg, MasterError(MasterErrorPB::NAMESPACE_NOT_FOUND));
     }
-    if (ns->state() != SysNamespaceEntryPB::RUNNING) {
-      const string msg = Format("Found YSQL database must be running: $0", new_namespace_name);
-      LOG_WITH_FUNC(WARNING) << msg;
-      return STATUS(InvalidArgument, msg, MasterError(MasterErrorPB::NAMESPACE_NOT_FOUND));
-    }
-
-    auto ns_lock = ns->LockForRead();
-    ns_data.new_namespace_id = ns->id();
+    ns_data.new_namespace_id = (*ns_result)->id();
   } else {
     CreateNamespaceRequestPB req;
     CreateNamespaceResponsePB resp;
-    if (is_clone) {
-      req.set_name(*clone_target_namespace_name);
-    } else {
-      req.set_name(meta.name());
-    }
+    req.set_name(new_namespace_name);
     const Status s = CreateNamespace(&req, &resp, nullptr, epoch);
-
     if (s.ok()) {
       // The namespace was successfully re-created.
       ns_data.just_created = true;
@@ -1856,19 +2017,14 @@ Status CatalogManager::RecreateTable(const NamespaceId& new_namespace_id,
       req.set_indexed_table_id(it->second.new_table_id);
     }
 
-    scoped_refptr<TableInfo> indexed_table;
-    {
-      SharedLock lock(mutex_);
-      // Try to find the specified indexed table by id.
-      indexed_table = tables_->FindTableOrNull(req.indexed_table_id());
-    }
+    auto indexed_table_result = FindTableById(req.indexed_table_id());
 
-    if (indexed_table == nullptr) {
+    if (!indexed_table_result.ok()) {
       const string msg = Format("Indexed table not found by id: $0", req.indexed_table_id());
       LOG_WITH_FUNC(WARNING) << msg;
       return STATUS(InvalidArgument, msg, MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
     }
-
+    const auto& indexed_table = *indexed_table_result;
     LOG_WITH_FUNC(INFO) << "Found indexed table by id " << req.indexed_table_id();
 
     // Ensure the main table schema (including column ids) was not changed.
@@ -1925,7 +2081,8 @@ Status CatalogManager::RecreateTable(const NamespaceId& new_namespace_id,
 Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
                                         ExternalTableSnapshotData* table_data,
                                         const LeaderEpoch& epoch,
-                                        bool is_clone) {
+                                        bool is_clone,
+                                        bool tablet_partitions_changed) {
   DCHECK_EQ(table->id(), table_data->new_table_id);
   if (table->GetTableType() != PGSQL_TABLE_TYPE) {
     return STATUS_FORMAT(InvalidArgument,
@@ -1945,6 +2102,9 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
     // whole process. Consequently, we hold it through some steps that require mutex_, but since
     // taking mutex_ after TableInfo pb lock is prohibited for deadlock reasons, acquire mutex_
     // first, then release it when it is no longer needed, still holding table pb lock.
+    //
+    // todo(GH29185): This code holds `CatalogManager::mutex_` exclusively while acquiring COW write
+    // locks.
     TableInfo::WriteLock table_lock;
     {
       LockGuard lock(mutex_);
@@ -2039,9 +2199,10 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
 
     // Change table's partition schema to the external snapshot's.
     auto& table_pb = table_lock.mutable_data()->pb;
-    table_pb.mutable_partition_schema()->CopyFrom(
-        table_data->table_entry_pb.partition_schema());
-    table_pb.set_partition_list_version(table_pb.partition_list_version() + 1);
+    table_pb.mutable_partition_schema()->CopyFrom(table_data->table_entry_pb.partition_schema());
+    if (tablet_partitions_changed) {
+      table_pb.set_partition_list_version(table_pb.partition_list_version() + 1);
+    }
 
     // Remove old tablets from TableInfo.
     VERIFY_RESULT(table->RemoveTablets(old_tablets));
@@ -2057,19 +2218,21 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
     VLOG_WITH_FUNC(2) << "Committed to disk: table " << table->id() << " repartition from "
                       << old_tablets.size() << " tablets to " << new_tablets.size() << " tablets";
 
-    // Commit to memory. Commit new tablets (addition) first since that doesn't break anything.
-    // Commit table next since new tablets are already committed and ready to be referenced. Commit
-    // old tablets (deletion) last since the table is not referencing them anymore.
+    // Release tablet locks before table lock otherwise we may deadlock with heartbeats.
+    // Note that in-mem table->tablet map has already been updated by this point.
     unlocker_new.Commit();
-    table_lock.Commit();
     unlocker_old.Commit();
+    table_lock.Commit();
     VLOG_WITH_FUNC(1) << "Committed to memory: table " << table->id() << " repartition from "
                       << old_tablets.size() << " tablets to " << new_tablets.size() << " tablets";
   }
 
   // Finally, now that everything is committed, send the delete tablet requests.
   for (auto& old_tablet : old_tablets) {
-    DeleteTabletReplicas(old_tablet, deletion_msg, HideOnly::kFalse, KeepData::kFalse, epoch);
+    old_tablet->StopCountingReplicaLoad();
+    DeleteTabletReplicas(
+        old_tablet, deletion_msg, HideOnly::kFalse, KeepData::kFalse,
+        TransactionId::Nil() /* exclude_aborting_transaction_id */, epoch);
   }
   VLOG_WITH_FUNC(2) << "Sent delete tablet requests for " << old_tablets.size() << " old tablets"
                     << " of table " << table->id();
@@ -2088,7 +2251,8 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
     SCHECK_NOTNULL(tablegroup);
     tablegroup->ReplaceTablet(new_tablets[0]);
   }
-  return Status::OK();
+
+  return PrepareVectorIndexesIfNecessary(*this, table, is_clone, epoch);
 }
 
 // Helper function for ImportTableEntry.
@@ -2098,7 +2262,7 @@ Status CatalogManager::RepartitionTable(const TableInfoPtr& table,
 //
 // table: internal table's info
 // snapshot_data: external table's snapshot data
-Result<bool> CatalogManager::CheckTableForImport(scoped_refptr<TableInfo> table,
+Result<bool> CatalogManager::CheckTableForImport(const scoped_refptr<TableInfo>& table,
                                                  ExternalTableSnapshotData* snapshot_data) {
   auto table_lock = table->LockForRead();
 
@@ -2124,12 +2288,7 @@ Result<bool> CatalogManager::CheckTableForImport(scoped_refptr<TableInfo> table,
   }
   // Check if table schemas match (if present in snapshot).
   if (!snapshot_data->pg_schema_name.empty()) {
-    if (table->GetTableType() != PGSQL_TABLE_TYPE) {
-      LOG_WITH_FUNC(DFATAL) << "ExternalTableSnapshotData.pg_schema_name set when table type is not"
-          << " PGSQL: schema name: " << snapshot_data->pg_schema_name
-          << ", table type: " << TableType_Name(table->GetTableType());
-      // If not a debug build, ignore pg_schema_name.
-    } else {
+    if (table->ShouldLookupPgSchemaName(table_lock)) {
       const string internal_schema_name = VERIFY_RESULT(GetYsqlManager().GetPgSchemaName(
           VERIFY_RESULT(table->GetPgTableAllOids())));
       const string& external_schema_name = snapshot_data->pg_schema_name;
@@ -2139,6 +2298,16 @@ Result<bool> CatalogManager::CheckTableForImport(scoped_refptr<TableInfo> table,
                             << " for " << table->ToString();
         return false;
       }
+    } else {
+      // If not a debug build, ignore pg_schema_name.
+      LOG_WITH_FUNC(DFATAL)
+          << "ExternalTableSnapshotData.pg_schema_name is set but pg schema name lookup is not "
+          << "supported for table " << table->ToString()
+          << ": snapshot pg_schema_name=" << snapshot_data->pg_schema_name
+          << ", table_type=" << TableType_Name(table->GetTableType())
+          << ", is_system=" << table->is_system()
+          << ", is_sequences_system_table=" << table->IsSequencesSystemTable(table_lock)
+          << ", is_colocation_parent=" << table->IsColocationParentTable();
     }
   }
 
@@ -2148,7 +2317,8 @@ Result<bool> CatalogManager::CheckTableForImport(scoped_refptr<TableInfo> table,
 Status CatalogManager::ImportTableEntry(
     const NamespaceMap& namespace_map, const UDTypeMap& type_map, const LeaderEpoch& epoch,
     bool is_clone, bool use_relfilenode, ExternalTableSnapshotDataMap* table_map,
-    ExternalTableSnapshotData* table_data) {
+    ExternalTableSnapshotData* table_data,
+    const std::shared_ptr<ImportSnapshotAddTableToTabletWaiter>& add_table_waiter) {
   const SysTablesEntryPB& meta = DCHECK_NOTNULL(table_data)->table_entry_pb;
   bool is_parent_colocated_table = false;
 
@@ -2181,11 +2351,8 @@ Status CatalogManager::ImportTableEntry(
     // Make sure the new_table_id corresponds to an existing DocDB table at restore side.
     // Return an error in case no table with new_table_id was found at restore side.
     TRACE("Looking up table");
-    {
-      SharedLock lock(mutex_);
-      table = tables_->FindTableOrNull(table_data->new_table_id);
-    }
-    if (!table) {
+    auto table_result = FindTableById(table_data->new_table_id);
+    if (!table_result.ok()) {
       LOG(WARNING) << Format(
           "Did not find a corresponding table at restore side for the table $0 from backup.",
           table_data->old_table_id);
@@ -2205,17 +2372,16 @@ Status CatalogManager::ImportTableEntry(
   }
   // The destination table should be found or created by now.
   TRACE("Looking up new table");
-  {
-    SharedLock lock(mutex_);
-    table = tables_->FindTableOrNull(table_data->new_table_id);
-  }
-  if (table == nullptr) {
+  auto table_result = FindTableById(table_data->new_table_id);
+  if (!table_result.ok()) {
     const string msg = Format("Created table not found: $0", table_data->new_table_id);
     LOG_WITH_FUNC(WARNING) << msg;
     return STATUS(InternalError, msg, MasterError(MasterErrorPB::OBJECT_NOT_FOUND));
   }
+  table = std::move(*table_result);
 
   std::optional<int> schema_version;
+  bool notify_ts_for_schema_change = false;
 
   // Don't do schema validation/column updates on the parent colocated table.
   // However, still do the validation for regular colocated tables.
@@ -2254,9 +2420,10 @@ Status CatalogManager::ImportTableEntry(
     // Additionally, for indexes, we compare the column ids as we expect them to be
     // preserved.
     const vector<ColumnId>& column_ids = schema.column_ids();
-    if (!persisted_schema.Equals(schema, comparator)
-        || persisted_schema.column_ids().size() != column_ids.size()
-        || (table->is_index() && persisted_schema.column_ids() != column_ids)) {
+    if (table_data->validate_schema &&
+        (!persisted_schema.Equals(schema, comparator) ||
+         persisted_schema.column_ids().size() != column_ids.size() ||
+         (table->is_index() && persisted_schema.column_ids() != column_ids))) {
       const string msg = Format(
           "Invalid created $0 table '$1' in namespace id $2: schema={$3}, expected={$4}",
           TableType_Name(meta.table_type()), meta.name(), new_namespace_id,
@@ -2267,28 +2434,27 @@ Status CatalogManager::ImportTableEntry(
 
     if (table_data->num_tablets > 0) {
       if (meta.table_type() == TableType::PGSQL_TABLE_TYPE) {
-        bool needs_repartition = false;
-        if (new_num_tablets != table_data->num_tablets || is_clone) {
-          needs_repartition = true;
-        } else {
+        bool tablet_partitions_changed = new_num_tablets != table_data->num_tablets;
+        if (!tablet_partitions_changed) {
           // Check if partition boundaries match.  Only check the starts; assume the ends are fine.
-          size_t i = 0;
-          vector<PartitionKey> partition_starts(table_data->num_tablets);
+          std::vector<PartitionKey> partition_starts;
+          partition_starts.reserve(table_data->num_tablets);
           for (const auto& [_, partition_pb] : table_data->old_tablets) {
-            partition_starts[i] = partition_pb.partition_key_start();
+            auto i = partition_starts.size();
+            partition_starts.push_back(partition_pb.partition_key_start());
             LOG_IF(DFATAL, (i == 0) ? partition_starts[i] != ""
                                     : partition_starts[i] <= partition_starts[i-1])
                 << "Wrong partition key start: " << b2a_hex(partition_starts[i]);
-            i++;
           }
           if (!table->HasPartitions(partition_starts)) {
             LOG_WITH_FUNC(INFO) << "Partition boundaries mismatch for table " << table->id();
-            needs_repartition = true;
+            tablet_partitions_changed = true;
           }
         }
 
-        if (needs_repartition) {
-          RETURN_NOT_OK(RepartitionTable(table, table_data, epoch, is_clone));
+        if (tablet_partitions_changed || is_clone) {
+          RETURN_NOT_OK(
+              RepartitionTable(table, table_data, epoch, is_clone, tablet_partitions_changed));
         }
       } else { // not PGSQL_TABLE_TYPE
         if (new_num_tablets != table_data->num_tablets) {
@@ -2303,16 +2469,17 @@ Status CatalogManager::ImportTableEntry(
       }
     }
 
-    if (is_clone && table->IsSecondaryTable()) {
-      // For colocated tables that are not the parent table, update their info to point to the newly
-      // recreated parent tablet.
-      // TODO(mhaddad): Check necessary steps for vector indexes.
-      RETURN_NOT_OK(UpdateColocatedUserTableInfoForClone(
-          table, parent_table_id, table_data, epoch));
+    if (table->IsSecondaryTable()) {
+      // For colocated tables that are not the parent table, update their info to point to the
+      // parent table's current tablets. This is needed both for clone (where the parent table is
+      // freshly recreated) and for backup/restore (where RepartitionTable may have replaced the
+      // parent's tablets with new ones whose ids the secondary table's TableInfo still does not
+      // know about). Without this rewiring on backup/restore, the secondary table's stale tablet
+      // pointers propagate into the post-import snapshot, causing RestoreSnapshot's
+      // RESTORE_ON_TABLET RPCs to fail with "Tablet not found" against the deleted tablet ids.
+      RETURN_NOT_OK(UpdateColocatedUserTableInfo(
+          table, parent_table_id, table_data, epoch, is_clone, add_table_waiter));
     }
-
-    // Table schema update depending on different conditions.
-    bool notify_ts_for_schema_change = false;
 
     // Update the table column ids if it's not equal to the stored ids. Note: this only
     // applies to regular tables. We cannot reach here for indexes because their column ids have
@@ -2350,6 +2517,65 @@ Status CatalogManager::ImportTableEntry(
       notify_ts_for_schema_change = true;
     }
 
+    // CREATE INDEX on the restore cluster fills vector_idx_options from local state, which can
+    // differ from the snapshot's:
+    // - The CREATE TABLE that recreates the indexed table on restore assigns column ids
+    //   sequentially. If a column was dropped from the indexed table before the snapshot was
+    //   taken, the snapshotted and restored tables can have different column ids. Phase 3 fixes
+    //   the indexed table's column ids when it imports that table.
+    // - hnsw.backend, store_payload and tenant_hash_group_and_range_components come from
+    //   --vector_index_backend, --vector_index_store_payload and
+    //   --vector_index_tenant_hash_group_and_range_components, which can differ between the two
+    //   clusters.
+    // - id names the tablet's vector index directory. The tablet takes it from the snapshot
+    //   superblock, so the restored files are found under the snapshot's id.
+    // Here in phase 4, while importing the vector index, we copy the snapshot's options, if
+    // necessary, into both the index's and the indexed table's metadata, so they match the
+    // tablets'.
+    //
+    // Do not bump either schema version. The tablets do not need this rewrite: their copy comes
+    // from the superblock merge.
+    if (meta.has_index_info() && meta.index_info().has_vector_idx_options() &&
+        table->is_vector_index()) {
+      const auto& source_options = meta.index_info().vector_idx_options();
+      // Returns whether `options` changed.
+      auto restore_options = [&source_options](PgVectorIdxOptionsPB* options) {
+        if (pb_util::ArePBsEqual(*options, source_options, /* diff_str= */ nullptr)) {
+          return false;
+        }
+        *options = source_options;
+        return true;
+      };
+      auto indexed_table = VERIFY_RESULT(FindTableById(table->indexed_table_id()));
+      // Write-lock tables in increasing table id order, and commit in reverse.
+      const bool index_first = table->id() < indexed_table->id();
+      auto first_l = (index_first ? table : indexed_table)->LockForWrite();
+      auto second_l = (index_first ? indexed_table : table)->LockForWrite();
+      auto& index_l = index_first ? first_l : second_l;
+      auto& indexed_l = index_first ? second_l : first_l;
+
+      auto* options =
+          index_l.mutable_data()->pb.mutable_index_info()->mutable_vector_idx_options();
+      const auto old_options = options->ShortDebugString();
+      bool updated = restore_options(options);
+      if (updated) {
+        LOG_WITH_FUNC(INFO) << "Restoring vector index options for " << table->ToString()
+                            << " from " << old_options << " to " << options->ShortDebugString();
+      }
+      for (auto& index_info : *indexed_l.mutable_data()->pb.mutable_indexes()) {
+        if (index_info.table_id() == table->id() && index_info.has_vector_idx_options() &&
+            restore_options(index_info.mutable_vector_idx_options())) {
+          updated = true;
+        }
+      }
+      if (updated) {
+        // Upsert skips whichever of the two entries is unchanged.
+        RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table, indexed_table));
+        second_l.Commit();
+        first_l.Commit();
+      }
+    }
+
     // Set missing values for tables that were created with a default value. ysql_dump will not
     // properly set that value because it is only set on ADD COLUMN, and it creates the column
     // directly in CREATE TABLE.
@@ -2374,61 +2600,85 @@ Status CatalogManager::ImportTableEntry(
       }
     }
 
-    // Restore partition key version.
-    if (persisted_schema.table_properties().partitioning_version() !=
-        schema.table_properties().partitioning_version()) {
+    // Restore table properties fixed at create time (partitioning_version,
+    // owns_vector_reverse_mapping, skip_vector_reverse_mapping) from backup snapshot
+    // metadata.
+    const bool restore_partitioning_version =
+        persisted_schema.table_properties().partitioning_version() !=
+        schema.table_properties().partitioning_version();
+    const bool restore_owns_vector_reverse_mapping =
+        persisted_schema.table_properties().owns_vector_reverse_mapping() !=
+        schema.table_properties().owns_vector_reverse_mapping();
+    const bool restore_skip_vector_reverse_mapping =
+        persisted_schema.table_properties().writes_vector_reverse_mapping() !=
+        schema.table_properties().writes_vector_reverse_mapping();
+    if (restore_partitioning_version || restore_owns_vector_reverse_mapping ||
+        restore_skip_vector_reverse_mapping) {
       auto l = table->LockForWrite();
-      auto table_props = l.mutable_data()->pb.mutable_schema()->mutable_table_properties();
-      table_props->set_partitioning_version(schema.table_properties().partitioning_version());
+      auto* table_props = l.mutable_data()->pb.mutable_schema()->mutable_table_properties();
+      if (restore_partitioning_version) {
+        table_props->set_partitioning_version(schema.table_properties().partitioning_version());
+      }
+      if (restore_owns_vector_reverse_mapping) {
+        table_props->set_owns_vector_reverse_mapping(
+            schema.table_properties().owns_vector_reverse_mapping());
+      }
+      if (restore_skip_vector_reverse_mapping) {
+        table_props->set_skip_vector_reverse_mapping(
+            !schema.table_properties().writes_vector_reverse_mapping());
+      }
 
       l.mutable_data()->pb.set_version(l->pb.version() + 1);
-      // Update sys-catalog with the new table schema.
       RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
       l.Commit();
       notify_ts_for_schema_change = true;
     }
 
-    // Bump up the current schema version of the target table as follows:
-    // 1- Clone case: bump it to current schema version of source table + 1. This ensures that the
-    // current schema version is greater than all schema versions that might exist in the snapshot
-    // used for clone.
-    // 2- Restoring a backup case: bump the schema version to the schema version of SysTableEntryPB
-    // found in the snapshotInfo if the latter is greater. This is because it is guaranteed that the
-    // schema version found in snapshotInfo is the maximum schema version that can be found in the
-    // snapshot at backup creation time.
-    if (is_clone) {
-      // The Source table should be found as we are cloning from it.
-      TRACE("Looking up source table");
-      TableInfoPtr source_table = VERIFY_RESULT(FindTableById(table_data->old_table_id));
-      auto source_table_lock = source_table->LockForRead();
-      if (source_table_lock->table_type() == TableType::YQL_TABLE_TYPE &&
-          source_table_lock->is_index()) {
-        // CQL index tables as of November 2024 always have schema version 0 because we do not
-        // support dropping or renaming columns yet. CQL index deletes depend on this because they
-        // implicitly use a schema_version of 0 (by not setting the field in the protobuf write
-        // request). This is checked against the table schema_version when applying the write.
-        SCHECK_EQ(meta.version() == 0, true, IllegalState, "CQL index table should have version 0");
-      } else {
-        schema_version = source_table_lock->pb.version() + 1;
-      }
-    } else if (meta.version() > table->LockForRead()->pb.version()) {
-      schema_version = meta.version();
-    }
+  }
 
-    if (schema_version) {
-      VLOG_WITH_FUNC(1) << Format(
-          "Bump up schema version of table $0 to: $1", table_data->new_table_id, schema_version);
-      auto l = table->LockForWrite();
-      l.mutable_data()->pb.set_version(schema_version.value());
-      RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
-      l.Commit();
-      notify_ts_for_schema_change = true;
-    }
+  // Bump up the current schema version of the target table. This includes the parent colocated
+  // table: a clone bumps its version, so a backup of a cloned database carries a parent table
+  // schema version > 0 that the restored parent table must not be behind.
+  // CQL index tables always have schema version 0 because we do not support dropping or
+  // renaming columns on CQL indexes. CQL index writes depend on this because they implicitly
+  // use a schema_version of 0 (by not setting the field in the protobuf write request). This is
+  // checked against the table schema_version when applying the write. Therefore we must never
+  // bump the schema version for CQL index tables.
+  if (meta.table_type() == TableType::YQL_TABLE_TYPE && table_data->is_index()) {
+    SCHECK_EQ(meta.version(), 0, IllegalState, "CQL index table should have version 0");
+  } else if (is_clone) {
+    // Bump the schema version to 1 + the current schema version of source table. This ensures
+    // that the current schema version is greater than all schema versions that might exist in the
+    //  snapshot used for clone.
+    TRACE("Looking up source table");
+    TableInfoPtr source_table = VERIFY_RESULT(FindTableById(table_data->old_table_id));
+    auto source_table_lock = source_table->LockForRead();
+    schema_version = source_table_lock->pb.version() + 1;
+  } else if (meta.version() >= table->LockForRead()->pb.version()) {
+    // Restoring a backup: bump the schema version to 1 + the schema version of SysTableEntryPB
+    // found in the SnapshotInfoPB if the latter is >= the current version. It is guaranteed that
+    // the schema version in snapshotInfo is the maximum version that can be found in the snapshot
+    // at backup time. The extra bump avoids conflicts with the snapshot's older schema packings
+    // at tserver side. At the tserver, all schema packings from the snapshot will be used in
+    // tablet-meta and the last schema will have the correct committed schema created at restore
+    // side as part of executing the SQL dump. The last schema is sent from master to tservers
+    // during ImportSnapshot.
+    schema_version = meta.version() + 1;
+  }
 
-    // Update the new table schema in tablets.
-    if (notify_ts_for_schema_change) {
-      RETURN_NOT_OK(SendAlterTableRequest(table, epoch));
-    }
+  if (schema_version) {
+    VLOG_WITH_FUNC(1) << Format(
+        "Bump up schema version of table $0 to: $1", table_data->new_table_id, schema_version);
+    auto l = table->LockForWrite();
+    l.mutable_data()->pb.set_version(schema_version.value());
+    RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
+    l.Commit();
+    notify_ts_for_schema_change = true;
+  }
+
+  // Update the new table schema in tablets.
+  if (notify_ts_for_schema_change) {
+    RETURN_NOT_OK(SendAlterTableRequest(table, epoch));
   }
 
   // Set the type of the table in the response pb (default is TABLE so only set if colocated).
@@ -2499,30 +2749,28 @@ Result<bool> CatalogManager::ImportTableEntryByName(
   bool is_parent_colocated_table = false;
   if (new_namespace_id == table_data->old_namespace_id) {
     TRACE("Looking up table");
-    {
-        SharedLock lock(mutex_);
-        table = tables_->FindTableOrNull(table_data->old_table_id);
-    }
+    auto table_result = FindTableById(table_data->old_table_id);
 
-    if (table != nullptr) {
-        VLOG_WITH_PREFIX(3) << "Begin first search";
-        // At this point, namespace id and table id match. Check other properties, like whether the
-        // table is active and whether table name matches.
-        SharedLock lock(mutex_);
-        if (VERIFY_RESULT(CheckTableForImport(table, table_data))) {
+    if (table_result.ok()) {
+      table = std::move(*table_result);
+      VLOG_WITH_PREFIX(3) << "Begin first search";
+      // At this point, namespace id and table id match. Check other properties, like whether the
+      // table is active and whether table name matches.
+      SharedLock lock(mutex_);
+      if (VERIFY_RESULT(CheckTableForImport(table, table_data))) {
         LOG_WITH_FUNC(INFO) << "Found existing table: '" << table->ToString() << "'";
         if (meta.colocated() && IsColocationParentTableId(table_data->old_table_id)) {
           // Parent colocated tables don't have partition info, so make sure to mark them.
           is_parent_colocated_table = true;
         }
-        } else {
+      } else {
         // A property did not match, so this search by ids failed.
         auto table_lock = table->LockForRead();
         LOG_WITH_FUNC(WARNING) << "Existing table " << table->ToString()
                                << " not suitable: " << table_lock->pb.ShortDebugString()
                                << ", name: " << table->name() << " vs " << meta.name();
         table.reset();
-        }
+      }
     }
   }
 
@@ -2613,26 +2861,99 @@ Result<bool> CatalogManager::ImportTableEntryByName(
   return is_parent_colocated_table;
 }
 
-Status CatalogManager::UpdateColocatedUserTableInfoForClone(
+Status CatalogManager::UpdateColocatedUserTableInfo(
     const TableInfoPtr& table, const TableId& new_parent_table_id,
-    ExternalTableSnapshotData* table_data, const LeaderEpoch& epoch) {
+    ExternalTableSnapshotData* table_data, const LeaderEpoch& epoch, bool is_clone,
+    const std::shared_ptr<ImportSnapshotAddTableToTabletWaiter>& add_table_waiter) {
   RSTATUS_DCHECK(
       table->IsSecondaryTable(), InvalidArgument,
       Format("table: $0 is not a colocated user table", table->id()));
+  TableInfoPtr parent_table = VERIFY_RESULT(FindTableById(new_parent_table_id));
+  auto new_tablets = VERIFY_RESULT(parent_table->GetTablets());
+
+  // Skip the rewiring + AsyncAddTableToTablet dispatch when the parent's current tablets are
+  // identical to the secondary table's existing tablets. This is the common case for backup/restore
+  // of a colocated DB: the parent colocated table is filtered out of the repartition path (see
+  // `if (is_clone || !is_parent_colocated_table)` in ImportTableEntry), so the parent's tablets
+  // never change and the secondary table already points at them. Without this guard we would
+  // pointlessly clear and re-add the same tablets, append duplicate entries to the parent tablet's
+  // in-memory `table_ids_` (TabletInfo::AddTableId does no dedup), and pay a Raft round-trip per
+  // secondary table for an AddTableToTablet that the tserver would treat as a no-op.
+  // Both GetTablets() calls iterate partitions_ in partition-key order, so a positional ID
+  // comparison is sufficient (no need to build an intermediate set).
+  auto old_tablets = VERIFY_RESULT(table->GetTablets());
+  auto tablet_id_proj = [](const TabletInfoPtr& t) { return t->id(); };
+  if (std::ranges::equal(old_tablets, new_tablets, {}, tablet_id_proj, tablet_id_proj)) {
+    VLOG_WITH_FUNC(1) << "Skipping rewiring for " << table->ToString()
+                      << ": already on parent " << parent_table->ToString()
+                      << "'s current tablets";
+    return Status::OK();
+  }
+
   // Remove old colocated tablet from TableInfo.
   table->ClearTabletMaps();
   // Add new colocated tablet to TableInfo.
-  TableInfoPtr parent_table = VERIFY_RESULT(FindTableById(new_parent_table_id));
-
-  for (auto tablet : VERIFY_RESULT(parent_table->GetTablets())) {
+  for (auto tablet : new_tablets) {
     auto new_tablet_lock = tablet->LockForWrite();
     RETURN_NOT_OK(table->AddTablet(tablet));
     VLOG(1) << Format(
-        "Modifying the parent tablet of the colocated table: $0. The new Tablet is: $1",
+        "Modifying tablet of a colocated table: $0. The new tablet is: $1",
         table_data->new_table_id, VERIFY_RESULT(table->GetTablets())[0]->tablet_id());
     tablet->AddTableId(table_data->new_table_id);
 
     new_tablet_lock.Commit();
+  }
+
+  // Update partition_list_version for the child table.
+  {
+    // Acquire write locks of both child and parent to block tablet splits from simultaneously
+    // updating partition_list_version.
+    std::vector<TableInfo::WriteLock> locks;
+    locks.reserve(2);
+    TableInfo::WriteLock* table_lock;
+    TableInfo::WriteLock* parent_lock;
+    if (table->id() < parent_table->id()) {
+      locks.push_back(table->LockForWrite());
+      locks.push_back(parent_table->LockForWrite());
+      table_lock = &locks[0];
+      parent_lock = &locks[1];
+    } else {
+      locks.push_back(parent_table->LockForWrite());
+      locks.push_back(table->LockForWrite());
+      parent_lock = &locks[0];
+      table_lock = &locks[1];
+    }
+    if (table_lock->data().pb.partition_list_version() !=
+        parent_lock->data().pb.partition_list_version()) {
+      table_lock->mutable_data()->pb.set_partition_list_version(
+          parent_lock->data().pb.partition_list_version());
+      RETURN_NOT_OK(sys_catalog_->Upsert(epoch, table));
+      table_lock->Commit();
+    }
+  }
+
+  // Send AsyncAddTableToTablet so each tserver registers this colocated secondary table on the new
+  // tablets; otherwise queries against the secondary table would fail to locate it on the new
+  // tablets even though their RocksDB contains the restored colocated data. Clone uses a separate
+  // source-side tablet replication path that already carries the full hosted-tables list, so this
+  // dispatch is unnecessary (and the tablets may not yet exist on tservers at this point).
+  // Each task is registered with `add_table_waiter` and reports its terminal status back via the
+  // on_done callback, so DoImportSnapshotMeta can block on the entire batch before returning.
+  if (!is_clone && !new_tablets.empty()) {
+    auto counter = std::make_shared<std::atomic<size_t>>(new_tablets.size());
+    for (auto& tablet : new_tablets) {
+      auto on_done = ImportSnapshotAddTableToTabletWaiter::AddTask(add_table_waiter);
+      auto call = std::make_shared<AsyncAddTableToTablet>(
+          master_, AsyncTaskPool(), tablet, table, epoch, counter, on_done);
+      table->AddTask(call);
+      auto schedule_status = ScheduleTask(call);
+      if (!schedule_status.ok()) {
+        LOG(WARNING) << Format(
+            "Failed to send AddTableToTablet request for $0 on $1: $2",
+            table->ToString(), tablet->ToString(), schedule_status);
+        on_done(schedule_status);
+      }
+    }
   }
 
   return Status::OK();
@@ -2648,9 +2969,7 @@ Result<TableId> CatalogManager::GetRestoreTargetParentTableForLegacyColocatedDb(
   // <namespace_id>.colocated.parent.uuid
   // Case 2: Restored DB uses the new colocation database format:
   // <tablegroup_id>.colocation.parent.uuid
-  SharedLock lock(mutex_);
-  bool legacy_colocated_database = colocated_db_tablets_map_.find(restore_target_namespace_id) !=
-                                   colocated_db_tablets_map_.end();
+  bool legacy_colocated_database = IsColocatedNamespace(restore_target_namespace_id);
   if (legacy_colocated_database) {
     return GetColocatedDbParentTableId(restore_target_namespace_id);
   } else {
@@ -2747,8 +3066,7 @@ Status CatalogManager::ImportTabletEntry(
   // Update tablets IDs map.
   if (table_data.new_table_id == table_data.old_table_id) {
     TRACE("Looking up tablet");
-    SharedLock lock(mutex_);
-    if (tablet_map_->contains(entry.id())) {
+    if (GetTabletInfo(entry.id()).ok()) {
       IdPairPB* const pair = table_data.table_meta->add_tablets_ids();
       pair->set_old_id(entry.id());
       pair->set_new_id(entry.id());
@@ -2834,7 +3152,8 @@ Result<std::unique_ptr<rocksdb::DB>> CatalogManager::RestoreSnapshotToTmpRocksDb
   // Restore master snapshot and load it to RocksDB.
   auto dir = VERIFY_RESULT(tablet->snapshots().RestoreToTemporary(snapshot_id, restore_at));
   rocksdb::Options rocksdb_options;
-  tablet->InitRocksDBOptions(&rocksdb_options, log_prefix + " [TMP]: ");
+  tablet->InitRocksDBOptions(
+      &rocksdb_options, log_prefix + " [TMP]: ", docdb::StorageDbType::kRegular);
 
   return rocksdb::DB::Open(rocksdb_options, dir);
 }
@@ -2879,8 +3198,7 @@ Status CatalogManager::RestoreSysCatalogCommon(
   MAYBE_FAULT(FLAGS_TEST_crash_during_sys_catalog_restoration);
 
   // Restore the other tables.
-  RETURN_NOT_OK(state->PrepareWriteBatch(
-      doc_read_context, schema_packing_provider, write_batch, master_->clock()->Now()));
+  RETURN_NOT_OK(state->PrepareWriteBatch(doc_read_context, schema_packing_provider, write_batch));
 
   // Updates the restoration state to indicate that sys catalog phase has completed.
   // Also, initializes the master side perceived list of tables/tablets/namespaces
@@ -2956,7 +3274,8 @@ Status CatalogManager::RestoreSysCatalogFastPitr(
     tablet->CompleteShutdownStorages(op_pauses);
 
     rocksdb::Options rocksdb_opts;
-    tablet->InitRocksDBOptions(&rocksdb_opts, tablet->LogPrefix());
+    tablet->InitRocksDBOptions(
+        &rocksdb_opts, tablet->LogPrefix(), docdb::StorageDbType::kRegular);
     docdb::RocksDBPatcher patcher(tablet->metadata()->rocksdb_dir(), rocksdb_opts);
     RETURN_NOT_OK(patcher.Load());
     RETURN_NOT_OK(patcher.SetHybridTimeFilter(restoration->db_oid, restoration->restore_at));
@@ -2988,7 +3307,7 @@ Status CatalogManager::RestoreSysCatalog(
     SnapshotScheduleRestoration* restoration, tablet::Tablet* tablet, bool leader_mode,
     Status* complete_status) {
   Status s;
-  if (GetAtomicFlag(&FLAGS_enable_fast_pitr)) {
+  if (FLAGS_enable_fast_pitr) {
     s = RestoreSysCatalogFastPitr(restoration, tablet);
   } else {
     s = RestoreSysCatalogSlowPitr(restoration, tablet);
@@ -2996,7 +3315,7 @@ Status CatalogManager::RestoreSysCatalog(
   if (!s.ok() && leader_mode) {
     LOG_WITH_PREFIX_AND_FUNC(INFO)
         << "PITR: Accepting RPCs to the master leader because of restoration failure: " << s;
-    restoring_sys_catalog_ = false;
+    ClearRestoringSysCatalogIfNotFenced();
   }
   // As RestoreSysCatalog is synchronous on Master it should be ok to set the completion
   // status in case of validation failures so that it gets propagated back to the client before
@@ -3078,6 +3397,9 @@ void CatalogManager::CleanupHiddenTablets(
   }
 
   if (!tablets_to_delete.empty()) {
+    std::sort(
+        tablets_to_delete.begin(), tablets_to_delete.end(),
+        [](const auto& lhs, const auto& rhs) { return lhs->tablet_id() < rhs->tablet_id(); });
     LOG_WITH_PREFIX(INFO) << "Cleanup hidden tablets: " << AsString(tablets_to_delete);
     WARN_NOT_OK(
         DeleteOrHideTabletsAndSendRequests(
@@ -3103,6 +3425,22 @@ void CatalogManager::CleanupHiddenTablets(
   }
 }
 
+bool CatalogManager::SkipRemovalOfHiddenColocatedTableFromTablet(
+    const TableInfoPtr& table, const TabletInfo& tablet_info,
+    const ScheduleMinRestoreTime& schedule_min_restore_time) {
+  if (FLAGS_enable_table_rewrite_for_cdcsdk_table &&
+      CDCSDKShouldRetainHiddenColocatedTable(table->id())) {
+    return true;
+  }
+
+  if (master_->snapshot_coordinator().ShouldRetainHiddenColocatedTable(
+          *table, tablet_info, schedule_min_restore_time)) {
+    return true;
+  }
+
+  return false;
+}
+
 void CatalogManager::RemoveHiddenColocatedTableFromTablet(
     const TableInfoPtr& table, const ScheduleMinRestoreTime& schedule_min_restore_time,
     const LeaderEpoch& epoch) {
@@ -3117,16 +3455,23 @@ void CatalogManager::RemoveHiddenColocatedTableFromTablet(
     return;
   }
   for (const auto& tablet_info : *list) {
-    if (master_->snapshot_coordinator().ShouldRetainHiddenColocatedTable(
-            *table, *tablet_info, schedule_min_restore_time)) {
+    if (SkipRemovalOfHiddenColocatedTableFromTablet(
+            table, *tablet_info, schedule_min_restore_time)) {
       continue;
     }
-    LOG(INFO) << "Removing hidden colocated table " << table->name() << " from its parent tablet";
+
+    LOG(INFO) << "Removing hidden table " << table->name() << " from tablet "
+              << tablet_info->tablet_id();
     auto call = std::make_shared<AsyncRemoveTableFromTablet>(
         master_, AsyncTaskPool(), tablet_info, table, epoch);
     table->AddTask(call);
     WARN_NOT_OK(ScheduleTask(call), "Failed to send RemoveTableFromTablet request");
-    table->ClearTabletMaps();
+    // Only drop this tablet from the table. A vector index is hosted by every tablet of its indexed
+    // table, and the others may still be retained by a snapshot schedule.
+    auto tablet_lock = tablet_info->LockForWrite();
+    WARN_NOT_OK(
+        table->RemoveTablet(tablet_info->tablet_id()),
+        Format("Failed to remove tablet $0 from $1", tablet_info->tablet_id(), AsString(*table)));
   }
 }
 
@@ -3144,6 +3489,7 @@ void CatalogManager::CleanupHiddenTables(
   }
 
   std::vector<TableInfoPtr> expired_tables;
+  std::unordered_set<TableId> expired_table_ids;
   for (auto& table : tables) {
     if (table->IsSecondaryTable()) {
       // Table is colocated or a vector index and still registered with its hosting tablet(s).
@@ -3154,10 +3500,12 @@ void CatalogManager::CleanupHiddenTables(
     if (table->IsHiddenButNotDeleting()) {
       auto tablets_deleted_result = table->AreAllTabletsDeleted();
       if (tablets_deleted_result.ok() && *tablets_deleted_result) {
+        expired_table_ids.insert(table->id());
         expired_tables.push_back(std::move(table));
       }
     }
   }
+
   // Sort the expired tables so we acquire write locks in id order. This is the required lock
   // acquisition order for tables.
   std::sort(
@@ -3192,6 +3540,25 @@ void CatalogManager::CleanupHiddenTables(
   for (auto& lock : locks) {
     lock.Commit();
   }
+
+  if (FLAGS_enable_table_rewrite_for_cdcsdk_table) {
+    // A hidden table, with all the tablets deleted can be removed from the stream metadata of
+    // CDCSDK streams. If FLAGS_cdcsdk_use_dropped_table_list_for_cleanup is set, then we add such
+    // table to the 'dropped_table_id' list of the associated CDCSDK streams' metadata. Otherwise we
+    // mark the streams as DELETING_METADATA. The catalog manager's background task will remove the
+    // tables from such streams' metadata.
+    Status s;
+    if (FLAGS_cdcsdk_use_dropped_table_list_for_cleanup) {
+      s = HandleDroppedTablesForCDCSDKStreams(expired_table_ids);
+    } else {
+      s = DropCDCSDKStreams(expired_table_ids);
+    }
+    if (!s.ok()) {
+      LOG_WITH_PREFIX(WARNING) << "Failed to handle dropped hidden tables for CDCSDK streams: "
+                               << AsString(expired_table_ids) << ", Status: " << s;
+      return;
+    }
+  }
 }
 
 rpc::Scheduler& CatalogManager::Scheduler() {
@@ -3224,19 +3591,24 @@ Status CatalogManager::CreateSnapshotSchedule(const CreateSnapshotScheduleReques
         STATUS(NotSupported, "Only one filter can be set on a snapshot schedule"));
   }
   auto& filter = req->options().filter().tables().tables(0).namespace_();
-  if (!filter.has_id()) {
+  scoped_refptr<NamespaceInfo> ns_info;
+  if (filter.has_id()) {
+    ns_info = VERIFY_RESULT(FindNamespaceById(filter.id()));
+  } else {
     NamespaceIdentifierPB ns_id;
     ns_id.set_database_type(filter.database_type());
     ns_id.set_name(filter.name());
-    auto ns = VERIFY_RESULT(FindNamespace(ns_id));
-    LOG_WITH_FUNC(INFO) << "Namespace info obtained on master " << ns->ToString();
-    TableIdentifierPB* ns_req =
-        req_with_ns_id.mutable_options()->mutable_filter()->mutable_tables()->mutable_tables(0);
-    ns_req->mutable_namespace_()->set_id(ns->id());
-    ns_req->mutable_namespace_()->set_name(ns->name());
-    ns_req->mutable_namespace_()->set_database_type(ns->database_type());
-    LOG_WITH_FUNC(INFO) << "Modified request " << req_with_ns_id.ShortDebugString();
+    ns_info = VERIFY_RESULT(FindNamespace(ns_id));
   }
+  LOG_WITH_FUNC(INFO) << "Namespace info obtained on master " << ns_info->ToString();
+  auto* ns_identifier = req_with_ns_id.mutable_options()
+                            ->mutable_filter()
+                            ->mutable_tables()
+                            ->mutable_tables(0)
+                            ->mutable_namespace_();
+  ns_identifier->set_id(ns_info->id());
+  ns_identifier->set_database_type(ns_info->database_type());
+  ns_identifier->clear_name();
 
   auto id = VERIFY_RESULT(master_->snapshot_coordinator().CreateSchedule(
       req_with_ns_id, leader_ready_term(), rpc->GetClientDeadline()));
@@ -3249,7 +3621,33 @@ Status CatalogManager::ListSnapshotSchedules(const ListSnapshotSchedulesRequestP
                                              rpc::RpcContext* rpc) {
   auto snapshot_schedule_id = TryFullyDecodeSnapshotScheduleId(req->snapshot_schedule_id());
 
-  return master_->snapshot_coordinator().ListSnapshotSchedules(snapshot_schedule_id, resp);
+  RETURN_NOT_OK(master_->snapshot_coordinator().ListSnapshotSchedules(snapshot_schedule_id, resp));
+
+  // The namespace name stored in the schedule filter may be stale if the database was renamed.
+  // Look up each namespace by ID and overwrite the name with the current one.
+  for (auto& schedule : *resp->mutable_schedules()) {
+    if (!schedule.has_options() || !schedule.options().has_filter() ||
+        !schedule.options().filter().has_tables()) {
+      continue;
+    }
+    for (auto& table :
+         *schedule.mutable_options()->mutable_filter()->mutable_tables()->mutable_tables()) {
+      if (!table.has_namespace_() || table.namespace_().id().empty()) {
+        continue;
+      }
+      auto ns_result = FindNamespaceById(table.namespace_().id());
+      if (!ns_result.ok()) {
+        LOG(WARNING) << Format(
+            "Could not find namespace $0 referenced by snapshot schedule $1: $2",
+            table.namespace_().id(), TryFullyDecodeSnapshotScheduleId(schedule.id()),
+            ns_result.status());
+        continue;
+      }
+      table.mutable_namespace_()->set_name((*ns_result)->name());
+    }
+  }
+
+  return Status::OK();
 }
 
 Status CatalogManager::DeleteSnapshotSchedule(const DeleteSnapshotScheduleRequestPB* req,
@@ -3280,8 +3678,11 @@ Status CatalogManager::RestoreSnapshotSchedule(
   HybridTime ht = HybridTime(req->restore_ht());
   auto deadline = rpc->GetClientDeadline();
 
-  RETURN_NOT_OK(master_->tablet_split_manager().PrepareForPitr(deadline));
-
+  RETURN_NOT_OK(master_->tablet_split_manager().PrepareForSnapshotRestore(
+    deadline, kPitrFeatureName));
+  LOG(INFO)
+      << "Servicing RestoreSnapshotSchedule request. id: " << id
+      << " restore_ht: " << ht;
   return master_->snapshot_coordinator().RestoreSnapshotSchedule(
       id, ht, resp, epoch.leader_term, deadline);
 }
@@ -3307,6 +3708,7 @@ Status CatalogManager::FillHeartbeatResponse(const TSHeartbeatRequestPB& req,
                                              TSHeartbeatResponsePB* resp) {
   SysClusterConfigEntryPB cluster_config = VERIFY_RESULT(GetClusterConfig());
   RETURN_NOT_OK(FillHeartbeatResponseEncryption(cluster_config, req, resp));
+  FillHeartbeatResponseClusterConfig(cluster_config, req, resp);
   RETURN_NOT_OK(master_->snapshot_coordinator().FillHeartbeatResponse(resp));
   return FillHeartbeatResponseCDC(cluster_config, req, resp);
 }
@@ -3326,6 +3728,16 @@ Status CatalogManager::FillHeartbeatResponseEncryption(
   RETURN_NOT_OK(encryption_manager_->FillHeartbeatResponseEncryption(encryption_info, resp));
 
   return Status::OK();
+}
+
+void CatalogManager::FillHeartbeatResponseClusterConfig(
+  const SysClusterConfigEntryPB& cluster_config,
+  const TSHeartbeatRequestPB& req,
+  TSHeartbeatResponsePB* resp) {
+  if (req.cluster_config_version() < cluster_config.version()) {
+    resp->set_cluster_config_version(cluster_config.version());
+    *resp->mutable_cluster_replication_info() = cluster_config.replication_info();
+  }
 }
 
 void CatalogManager::SetTabletSnapshotsState(SysSnapshotEntryPB::State state,
@@ -3351,17 +3763,28 @@ Status CatalogManager::GetTableSchemaFromSysCatalog(
   VLOG(1) << "Get the table: " << req->table().table_id()
           << " specific schema from system catalog with read hybrid time: " << req->read_time();
   Schema schema;
-  uint32_t schema_version;
+  uint32_t schema_version = 0;
   auto status = sys_catalog_->GetTableSchema(
       req->table().table_id(), ReadHybridTime::FromUint64(read_time), &schema, &schema_version);
   if (!status.ok()) {
-    Status s = STATUS_SUBSTITUTE(
+    Status s = STATUS_FORMAT(
         NotFound, "Could not find specific schema from system catalog for request $0.",
         req->DebugString());
     return SetupError(resp->mutable_error(), MasterErrorPB::OBJECT_NOT_FOUND, s);
   }
   SchemaToPB(schema, resp->mutable_schema());
   resp->set_version(schema_version);
+
+  const auto& table_id = req->table().table_id();
+  auto table_result = FindTableById(table_id);
+  if (table_result.ok()) {
+    auto pgschema_name = LookupPgSchemaNameForTable(
+        **table_result, ReadHybridTime::FromUint64(read_time));
+    if (pgschema_name) {
+      resp->set_pgschema_name(std::move(*pgschema_name));
+    }
+  }
+
   return Status::OK();
 }
 
@@ -3425,16 +3848,6 @@ Status CatalogManager::GetUDTypeMetadata(
   return Status::OK();
 }
 
-
-Result<RemoteTabletServer *> CatalogManager::GetLeaderTServer(
-    client::internal::RemoteTabletPtr tablet) {
-  auto ts = tablet->LeaderTServer();
-  if (ts == nullptr) {
-    return STATUS(NotFound, "Tablet leader not found for tablet", tablet->tablet_id());
-  }
-  return ts;
-}
-
 Result<bool> CatalogManager::IsTableUndergoingPitrRestore(const TableInfo& table_info) {
   return master_->snapshot_coordinator().IsTableUndergoingPitrRestore(table_info);
 }
@@ -3451,14 +3864,18 @@ Result<size_t> CatalogManager::GetNumLiveTServersForActiveCluster() {
   return ts_descs.size();
 }
 
-// This function is used to fence other work in the catalog manager which modifies tables or tablets
-// with PITR restores. It is called during the apply of the RESTORE_SYS_CATALOG raft op.
+// These functions fence other work in the catalog manager which modifies tables or tablets with
+// PITR restores. The leader that submits a RESTORE_SYS_CATALOG op fences in
+// FenceSysCatalogForRestore before submitting it. PrepareRestore, called during the apply of the
+// op, only fences if this node did not fence for that op (e.g. it was submitted in an earlier
+// term). Fencing during apply can deadlock: IncrementPitrCount waits for in-flight sys catalog
+// writes, whose raft ops may be queued behind the restore op.
 //
-// Ideally this function would use the leader lock to wait for all async tasks and rpc handlers
+// Ideally the fence would use the leader lock to wait for all async tasks and rpc handlers
 // accessing catalog entities to return, but this is not possible:
-//  *  exclusively acquiring the CatalogManager::leader_mutex_ here introduces a lock inversion with
-//     ReplicaState::update_lock_.
-//  *  waiting to acquire the leader mutex here can add unbounded delay to a raft op apply,
+//  *  exclusively acquiring the CatalogManager::leader_mutex_ during apply introduces a lock
+//     inversion with ReplicaState::update_lock_.
+//  *  waiting to acquire the leader mutex during apply can add unbounded delay to a raft op apply,
 //     preventing raft heartbeats.
 //
 // Much existing code in the catalog manager acquires the locks in this order:
@@ -3468,21 +3885,235 @@ Result<size_t> CatalogManager::GetNumLiveTServersForActiveCluster() {
 // work (1) and preventing any new work until the sys catalog is reloaded (2).
 //   (1) Any logical unit of work in the catalog manager should grab a LeaderEpoch when it begins.
 //     The sys catalog mutation API for tables and tablets checks LeaderEpoch::pitr_count. If the
-//     catalog work began before PrepareRestore was called and tried to write after PrepareRestore
-//     was called, then the work's cached pitr_count will not match the sys catalog's pitr_count and
-//     the write will fail.
+//     catalog work began before the fence and tried to write after it, then the work's cached
+//     pitr_count will not match the sys catalog's pitr_count and the write will fail.
 //   (2) ScopedLeaderSharedLock checks restoring_sys_catalog_ and fails if it is set, so any new
 //     tasks will fail.
-void CatalogManager::PrepareRestore() {
-  LOG_WITH_PREFIX(INFO) << "Disabling concurrent RPCs since restoration is ongoing";
+void CatalogManager::PrepareRestore(const TxnSnapshotRestorationId& restoration_id) {
   restoring_sys_catalog_ = true;
+  {
+    std::lock_guard lock(restore_fence_mutex_);
+    auto it = std::find(fenced_restorations_.begin(), fenced_restorations_.end(), restoration_id);
+    if (it != fenced_restorations_.end()) {
+      fenced_restorations_.erase(it);
+      return;
+    }
+  }
+  LOG_WITH_PREFIX(INFO) << "Disabling concurrent RPCs since restoration is ongoing";
   sys_catalog_->IncrementPitrCount();
 }
 
+void CatalogManager::FenceSysCatalogForRestore(const TxnSnapshotRestorationId& restoration_id) {
+  LOG_WITH_PREFIX(INFO) << "Disabling concurrent RPCs before submitting sys catalog restore "
+                        << restoration_id;
+  {
+    std::lock_guard lock(restore_fence_mutex_);
+    fenced_restorations_.push_back(restoration_id);
+  }
+  restoring_sys_catalog_ = true;
+  // Called without restore_fence_mutex_: this waits for writes whose ops may be queued behind
+  // another restore op, whose apply takes the mutex in PrepareRestore.
+  // The bump is not undone if the op is never applied. In-flight work then fails with Aborted as
+  // if a restore had happened, and new work picks up the new count.
+  sys_catalog_->IncrementPitrCount();
+}
+
+void CatalogManager::UnfenceSysCatalogForRestore(const TxnSnapshotRestorationId& restoration_id) {
+  {
+    std::lock_guard lock(restore_fence_mutex_);
+    auto it = std::find(fenced_restorations_.begin(), fenced_restorations_.end(), restoration_id);
+    if (it == fenced_restorations_.end()) {
+      // Consumed by PrepareRestore: the op was applied and the reload clears the flag.
+      return;
+    }
+    fenced_restorations_.erase(it);
+  }
+  LOG_WITH_PREFIX(INFO) << "Sys catalog restore " << restoration_id
+                        << " was not applied on this node, dropping its fence";
+  ClearRestoringSysCatalogIfNotFenced();
+}
+
+void CatalogManager::ClearRestoringSysCatalogIfNotFenced() {
+  std::lock_guard lock(restore_fence_mutex_);
+  if (fenced_restorations_.empty()) {
+    restoring_sys_catalog_ = false;
+  }
+}
+
+Status CatalogManager::GetYsqlYbSystemTableInfo(
+    const GetYsqlYbSystemTableInfoRequestPB* req, GetYsqlYbSystemTableInfoResponsePB* resp,
+    rpc::RpcContext* rpc) {
+  DCHECK(req->has_namespace_oid());
+  DCHECK(req->has_table_name());
+
+  PgOid oid = kPgInvalidOid;
+  PgOid relfilenode = kPgInvalidOid;
+  RETURN_NOT_OK(sys_catalog_->GetYsqlYbSystemTableInfo(
+      req->namespace_oid(), req->table_name(), &oid, &relfilenode));
+  resp->set_table_oid(oid);
+  resp->set_relfilenode(relfilenode);
+  return Status::OK();
+}
+
+namespace {
+
+// The oldest read time pinned by a live ysql transaction anywhere in the cluster, as reported by
+// tserver heartbeats, or an invalid HybridTime when nothing is pinned. Only populated on the master
+// leader, which is the only master tservers heartbeat to.
+HybridTime ClusterYsqlOldestPinnedReadTime(const DbOidToHybridTimeMap& pins) {
+  HybridTime pin = HybridTime::kInvalid;
+  // The sys catalog tablet applies a single cutoff to all of its cotables, so the catalog of every
+  // database is retained back to the oldest pin in the cluster.
+  for (const auto& [db_oid, db_pin] : pins) {
+    pin.MakeAtMost(db_pin);
+  }
+  return pin;
+}
+
+}  // namespace
+
 docdb::HistoryCutoff CatalogManager::AllowedHistoryCutoffProvider(
     tablet::RaftGroupMetadata* metadata) {
-  return master_->snapshot_coordinator().AllowedHistoryCutoffProvider(metadata);
+  auto cutoff = master_->snapshot_coordinator().AllowedHistoryCutoffProvider(metadata);
+
+  DCHECK_EQ(metadata->table_id(), kSysCatalogTableId);
+
+  const auto now = Clock()->Now();
+  auto syscatalog_history_retention_interval_sec =
+      ANNOTATE_UNPROTECTED_READ(FLAGS_timestamp_syscatalog_history_retention_interval_sec);
+  if (syscatalog_history_retention_interval_sec) {
+    HybridTime allowed_from_syscatalog_flag =
+        now.AddSeconds(-syscatalog_history_retention_interval_sec);
+    cutoff.MakeAtMost({allowed_from_syscatalog_flag, allowed_from_syscatalog_flag});
+  }
+  cutoff.MakeAtMost({metadata->cdc_sdk_safe_time(), metadata->cdc_sdk_safe_time()});
+  VLOG(2) << "CDC SDK history cutoff: " << cutoff.ToString()
+          << " for tablet: " << metadata->raft_group_id();
+
+  // Hold back the pg catalog tables (this tablet's cotables) for transactions that may still read
+  // them at their own read time. The leader has the live picture from heartbeats; every master,
+  // leader or follower, additionally honors the pin published to the sys catalog, which is all a
+  // follower has to go on.
+  if (FLAGS_enable_db_history_retention_pins) {
+    auto pin = ClusterYsqlOldestPinnedReadTime(
+        master_->ts_manager()->GetClusterYsqlDbOldestPinnedReadTimes());
+    pin.MakeAtMost(GetPublishedYsqlHistoryRetentionPin());
+    if (pin.is_valid()) {
+      // A transaction that outlives the hard cap keeps publishing its pin until it fails with
+      // snapshot too old and aborts, and a published pin is not refreshed at all while there is no
+      // leader. Applying the cap here, against the local clock, ages both out.
+      pin.MakeAtLeast(now.AddSeconds(-FLAGS_db_history_retention_pin_max_txn_age_sec));
+      cutoff.cotables_cutoff_ht.MakeAtMost(pin);
+    }
+  }
+
+  return cutoff;
 }
+
+HybridTime CatalogManager::GetPublishedYsqlHistoryRetentionPin() const {
+  return ysql_history_retention_pin_.ysql_pin();
+}
+
+Status CatalogManager::PersistYsqlHistoryRetentionPin(const LeaderEpoch& epoch) {
+  if (!FLAGS_enable_db_history_retention_pins) {
+    return Status::OK();
+  }
+  const auto cluster_pins =
+      master_->ts_manager()->GetClusterYsqlDbPinsForPublishing(TimeSinceElectedLeader());
+  // Publishing an incomplete map after failover would drop a pin a transaction still needs.
+  if (!cluster_pins.ready) {
+    return Status::OK();
+  }
+  const auto pin = ClusterYsqlOldestPinnedReadTime(cluster_pins.pins);
+  if (pin == GetPublishedYsqlHistoryRetentionPin()) {
+    return Status::OK();
+  }
+
+  auto l = ysql_history_retention_pin_.LockForWrite();
+  auto& pb = l.mutable_data()->pb;
+  if (pin.is_valid()) {
+    pb.set_ysql_oldest_pinned_read_time(pin.value());
+  } else {
+    pb.clear_ysql_oldest_pinned_read_time();
+  }
+  RETURN_NOT_OK_PREPEND(
+      sys_catalog_->Upsert(epoch, &ysql_history_retention_pin_),
+      "Publishing the ysql catalog history retention pin");
+  l.Commit();
+  ysql_history_retention_pin_.RefreshCachedYsqlPin();
+
+  LOG_WITH_PREFIX(INFO) << "Published ysql catalog history retention pin: " << pin;
+  return Status::OK();
+}
+
+Status CatalogManager::RefreshYsqlHistoryRetentionPin() {
+  if (!FLAGS_enable_db_history_retention_pins) {
+    return Status::OK();
+  }
+  return sys_catalog_->Load<HistoryRetentionPinLoader>(
+      "ysql history retention pin", ysql_history_retention_pin_);
+}
+
+namespace {
+
+// For restores RepartitionTable creates a fresh set of tablets for the repartitioned table. If the
+// repartitioned table has vector indexes, these new tablets will not have the needed metadata. In
+// this case we must call AddTableToTablet on each vector index. Before we do so, we set each vector
+// index back to PREPARING here, to correspond to setting the indexed table to PREPARING inside
+// RepartitionTable.
+//
+// There is an early return for clones because the clone operation creates the tablets for the new
+// clone target DB by copying the source tablets at each tserver. Therefore the indexed table's
+// tablets already have all appropriate metadata for the vector index, and we do not need to call
+// AddTableToTablet for any vector indexes.
+Status PrepareVectorIndexesIfNecessary(
+    CatalogManager& catalog_manager, const TableInfoPtr& table, bool is_clone,
+    const LeaderEpoch& epoch) {
+  if (is_clone) {
+    return Status::OK();
+  }
+  // If this table is indexed by any vector indexes, update the vector indexes to the PREPARING
+  // state. Inside UpdateColocatedUserTableInfo they will have their tablet pointers fixed and we
+  // will call AddTableToTablet on them, transitioning them to the RUNNING state.
+  auto vector_index_ids = table->GetVectorIndexIds();
+  std::vector<TableInfoPtr> vector_indexes_to_prepare;
+  vector_indexes_to_prepare.reserve(vector_index_ids.size());
+  for (const auto& vector_index_id : vector_index_ids) {
+    vector_indexes_to_prepare.push_back(
+        VERIFY_RESULT(catalog_manager.FindTableById(vector_index_id)));
+  }
+  // Sort by table id to acquire write locks in the canonical order for multi-table locking.
+  std::sort(
+      vector_indexes_to_prepare.begin(), vector_indexes_to_prepare.end(),
+      [](const TableInfoPtr& lhs, const TableInfoPtr& rhs) { return lhs->id() < rhs->id(); });
+  std::vector<TableInfo::WriteLock> vector_index_locks;
+  vector_index_locks.reserve(vector_indexes_to_prepare.size());
+  std::vector<TableInfoPtr> vector_indexes_to_upsert;
+  vector_indexes_to_upsert.reserve(vector_indexes_to_prepare.size());
+  for (auto& vector_index : vector_indexes_to_prepare) {
+    auto vi_lock = vector_index->LockForWrite();
+    if (vi_lock->pb.state() != SysTablesEntryPB::RUNNING) {
+      LOG_WITH_FUNC(WARNING) << "Skipping PREPARING transition for vector index "
+                             << vector_index->ToString() << "; current state is "
+                             << SysTablesEntryPB_State_Name(vi_lock->pb.state());
+      continue;
+    }
+    vi_lock.mutable_data()->pb.set_state(SysTablesEntryPB::PREPARING);
+    vector_index_locks.push_back(std::move(vi_lock));
+    vector_indexes_to_upsert.push_back(vector_index);
+  }
+  if (vector_indexes_to_upsert.empty()) {
+    return Status::OK();
+  }
+  RETURN_NOT_OK(catalog_manager.sys_catalog()->Upsert(epoch, vector_indexes_to_upsert));
+  for (auto& lock : vector_index_locks | std::views::reverse) {
+    lock.Commit();
+  }
+  LOG_WITH_FUNC(INFO) << "Transitioned " << vector_indexes_to_upsert.size()
+                      << " vector indexes of table " << table->id() << " to PREPARING";
+  return Status::OK();
+}
+}  // namespace
 
 }  // namespace master
 }  // namespace yb

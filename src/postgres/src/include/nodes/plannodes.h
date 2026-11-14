@@ -27,6 +27,7 @@
 #include "nodes/pathnodes.h"	/* TODO: is needed? */
 #include "nodes/ybbitmatrix.h"
 
+#define YB_MERGE_OPTION_NAME "merge"
 
 /* ----------------------------------------------------------------
  *						node definitions
@@ -101,6 +102,8 @@ typedef struct PlannedStmt
 	 * constraint exclusion and partition pruning.
 	 */
 	int			yb_num_referenced_relations;
+
+	uint64		ybPlanId;		/* plan id */
 } PlannedStmt;
 
 /* macro for fetching the Plan associated with a SubPlan node */
@@ -193,6 +196,9 @@ typedef struct Plan
 
 	/* YB: Is this node forced using a UID? */
 	bool		ybHasHintedUid;
+
+	/* YB: Is this node able (and allowed) to apply read ahead optimization? */
+	bool		ybReadAheadCapable;
 } Plan;
 
 /* ----------------
@@ -394,6 +400,7 @@ typedef struct ModifyTable
 	List	   *ybReturningColumns; /* columns to fetch from DocDB */
 	List	   *ybColumnRefs;	/* colrefs to evaluate pushdown expressions */
 	bool		no_row_trigger; /* planner has checked no triggers apply */
+	bool		ybInsertOnConflictPushdownPossible; /* push conflict resolution to DocDB */
 	/*
 	 * YB: A collection of entities that are impacted by the ModifyTable query,
 	 * and their relationship to the columns that are modified by the query.
@@ -515,6 +522,10 @@ typedef struct Scan
 {
 	Plan		plan;
 	Index		scanrelid;		/* relid is index into the range table */
+
+	/* YB declarations */
+	char	   *ybScannedObjectName;
+	List	   *ybOptions;
 } Scan;
 
 /* ----------------
@@ -609,6 +620,7 @@ typedef struct IndexScan
 	YbPushdownExprs yb_rel_pushdown;
 	YbPlanInfo	yb_plan_info;
 	int			yb_distinct_prefixlen;	/* distinct index scan prefix */
+	YbMergeScanInfo *yb_merge_scan_info;
 	YbLockMechanism yb_lock_mechanism;	/* locks possible as part of the scan */
 } IndexScan;
 
@@ -657,6 +669,8 @@ typedef struct IndexOnlyScan
 	YbPushdownExprs yb_pushdown;
 	YbPlanInfo	yb_plan_info;
 	int			yb_distinct_prefixlen;	/* distinct index scan prefix */
+	YbMergeScanInfo *yb_merge_scan_info;
+	int			yb_num_decoded_pk_cols;	/* number of decoded pk columns in index */
 } IndexOnlyScan;
 
 /* ----------------
@@ -1012,6 +1026,11 @@ typedef struct NestLoop
 /*
  * Information to use for each hashable clause in a batched nested loop join.
  * This is used by the hash batching strategy of BNL.
+ *
+ * The inner side of the clause is either a column of the inner tuple
+ * (innerHashAttNo) or an expression over the inner tuple (innerHashExpr, with
+ * innerHashAttNo 0), such as the key of an expression index.  The outer side
+ * is always an expression.
  */
 typedef struct YbBNLHashClauseInfo
 {
@@ -1020,16 +1039,26 @@ typedef struct YbBNLHashClauseInfo
 								 * with. The inner side must be the left input of
 								 * this op.
 								 */
-	int			innerHashAttNo; /* Attno of inner side variable. */
+	int			innerHashAttNo; /* Attno of inner side variable, 0 if none. */
+	Expr	   *innerHashExpr;	/* Inner side expression, NULL if a variable. */
 	Expr	   *outerParamExpr; /* Outer expression of this clause. */
 	Expr	   *orig_expr;
 } YbBNLHashClauseInfo;
 
+/* ----------------
+ *		YB batched nested loop join node
+ *
+ * With a LIMIT pushed down, the executor trims the first outer batch to
+ * first_batch_size rows, the count the planner sized and priced.  0 means
+ * the planner could not size it (a parameterized LIMIT); the executor then
+ * trims to the run-time LIMIT count.
+ * ----------------
+ */
 typedef struct YbBatchedNestLoop
 {
 	NestLoop	nl;
 
-	double		first_batch_factor;
+	int			first_batch_size;
 	/* Only relevant if we're using the hash batching strategy. */
 
 	/*
@@ -1306,6 +1335,9 @@ typedef struct Hash
 	bool		skewInherit;	/* is outer join rel an inheritance tree? */
 	/* all other info is in the parent HashJoin node */
 	Cardinality rows_total;		/* estimate total rows if parallel_aware */
+
+	/* YB specific fields */
+	char	   *ybSkewTableName;
 } Hash;
 
 /* ----------------

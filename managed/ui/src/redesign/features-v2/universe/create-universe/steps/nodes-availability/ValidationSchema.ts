@@ -1,21 +1,89 @@
 import * as Yup from 'yup';
-import { TFunction } from 'i18next';
 import { NodeAvailabilityProps } from './dtos';
-import { FaultToleranceType, ResilienceAndRegionsProps } from '../resilence-regions/dtos';
-import { getFaultToleranceNeededForAZ, getNodeCount } from '../../CreateUniverseUtils';
+import {
+  ResilienceAndRegionsProps,
+  ResilienceFormMode
+} from '../resilence-regions/dtos';
+import { getValidationMetrics, validateCommonRules } from './validation/common';
+import { validateExpertRules } from './validation/expert';
+import { validateGuidedRules } from './validation/guided';
+import { OnPremValidationContext } from './validation/onPrem';
+import { AVAILABILITY_ZONES_BY_PROVIDER } from '../../fields/FieldNames';
+import { flattenAvailabilityZonesByProvider } from '../../helpers/nodesByProvider';
 
-export const NodesAvailabilitySchema = (t: TFunction, resilienceAndRegionsProps?: ResilienceAndRegionsProps) => {
+function resolveAvailabilityZones(parent: NodeAvailabilityProps) {
+  const byProvider = parent[AVAILABILITY_ZONES_BY_PROVIDER];
+  if (byProvider && Object.keys(byProvider).length > 0) {
+    return flattenAvailabilityZonesByProvider(byProvider);
+  }
+  return parent.availabilityZones ?? {};
+}
 
-    return Yup.object<NodeAvailabilityProps>({
-        lesserNodes: Yup.number().test('availabilityZones', 'Error', function () {
-            const { path, createError } = this;
-            const { availabilityZones, useDedicatedNodes } = this.parent;
-            const nodeCounts = getNodeCount(availabilityZones);
-            const faultToleranceNeeded = getFaultToleranceNeededForAZ(resilienceAndRegionsProps?.replicationFactor ?? 1);
-            if (resilienceAndRegionsProps?.faultToleranceType === FaultToleranceType.NODE_LEVEL && nodeCounts < faultToleranceNeeded) {
-                return createError({ path, message: t( useDedicatedNodes ? 'errMsg.lessNodesDedicated' : 'errMsg.lessNodes', { nodeCount: nodeCounts, faultToleranceNeeded: faultToleranceNeeded }) });
-            }
-            return true;
+export const NodesAvailabilitySchema = (
+  resilienceAndRegionsProps?: ResilienceAndRegionsProps,
+  onPremContext?: OnPremValidationContext
+) => {
+  return Yup.object<NodeAvailabilityProps>({
+    lesserNodes: Yup.number().test('availabilityZones', 'Error', function () {
+      const { path, createError } = this;
+      const parent = this.parent as NodeAvailabilityProps;
+      const { useDedicatedNodes } = parent;
+      const availabilityZones = resolveAvailabilityZones(parent);
+      const metrics = getValidationMetrics(availabilityZones, resilienceAndRegionsProps);
+      const fieldErrors: Yup.ValidationError[] = [];
+
+      fieldErrors.push(
+        ...validateCommonRules({
+          availabilityZones,
+          path,
+          createError,
+          onPremContext,
+          resilienceAndRegionsProps
         })
-    } as any);
+      );
+
+      if (resilienceAndRegionsProps?.resilienceFormMode === ResilienceFormMode.EXPERT_MODE) {
+        fieldErrors.push(
+          ...validateExpertRules({
+            availabilityZones,
+            path,
+            createError,
+            onPremContext,
+            resilienceAndRegionsProps,
+            metrics,
+            replicationFactor:
+              parent.replicationFactor ??
+              resilienceAndRegionsProps?.resilienceFactor ??
+              1
+          })
+        );
+      } else {
+        fieldErrors.push(
+          ...validateGuidedRules({
+            availabilityZones,
+            path,
+            createError,
+            onPremContext,
+            resilienceAndRegionsProps,
+            metrics,
+            useDedicatedNodes
+          })
+        );
+      }
+
+      const error = new Yup.ValidationError(
+        fieldErrors.map((e) => e.message),
+        'errors',
+        path
+      );
+
+      error.inner = fieldErrors;
+
+      if (fieldErrors.length > 0) {
+        throw error;
+      }
+      return true;
+    }),
+    nodeCountPerAz: Yup.number()
+  } as any);
 };

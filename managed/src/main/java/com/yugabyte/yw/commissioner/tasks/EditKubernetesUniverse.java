@@ -10,19 +10,33 @@
 
 package com.yugabyte.yw.commissioner.tasks;
 
+import static play.mvc.Http.Status.BAD_REQUEST;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.collect.Sets;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.ITask.Abortable;
+import com.yugabyte.yw.commissioner.ITask.CanRollback;
 import com.yugabyte.yw.commissioner.ITask.Retryable;
 import com.yugabyte.yw.commissioner.TaskExecutor.SubTaskGroup;
 import com.yugabyte.yw.commissioner.UserTaskDetails;
 import com.yugabyte.yw.commissioner.UserTaskDetails.SubTaskGroupType;
 import com.yugabyte.yw.commissioner.tasks.subtasks.InstallThirdPartySoftwareK8s;
+import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCheckNumPod;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCheckVolumeExpansion;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor;
+import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.CommandType;
+import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesCommandExecutor.FullMoveParams;
 import com.yugabyte.yw.commissioner.tasks.subtasks.KubernetesPostExpansionCheckVolume;
+import com.yugabyte.yw.common.KubernetesFullMoveReplicas;
+import com.yugabyte.yw.common.KubernetesFullMoveReplicas.KubernetesFullMoveReplica;
 import com.yugabyte.yw.common.KubernetesManagerFactory;
 import com.yugabyte.yw.common.KubernetesUtil;
 import com.yugabyte.yw.common.PlacementInfoUtil;
+import com.yugabyte.yw.common.PlatformServiceException;
+import com.yugabyte.yw.common.RedactingService;
+import com.yugabyte.yw.common.Util;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcManager;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.UniverseConfKeys;
@@ -30,27 +44,37 @@ import com.yugabyte.yw.common.helm.HelmUtils;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdater.UniverseState;
 import com.yugabyte.yw.common.operator.OperatorStatusUpdaterFactory;
+import com.yugabyte.yw.common.utils.ManagedLoadBalancerUtil;
+import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ExposingServiceState;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.TaskInfo;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
+import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
 import com.yugabyte.yw.models.helpers.TaskType;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -64,11 +88,23 @@ import play.libs.Json;
 @Slf4j
 @Abortable
 @Retryable
+@CanRollback
 public class EditKubernetesUniverse extends KubernetesTaskBase {
 
   static final int DEFAULT_WAIT_TIME_MS = 10000;
   private final OperatorStatusUpdater kubernetesStatus;
   private final YbcManager ybcManager;
+
+  /** Task runtime info, inherited by a retry of this task. */
+  public static class RuntimeInfo {
+    /**
+     * Whether the primary cluster edit changes the master addresses. A retry that runs after the
+     * primary cluster is saved sees no placement change, but the read replica still needs the new
+     * addresses.
+     */
+    @JsonProperty("masterAddressesChanged")
+    boolean masterAddressesChanged = false;
+  }
 
   @Inject
   protected EditKubernetesUniverse(
@@ -87,6 +123,14 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     if (isFirstTry) {
       // Verify the task params.
       verifyParams(UniverseOpType.EDIT);
+      Universe universe = getUniverse();
+      for (Cluster cluster : taskParams().clusters) {
+        Cluster current = universe.getCluster(cluster.uuid);
+        if (current != null && ManagedLoadBalancerUtil.isTurnedOnOrOff(current, cluster)) {
+          throw new PlatformServiceException(
+              BAD_REQUEST, "Managed load balancers are not supported for Kubernetes universes");
+        }
+      }
     }
   }
 
@@ -95,7 +139,26 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     addBasicPrecheckTasks();
     if (isFirstTry()) {
       createValidateDiskSizeOnEdit(universe);
+      validateStorageClassesOnEdit();
     }
+    if (universe.getUniverseDetails().getPrimaryCluster().isGeoPartitioned()
+        && universe.getUniverseDetails().getPrimaryCluster().userIntent.enableYSQL) {
+      Cluster primaryCluster = taskParams().getPrimaryCluster();
+      createTablespaceValidationOnRemoveTask(primaryCluster.uuid);
+    }
+  }
+
+  /**
+   * A read-replica-only edit carries no primary cluster, and run() copies it into the task params
+   * only after the freeze. Complete the checkpoint's target, or a rollback cannot rebuild it.
+   */
+  @Override
+  protected void captureStateTransitionDelta(
+      Universe universe,
+      UniverseDefinitionTaskParams beforeUDTP,
+      UniverseDefinitionTaskParams targetUDTP) {
+    addPrimaryClusterIfMissing(targetUDTP, beforeUDTP);
+    super.captureStateTransitionDelta(universe, beforeUDTP, targetUDTP);
   }
 
   @Override
@@ -112,6 +175,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           lockAndFreezeUniverseForUpdate(
               taskParams().expectedUniverseVersion,
               u -> setCommunicationPortsForNodes(false) /* Txn callback */);
+      // A YBC throttle update may run while this edit is failed, and a retry reuses the first
+      // params, so take the universe's ybcFlags on every run.
+      taskParams().copyYbcFlagsFrom(universe.getUniverseDetails());
 
       kubernetesStatus.startYBUniverseEventStatus(
           universe,
@@ -133,8 +199,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         primaryCluster = universeDetails.getPrimaryCluster();
       }
 
-      Provider provider =
-          Provider.getOrBadRequest(UUID.fromString(primaryCluster.userIntent.provider));
+      Provider provider = Util.getSingleProvider(primaryCluster);
 
       /* Steps for multi-cluster edit
       1) Compute masters with the new placement info.
@@ -156,9 +221,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       13) Remove the old masters and tservers.
       */
 
-      PlacementInfo primaryPI = primaryCluster.placementInfo;
+      PlacementInfo primaryPI = primaryCluster.getOverallPlacement();
       int numMasters = primaryCluster.userIntent.replicationFactor;
-      PlacementInfoUtil.selectNumMastersAZ(primaryPI, numMasters);
+      PlacementInfoUtil.selectNumMastersAZ(
+          primaryPI, numMasters, PlacementInfoUtil.getZonesForMasters(primaryCluster));
       KubernetesPlacement primaryPlacement =
           new KubernetesPlacement(primaryPI, /*isReadOnlyCluster*/ false);
 
@@ -176,7 +242,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       Cluster existingPrimaryCluster = universeDetails.getPrimaryCluster();
       PlacementInfo existingPrimaryPI = existingPrimaryCluster.placementInfo;
       int existingNumMasters = existingPrimaryCluster.userIntent.replicationFactor;
-      PlacementInfoUtil.selectNumMastersAZ(existingPrimaryPI, existingNumMasters);
+      PlacementInfoUtil.selectNumMastersAZ(
+          existingPrimaryPI,
+          existingNumMasters,
+          PlacementInfoUtil.getZonesForMasters(existingPrimaryCluster));
       KubernetesPlacement existingPrimaryPlacement =
           new KubernetesPlacement(existingPrimaryPI, /*isReadOnlyCluster*/ false);
       String existingMasterAddresses =
@@ -189,11 +258,6 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               universeDetails.communicationPorts.masterRpcPort,
               newNamingStyle);
 
-      // validate clusters
-      for (Cluster cluster : taskParams().clusters) {
-        Cluster currCluster = universeDetails.getClusterByUuid(cluster.uuid);
-        validateEditParams(cluster, currCluster);
-      }
       boolean primaryRFChange =
           universeDetails.getPrimaryCluster().userIntent.replicationFactor
               != primaryCluster.userIntent.replicationFactor;
@@ -214,6 +278,11 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               universeDetails.getPrimaryCluster(),
               masterAddresses,
               existingMasterAddresses);
+      if (mastersAddrChanged) {
+        updateRuntimeInfo(RuntimeInfo.class, info -> info.masterAddressesChanged = true);
+      } else {
+        mastersAddrChanged = getRuntimeInfo(RuntimeInfo.class).masterAddressesChanged;
+      }
       // Updating cluster in DB
       createUpdateUniverseIntentTask(taskParams().getPrimaryCluster());
 
@@ -225,23 +294,59 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         taskParams()
             .upsertCluster(
                 primaryCluster.userIntent,
+                primaryCluster.getPartitions(),
                 primaryCluster.placementInfo,
                 primaryCluster.uuid,
                 primaryCluster.clusterType);
       }
       // read cluster edit.
-      for (Cluster cluster : taskParams().clusters) {
-        if (cluster.clusterType == ClusterType.ASYNC) {
-          // Use new master addresses for editing read cluster.
-          editCluster(
-              universe,
-              cluster,
-              universeDetails.getClusterByUuid(cluster.uuid),
-              masterAddresses,
-              masterAddresses /* existingMasterAddresses */,
-              mastersAddrChanged);
+      Cluster taskParamsAsyncCluster =
+          CollectionUtils.isNotEmpty(taskParams().getReadOnlyClusters())
+              ? taskParams().getReadOnlyClusters().get(0)
+              : null;
+      Cluster asyncCluster =
+          taskParamsAsyncCluster != null
+              ? taskParamsAsyncCluster
+              : (CollectionUtils.isNotEmpty(universe.getUniverseDetails().getReadOnlyClusters())
+                  ? universe.getUniverseDetails().getReadOnlyClusters().get(0)
+                  : null);
+      ExposingServiceState exposingService =
+          taskParams().getPrimaryCluster().userIntent.enableExposingService;
+      boolean asyncExposingServiceChanged =
+          asyncCluster != null
+              && universeDetails.getClusterByUuid(asyncCluster.uuid)
+                      .userIntent
+                      .enableExposingService
+                  != exposingService;
+      if (taskParamsAsyncCluster != null
+          || (asyncCluster != null && (mastersAddrChanged || asyncExposingServiceChanged))) {
+        // The client does not have to pass the read cluster either, but the tasks that update
+        // its pods read it from taskParams.
+        Cluster taskAsyncCluster =
+            taskParamsAsyncCluster != null
+                ? taskParamsAsyncCluster
+                : taskParams()
+                    .upsertCluster(
+                        asyncCluster.userIntent,
+                        asyncCluster.getPartitions(),
+                        asyncCluster.placementInfo,
+                        asyncCluster.uuid,
+                        asyncCluster.clusterType);
+        if (asyncExposingServiceChanged) {
+          taskAsyncCluster.userIntent = taskAsyncCluster.userIntent.clone();
+          taskAsyncCluster.userIntent.enableExposingService = exposingService;
+        }
+        // Use new master addresses for editing read cluster.
+        editCluster(
+            universe,
+            asyncCluster,
+            universeDetails.getClusterByUuid(asyncCluster.uuid),
+            masterAddresses,
+            masterAddresses /* existingMasterAddresses */,
+            mastersAddrChanged);
+        if (taskParamsAsyncCluster != null || asyncExposingServiceChanged) {
           // Updating cluster in DB
-          createUpdateUniverseIntentTask(cluster);
+          createUpdateUniverseIntentTask(taskAsyncCluster);
         }
       }
 
@@ -330,29 +435,32 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
 
     KubernetesPlacement newPlacement = new KubernetesPlacement(newPI, isReadOnlyCluster),
         curPlacement = new KubernetesPlacement(curPI, isReadOnlyCluster);
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(newIntent.provider));
+    Provider provider = Util.getSingleProvider(primaryCluster);
     boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
     boolean newNamingStyle = taskParams().useNewHelmNamingStyle;
 
-    // Update disk size if there is a change
-    boolean tserverDiskSizeChanged =
-        !curIntent.deviceInfo.volumeSize.equals(newIntent.deviceInfo.volumeSize);
-    boolean masterDiskSizeChanged =
-        !(curIntent.masterDeviceInfo == null)
-            && !curIntent.masterDeviceInfo.volumeSize.equals(newIntent.masterDeviceInfo.volumeSize);
-    if (tserverDiskSizeChanged || masterDiskSizeChanged) {
-      if (tserverDiskSizeChanged) {
-        log.info(
-            "Creating task for tserver disk size change from {} to {}",
-            curIntent.deviceInfo.volumeSize,
-            newIntent.deviceInfo.volumeSize);
-      }
-      if (masterDiskSizeChanged) {
-        log.info(
-            "Creating task for master disk size change from {} to {}",
-            curIntent.masterDeviceInfo.volumeSize,
-            newIntent.masterDeviceInfo.volumeSize);
-      }
+    Map<UUID, Set<NodeDetails>> mastersToAddAzMap =
+        getPodsToAdd(newPlacement, curPlacement, ServerType.MASTER, isMultiAZ, isReadOnlyCluster);
+    Map<UUID, Set<NodeDetails>> mastersToRemoveAzMap =
+        getPodsToRemove(
+            newPlacement, curPlacement, ServerType.MASTER, universe, isMultiAZ, isReadOnlyCluster);
+    Map<UUID, Set<NodeDetails>> tserversToAddAzMap =
+        getPodsToAdd(newPlacement, curPlacement, ServerType.TSERVER, isMultiAZ, isReadOnlyCluster);
+    Map<UUID, Set<NodeDetails>> tserversToRemoveAzMap =
+        getPodsToRemove(
+            newPlacement, curPlacement, ServerType.TSERVER, universe, isMultiAZ, isReadOnlyCluster);
+
+    Set<UUID> fullMoveMasterAZs =
+        Sets.intersection(mastersToAddAzMap.keySet(), mastersToRemoveAzMap.keySet());
+    Set<UUID> fullMoveTserverAZs =
+        Sets.intersection(tserversToAddAzMap.keySet(), tserversToRemoveAzMap.keySet());
+
+    Map<UUID, Pair<Boolean, Boolean>> azToDiskSizeChangeMap =
+        canResizeDisk(
+            curPlacement, newPlacement, newIntent, curIntent, taskParams().nodeDetailsSet);
+    if (!azToDiskSizeChangeMap.isEmpty()) {
+      // Rollback checkpoint: resizing existing pods' disks mutates running servers.
+      createMarkRollbackUnsafeTaskOnce();
       createResizeDiskTask(
           universe.getName(),
           curPlacement,
@@ -363,20 +471,25 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           newNamingStyle,
           universe.isYbcEnabled(),
           ybcManager.getStableYbcVersion(),
-          tserverDiskSizeChanged,
-          masterDiskSizeChanged,
-          supportsNonRestartGflagsUpgrade /* usePreviousGflagsChecksum */);
+          azToDiskSizeChangeMap,
+          supportsNonRestartGflagsUpgrade /* usePreviousGflagsChecksum */,
+          fullMoveMasterAZs,
+          fullMoveTserverAZs);
     }
 
     boolean restartAllPods = false;
     boolean instanceTypeChanged = false;
     // TODO Support overriden instance types
     if (!confGetter.getGlobalConf(GlobalConfKeys.usek8sCustomResources)) {
-      if (!curIntent.instanceType.equals(newIntent.instanceType)) {
+      if (!Objects.equals(
+          curIntent.getBaseInstanceType(provider.getUuid()),
+          newIntent.getBaseInstanceType(provider.getUuid()))) {
         List<String> masterResourceChangeInstances = Arrays.asList("dev", "xsmall");
         // If the instance type changed from dev/xsmall to anything else,
         // master resources will also change.
-        if (!isReadOnlyCluster && masterResourceChangeInstances.contains(curIntent.instanceType)) {
+        if (!isReadOnlyCluster
+            && masterResourceChangeInstances.contains(
+                curIntent.getBaseInstanceType(provider.getUuid()))) {
           restartAllPods = true;
         }
         instanceTypeChanged = true;
@@ -408,42 +521,54 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         restartAllPods = true;
       }
     }
-    Set<NodeDetails> mastersToAdd =
-        getPodsToAdd(
-            newPlacement.masters,
-            curPlacement.masters,
-            ServerType.MASTER,
-            isMultiAZ,
-            isReadOnlyCluster);
-    Set<NodeDetails> mastersToRemove =
-        getPodsToRemove(
-            newPlacement.masters,
-            curPlacement.masters,
-            ServerType.MASTER,
-            universe,
-            isMultiAZ,
-            isReadOnlyCluster);
-    Set<NodeDetails> tserversToAdd =
-        getPodsToAdd(
-            newPlacement.tservers,
-            curPlacement.tservers,
-            ServerType.TSERVER,
-            isMultiAZ,
-            isReadOnlyCluster);
-    Set<NodeDetails> tserversToRemove =
-        getPodsToRemove(
-            newPlacement.tservers,
-            curPlacement.tservers,
-            ServerType.TSERVER,
-            universe,
-            isMultiAZ,
-            isReadOnlyCluster);
 
     PlacementInfo activeZones = new PlacementInfo();
     for (UUID currAZs : curPlacement.configs.keySet()) {
       PlacementInfoUtil.addPlacementZone(currAZs, activeZones);
     }
 
+    // There are 2 cases to handle:
+    // 1. When net new AZ is added/deleted: Pods in these AZs are only in ToBeAdded/ToBeDeleted
+    //    state. For this, we will follow the "handle all in once" strategy. This means, all pods
+    //    are created once, we wait for data migration, finally all pods are removed at once.
+    // 2. For full move case: Pods in these AZs are in both ToBeAdded/ToBeDeleted state.
+    //    This means, the existing pods should be removed and should be replaced by new pods. Note
+    //    that the number of pods to be removed and re-added can be distinct, and the full move
+    // logic
+    //    handles this case. The full move logic supports batching.
+
+    // The flow in general is:
+    //  1. Add non-full move master pods( AZs not undergoing full move ).
+    //  2. Full move:
+    //        a. Perform full move on master pods( AZs undergoing full move ).
+    //        b. Perform full move on tserver pods( adding new + deleting old pods ).
+    //        c. Perform data migration, master address update, deleting old pods for AZs
+    //           undergoing full move.
+    //  4. Add non-full move tserver pods.
+    //  5. Data migration.
+    //  6. Delete old pods.
+
+    // Non-full move AZs handling
+    BiFunction<Map<UUID, Set<NodeDetails>>, Set<UUID>, Set<NodeDetails>>
+        nonFullMoveAZsPodsBiFunction =
+            (podsToAzMap, skipAZs) ->
+                podsToAzMap.entrySet().stream()
+                    .filter(e -> CollectionUtils.isEmpty(skipAZs) || !skipAZs.contains(e.getKey()))
+                    .flatMap(e -> e.getValue().stream())
+                    .collect(Collectors.toSet());
+    Set<NodeDetails> mastersToAdd =
+        nonFullMoveAZsPodsBiFunction.apply(mastersToAddAzMap, fullMoveMasterAZs);
+    Set<NodeDetails> mastersToRemove =
+        nonFullMoveAZsPodsBiFunction.apply(mastersToRemoveAzMap, fullMoveMasterAZs);
+    Set<NodeDetails> tserversToAdd =
+        nonFullMoveAZsPodsBiFunction.apply(tserversToAddAzMap, fullMoveTserverAZs);
+    Set<NodeDetails> tserversToRemove =
+        nonFullMoveAZsPodsBiFunction.apply(tserversToRemoveAzMap, fullMoveTserverAZs);
+
+    masterAddressesChanged =
+        masterAddressesChanged
+            || CollectionUtils.isNotEmpty(mastersToAdd)
+            || CollectionUtils.isNotEmpty(fullMoveMasterAZs);
     if (!mastersToAdd.isEmpty()) {
       // Bring up new masters and update the configs.
       // No need to check mastersToRemove as total number of masters is invariant.
@@ -452,25 +577,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       // storing a filtered list of uninitialized masters. Note: 'mastersToAdd'
       // is not modified directly to maintain control flow for downstream code.
 
-      Set<NodeDetails> newMasters = new HashSet<>(mastersToAdd); // Make a copy
-      // Filter the copy only on a retry.
-      if (!isFirstTry()) {
-        Set<NodeDetails> toRemove = new HashSet<>();
-        for (NodeDetails node : newMasters) {
-          if (node.cloudInfo == null) {
-            // We didn't even bring this node up yet,
-            // so no need to check ChangeMasterConfigDone.
-            continue;
-          }
-          String ipToUse = node.cloudInfo.private_ip;
-          boolean alreadyAdded = isChangeMasterConfigDone(universe, node, true, ipToUse);
-          if (alreadyAdded) {
-            toRemove.add(node);
-          }
-        }
-        newMasters.removeAll(toRemove);
-      }
-      masterAddressesChanged = true;
+      Set<NodeDetails> newMasters = filterMastersToAdd(mastersToAdd, universe);
       // Start new masters in shell mode with empty masterAddresses.
       startNewPods(
           universe.getName(),
@@ -483,11 +590,87 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           curPlacement,
           false /* enableYbc */,
           /* Use previous gflags checksum only if can use and no pod restart is required */
-          supportsNonRestartGflagsUpgrade && !restartAllPods /* usePreviousGflagsChecksum */);
+          supportsNonRestartGflagsUpgrade && !restartAllPods /* usePreviousGflagsChecksum */,
+          fullMoveMasterAZs);
 
       // Update master addresses to the latest required ones,
       // We use the original unfiltered mastersToAdd which is determined from pi.
+      // Rollback checkpoint: moving masters mutates the existing master quorum.
+      createMarkRollbackUnsafeTaskOnce();
       createMoveMasterTasks(new ArrayList<>(mastersToAdd), new ArrayList<>(mastersToRemove));
+    }
+
+    if (CollectionUtils.isNotEmpty(fullMoveMasterAZs)
+        || CollectionUtils.isNotEmpty(fullMoveTserverAZs)) {
+      // Rollback checkpoint: a full move replaces existing pods and deletes their PVCs.
+      createMarkRollbackUnsafeTaskOnce();
+      if (CollectionUtils.isNotEmpty(fullMoveMasterAZs)) {
+        // Ybc is not present on master-only nodes currently
+        createFullMoveTasks(
+            universe,
+            curPlacement,
+            newPlacement,
+            fullMoveTserverAZs,
+            fullMoveMasterAZs,
+            ServerType.MASTER,
+            curIntent,
+            newIntent,
+            isReadOnlyCluster,
+            newNamingStyle,
+            masterAddresses,
+            false /* enableYbc */,
+            null /* ybcSoftwareVersion */);
+      }
+      if (CollectionUtils.isNotEmpty(fullMoveTserverAZs)) {
+        createFullMoveTasks(
+            universe,
+            curPlacement,
+            newPlacement,
+            fullMoveTserverAZs,
+            fullMoveMasterAZs,
+            ServerType.TSERVER,
+            curIntent,
+            newIntent,
+            isReadOnlyCluster,
+            newNamingStyle,
+            masterAddresses,
+            universe.isYbcEnabled(),
+            ybcManager.getStableYbcVersion());
+      }
+      if (CollectionUtils.isNotEmpty(fullMoveMasterAZs) || !mastersToAdd.isEmpty()) {
+        BiFunction<Map<UUID, Set<NodeDetails>>, Set<UUID>, Set<NodeDetails>>
+            fullMoveAZsPodsBiFunction =
+                (podsToAzMap, filterAZs) ->
+                    podsToAzMap.entrySet().stream()
+                        .filter(e -> filterAZs.contains(e.getKey()))
+                        .flatMap(e -> e.getValue().stream())
+                        .collect(Collectors.toSet());
+        Set<NodeDetails> fullMoveMastersToAdd =
+            fullMoveAZsPodsBiFunction.apply(mastersToAddAzMap, fullMoveMasterAZs);
+        Set<NodeDetails> fullMoveMastersToRemove =
+            fullMoveAZsPodsBiFunction.apply(mastersToRemoveAzMap, fullMoveMasterAZs);
+        Set<NodeDetails> fullMoveTserversToAdd =
+            fullMoveAZsPodsBiFunction.apply(tserversToAddAzMap, fullMoveTserverAZs);
+        Set<NodeDetails> fullMoveTserversToRemove =
+            fullMoveAZsPodsBiFunction.apply(tserversToRemoveAzMap, fullMoveTserverAZs);
+        Set<UUID> skipMasterAZs =
+            Sets.difference(newPlacement.placementInfo.getAllAZUUIDs(), fullMoveMasterAZs);
+        Set<UUID> skipTserverAZs =
+            Sets.difference(newPlacement.placementInfo.getAllAZUUIDs(), fullMoveTserverAZs);
+        // Create master address update task for all full move AZ pods.
+        createMasterAddressesUpdateTask(
+            universe.getUniverseUUID(),
+            newCluster,
+            newPlacement,
+            masterAddresses,
+            fullMoveMastersToAdd,
+            fullMoveMastersToRemove,
+            fullMoveTserversToAdd,
+            fullMoveTserversToRemove,
+            skipMasterAZs,
+            skipTserverAZs,
+            false /* includeUniverseNodes */);
+      }
     }
 
     // If master address changed and cannot use non-restart flow,
@@ -510,7 +693,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           universe.isYbcEnabled(),
           /* Use previous gflags checksum only if can use and no pod restart is required */
           supportsNonRestartGflagsUpgrade
-              && !(restartAllPods || instanceTypeChanged) /* usePreviousGflagsChecksum */);
+              && !(restartAllPods || instanceTypeChanged) /* usePreviousGflagsChecksum */,
+          fullMoveTserverAZs);
 
       if (universe.isYbcEnabled()) {
         if (!universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()) {
@@ -529,6 +713,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       }
     }
 
+    // Rollback checkpoint: the placement update on the master leader starts data migration /
+    // blacklisting of existing tservers (mirrors the VM EditUniverse checkpoint before
+    // createPlacementInfoTask). New-pod scale-up above stays in the safe window.
+    createMarkRollbackUnsafeTaskOnce();
     // Update the blacklist servers on master leader.
     createPlacementInfoTask(tserversToRemove, taskParams().clusters)
         .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
@@ -542,6 +730,12 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         && confGetter.getConfForScope(universe, UniverseConfKeys.waitForLbForAddedNodes)) {
       // If tservers have been added, we wait for the load to balance.
       createWaitForLoadBalanceTask().setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+    }
+
+    if (newCluster.isGeoPartitioned() && newCluster.userIntent.enableYSQL) {
+      // Currently we rely on user to modify partitions correctly after doing edit.
+      // So we don't check tablespace placement, only the existence.
+      createTablespacesTasks(newCluster.getPartitions(), true);
     }
 
     // Handle Namespaced services ownership change/delete
@@ -564,6 +758,13 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
 
     // Now roll all the old pods that haven't been removed and aren't newly added.
     // This will update the master addresses as well as the instance type changes.
+    // A HELM_UPGRADE re-renders the whole per-AZ release (both the master and tserver
+    // StatefulSets), so the storage stanza it generates must reflect the target device info -
+    // which is what the cluster has already converged to after the disk-resize / move steps above.
+    // If we let it render the still-stale persisted intent, Kubernetes rejects the resulting
+    // immutable volumeClaimTemplates update on the (master) StatefulSet. Passing the "use new
+    // device info" flags keeps the rendered storage in sync with the live StatefulSets. Full-move
+    // AZs are excluded via skipAZs, so this only affects the in-place edited AZs.
     if (restartAllPods) {
       upgradePodsTask(
           universe.getName(),
@@ -581,7 +782,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           ybcManager.getStableYbcVersion(),
           PodUpgradeParams.DEFAULT,
           null /* ysqlMajorVersionUpgradeState */,
-          null /* rootCAUUID */);
+          null /* rootCAUUID */,
+          fullMoveMasterAZs,
+          true /* useNewMasterDeviceInfo */,
+          true /* useNewTserverDeviceInfo */);
 
       upgradePodsTask(
           universe.getName(),
@@ -599,7 +803,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           ybcManager.getStableYbcVersion(),
           PodUpgradeParams.DEFAULT,
           null /* ysqlMajorVersionUpgradeState */,
-          null /* rootCAUUID */);
+          null /* rootCAUUID */,
+          fullMoveTserverAZs,
+          true /* useNewMasterDeviceInfo */,
+          true /* useNewTserverDeviceInfo */);
     } else if (instanceTypeChanged) {
       upgradePodsTask(
           universe.getName(),
@@ -617,19 +824,54 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           ybcManager.getStableYbcVersion(),
           PodUpgradeParams.DEFAULT,
           null /* ysqlMajorVersionUpgradeState */,
-          null /* rootCAUUID */);
+          null /* rootCAUUID */,
+          fullMoveTserverAZs,
+          true /* useNewMasterDeviceInfo */,
+          true /* useNewTserverDeviceInfo */);
     } else if (masterAddressesChanged) {
       // Update master_addresses flag on Master
       // and tserver_master_addrs flag on tserver without restart.
+      // Here, skipMasters and skipTservers refer to nodes where master address change
+      // should not apply. It should include all removed nodes( irrespective of full move/edit ).
+      Set<NodeDetails> skipMasters =
+          mastersToRemoveAzMap.entrySet().stream()
+              .flatMap(e -> e.getValue().stream())
+              .collect(Collectors.toSet());
+      Set<NodeDetails> skipTservers =
+          tserversToRemoveAzMap.entrySet().stream()
+              .flatMap(e -> e.getValue().stream())
+              .collect(Collectors.toSet());
       createMasterAddressesUpdateTask(
           universe.getUniverseUUID(),
           newCluster,
           newPlacement,
           masterAddresses,
           mastersToAdd,
-          mastersToRemove,
+          skipMasters,
           tserversToAdd,
-          tserversToRemove);
+          skipTservers,
+          fullMoveMasterAZs,
+          fullMoveTserverAZs,
+          true /* includeUniverseNodes */);
+    } else if (primaryCluster.userIntent.enableExposingService != curIntent.enableExposingService) {
+      // Every release renders the primary cluster's expose service setting. This creates or
+      // deletes the LoadBalancer services without restarting pods.
+      upgradePodsNonRestart(
+          universe.getName(),
+          newPlacement,
+          masterAddresses,
+          isReadOnlyCluster ? ServerType.TSERVER : ServerType.EITHER,
+          newIntent.ybSoftwareVersion,
+          universeOverrides,
+          azOverrides,
+          newNamingStyle,
+          isReadOnlyCluster,
+          universe.isYbcEnabled(),
+          ybcManager.getStableYbcVersion(),
+          null /* ysqlMajorVersionUpgradeState */,
+          null /* rootCAUUID */,
+          fullMoveMasterAZs,
+          fullMoveTserverAZs);
     }
 
     // If tservers have been removed, check if some deployments need to be completely
@@ -650,20 +892,16 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           newNamingStyle,
           universe.isYbcEnabled(),
           /* Will use checksum after last modification, so safe to use */
-          supportsNonRestartGflagsUpgrade /* usePreviousGflagsChecksum */);
-      Duration sleepBeforeStart =
-          confGetter.getConfForScope(
-              universe, UniverseConfKeys.ybEditWaitDurationBeforeBlacklistClear);
-      if (sleepBeforeStart.compareTo(Duration.ZERO) > 0) {
-        createWaitForDurationSubtask(universe, sleepBeforeStart)
-            .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
-      }
+          supportsNonRestartGflagsUpgrade /* usePreviousGflagsChecksum */,
+          fullMoveTserverAZs);
+    }
 
-      createModifyBlackListTask(
-              null /* addNodes */,
-              new ArrayList<>(tserversToRemove) /* removeNodes */,
-              false /* isLeaderBlacklist */)
-          .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+    // Clear blacklist
+    if (!tserversToRemove.isEmpty() || CollectionUtils.isNotEmpty(fullMoveTserverAZs)) {
+      // Clear blacklist for all pods
+      Set<NodeDetails> removedTservers =
+          nonFullMoveAZsPodsBiFunction.apply(tserversToRemoveAzMap, null /* fullMoveAZs */);
+      createClearTserverBlacklistTasks(universe, new ArrayList<>(removedTservers));
     }
 
     // Update the universe to the new state.
@@ -672,34 +910,40 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         KubernetesCommandExecutor.CommandType.POD_INFO,
         newPI,
         isReadOnlyCluster);
-    if (!tserversToAdd.isEmpty()) {
+    if (!tserversToAdd.isEmpty() || CollectionUtils.isNotEmpty(fullMoveTserverAZs)) {
       installThirdPartyPackagesTaskK8s(
-          universe, InstallThirdPartySoftwareK8s.SoftwareUpgradeType.JWT_JWKS);
+          universe, InstallThirdPartySoftwareK8s.SoftwareUpgradeType.JWT_JWKS, taskParams());
     }
 
-    if (!mastersToAdd.isEmpty()) {
+    if (masterAddressesChanged) {
       // Update the master addresses on the target universes whose source universe belongs to
       // this task.
       createXClusterConfigUpdateMasterAddressesTask();
     }
 
-    return !mastersToAdd.isEmpty();
+    return masterAddressesChanged;
   }
 
-  private void validateEditParams(Cluster newCluster, Cluster curCluster) {
-    // Move this logic to UniverseDefinitionTaskBase.
-    String newProviderStr = newCluster.userIntent.provider;
-    String currProviderStr = curCluster.userIntent.provider;
-
-    if (!newProviderStr.equals(currProviderStr)) {
-      String msg =
-          String.format(
-              "Provider can't change during editing of the universe. "
-                  + "Expected provider %s but found %s for cluster type: %s",
-              currProviderStr, newProviderStr, newCluster.clusterType);
-      log.error(msg);
-      throw new IllegalArgumentException(msg);
+  private Set<NodeDetails> filterMastersToAdd(Set<NodeDetails> mastersToAdd, Universe universe) {
+    Set<NodeDetails> newMasters = new HashSet<>(mastersToAdd);
+    // Filter the copy only on a retry.
+    if (!isFirstTry()) {
+      Set<NodeDetails> toRemove = new HashSet<>();
+      for (NodeDetails node : newMasters) {
+        if (node.cloudInfo == null) {
+          // We didn't even bring this node up yet,
+          // so no need to check ChangeMasterConfigDone.
+          continue;
+        }
+        String ipToUse = node.cloudInfo.private_ip;
+        boolean alreadyAdded = isChangeMasterConfigDone(universe, node, true, ipToUse);
+        if (alreadyAdded) {
+          toRemove.add(node);
+        }
+      }
+      newMasters.removeAll(toRemove);
     }
+    return newMasters;
   }
 
   /*
@@ -745,7 +989,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       Set<NodeDetails> mastersToAdd,
       Set<NodeDetails> mastersToRemove,
       Set<NodeDetails> tserversToAdd,
-      Set<NodeDetails> tserversToRemove) {
+      Set<NodeDetails> tserversToRemove,
+      Set<UUID> skipMasterAZs,
+      Set<UUID> skipTserverAZs,
+      boolean includeUniverseNodes) {
     Supplier<String> masterAddressesSupplier = () -> masterAddresses;
     Universe universe = Universe.getOrBadRequest(universeUUID);
     Cluster curPrimaryCluster = universe.getUniverseDetails().getPrimaryCluster();
@@ -761,8 +1008,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     Set<NodeDetails> tserversToModify =
         Stream.concat(
                 tserversToAdd.stream(),
-                universe.getUniverseDetails().getNodesInCluster(newCluster.uuid).stream()
-                    .filter(n -> n.isTserver))
+                includeUniverseNodes
+                    ? universe.getUniverseDetails().getNodesInCluster(newCluster.uuid).stream()
+                        .filter(n -> n.isTserver)
+                    : Stream.empty())
             .filter(n -> !tserversToRemove.contains(n))
             .collect(Collectors.toSet());
     if (!isReadOnlyCluster) {
@@ -777,33 +1026,43 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           taskParams().useNewHelmNamingStyle,
           isReadOnlyCluster,
           universe.isYbcEnabled(),
-          ybcManager.getStableYbcVersion());
+          ybcManager.getStableYbcVersion(),
+          null /* ysqlMajorVersionUpgradeState */,
+          null /* rootCAUUID */,
+          skipMasterAZs,
+          skipTserverAZs);
 
       Set<NodeDetails> mastersToModify =
           Stream.concat(
                   mastersToAdd.stream(),
-                  universe.getUniverseDetails().getNodesInCluster(newCluster.uuid).stream()
-                      .filter(n -> n.isMaster))
+                  includeUniverseNodes
+                      ? universe.getUniverseDetails().getNodesInCluster(newCluster.uuid).stream()
+                          .filter(n -> n.isMaster)
+                      : Stream.empty())
               .filter(n -> !mastersToRemove.contains(n))
               .collect(Collectors.toSet());
       // Set flag in memory for master
-      createSetFlagInMemoryTasks(
-          mastersToModify,
-          ServerType.MASTER,
-          (node, params) -> {
-            params.force = true;
-            params.updateMasterAddrs = true;
-            params.masterAddrsOverride = masterAddressesSupplier;
-          });
+      if (CollectionUtils.isNotEmpty(mastersToModify)) {
+        createSetFlagInMemoryTasks(
+            mastersToModify,
+            ServerType.MASTER,
+            (node, params) -> {
+              params.force = true;
+              params.updateMasterAddrs = true;
+              params.masterAddrsOverride = masterAddressesSupplier;
+            });
+      }
       // Set flag in memory for tserver
-      createSetFlagInMemoryTasks(
-          tserversToModify,
-          ServerType.TSERVER,
-          (node, params) -> {
-            params.force = true;
-            params.updateMasterAddrs = true;
-            params.masterAddrsOverride = masterAddressesSupplier;
-          });
+      if (CollectionUtils.isNotEmpty(tserversToModify)) {
+        createSetFlagInMemoryTasks(
+            tserversToModify,
+            ServerType.TSERVER,
+            (node, params) -> {
+              params.force = true;
+              params.updateMasterAddrs = true;
+              params.masterAddrsOverride = masterAddressesSupplier;
+            });
+      }
     } else {
       upgradePodsNonRestart(
           universe.getName(),
@@ -816,17 +1075,23 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           taskParams().useNewHelmNamingStyle,
           isReadOnlyCluster,
           universe.isYbcEnabled(),
-          ybcManager.getStableYbcVersion());
+          ybcManager.getStableYbcVersion(),
+          null /* ysqlMajorVersionUpgradeState */,
+          null /* rootCAUUID */,
+          skipMasterAZs,
+          skipTserverAZs);
 
       // Set flag in memory for tserver
-      createSetFlagInMemoryTasks(
-          tserversToModify,
-          ServerType.TSERVER,
-          (node, params) -> {
-            params.force = true;
-            params.updateMasterAddrs = true;
-            params.masterAddrsOverride = masterAddressesSupplier;
-          });
+      if (CollectionUtils.isNotEmpty(tserversToModify)) {
+        createSetFlagInMemoryTasks(
+            tserversToModify,
+            ServerType.TSERVER,
+            (node, params) -> {
+              params.force = true;
+              params.updateMasterAddrs = true;
+              params.masterAddrsOverride = masterAddressesSupplier;
+            });
+      }
     }
   }
 
@@ -843,7 +1108,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       KubernetesPlacement newPlacement,
       KubernetesPlacement currPlacement,
       boolean enableYbc,
-      boolean usePreviousGflagsChecksum) {
+      boolean usePreviousGflagsChecksum,
+      Set<UUID> skipAZs) {
     createPodsTask(
         universeName,
         newPlacement,
@@ -853,7 +1119,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         activeZones,
         isReadOnlyCluster,
         enableYbc,
-        usePreviousGflagsChecksum);
+        usePreviousGflagsChecksum,
+        skipAZs);
 
     createSingleKubernetesExecutorTask(
         universeName,
@@ -871,6 +1138,689 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     createSwamperTargetUpdateTask(false /* removeFile */);
   }
 
+  /**
+   * Create subtasks for full move operation within AZs. This supports batched full move for tserver
+   * pods.
+   *
+   * <p>Creates the following subtasks for each batch iteration (for both MASTER and TSERVER):
+   *
+   * <ul>
+   *   <li>Full Move Helm Upgrade - Creates new pods via helm upgrade with full move params
+   *   <li>Wait for Pods (Pre-Delete) - Waits for pods to be ready before deletion
+   *   <li>Check Node Safe to Delete - Validates nodes are safe to delete
+   *   <li>Pod Delete Helm Upgrade - Deletes old pods via helm upgrade
+   *   <li>Wait for Pods (Post-Delete) - Waits for pods after deletion
+   *   <li>POD_INFO - Updates pod information
+   *   <li>Transfer XCluster Certs - Copies certificates for xcluster replication
+   *   <li>Wait for Servers - Waits for servers to be ready
+   *   <li>Swamper Target Update - Updates monitoring targets
+   * </ul>
+   *
+   * <p>Additional subtasks for MASTER:
+   *
+   * <ul>
+   *   <li>Move Master Tasks - Updates master configuration (add/remove masters)
+   * </ul>
+   *
+   * <p>Additional subtasks for TSERVER:
+   *
+   * <ul>
+   *   <li>Install YBC - Installs YBC on newly added pods (if YBC is enabled)
+   *   <li>Wait for YBC Server - Waits for YBC server to be ready
+   *   <li>Placement Info Task - Updates blacklist on master leader
+   *   <li>Wait for Data Move - Waits for data migration to complete
+   *   <li>Wait for Load Balance - Waits for load balancing (if configured)
+   * </ul>
+   *
+   * <p>Final subtasks (after all batches):
+   *
+   * <ul>
+   *   <li>Final Helm Upgrade - Applies new placement and device info to new StatefulSet
+   *   <li>Garbage Collect Master Volumes - Deletes unused master PVCs (MASTER only, primary cluster
+   *       only)
+   * </ul>
+   *
+   * @param universe The universe being edited
+   * @param curPlacement Current Kubernetes placement configuration
+   * @param newPlacement New Kubernetes placement configuration
+   * @param tsFullMoveAZs Set of AZ UUIDs undergoing full move for tservers
+   * @param masterFullMoveAZs Set of AZ UUIDs undergoing full move for masters
+   * @param serverType Server type (MASTER or TSERVER)
+   * @param curIntent Current user intent
+   * @param newIntent New user intent
+   * @param isReadOnlyCluster Whether this is a read-only cluster
+   * @param newNamingStyle Whether to use new helm naming style
+   * @param masterAddresses Master addresses string
+   * @param enableYbc Whether YBC is enabled
+   * @param ybcSoftwareVersion YBC software version
+   */
+  protected void createFullMoveTasks(
+      Universe universe,
+      KubernetesPlacement curPlacement,
+      KubernetesPlacement newPlacement,
+      Set<UUID> tsFullMoveAZs,
+      Set<UUID> masterFullMoveAZs,
+      ServerType serverType,
+      UserIntent curIntent,
+      UserIntent newIntent,
+      boolean isReadOnlyCluster,
+      boolean newNamingStyle,
+      String masterAddresses,
+      boolean enableYbc,
+      String ybcSoftwareVersion) {
+    String universeName = universe.getName();
+    Cluster primaryCluster = taskParams().getPrimaryCluster();
+    if (primaryCluster == null) {
+      primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
+    }
+    UUID clusterUUID =
+        isReadOnlyCluster ? taskParams().getReadOnlyClusters().get(0).uuid : primaryCluster.uuid;
+    Provider provider =
+        isReadOnlyCluster
+            ? Util.getSingleProvider(taskParams().getReadOnlyClusters().get(0))
+            : Util.getSingleProvider(primaryCluster);
+    boolean isMultiAz = PlacementInfoUtil.isMultiAZ(provider);
+    String nodePrefix = taskParams().nodePrefix;
+
+    Map<UUID, Integer> serversToUpdate =
+        (serverType == ServerType.TSERVER ? newPlacement.tservers : newPlacement.masters)
+            .entrySet().stream()
+                .filter(
+                    e ->
+                        (serverType == ServerType.TSERVER ? tsFullMoveAZs : masterFullMoveAZs)
+                            .contains(e.getKey()))
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+
+    Map<String, Object> universeOverrides =
+        HelmUtils.convertYamlToMap(primaryCluster.userIntent.universeOverrides);
+    Map<String, String> azsOverrides = primaryCluster.userIntent.azOverrides;
+
+    int batchSize = 0; // Batch size for master will be 0
+    if (serverType == ServerType.TSERVER) {
+      batchSize =
+          runtimeConfigFactory
+              .forUniverse(getUniverse())
+              .getInt(UniverseConfKeys.fullMoveRollBatchSize.getKey());
+    }
+
+    // Map of <Integer, SubTaskGroup> and <Integer, List> is done to add support
+    // for grouping various subtasks in such a way that we can support batching.
+    // All same index items will be grouped in the same SubTaskGroup kind.
+    Map<Integer, List<NodeDetails>> serversToAddPerSubtaskGroupMap = new HashMap<>();
+    Map<Integer, List<NodeDetails>> serversToRemovePerSubtaskGroupMap = new HashMap<>();
+    Map<Integer, List<String>> podNamesToAddPerSubtaskGroupMap = new HashMap<>();
+    Map<Integer, List<String>> podNamesToRemovePerSubtaskGroupMap = new HashMap<>();
+    Map<Integer, SubTaskGroup> fullMoveSubTaskGroupsMap = new HashMap<>();
+    Map<Integer, SubTaskGroup> podsDeleteSubTaskGroupsMap = new HashMap<>();
+    Map<Integer, SubTaskGroup> waitForPodsPreDeleteSubTaskGroupsMap = new HashMap<>();
+    Map<Integer, SubTaskGroup> waitForPodsPostDeleteSubTaskGroupsMap = new HashMap<>();
+    SubTaskGroup pvcDeletes =
+        createSubTaskGroup(
+            KubernetesCommandExecutor.CommandType.VOLUME_DELETE_SHELL_MODE_MASTER
+                .getSubTaskGroupName());
+    pvcDeletes.setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers);
+    SubTaskGroup helmUpgrades =
+        createSubTaskGroup(
+            KubernetesCommandExecutor.CommandType.HELM_UPGRADE.getSubTaskGroupName());
+    helmUpgrades.setSubTaskGroupType(SubTaskGroupType.HelmUpgrade);
+
+    // Only generate the list of subtasks and pods to add/remove in each iteration across AZs.
+    // Adding to running task is done later as we need to handle group some subtasks together.
+    // Flow for subtasks generation:
+    //  1. For each AZ:
+    //        a. Run replicas iterator which returns pods to remove from old STS, add to new STS.
+    //        b. Create full move params from pods to add( do not remove pods yet ).
+    //        c. Add full move subtask to current index. Add same index subtasks will run together.
+    //        d. Collect pods to add, pods to remove in this interation to be used later.
+    //        e. Create subtask to delete pods in batch.
+    //  2. After collecting all batched pods, all pods belonging to same index across AZs are
+    //     processed together. This means, they will either be added to same subtask: Master change
+    //     config, WaitForYbcServer, CheckNodeSafeToDelete etc OR they will be put in the same
+    //     SubTaskGroup to be processed in parallel( Full Move, HelmUpgrade to delete etc ).
+    for (Entry<UUID, Integer> entry : serversToUpdate.entrySet()) {
+      UUID azUUID = entry.getKey();
+      String azCode = isMultiAz ? AvailabilityZone.get(azUUID).getCode() : null;
+
+      String azOverridesStr = "";
+      if (azsOverrides != null) {
+        azOverridesStr = azsOverrides.get(PlacementInfoUtil.getAZNameFromUUID(provider, azUUID));
+      }
+      Map<String, Object> azOverrides = HelmUtils.convertYamlToMap(azOverridesStr);
+
+      int newNumMasters = newPlacement.masters.getOrDefault(azUUID, 0);
+      int newNumTservers = newPlacement.tservers.getOrDefault(azUUID, 0);
+
+      int currNumMasters = curPlacement.masters.getOrDefault(azUUID, 0);
+      int currNumTservers = curPlacement.tservers.getOrDefault(azUUID, 0);
+
+      PlacementAZ newPlacementAZ = newPlacement.placementInfo.findByAZUUID(azUUID);
+      PlacementAZ oldPlacementAZ = curPlacement.placementInfo.findByAZUUID(azUUID);
+
+      // The DISK logic( params handling ) below is predicated on the fact that master is
+      // handled first
+      Integer tsOldDiskSize = null, masterOldDiskSize = null;
+      if (taskParams().getClusterByUuid(clusterUUID).getOriginalDiskSize() != null) {
+        int oldTsSize =
+            taskParams()
+                .getClusterByUuid(clusterUUID)
+                .getOriginalDiskSize()
+                .get(azUUID)
+                .get(ServerType.TSERVER);
+        int oldMasterSize =
+            taskParams()
+                .getClusterByUuid(clusterUUID)
+                .getOriginalDiskSize()
+                .get(azUUID)
+                .get(ServerType.MASTER);
+        // Disk size( this needs special handling as we persist new disk size if resize
+        // is combined with full move )
+        if (serverType == ServerType.MASTER) {
+          // For MASTER case: current STS should continue to use old disk size for master
+          // and for Tserver: use Old disk size if the AZ has to undergo full move
+          // for Tserver.
+          masterOldDiskSize = oldMasterSize;
+          if (CollectionUtils.isNotEmpty(tsFullMoveAZs) && tsFullMoveAZs.contains(azUUID)) {
+            tsOldDiskSize = oldTsSize;
+          }
+        } else {
+          // For TSERVER case: always use new disk size for master.
+          // For Tserver: use old disk size for current STS
+          tsOldDiskSize = oldTsSize;
+        }
+      }
+
+      Map<String, String> config = newPlacement.configs.get(azUUID);
+
+      int index = 0, masterPartition = 0, tserverPartition = 0;
+
+      for (KubernetesFullMoveReplica replicas :
+          KubernetesFullMoveReplicas.iterable(
+              batchSize,
+              oldPlacementAZ,
+              newPlacementAZ,
+              serverType,
+              (part, sIndex) ->
+                  KubernetesUtil.getPodName(
+                      part,
+                      azCode,
+                      serverType,
+                      nodePrefix,
+                      isMultiAz,
+                      newNamingStyle,
+                      universeName,
+                      isReadOnlyCluster,
+                      sIndex),
+              (part, sIndex) ->
+                  KubernetesUtil.getKubernetesNodeName(
+                      part, azCode, serverType, isMultiAz, isReadOnlyCluster, sIndex))) {
+
+        // If current batch is already processed in previous run, we need to skip it
+        int savedBatchIndex =
+            serverType == ServerType.TSERVER
+                ? taskParams().getClusterByUuid(clusterUUID).getCurrentTsFullMoveBatchIndex()
+                : taskParams().getClusterByUuid(clusterUUID).getCurrentMasterFullMoveBatchIndex();
+        if (savedBatchIndex >= index) {
+          index++;
+          continue;
+        }
+
+        // For deviceInfo params:
+        // useNewMasterDeviceInfo: True for TSERVER, false for MASTER serverType, as for TSERVER
+        // masters have been moved to new device Info.
+        // useNewTserverDeviceInfo: False if TSERVER, true if MASTER and TSERVER is not undergoing
+        // full move. This is same for full move subtask and batch pods delete subtask.
+        boolean useNewMasterDeviceInfo = serverType == ServerType.TSERVER ? true : false;
+        boolean useNewTserverDeviceInfo =
+            serverType == ServerType.TSERVER
+                ? false
+                : CollectionUtils.isEmpty(tsFullMoveAZs) || !tsFullMoveAZs.contains(azUUID);
+
+        FullMoveParams moveParams = new FullMoveParams();
+        // Add full move subtask if new node added in this iteration
+        if (CollectionUtils.isNotEmpty(replicas.newNodeList)) {
+          // Master replicas will anyways be added together as batchSize will be 0.
+          moveParams.masterReplicas = newPlacementAZ.replicationFactor;
+          moveParams.tsReplicas = serverType == ServerType.TSERVER ? replicas.newReplicas : 0;
+          moveParams.masterStsEndIndex = newPlacementAZ.masterStsIndex;
+          moveParams.masterStsStartIndex =
+              serverType == ServerType.TSERVER
+                  ? newPlacementAZ.masterStsIndex
+                  : oldPlacementAZ.masterStsIndex;
+          moveParams.tsStsEndIndex =
+              serverType == ServerType.TSERVER
+                  ? newPlacementAZ.tsStsIndex
+                  : oldPlacementAZ.tsStsIndex;
+          moveParams.tsStsStartIndex = oldPlacementAZ.tsStsIndex;
+          moveParams.tsPartition = serverType == ServerType.TSERVER ? replicas.newReplicas : 0;
+          moveParams.masterPartition = newPlacementAZ.replicationFactor;
+
+          // For full move temp PlacementInfo, we don't need stsIndex as
+          // stsIndex comes from moveOp( full move params ).
+          PlacementInfo tempPI = new PlacementInfo();
+          PlacementInfoUtil.addPlacementZone(azUUID, tempPI);
+          tempPI.cloudList.get(0).regionList.get(0).azList.get(0).numNodesInAZ =
+              serverType == ServerType.TSERVER ? replicas.prevOldReplicas : currNumTservers;
+          tempPI.cloudList.get(0).regionList.get(0).azList.get(0).replicationFactor =
+              serverType == ServerType.TSERVER ? newNumMasters : currNumMasters;
+
+          // partition
+          masterPartition =
+              serverType == ServerType.TSERVER ? newNumMasters : oldPlacementAZ.replicationFactor;
+          tserverPartition =
+              serverType == ServerType.TSERVER ? replicas.prevOldReplicas : currNumTservers;
+
+          KubernetesCommandExecutor fullMoveSubTask =
+              createFullMoveSubTask(
+                  isReadOnlyCluster,
+                  provider.getUuid(),
+                  azCode,
+                  universeName,
+                  universeOverrides,
+                  azOverrides,
+                  serverType == ServerType.TSERVER ? masterAddresses : "",
+                  primaryCluster.userIntent.ybSoftwareVersion,
+                  config,
+                  tempPI,
+                  masterPartition,
+                  tserverPartition,
+                  serverType,
+                  enableYbc,
+                  ybcSoftwareVersion,
+                  masterOldDiskSize /* oldMasterDiskSize */,
+                  tsOldDiskSize /* oldTserverDiskSize */,
+                  useNewMasterDeviceInfo,
+                  useNewTserverDeviceInfo,
+                  moveParams);
+          if (!fullMoveSubTaskGroupsMap.containsKey(index)) {
+            fullMoveSubTaskGroupsMap.put(
+                index,
+                createSubTaskGroup(
+                        KubernetesCommandExecutor.CommandType.HELM_UPGRADE.getSubTaskGroupName())
+                    .setSubTaskGroupType(SubTaskGroupType.Provisioning));
+          }
+          fullMoveSubTaskGroupsMap.get(index).addSubTask(fullMoveSubTask);
+
+          // Add wait for pods before pods delete
+          int podsToWaitFor =
+              (serverType == ServerType.TSERVER ? newNumMasters : currNumTservers)
+                  + replicas.newReplicas
+                  + replicas.prevOldReplicas;
+          if (!waitForPodsPreDeleteSubTaskGroupsMap.containsKey(index)) {
+            waitForPodsPreDeleteSubTaskGroupsMap.put(
+                index,
+                createSubTaskGroup(
+                        KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS.getSubTaskGroupName())
+                    .setSubTaskGroupType(SubTaskGroupType.Provisioning));
+          }
+          waitForPodsPreDeleteSubTaskGroupsMap
+              .get(index)
+              .addSubTask(
+                  createKubernetesCheckPodNumTask(
+                      universeName,
+                      KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS,
+                      azCode,
+                      config,
+                      podsToWaitFor,
+                      isReadOnlyCluster));
+        }
+
+        if (CollectionUtils.isNotEmpty(replicas.oldNodeList)) {
+          // pod delete params
+          PlacementInfo tempPI = new PlacementInfo();
+          PlacementInfoUtil.addPlacementZone(azUUID, tempPI);
+          tempPI.cloudList.get(0).regionList.get(0).azList.get(0).numNodesInAZ =
+              serverType == ServerType.TSERVER ? replicas.oldReplicas : currNumTservers;
+          tempPI.cloudList.get(0).regionList.get(0).azList.get(0).replicationFactor =
+              serverType == ServerType.TSERVER ? newNumMasters : replicas.oldReplicas;
+          // partition
+          masterPartition = serverType == ServerType.TSERVER ? newNumMasters : replicas.oldReplicas;
+          tserverPartition =
+              serverType == ServerType.TSERVER ? replicas.oldReplicas : currNumTservers;
+
+          KubernetesCommandExecutor podDeleteSubtask =
+              createKubernetesExecutorTaskForServerType(
+                  universeName,
+                  CommandType.HELM_UPGRADE,
+                  tempPI,
+                  azCode,
+                  serverType == ServerType.TSERVER ? masterAddresses : "",
+                  primaryCluster.userIntent.ybSoftwareVersion,
+                  serverType,
+                  config,
+                  masterPartition,
+                  tserverPartition,
+                  universeOverrides,
+                  azOverrides,
+                  isReadOnlyCluster,
+                  enableYbc,
+                  false /* usePreviousGflagsChecksum */,
+                  false /* namespacedServiceReleaseOwner */,
+                  null /* ysqlMajorVersionUpgradeState */,
+                  moveParams,
+                  masterOldDiskSize /* oldMasterDiskSize */,
+                  tsOldDiskSize /* oldTserverDiskSize */,
+                  useNewMasterDeviceInfo,
+                  useNewTserverDeviceInfo);
+
+          if (!podsDeleteSubTaskGroupsMap.containsKey(index)) {
+            podsDeleteSubTaskGroupsMap.put(
+                index,
+                createSubTaskGroup(
+                        KubernetesCommandExecutor.CommandType.HELM_UPGRADE.getSubTaskGroupName())
+                    .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers));
+          }
+          podsDeleteSubTaskGroupsMap.get(index).addSubTask(podDeleteSubtask);
+
+          // Add wait for pods after pods delete
+          int podsToWaitFor =
+              (serverType == ServerType.TSERVER ? newNumMasters : currNumTservers)
+                  + replicas.newReplicas
+                  + replicas.oldReplicas;
+          if (!waitForPodsPostDeleteSubTaskGroupsMap.containsKey(index)) {
+            waitForPodsPostDeleteSubTaskGroupsMap.put(
+                index,
+                createSubTaskGroup(
+                        KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS.getSubTaskGroupName())
+                    .setSubTaskGroupType(SubTaskGroupType.RemovingUnusedServers));
+          }
+          waitForPodsPostDeleteSubTaskGroupsMap
+              .get(index)
+              .addSubTask(
+                  createKubernetesCheckPodNumTask(
+                      universeName,
+                      KubernetesCheckNumPod.CommandType.WAIT_FOR_PODS,
+                      azCode,
+                      config,
+                      podsToWaitFor,
+                      isReadOnlyCluster));
+        }
+
+        // Add nodes to add
+        if (CollectionUtils.isNotEmpty(replicas.newNodeList)) {
+          if (!serversToAddPerSubtaskGroupMap.containsKey(index)) {
+            serversToAddPerSubtaskGroupMap.put(index, new ArrayList<>());
+          }
+          serversToAddPerSubtaskGroupMap.get(index).addAll(replicas.newNodeList);
+        }
+        // Add pods to add
+        if (CollectionUtils.isNotEmpty(replicas.newPodNames)) {
+          if (!podNamesToAddPerSubtaskGroupMap.containsKey(index)) {
+            podNamesToAddPerSubtaskGroupMap.put(index, new ArrayList<>());
+          }
+          podNamesToAddPerSubtaskGroupMap.get(index).addAll(replicas.newPodNames);
+        }
+
+        // Add nodes to remove
+        if (CollectionUtils.isNotEmpty(replicas.oldNodeList)) {
+          if (!serversToRemovePerSubtaskGroupMap.containsKey(index)) {
+            serversToRemovePerSubtaskGroupMap.put(index, new ArrayList<>());
+          }
+          serversToRemovePerSubtaskGroupMap.get(index).addAll(replicas.oldNodeList);
+        }
+        // Add pods to remove
+        if (CollectionUtils.isNotEmpty(replicas.oldPodNames)) {
+          if (!podNamesToRemovePerSubtaskGroupMap.containsKey(index)) {
+            podNamesToRemovePerSubtaskGroupMap.put(index, new ArrayList<>());
+          }
+          podNamesToRemovePerSubtaskGroupMap.get(index).addAll(replicas.oldPodNames);
+        }
+        index++;
+      }
+
+      // Helm upgrade finally to apply new Placement and device info to new STS
+      // and make start == end index
+      PlacementInfo tempPI = new PlacementInfo();
+      PlacementInfoUtil.addPlacementZone(azUUID, tempPI);
+      tempPI.cloudList.get(0).regionList.get(0).azList.get(0).numNodesInAZ =
+          serverType == ServerType.TSERVER ? newNumTservers : currNumTservers;
+      tempPI.cloudList.get(0).regionList.get(0).azList.get(0).replicationFactor = newNumMasters;
+      tempPI.cloudList.get(0).regionList.get(0).azList.get(0).masterStsIndex =
+          newPlacementAZ.masterStsIndex;
+      tempPI.cloudList.get(0).regionList.get(0).azList.get(0).tsStsIndex =
+          serverType == ServerType.TSERVER ? newPlacementAZ.tsStsIndex : oldPlacementAZ.tsStsIndex;
+      // For disk params:
+      // useNewMasterDeviceInfo: Should be true as this helm upgrade is after moving masters.
+      // useNewTserverDeviceInfo: True if TSERVER. For MASTER, true if TSERVER does not go via
+      // full move, otherwise false.
+      boolean useNewMasterDeviceInfo = true;
+      boolean useNewTserverDeviceInfo =
+          serverType == ServerType.TSERVER
+              ? true
+              : CollectionUtils.isEmpty(tsFullMoveAZs) || !tsFullMoveAZs.contains(azUUID);
+      helmUpgrades.addSubTask(
+          createKubernetesExecutorTaskForServerType(
+              universeName,
+              CommandType.HELM_UPGRADE,
+              tempPI,
+              azCode,
+              serverType == ServerType.TSERVER ? masterAddresses : "",
+              primaryCluster.userIntent.ybSoftwareVersion,
+              serverType,
+              config,
+              newPlacementAZ.replicationFactor /* masterPartition */,
+              serverType == ServerType.TSERVER
+                  ? newPlacementAZ.numNodesInAZ
+                  : currNumTservers /* tserverPartition */,
+              universeOverrides,
+              azOverrides,
+              isReadOnlyCluster,
+              enableYbc,
+              false /* usePreviousGflagsChecksum */,
+              false /* namespacedServiceReleaseOwner */,
+              null /* ysqlMajorVersionUpgradeState */,
+              null /* moveParams */,
+              null /* oldMasterDiskSize */,
+              serverType == ServerType.TSERVER ? null : tsOldDiskSize /* oldTserverDiskSize */,
+              useNewMasterDeviceInfo,
+              useNewTserverDeviceInfo));
+
+      // Garbage collect master volumes for deleted pods
+      if (!isReadOnlyCluster && serverType == ServerType.MASTER) {
+        pvcDeletes.addSubTask(
+            garbageCollectMasterVolumes(
+                universeName,
+                nodePrefix,
+                azCode,
+                config,
+                newPlacementAZ.replicationFactor,
+                isReadOnlyCluster,
+                newNamingStyle,
+                universe.getUniverseUUID()));
+      }
+    }
+
+    // Handle subtasks flow and add to running task
+    int subTaskGroupsSize =
+        Integer.max(
+            fullMoveSubTaskGroupsMap.keySet().size(), podsDeleteSubTaskGroupsMap.keySet().size());
+    int startIndex =
+        Integer.min(
+            Collections.min(
+                CollectionUtils.isEmpty(fullMoveSubTaskGroupsMap.keySet())
+                    ? Set.of(0)
+                    : fullMoveSubTaskGroupsMap.keySet()),
+            Collections.min(
+                CollectionUtils.isEmpty(podsDeleteSubTaskGroupsMap.keySet())
+                    ? Set.of(0)
+                    : podsDeleteSubTaskGroupsMap.keySet()));
+    for (int i = startIndex; i < startIndex + subTaskGroupsSize; i++) {
+      log.debug("Handling full move batch: {}", i);
+      // Add helm upgrade task
+      if (fullMoveSubTaskGroupsMap.containsKey(i)) {
+        getRunnableTask().addSubTaskGroup(fullMoveSubTaskGroupsMap.get(i));
+      }
+      // Add wait for pods after adding pods
+      if (waitForPodsPreDeleteSubTaskGroupsMap.containsKey(i)) {
+        getRunnableTask().addSubTaskGroup(waitForPodsPreDeleteSubTaskGroupsMap.get(i));
+      }
+
+      List<NodeDetails> serversToAdd =
+          serversToAddPerSubtaskGroupMap.getOrDefault(i, new ArrayList<>());
+      List<NodeDetails> serversToRemove =
+          serversToRemovePerSubtaskGroupMap.getOrDefault(i, new ArrayList<>());
+
+      // Common tasks between master and tserver
+      Consumer<List<NodeDetails>> commonTasks =
+          (toAdd) -> {
+            if (CollectionUtils.isNotEmpty(toAdd)) {
+              PlacementInfo activeZones = new PlacementInfo();
+              for (UUID currAZs : curPlacement.configs.keySet()) {
+                PlacementInfoUtil.addPlacementZone(currAZs, activeZones);
+              }
+              createSingleKubernetesExecutorTask(
+                  universeName,
+                  KubernetesCommandExecutor.CommandType.POD_INFO,
+                  activeZones,
+                  isReadOnlyCluster);
+              createTransferXClusterCertsCopyTasks(
+                  toAdd, getUniverse(), SubTaskGroupType.ConfigureUniverse);
+              createWaitForServersTasks(toAdd, serverType)
+                  .setSubTaskGroupType(SubTaskGroupType.ConfigureUniverse);
+              createSwamperTargetUpdateTask(false /* removeFile */);
+            }
+          };
+
+      if (serverType == ServerType.MASTER) {
+        Set<NodeDetails> mastersToAdd = filterMastersToAdd(new HashSet<>(serversToAdd), universe);
+        commonTasks.accept(new ArrayList<>(mastersToAdd));
+        // For masters, add change config task
+        if (CollectionUtils.isNotEmpty(serversToAdd)
+            || CollectionUtils.isNotEmpty(serversToRemove)) {
+          createMoveMasterTasks(serversToAdd, serversToRemove);
+        }
+      } else {
+        // Tserver case
+        commonTasks.accept(serversToAdd);
+        // Install YBC on all newly added pods
+        if (universe.isYbcEnabled() && CollectionUtils.isNotEmpty(serversToAdd)) {
+          if (!universe.getUniverseDetails().getPrimaryCluster().userIntent.isUseYbdbInbuiltYbc()) {
+            installYbcOnThePods(
+                new HashSet<>(serversToAdd),
+                isReadOnlyCluster,
+                ybcManager.getStableYbcVersion(),
+                isReadOnlyCluster
+                    ? universe.getUniverseDetails().getReadOnlyClusters().get(0).userIntent.ybcFlags
+                    : universe.getUniverseDetails().getPrimaryCluster().userIntent.ybcFlags,
+                newPlacement);
+          } else {
+            log.debug("Skipping configure YBC as 'useYBDBInbuiltYbc' is enabled");
+          }
+          createWaitForYbcServerTask(serversToAdd);
+        }
+        if (CollectionUtils.isNotEmpty(serversToRemove)) {
+          // Update the blacklist servers on master leader.
+          createPlacementInfoTask(serversToRemove, taskParams().clusters)
+              .setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+          // If the tservers have been removed, move the data.
+          createWaitForDataMoveTask().setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+        }
+        if (CollectionUtils.isNotEmpty(serversToAdd)
+            && confGetter.getConfForScope(universe, UniverseConfKeys.waitForLbForAddedNodes)) {
+          // If tservers have been added, we wait for the load to balance.
+          createWaitForLoadBalanceTask().setSubTaskGroupType(SubTaskGroupType.WaitForDataMigration);
+        }
+      }
+
+      // We are concatenating streams so passing as any server type is fine
+      if (CollectionUtils.isNotEmpty(serversToRemove)) {
+        createCheckNodeSafeToDeleteTasks(
+            universe.getUniverseUUID(),
+            new HashSet<>(serversToRemove),
+            new HashSet<>() /* tserversToRemove */);
+      }
+      // Add pod delete tasks
+      if (podsDeleteSubTaskGroupsMap.containsKey(i)) {
+        getRunnableTask().addSubTaskGroup(podsDeleteSubTaskGroupsMap.get(i));
+      }
+      // Add wait for pods after deleting pods
+      if (waitForPodsPostDeleteSubTaskGroupsMap.containsKey(i)) {
+        getRunnableTask().addSubTaskGroup(waitForPodsPostDeleteSubTaskGroupsMap.get(i));
+      }
+      // Save the current batch index to taskParams for retryability
+      getRunnableTask()
+          .addSubTaskGroup(createPersistFullMoveBatchInTaskParams(i, clusterUUID, serverType));
+    }
+    // Add final helm upgrades( to start using new values with new STS index )
+    if (helmUpgrades.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(helmUpgrades);
+    }
+    // Delete non required PVCs
+    if (pvcDeletes.getSubTaskCount() > 0) {
+      getRunnableTask().addSubTaskGroup(pvcDeletes);
+    }
+  }
+
+  /**
+   * Check if volume size changed for any AZs. We will skip AZs which are going through full move(
+   * i.e. deviceInfo other than volume size changed )
+   *
+   * @param curPlacement
+   * @param newPlacement
+   * @param newIntent
+   * @param curIntent
+   * @param nodeDetailsSet
+   * @return Map of az UUID and corresponding pair of boolean indicating whether (tserver, master)
+   *     volume size changed
+   */
+  protected Map<UUID, Pair<Boolean, Boolean>> canResizeDisk(
+      KubernetesPlacement curPlacement,
+      KubernetesPlacement newPlacement,
+      UserIntent newIntent,
+      UserIntent curIntent,
+      Set<NodeDetails> nodeDetailsSet) {
+    Map<UUID, Pair<Boolean, Boolean>> azServerTypeVolumeSizeChangedMap = new HashMap<>();
+    Set<UUID> newAzUUIDs = newPlacement.placementInfo.getAllAZUUIDs();
+    Iterator<PlacementAZ> azIter = curPlacement.placementInfo.azStream().iterator();
+    while (azIter.hasNext()) {
+      boolean tserverDiskSizeChanged = false, masterDiskSizeChanged = false;
+      DeviceInfo oldDeviceInfo, newDeviceInfo;
+      PlacementAZ az = azIter.next();
+      if (!newAzUUIDs.contains(az.uuid)) {
+        continue;
+      }
+      oldDeviceInfo = curIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.TSERVER);
+      newDeviceInfo = newIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.TSERVER);
+      if (oldDeviceInfo.onlyVolumeSizeChanged(newDeviceInfo)) {
+        tserverDiskSizeChanged = true;
+        log.info(
+            "Creating task for tserver disk size change from {} to {} for AZ {}",
+            oldDeviceInfo.volumeSize,
+            newDeviceInfo.volumeSize,
+            az.name);
+      }
+      oldDeviceInfo = curIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.MASTER);
+      newDeviceInfo = newIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.MASTER);
+      if (oldDeviceInfo.onlyVolumeSizeChanged(newDeviceInfo)) {
+        masterDiskSizeChanged = true;
+        log.info(
+            "Creating task for master disk size change from {} to {} for AZ {}",
+            oldDeviceInfo.volumeSize,
+            newDeviceInfo.volumeSize,
+            az.name);
+      }
+      if (tserverDiskSizeChanged || masterDiskSizeChanged) {
+        azServerTypeVolumeSizeChangedMap.put(
+            az.uuid, new Pair<>(tserverDiskSizeChanged, masterDiskSizeChanged));
+      }
+    }
+    return azServerTypeVolumeSizeChangedMap;
+  }
+
+  // Save full move batch index for correct retryability
+  private SubTaskGroup createPersistFullMoveBatchInTaskParams(
+      int index, UUID clusterUUID, ServerType serverType) {
+    Consumer<TaskInfo> taskInfoConsumer =
+        tf -> {
+          if (serverType == ServerType.TSERVER) {
+            taskParams().getClusterByUuid(clusterUUID).setCurrentTsFullMoveBatchIndex(index);
+          } else {
+            taskParams().getClusterByUuid(clusterUUID).setCurrentMasterFullMoveBatchIndex(index);
+          }
+          tf.setTaskParams(taskParamsForStorage());
+        };
+    return getUpdateParentTaskParamsTask(taskInfoConsumer);
+  }
+
   protected void createResizeDiskTask(
       String universeName,
       KubernetesPlacement placement,
@@ -881,9 +1831,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       boolean newNamingStyle,
       boolean enableYbc,
       String ybcSoftwareVersion,
-      boolean tserverDiskSizeChanged,
-      boolean masterDiskSizeChanged,
-      boolean usePreviousGflagsChecksum) {
+      Map<UUID, Pair<Boolean, Boolean>> azToDiskSizeChangeMap,
+      boolean usePreviousGflagsChecksum,
+      Set<UUID> skipMasterAZs,
+      Set<UUID> skipTserverAZs) {
     // For non-restart way of master addresses change, we get the previous STS
     // gflags checksum value. For disk resize case, if STS is deleted and task fails,
     // need to have the checksum value available.
@@ -892,20 +1843,22 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       // persist cert checksum in task params for non-restart pods upgrade.
       persistCertChecksumInTaskParams(universeName);
     }
-    if (masterDiskSizeChanged && !isReadOnlyCluster) {
-      createResizeDiskTask(
-          universeName,
-          placement,
-          masterAddresses,
-          userIntent,
-          isReadOnlyCluster,
-          newNamingStyle,
-          enableYbc,
-          ybcSoftwareVersion,
-          usePreviousGflagsChecksum,
-          ServerType.MASTER);
+    if (CollectionUtils.isNotEmpty(skipTserverAZs) || CollectionUtils.isNotEmpty(skipMasterAZs)) {
+      persistOriginalDiskSizeInTaskParams(clusterUUID);
     }
-    if (tserverDiskSizeChanged) {
+    BiFunction<Map<UUID, Pair<Boolean, Boolean>>, Predicate<Pair<Boolean, Boolean>>, Set<UUID>>
+        diskSizeChangeAZs =
+            (azDSMap, testCond) ->
+                azDSMap.entrySet().stream()
+                    .filter(e -> testCond.test(e.getValue()))
+                    .map(Map.Entry::getKey)
+                    .collect(Collectors.toSet());
+    Set<UUID> masterChangeAZs =
+        diskSizeChangeAZs.apply(azToDiskSizeChangeMap, p -> p.getSecond() == true);
+    Set<UUID> tserverChangeAZs =
+        diskSizeChangeAZs.apply(azToDiskSizeChangeMap, p -> p.getFirst() == true);
+
+    if (CollectionUtils.isNotEmpty(masterChangeAZs) && !isReadOnlyCluster) {
       createResizeDiskTask(
           universeName,
           placement,
@@ -916,10 +1869,28 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
           enableYbc,
           ybcSoftwareVersion,
           usePreviousGflagsChecksum,
-          ServerType.TSERVER);
+          ServerType.MASTER,
+          skipMasterAZs,
+          skipTserverAZs);
+    }
+    if (CollectionUtils.isNotEmpty(tserverChangeAZs)) {
+      createResizeDiskTask(
+          universeName,
+          placement,
+          masterAddresses,
+          userIntent,
+          isReadOnlyCluster,
+          newNamingStyle,
+          enableYbc,
+          ybcSoftwareVersion,
+          usePreviousGflagsChecksum,
+          ServerType.TSERVER,
+          skipMasterAZs,
+          skipTserverAZs);
     }
     // persist the disk size changes to the universe
-    createPersistResizeNodeTask(userIntent, clusterUUID, true /* onlyPersistDeviceInfo */);
+    createPersistResizeNodeTask(
+        userIntent, clusterUUID, true /* onlyPersistDeviceInfo */, skipMasterAZs, skipTserverAZs);
   }
 
   /**
@@ -936,7 +1907,9 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       boolean enableYbc,
       String ybcSoftwareVersion,
       boolean usePreviousGflagsChecksum,
-      ServerType serverType) {
+      ServerType serverType,
+      Set<UUID> masterFullMoveAZs,
+      Set<UUID> tserverFullMoveAZs) {
     Cluster newCluster =
         isReadOnlyCluster
             ? taskParams().getReadOnlyClusters().get(0)
@@ -956,17 +1929,17 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     // 2. Patch PVC to new disk size
     // 3. Run helm upgrade so that new StatefulSet is created with updated disk size.
     // The newly created statefulSet also claims the already running pods.
-    String newDiskSizeGi =
-        String.format(
-            "%dGi",
-            serverType == ServerType.TSERVER
-                ? userIntent.deviceInfo.volumeSize
-                : userIntent.masterDeviceInfo.volumeSize);
     String softwareVersion = userIntent.ybSoftwareVersion;
-    UUID providerUUID = UUID.fromString(userIntent.provider);
-    Provider provider = Provider.getOrBadRequest(providerUUID);
+    Provider provider = Util.getSingleProvider(newCluster);
 
     for (Entry<UUID, Map<String, String>> entry : placement.configs.entrySet()) {
+      UUID azUUID = entry.getKey();
+      Set<UUID> skipAZs = serverType == ServerType.TSERVER ? tserverFullMoveAZs : masterFullMoveAZs;
+      if (CollectionUtils.isNotEmpty(skipAZs) && skipAZs.contains(azUUID)) {
+        continue;
+      }
+      String newDiskSizeGi =
+          String.format("%dGi", userIntent.evaluateDeviceInfoForAz(azUUID, serverType).volumeSize);
 
       // Subtask groups( ignore Errors is false by default )
       SubTaskGroup validateExpansion =
@@ -991,7 +1964,6 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               KubernetesPostExpansionCheckVolume.getSubTaskGroupName(),
               SubTaskGroupType.PostUpdateValidations);
 
-      UUID azUUID = entry.getKey();
       String azName =
           PlacementInfoUtil.isMultiAZ(provider)
               ? AvailabilityZone.getOrBadRequest(azUUID).getCode()
@@ -1023,6 +1995,16 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       int numNodesInAZ = placement.tservers.getOrDefault(azUUID, 0);
       int numTservers = numNodesInAZ;
       PlacementInfoUtil.addPlacementZone(azUUID, azPI, rf, numNodesInAZ, true);
+      // Carry over the master and tserver STS index from the current placement so that the
+      // STS name generated for the delete/expand/helm-upgrade subtasks matches the existing
+      // StatefulSet (which can have a non-zero index, e.g. after a full move).
+      PlacementAZ placementAZ = placement.placementInfo.findByAZUUID(azUUID);
+      if (placementAZ != null) {
+        PlacementAZ azPlacementAZ = azPI.cloudList.get(0).regionList.get(0).azList.get(0);
+        azPlacementAZ.masterStsIndex = placementAZ.masterStsIndex;
+        azPlacementAZ.tsStsIndex = placementAZ.tsStsIndex;
+      }
+
       // Validate that the StorageClass has allowVolumeExpansion=true
       if (needsExpandPVCInZone) {
         // Only check for volume expansion if we are actually expanding the PVC.
@@ -1039,7 +2021,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
                 azName,
                 isReadOnlyCluster,
                 newNamingStyle,
-                providerUUID,
+                provider.getUuid(),
                 serverType));
         // create the three tasks to update volume size
         // Add subtask to stsDelete subtask group
@@ -1066,8 +2048,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
                 null /* previousGflagsChecksumMap */,
                 false /* usePreviousCertChecksum */,
                 null /* previousCertChecksum */,
-                false /* useNewMasterDiskSize */,
-                false /* useNewTserverDiskSize */,
+                false /* useNewMasterDeviceInfo */,
+                false /* useNewTserverDeviceInfo */,
                 null /* ysqlMajorVersionUpgradeState */,
                 null /* rootCAUUID */));
         // Add subtask to pvcExpand subtask group
@@ -1094,8 +2076,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
                 null /* previousGflagsChecksumMap */,
                 false /* usePreviousCertChecksum */,
                 null /* previousCertChecksum */,
-                false /* useNewMasterDiskSize */,
-                false /* useNewTserverDiskSize */,
+                false /* useNewMasterDeviceInfo */,
+                false /* useNewTserverDeviceInfo */,
                 null /* ysqlMajorVersionUpgradeState */,
                 null /* rootCAUUID */));
       }
@@ -1120,6 +2102,11 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       // Master and Tserver partition are equal to num_pods for PVC recreate helm upgrade.
       // They will be reset on next rolling upgrade for both server types.
       // This is to prevent unexpected restarts due to diverged values.
+      boolean useNewMasterDeviceInfo =
+          serverType == ServerType.TSERVER
+              ? CollectionUtils.isEmpty(masterFullMoveAZs) || !masterFullMoveAZs.contains(azUUID)
+              : true;
+      boolean useNewTserverDeviceInfo = serverType == ServerType.TSERVER ? true : false;
       helmUpgrade.addSubTask(
           getSingleKubernetesExecutorTaskForServerTypeTask(
               universeName,
@@ -1143,8 +2130,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               previousGflagsChecksumMap,
               usePreviousCertChecksum,
               certChecksum,
-              true /* useNewMasterDiskSize */,
-              serverType == ServerType.TSERVER ? true : false /* useNewTserverDiskSize */,
+              useNewMasterDeviceInfo,
+              useNewTserverDeviceInfo,
               null /* ysqlMajorVersionUpgradeState */,
               null /* rootCAUUID */));
       // Add subtask to postExpansionValidate subtask group
@@ -1155,7 +2142,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
               azName,
               isReadOnlyCluster,
               newNamingStyle,
-              providerUUID,
+              provider.getUuid(),
               newDiskSizeGi,
               serverType));
 
@@ -1241,6 +2228,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     return task;
   }
 
+  private JsonNode taskParamsForStorage() {
+    return RedactingService.filterSecretFieldsForStorage(Json.toJson(taskParams()));
+  }
+
   protected void persistGflagsChecksumInTaskParams(String universeName) {
     if (MapUtils.isNotEmpty(
         taskParams().getPrimaryCluster().getPerAZServerTypeGflagsChecksumMap())) {
@@ -1257,7 +2248,7 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
         log.debug("Persisting gflags checksum");
       }
     }
-    TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(Json.toJson(taskParams())));
+    TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(taskParamsForStorage()));
   }
 
   protected void persistCertChecksumInTaskParams(String universeName) {
@@ -1272,7 +2263,31 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
     for (Cluster newCluster : taskParams().clusters) {
       newCluster.setCertChecksum(certChecksum);
     }
-    TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(Json.toJson(taskParams())));
+    TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(taskParamsForStorage()));
+  }
+
+  protected void persistOriginalDiskSizeInTaskParams(UUID clusterUUID) {
+    Cluster cluster = getUniverse().getCluster(clusterUUID);
+    if (MapUtils.isNotEmpty(taskParams().getClusterByUuid(cluster.uuid).getOriginalDiskSize())) {
+      return;
+    }
+
+    Map<UUID, Map<ServerType, Integer>> originalDiskSizeMap = new HashMap<>();
+    cluster.placementInfo.getAllAZUUIDs().stream()
+        .forEach(
+            azUUID -> {
+              Map<ServerType, Integer> diskSizes = new HashMap<>();
+              diskSizes.put(
+                  ServerType.MASTER,
+                  cluster.userIntent.evaluateDeviceInfoForAz(azUUID, ServerType.MASTER).volumeSize);
+              diskSizes.put(
+                  ServerType.TSERVER,
+                  cluster.userIntent.evaluateDeviceInfoForAz(azUUID, ServerType.TSERVER)
+                      .volumeSize);
+              originalDiskSizeMap.put(azUUID, diskSizes);
+            });
+    taskParams().getClusterByUuid(cluster.uuid).setOriginalDiskSize(originalDiskSizeMap);
+    TaskInfo.updateInTxn(getUserTaskUUID(), tf -> tf.setTaskParams(taskParamsForStorage()));
   }
 
   private void createCheckNodeSafeToDeleteTasks(
@@ -1299,8 +2314,10 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       UserIntent newIntent = newCluster.userIntent, currIntent = currCluster.userIntent;
       PlacementInfo newPI = newCluster.placementInfo, curPI = currCluster.placementInfo;
 
-      // Not allowing re-run if disk size change was attempted
-      if (newIntent.deviceInfo.volumeSize != currIntent.deviceInfo.volumeSize) {
+      // Not allowing re-run if device info change was attempted
+      Map<ServerType, Boolean> deviceInfoChanged =
+          getServerTypeDeviceInfoChangedMap(newCluster, currCluster);
+      if (deviceInfoChanged.get(ServerType.TSERVER) || deviceInfoChanged.get(ServerType.MASTER)) {
         return false;
       }
 
@@ -1308,7 +2325,8 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       boolean isReadOnlyCluster = newCluster.clusterType.equals(ClusterType.ASYNC);
       if (!isReadOnlyCluster) {
         int numTotalMasters = newIntent.replicationFactor;
-        PlacementInfoUtil.selectNumMastersAZ(newPI, numTotalMasters);
+        PlacementInfoUtil.selectNumMastersAZ(
+            newPI, numTotalMasters, PlacementInfoUtil.getZonesForMasters(newCluster));
       }
       KubernetesPlacement newPlacement = new KubernetesPlacement(newPI, isReadOnlyCluster),
           curPlacement = new KubernetesPlacement(curPI, isReadOnlyCluster);
@@ -1321,5 +2339,39 @@ public class EditKubernetesUniverse extends KubernetesTaskBase {
       }
     }
     return true;
+  }
+
+  private static Map<ServerType, Boolean> getServerTypeDeviceInfoChangedMap(
+      Cluster newCluster, Cluster currCluster) {
+    boolean masterVolumeChanged = false, tserverVolumeChanged = false;
+    KubernetesPlacement newPlacement =
+        new KubernetesPlacement(
+            newCluster.placementInfo, newCluster.clusterType == ClusterType.ASYNC);
+    for (Entry<UUID, Map<String, String>> entry : newPlacement.configs.entrySet()) {
+      DeviceInfo taskDeviceInfo =
+          newCluster.userIntent.evaluateDeviceInfoForAz(entry.getKey(), ServerType.TSERVER);
+      DeviceInfo existingDeviceInfo =
+          currCluster.userIntent.evaluateDeviceInfoForAz(entry.getKey(), ServerType.TSERVER);
+      if (taskDeviceInfo != null
+          && existingDeviceInfo != null
+          && !taskDeviceInfo.equals(existingDeviceInfo)) {
+        log.debug("Volume config changed for AZ {} for tserver", entry.getKey());
+        tserverVolumeChanged = true;
+      }
+      DeviceInfo taskMasterDeviceInfo =
+          newCluster.userIntent.evaluateDeviceInfoForAz(entry.getKey(), ServerType.MASTER);
+      DeviceInfo existingMasterDeviceInfo =
+          currCluster.userIntent.evaluateDeviceInfoForAz(entry.getKey(), ServerType.MASTER);
+      if (taskMasterDeviceInfo != null
+          && existingMasterDeviceInfo != null
+          && !taskMasterDeviceInfo.equals(existingMasterDeviceInfo)) {
+        log.debug("Volume config changed for AZ {} for master", entry.getKey());
+        masterVolumeChanged = true;
+      }
+    }
+    Map<ServerType, Boolean> deviceInfoChanged = new HashMap<>();
+    deviceInfoChanged.put(ServerType.TSERVER, tserverVolumeChanged);
+    deviceInfoChanged.put(ServerType.MASTER, masterVolumeChanged);
+    return deviceInfoChanged;
   }
 }

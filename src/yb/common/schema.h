@@ -79,7 +79,6 @@ namespace yb {
 
 class DeletedColumnPB;
 
-static const int kNoDefaultTtl = -1;
 static const int kYbHashCodeColId = std::numeric_limits<int16_t>::max() - 1;
 
 // Struct for storing information about deleted columns for cleanup.
@@ -162,7 +161,7 @@ class ColumnSchema {
   //   ColumnSchema col_c("c", INT32, false, &default_i32);
   //   Slice default_str("Hello");
   //   ColumnSchema col_d("d", STRING, false, &default_str);
-  ColumnSchema(std::string name,
+  ColumnSchema(std::string_view name,
                const std::shared_ptr<QLType>& type,
                ColumnKind kind = ColumnKind::VALUE,
                Nullable is_nullable = Nullable::kFalse,
@@ -171,8 +170,8 @@ class ColumnSchema {
                int32_t order = 0,
                int32_t pg_type_oid = 0 /*kInvalidOid*/,
                bool marked_for_deletion = false,
-               const QLValuePB& missing_value = QLValuePB())
-      : name_(std::move(name)),
+               QLValuePB missing_value = QLValuePB())
+      : name_(name),
         type_(type),
         kind_(kind),
         is_nullable_(is_nullable),
@@ -181,7 +180,7 @@ class ColumnSchema {
         order_(order),
         pg_type_oid_(pg_type_oid),
         marked_for_deletion_(marked_for_deletion),
-        missing_value_(missing_value) {
+        missing_value_(std::move(missing_value)) {
   }
 
   // convenience constructor for creating columns with simple (non-parametric) data types
@@ -368,6 +367,8 @@ class TableProperties {
     // Ignoring num_tablets_.
     // Ignoring retain_delete_markers_.
     // Ignoring partitioning_version_.
+    // Ignoring owns_vector_reverse_mapping_.
+    // Ignoring writes_vector_reverse_mapping_.
   }
 
   bool operator!=(const TableProperties& other) const {
@@ -393,11 +394,20 @@ class TableProperties {
     // Ignoring contain_counters_.
     // Ignoring retain_delete_markers_.
     // Ignoring partitioning_version_.
+    // Ignoring owns_vector_reverse_mapping_.
+    // Ignoring writes_vector_reverse_mapping_.
     return true;
   }
 
+  // Returns true if default TTL is configured with a valid value.
+  // The method could be redundant, refer to https://github.com/yugabyte/yugabyte-db/issues/30230.
   bool HasDefaultTimeToLive() const {
-    return (default_time_to_live_ != kNoDefaultTtl);
+    return IsValidTTL(default_time_to_live_);
+  }
+
+  // Return true if default TTL is configred with a valid and effective value.
+  bool HasEffectiveDefaultTimeToLive() const {
+    return IsEffectiveTTL(default_time_to_live_);
   }
 
   void SetDefaultTimeToLive(uint64_t default_time_to_live) {
@@ -476,6 +486,14 @@ class TableProperties {
     partitioning_version_ = value;
   }
 
+  bool owns_vector_reverse_mapping() const {
+    return owns_vector_reverse_mapping_;
+  }
+
+  bool writes_vector_reverse_mapping() const {
+    return writes_vector_reverse_mapping_;
+  }
+
   PgReplicaIdentity replica_identity() const {
     DCHECK(HasReplicaIdentity());
     return *ysql_replica_identity_;
@@ -491,13 +509,19 @@ class TableProperties {
 
   void ToTablePropertiesPB(TablePropertiesPB *pb) const;
 
-  static TableProperties FromTablePropertiesPB(const TablePropertiesPB& pb);
-
   void AlterFromTablePropertiesPB(const TablePropertiesPB& pb);
 
   void Reset();
 
   std::string ToString() const;
+
+  static TableProperties FromTablePropertiesPB(const TablePropertiesPB& pb);
+
+    // Return true if ttl_sec is in valid range [0, inf).
+  static bool IsValidTTL(int64_t ttl_msec);
+
+  // Return true if ttl_sec is valid and in the range (0, inf).
+  static bool IsEffectiveTTL(int64_t ttl_msec);
 
  private:
   // IMPORTANT: Every time a new property is added, we need to revisit
@@ -513,6 +537,17 @@ class TableProperties {
   int num_tablets_;
   bool is_ysql_catalog_table_;
   uint32_t partitioning_version_;
+
+  // Whether the base table owns vector reverse mappings (vs legacy index-only model).
+  // Set by master at YSQL table creation; loaded via FromTablePropertiesPB; restored from backup.
+  // Alter is intentionally not supported.
+  bool owns_vector_reverse_mapping_;
+
+  // Whether writes to this table maintain the vector reverse mapping. When false, all vector
+  // indexes of the table store the ybctid as the vector payload instead.
+  // Set by master at YSQL table creation; loaded via FromTablePropertiesPB; restored from backup.
+  // Alter is intentionally not supported.
+  bool writes_vector_reverse_mapping_;
 
   // This is optional since its a ysql only field
   std::optional<PgReplicaIdentity> ysql_replica_identity_;
@@ -636,6 +671,19 @@ class Schema : public MissingValueProvider {
   size_t num_range_key_columns() const {
     return num_key_columns_ - num_hash_key_columns_;
   }
+
+  // Returns the component index for the given key column. All hash columns form component 0,
+  // followed by one component per range column. Unlike get_dockey_component_idx, hash columns
+  // share a single component. If column_idx is the number of key columns, returns the total
+  // number of components.
+  static size_t HashGroupAndRangeComponentIndex(size_t column_idx, size_t num_hash_key_columns) {
+    return column_idx < num_hash_key_columns
+        ? 0 : column_idx - num_hash_key_columns + (num_hash_key_columns ? 1 : 0);
+  }
+
+  // Returns the number of hash group and range components of the schema, see
+  // HashGroupAndRangeComponentIndex.
+  static size_t NumHashGroupAndRangeComponents(const SchemaPB& schema);
 
   // Return the byte offset within the row for the given column index.
   size_t column_offset(size_t col_idx) const {
@@ -925,28 +973,33 @@ class Schema : public MissingValueProvider {
     return Equals(other, ColumnSchema::CompareByDefault);
   }
 
-  // Return true if this schema is a subset of the source. The set of columns and respective types
-  // should match exactly
-  bool IsSubsetOf(const Schema& source) const {
+  // Return true if this schema is a subset of the source: the source's columns are a prefix of
+  // this schema's columns, with the same ids, and each pair of columns is equal under comp.
+  template <typename ColumnComparator>
+  bool IsSubsetOf(const Schema& source, ColumnComparator comp) const {
     if (this == &source) return true;
     if (this->num_key_columns_ != source.num_key_columns_) return false;
     if (!this->table_properties_.Equivalent(source.table_properties_)) return false;
     if (this->cols_.size() < source.cols_.size()) return false;
 
     for (size_t i = 0; i < source.cols_.size(); i++) {
-      if (!this->cols_[i].Equals(source.cols_[i])) return false;
+      if (!this->cols_[i].Equals(source.cols_[i], comp)) return false;
       if (this->column_id(i) != source.column_id(i)) return false;
     }
 
     return true;
   }
 
-  // Return true if this schema has exactly the same set of columns and respective types, and
-  // equivalent properties as the source.  The source must be an equivalent of this object.
-  // With Packed columns, number of columns of the source and this object also need to match
-  // for equivalency
+  // Return true if this schema has the same columns as the source, with the same ids, each pair of
+  // columns equal under comp, and equivalent properties.  With Packed columns, the number of
+  // columns of the source and this object also need to match for equivalency.
+  template <typename ColumnComparator>
+  bool EquivalentForDataCopy(const Schema& source, ColumnComparator comp) const {
+    return (this->cols_.size() == source.cols_.size()) && IsSubsetOf(source, comp);
+  }
+
   bool EquivalentForDataCopy(const Schema& source) const {
-    return (this->cols_.size() == source.cols_.size()) && IsSubsetOf(source);
+    return EquivalentForDataCopy(source, ColumnSchema::CompareByDefault);
   }
 
   // Return true if the key projection schemas have exactly the same set of
@@ -1049,13 +1102,14 @@ class Schema : public MissingValueProvider {
   // Should be used when allocated on the heap.
   size_t memory_footprint_including_this() const;
 
-  static ColumnId first_column_id();
 
   // Update the missing values of the columns.
   void UpdateMissingValuesFrom(const google::protobuf::RepeatedPtrField<ColumnSchemaPB>& columns);
 
   // Get a column's missing default value.
   Result<const QLValuePB&> GetMissingValueByColumnId(ColumnId id) const final;
+
+  static ColumnId first_column_id();
 
   // Should account for every field in Schema.
   // TODO: Some of them should be in Equals too?
@@ -1265,4 +1319,3 @@ class SchemaBuilder {
 ColumnKind SortingTypeToColumnKind(SortingType sorting_type);
 
 } // namespace yb
-

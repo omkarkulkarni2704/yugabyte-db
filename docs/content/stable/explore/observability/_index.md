@@ -4,6 +4,10 @@ headerTitle: Observability
 linkTitle: Observability
 description: Observability in YugabyteDB.
 headcontent: Monitoring, alerting, and analyzing metrics
+aliases:
+  - /stable/explore/observability-docker/macos
+  - /stable/explore/observability-docker/linux
+  - /stable/explore/observability-docker/docker
 menu:
   stable:
     identifier: explore-observability
@@ -71,6 +75,14 @@ By analyzing the pg_stat_statements view, database administrators can identify s
 To get more info on query level statistics, see [pg_stat_statements](../../launch-and-manage/monitor-and-alert/query-tuning/pg-stat-statements)
 {{</lead>}}
 
+## Cluster-wide database views
+
+Per-node views such as `pg_stat_activity` and `pg_stat_statements` only cover the node you are connected to. Cluster-wide database views (`gv$<view_name>`) return the union of those rows from every live YB-TServer, with a `server_uuid` column identifying the source node.
+
+{{<lead link="./cluster-wide-db-views">}}
+To query statistics across the cluster from a single session, see [Cluster-wide database views](./cluster-wide-db-views)
+{{</lead>}}
+
 ## Live queries
 
 The pg_stat_activity system view provides real-time information about the currently active database sessions. Use it to monitor user connections, query execution, and session states to understand database activity, and diagnose performance issues.
@@ -81,10 +93,18 @@ To understand how to view live queries, see [pg_stat_activity](./pg-stat-activit
 
 ## Tablet information
 
-The yb_local_tablets view provides information about the how your table data is distributed across the different tablets in your cluster.
+YugabyteDB provides two views for accessing tablet metadata:
+
+- **yb_local_tablets**: Provides information about tablets on a specific node/server. This view returns the same information that is available on `<yb-tserver-ip>:9000/tablets`.
+
+- **yb_tablet_metadata**: Provides cluster-wide tablet distribution and leadership information, including replica locations and leader nodes. This view serves as the YSQL equivalent of the YCQL `system.partitions` table.
 
 {{<lead link="./yb-local-tablets">}}
-To understand how to view and use tablet metadata, see [yb_local_tablets](./yb-local-tablets)
+To view tablet metadata for a specific node, see [yb_local_tablets](./yb-local-tablets)
+{{</lead>}}
+
+{{<lead link="./yb-tablet-metadata">}}
+To view cluster-wide tablet distribution and leadership, see [yb_tablet_metadata](./yb-tablet-metadata)
 {{</lead>}}
 
 ## Terminated queries

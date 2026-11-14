@@ -39,6 +39,7 @@
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_consensus_util.h"
 #include "yb/common/doc_hybrid_time.h"
+#include "yb/common/pg_system_attr.h"
 #include "yb/common/schema.h"
 #include "yb/common/schema_pbutil.h"
 #include "yb/common/wire_protocol.h"
@@ -47,9 +48,12 @@
 
 #include "yb/dockv/partition.h"
 
+#include "yb/master/catalog_manager_util.h"
 #include "yb/master/master_client.pb.h"
 #include "yb/master/master_defaults.h"
 #include "yb/master/master_error.h"
+#include "yb/master/master_ysql_lease.pb.h"
+#include "yb/master/sys_catalog_constants.h"
 #include "yb/master/ts_descriptor.h"
 #include "yb/master/xcluster/master_xcluster_util.h"
 #include "yb/master/xcluster_rpc_tasks.h"
@@ -62,16 +66,17 @@
 
 using std::string;
 
-using strings::Substitute;
 
-DECLARE_int32(tserver_unresponsive_timeout_ms);
 DECLARE_bool(cdcsdk_enable_dynamic_tables_disable_option);
 DECLARE_uint64(master_ysql_operation_lease_ttl_ms);
 
-DEFINE_RUNTIME_AUTO_bool(
-    use_parent_table_id_field, kLocalPersisted, false, true,
+// We do not support user tablets with this flag disabled: the master assumes every tablet except
+// the sys catalog tablet maps its hosted tables by parent id. Do not disable it outside of an
+// emergency.
+DEFINE_RUNTIME_AUTO_bool(use_parent_table_id_field, kLocalPersisted, false, true,
     "Whether to use the new schema for colocated tables based on the parent_table_id field.");
 TAG_FLAG(use_parent_table_id_field, advanced);
+TAG_FLAG(use_parent_table_id_field, hidden);
 
 namespace yb::master {
 
@@ -155,15 +160,6 @@ void TabletReplica::UpdateLeaderLeaseInfo(const TabletLeaderLeaseInfo& info) {
   leader_lease_info.initialized = initialized || info.initialized;
 }
 
-bool TabletReplica::IsStale() const {
-  MonoTime now(MonoTime::Now());
-  if (now.GetDeltaSince(time_updated).ToMilliseconds() >=
-      GetAtomicFlag(&FLAGS_tserver_unresponsive_timeout_ms)) {
-    return true;
-  }
-  return false;
-}
-
 bool TabletReplica::IsStarting() const {
   return (state == tablet::NOT_STARTED || state == tablet::BOOTSTRAPPING);
 }
@@ -207,16 +203,46 @@ TabletInfo::TabletInfo(const TableInfoPtr& table, TabletId tablet_id)
       table_(table),
       last_update_time_(MonoTime::Now()),
       last_time_with_valid_leader_(last_update_time_) {
+  if (tablet_id_ == kSysCatalogTabletId) {
+    mutable_metadata()->SetExcludeFromHeldTabletWriteLockCount();
+  }
 }
 
-TabletInfo::~TabletInfo() = default;
+TabletInfo::~TabletInfo() {
+  StopCountingReplicaLoad();
+}
+
+namespace {
+
+void AddReplicaLoad(const TabletReplicaMap& replicas, int64_t delta) {
+  for (const auto& [_, replica] : replicas) {
+    if (auto ts_desc = replica.ts_desc.lock()) {
+      ts_desc->AddReplicaLoad(delta);
+    }
+  }
+}
+
+}  // namespace
 
 void TabletInfo::SetReplicaLocations(
     std::shared_ptr<TabletReplicaMap> replica_locations) {
   std::lock_guard l(lock_);
   LeaderChangeReporter leader_change_reporter(this);
   last_update_time_ = MonoTime::Now();
+  if (counts_replica_load_) {
+    // Add before removing so a concurrent reader never sees the count dip below the true value.
+    AddReplicaLoad(*replica_locations, 1);
+    AddReplicaLoad(*replica_locations_, -1);
+  }
   replica_locations_ = replica_locations;
+}
+
+void TabletInfo::StopCountingReplicaLoad() {
+  std::lock_guard l(lock_);
+  if (counts_replica_load_) {
+    AddReplicaLoad(*replica_locations_, -1);
+    counts_replica_load_ = false;
+  }
 }
 
 Status TabletInfo::CheckRunning() const {
@@ -231,11 +257,13 @@ Status TabletInfo::CheckRunning() const {
 void TabletInfo::SetTableIds(std::vector<TableId>&& table_ids) {
   std::lock_guard l(lock_);
   table_ids_ = std::move(table_ids);
+  VLOG_WITH_FUNC(2) << "Tablet " << tablet_id_ << " table ids: " << AsString(table_ids_);
 }
 
 void TabletInfo::AddTableId(const TableId& table_id) {
   std::lock_guard l(lock_);
   table_ids_.push_back(table_id);
+  VLOG_WITH_FUNC(2) << "Tablet " << tablet_id_ << " table ids: " << AsString(table_ids_);
 }
 
 std::vector<TableId> TabletInfo::GetTableIds() const {
@@ -407,8 +435,8 @@ bool TabletInfo::colocated() const {
 }
 
 string TabletInfo::ToString() const {
-  return Substitute("$0 (table $1)", tablet_id_,
-                    (table_ != nullptr ? table_->ToString() : "MISSING"));
+  return Format("$0 (table $1)", tablet_id_,
+                (table_ != nullptr ? table_->ToString() : "MISSING"));
 }
 
 void TabletInfo::RegisterLeaderStepDownFailure(const TabletServerId& dest_leader,
@@ -477,6 +505,10 @@ bool TableInfo::is_hidden() const {
   return LockForRead()->is_hidden();
 }
 
+bool TableInfo::started_hiding() const {
+  return LockForRead()->started_hiding();
+}
+
 HybridTime TableInfo::hide_hybrid_time() const {
   return LockForRead()->hide_hybrid_time();
 }
@@ -486,12 +518,12 @@ bool TableInfo::IsPreparing() const {
 }
 
 string TableInfo::ToString() const {
-  return Substitute("$0 [id=$1]", LockForRead()->pb.name(), table_id_);
+  return Format("$0 [id=$1]", LockForRead()->pb.name(), table_id_);
 }
 
 string TableInfo::ToStringWithState() const {
   auto l = LockForRead();
-  return Substitute("$0 [id=$1, state=$2]",
+  return Format("$0 [id=$1, state=$2]",
       l->pb.name(), table_id_, SysTablesEntryPB::State_Name(l->pb.state()));
 }
 
@@ -604,7 +636,12 @@ bool TableInfo::IsBeingDroppedDueToSubTxnRollback(
 
 Status TableInfo::AddTablet(const TabletInfoPtr& tablet) {
   std::lock_guard l(lock_);
-  return AddTabletUnlocked(tablet);
+  return AddTabletUnlocked(tablet, tablet->metadata().dirty());
+}
+
+Status TableInfo::AddTablet(const TabletInfoPtr& tablet, const PersistentTabletInfo& tablet_state) {
+  std::lock_guard l(lock_);
+  return AddTabletUnlocked(tablet, tablet_state);
 }
 
 Status TableInfo::ReplaceTablet(const TabletInfoPtr& old_tablet, const TabletInfoPtr& new_tablet) {
@@ -614,13 +651,13 @@ Status TableInfo::ReplaceTablet(const TabletInfoPtr& old_tablet, const TabletInf
       VERIFY_RESULT(PromoteTabletPointer(it->second)) == old_tablet) {
     partitions_.erase(it);
   }
-  return AddTabletUnlocked(new_tablet);
+  return AddTabletUnlocked(new_tablet, new_tablet->metadata().dirty());
 }
 
 Status TableInfo::AddTablets(const TabletInfos& tablets) {
   std::lock_guard l(lock_);
   for (const auto& tablet : tablets) {
-    RETURN_NOT_OK(AddTabletUnlocked(tablet));
+    RETURN_NOT_OK(AddTabletUnlocked(tablet, tablet->metadata().dirty()));
   }
   return Status::OK();
 }
@@ -656,17 +693,14 @@ Result<TabletWithSplitPartitions> TableInfo::FindSplittableHashPartitionForStatu
   return STATUS_FORMAT(NotFound, "Table $0 has no splittable hash partition", table_id_);
 }
 
-void TableInfo::AddStatusTabletViaSplitPartition(
+Result<TabletInfo::WriteLock> TableInfo::AddStatusTabletViaSplitPartition(
     TabletInfoPtr old_tablet, const dockv::Partition& partition, const TabletInfoPtr& new_tablet) {
   const auto& new_dirty = new_tablet->metadata().dirty();
-  if (new_dirty.is_deleted()) {
-    return;
-  }
+  RSTATUS_DCHECK(!new_dirty.is_deleted(), Deleted, "New tablet to add is already deleted");
 
   auto old_lock = old_tablet->LockForWrite();
   auto old_partition = old_lock.mutable_data()->pb.mutable_partition();
   partition.ToPB(old_partition);
-  old_lock.Commit();
 
   std::lock_guard l(lock_);
   tablets_.emplace(new_tablet->id(), new_tablet);
@@ -675,20 +709,21 @@ void TableInfo::AddStatusTabletViaSplitPartition(
     const auto& new_partition_key = new_dirty.pb.partition().partition_key_end();
     partitions_.emplace(new_partition_key, new_tablet);
   }
+  return old_lock;
 }
 
-Status TableInfo::AddTabletUnlocked(const TabletInfoPtr& tablet) {
-  const auto& tablet_dirty = tablet->metadata().dirty();
-  if (tablet_dirty.is_deleted()) {
+Status TableInfo::AddTabletUnlocked(
+    const TabletInfoPtr& tablet, const PersistentTabletInfo& tablet_state) {
+  if (tablet_state.is_deleted()) {
     // todo(zdrudi): for github issue 18257 this function's return type changed from void to Status.
     // To avoid changing existing behaviour we return OK here.
     // But silently passing over this case could cause bugs.
     return Status::OK();
   }
-  const auto& tablet_meta = tablet_dirty.pb;
+  const auto& tablet_meta = tablet_state.pb;
   tablets_.emplace(tablet->id(), tablet);
 
-  if (tablet_dirty.is_hidden()) {
+  if (tablet_state.is_hidden()) {
     // todo(zdrudi): for github issue 18257 this function's return type changed from void to Status.
     // To avoid changing existing behaviour we return OK here.
     // But silently passing over this case could cause bugs.
@@ -712,6 +747,13 @@ Status TableInfo::AddTabletUnlocked(const TabletInfoPtr& tablet) {
   }
 
   auto old_tablet = VERIFY_RESULT(PromoteTabletPointer(it->second));
+  if (old_tablet == tablet) {
+    // Defensive: a table id listed twice in a tablet's table_ids used to add the same tablet twice
+    // on load (github issue 34672). TabletLoader::Visit now drops repeated ids, so this is not
+    // expected, but adding the same tablet again is harmless.
+    LOG_WITH_PREFIX(WARNING) << "Tablet " << tablet->id() << " was already added to this table";
+    return Status::OK();
+  }
   auto old_tablet_lock = old_tablet->LockForRead();
   const auto old_split_depth = old_tablet_lock->pb.split_depth();
   if (tablet_meta.split_depth() > old_split_depth || old_tablet_lock->is_deleted()) {
@@ -772,6 +814,27 @@ Result<bool> TableInfo::RemoveTabletUnlocked(
     tablets_.erase(it);
   }
   return result;
+}
+
+bool TableInfo::RemoveInactiveTablet(const TabletInfoPtr& tablet) {
+  // Read before taking lock_. Taking a tablet's lock under lock_ would invert the order used by
+  // the PITR restore path, which holds tablet write locks across TableInfo::RemoveTablets. Reads
+  // committed state, not dirty state, so no write lock on the tablet is required.
+  const auto partition_key_start =
+      tablet->LockForRead()->pb.partition().partition_key_start();
+
+  std::lock_guard l(lock_);
+  // Never drop a tablet that still owns a partition. A split parent shares its start key with its
+  // first child, so finding an entry is not enough -- it has to be this tablet.
+  auto partitions_it = partitions_.find(partition_key_start);
+  if (partitions_it != partitions_.end()) {
+    auto partitions_tablet = partitions_it->second.lock();
+    if (partitions_tablet && partitions_tablet->tablet_id() == tablet->tablet_id()) {
+      return false;
+    }
+  }
+  tablets_.erase(tablet->tablet_id());
+  return true;
 }
 
 Result<TabletInfos> TableInfo::GetTabletsInRange(const GetTableLocationsRequestPB* req) const {
@@ -914,6 +977,15 @@ Status TableInfo::SetIsBackfilling() {
   return Status::OK();
 }
 
+bool TableInfo::TrySetPostTabletCreateTasksScheduled() {
+  bool expected = false;
+  return post_tablet_create_tasks_scheduled_.compare_exchange_strong(expected, true);
+}
+
+void TableInfo::ClearPostTabletCreateTasksScheduled() {
+  post_tablet_create_tasks_scheduled_.store(false);
+}
+
 void TableInfo::SetCreateTableErrorStatus(const Status& status) {
   VLOG_WITH_FUNC(1) << status;
   std::lock_guard l(lock_);
@@ -1014,16 +1086,6 @@ Result<bool> TableInfo::HasOutstandingSplits(bool wait_for_parent_deletion) cons
   return false;
 }
 
-std::vector<qlexpr::IndexInfo> TableInfo::GetIndexInfos() const {
-  std::vector<qlexpr::IndexInfo> result;
-  auto l = LockForRead();
-  result.reserve(l->pb.indexes().size());
-  for (const auto& index_info_pb : l->pb.indexes()) {
-    result.emplace_back(index_info_pb);
-  }
-  return result;
-}
-
 qlexpr::IndexInfo TableInfo::GetIndexInfo(const TableId& index_id) const {
   auto l = LockForRead();
   for (const auto& index_info_pb : l->pb.indexes()) {
@@ -1034,7 +1096,33 @@ qlexpr::IndexInfo TableInfo::GetIndexInfo(const TableId& index_id) const {
   return qlexpr::IndexInfo();
 }
 
-bool TableInfo::UsesTablespacesForPlacement() const {
+TableIds TableInfo::GetIndexIds() const {
+  TableIds result;
+  auto lock = LockForRead();
+
+  DCHECK(!IsIndex(lock->pb) || lock->pb.indexes().empty())
+      << "Indexes should be empty for index table";
+
+  result.reserve(lock->pb.indexes().size());
+  for (const auto& index_info_pb : lock->pb.indexes()) {
+    result.emplace_back(index_info_pb.table_id());
+  }
+  return result;
+}
+
+TableIds TableInfo::GetVectorIndexIds() const {
+  TableIds result;
+  auto lock = LockForRead();
+  result.reserve(lock->pb.indexes().size());
+  for (const auto& index_info_pb : lock->pb.indexes()) {
+    if (index_info_pb.has_vector_idx_options()) {
+      result.emplace_back(index_info_pb.table_id());
+    }
+  }
+  return result;
+}
+
+bool TableInfo::TableTypeUsesTablespacesForPlacement() const {
   auto l = LockForRead();
   // Global transaction table is excluded due to not having a tablespace id set.
   bool is_transaction_table_using_tablespaces =
@@ -1095,22 +1183,21 @@ bool TableInfo::IsSequencesSystemTable(const ReadLock& lock) const {
   return *table_oid == kPgSequencesDataTableOid;
 }
 
+bool TableInfo::ShouldLookupPgSchemaName() const {
+  return ShouldLookupPgSchemaName(LockForRead());
+}
+
+bool TableInfo::ShouldLookupPgSchemaName(const ReadLock& lock) const {
+  return lock->table_type() == PGSQL_TABLE_TYPE && !is_system() &&
+         !IsColocationParentTable() && !IsSequencesSystemTable(lock);
+}
+
 bool TableInfo::IsXClusterDDLReplicationDDLQueueTable() const {
   return LockForRead()->IsXClusterDDLReplicationDDLQueueTable();
 }
 
 bool TableInfo::IsXClusterDDLReplicationReplicatedDDLsTable() const {
   return LockForRead()->IsXClusterDDLReplicationReplicatedDDLsTable();
-}
-
-TablespaceId TableInfo::TablespaceIdForTableCreation() const {
-  SharedLock<decltype(lock_)> l(lock_);
-  return tablespace_id_for_table_creation_;
-}
-
-void TableInfo::SetTablespaceIdForTableCreation(const TablespaceId& tablespace_id) {
-  std::lock_guard l(lock_);
-  tablespace_id_for_table_creation_ = tablespace_id;
 }
 
 google::protobuf::RepeatedField<int> TableInfo::GetHostedStatefulServices() const {
@@ -1162,6 +1249,17 @@ std::vector<TransactionId> TableInfo::EraseDdlTxnsWaitingForSchemaVersion(int sc
   return txns;
 }
 
+std::vector<std::pair<int, TransactionId>> TableInfo::GetDdlTxnsWaitingForSchemaVersion() const {
+  SharedLock<decltype(lock_)> l(lock_);
+  std::vector<std::pair<int, TransactionId>> txns;
+
+  txns.reserve(ddl_txns_waiting_for_schema_version_.size());
+  for (const auto& [schema_version, txn] : ddl_txns_waiting_for_schema_version_) {
+    txns.emplace_back(schema_version, txn);
+  }
+  return txns;
+}
+
 void TableInfo::AddDdlTxnForRollbackToSubTxnWaitingForSchemaVersion(
     int schema_version, const TransactionId& txn) {
   std::lock_guard l(lock_);
@@ -1178,11 +1276,31 @@ TransactionId TableInfo::EraseDdlTxnForRollbackToSubTxnWaitingForSchemaVersion(
   std::lock_guard l(lock_);
   TransactionId txn;
 
-  auto itr = ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.find(schema_version);
-  if (itr != ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.end()) {
-    txn = itr->second;
-    ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.erase(itr);
+  auto upper_bound_iter =
+      ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.upper_bound(schema_version);
+  // Note that a single rollback to sub-transaction operation can involve more than one schema
+  // version bump on a table.
+  // For example:
+  //   BEGIN;
+  //   SAVEPOINT a;
+  //   ALTER TABLE test ADD COLUMN c int;
+  //   CREATE INDEX test_idx on test(b);
+  //   ROLLBACK TO a;
+  // The rollback operation will bump up the schema version of `test` twice. Therefore, the same
+  // transaction can be waiting for multiple schema versions. Similar to the comments mentioned in
+  // EraseDdlTxnsWaitingForSchemaVersion, it is possible that the TServers respond back with the
+  // latest schema version. Therefore, we delete all entries for schema versions less than the
+  // reported schema version. They all must belong to the same transaction though since we only
+  // allow one rollback to sub-transaction operation on a table at a given time.
+  for (auto it = ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.begin();
+       it != upper_bound_iter; ++it) {
+    DCHECK(txn.IsNil() || txn == it->second)
+        << Format("Multiple transactions waiting for schema version $0: $1 and $2",
+                  schema_version, txn, it->second);
+    txn = it->second;
   }
+  ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.erase(
+    ddl_txns_for_subtxn_rollback_waiting_for_schema_version_.begin(), upper_bound_iter);
   return txn;
 }
 
@@ -1198,13 +1316,17 @@ bool TableInfo::IsUserIndex() const {
   return IsUserIndex(LockForRead());
 }
 
+bool TableInfo::HasUserSpecifiedPrimaryKey() const {
+  return HasUserSpecifiedPrimaryKey(LockForRead());
+}
+
 bool TableInfo::IsUserCreated(const ReadLock& lock) const {
   if (lock->pb.table_type() != PGSQL_TABLE_TYPE && lock->pb.table_type() != YQL_TABLE_TYPE) {
     return false;
   }
   return !is_system() && !IsSequencesSystemTable(lock) &&
-         lock->namespace_id() != kSystemNamespaceId &&
-         !IsColocationParentTable();
+         lock->namespace_id() != kSystemNamespaceId && !IsColocationParentTable() &&
+         lock->namespace_name() != kYbSystemDbName;
 }
 
 bool TableInfo::IsUserTable(const ReadLock& lock) const {
@@ -1213,6 +1335,23 @@ bool TableInfo::IsUserTable(const ReadLock& lock) const {
 
 bool TableInfo::IsUserIndex(const ReadLock& lock) const {
   return IsUserCreated(lock) && !lock->indexed_table_id().empty();
+}
+
+bool TableInfo::HasUserSpecifiedPrimaryKey(const ReadLock& lock) const {
+  auto schema_result = lock->GetSchema();
+  if (!schema_result.ok()) {
+    LOG_WITH_FUNC(DFATAL) << "Error while getting schema for table " << lock->name() << ": "
+                          << schema_result.status();
+    return false;
+  }
+  const auto& schema = *schema_result;
+  for (const auto& col : schema.columns()) {
+    if (col.order() == static_cast<int32_t>(PgSystemAttrNum::kYBRowId)) {
+      // ybrowid column is added for tables that don't have user-specified primary key.
+      return false;
+    }
+  }
+  return true;
 }
 
 void PersistentTableInfo::set_state(SysTablesEntryPB::State state, const string& msg) {
@@ -1328,7 +1467,7 @@ bool NamespaceInfo::colocated() const {
 }
 
 string NamespaceInfo::ToString() const {
-  return Substitute("$0 [id=$1]", name(), namespace_id_);
+  return Format("$0 [id=$1]", name(), namespace_id_);
 }
 
 // ================================================================================================
@@ -1397,18 +1536,19 @@ std::string DdlLogEntry::id() const {
 // ================================================================================================
 
 Result<std::variant<ObjectLockInfo::WriteLock, SysObjectLockEntryPB::LeaseInfoPB>>
-ObjectLockInfo::RefreshYsqlOperationLease(const NodeInstancePB& instance, MonoDelta lease_ttl) {
+ObjectLockInfo::RefreshYsqlOperationLease(
+    const RefreshYsqlLeaseRequestPB& req, MonoDelta lease_ttl) {
   auto l = LockForWrite();
   auto& current_lease_info = l->pb.lease_info();
-  if (instance.instance_seqno() < current_lease_info.instance_seqno()) {
+  if (req.instance().instance_seqno() < current_lease_info.instance_seqno()) {
     return STATUS_FORMAT(
         IllegalState,
         "Cannot grant lease, instance seqno of requestor $0 is lower than instance seqno of a "
         "previously granted lease $1",
-        instance.instance_seqno(), current_lease_info.instance_seqno());
+        req.instance().instance_seqno(), current_lease_info.instance_seqno());
   }
   if (current_lease_info.lease_relinquished() &&
-      instance.instance_seqno() <= current_lease_info.instance_seqno()) {
+      req.instance().instance_seqno() <= current_lease_info.instance_seqno()) {
     return STATUS_FORMAT(
         IllegalState,
         "Cannot grant lease, lease has been relinquished by instance_seqno $0 already",
@@ -1421,13 +1561,15 @@ ObjectLockInfo::RefreshYsqlOperationLease(const NodeInstancePB& instance, MonoDe
     ysql_lease_deadline_ = std::max(ysql_lease_deadline_, MonoTime::Now() + lease_ttl);
   }
   if (l->pb.lease_info().live_lease() &&
-      l->pb.lease_info().instance_seqno() == instance.instance_seqno()) {
+      l->pb.lease_info().instance_seqno() == req.instance().instance_seqno() &&
+      // Only extend the current lease if the tserver thinks it still has a live lease.
+      req.current_lease_epoch() == current_lease_info.lease_epoch()) {
     return l->pb.lease_info();
   }
   auto& lease_info = *l.mutable_data()->pb.mutable_lease_info();
   lease_info.set_live_lease(true);
   lease_info.set_lease_epoch(lease_info.lease_epoch() + 1);
-  lease_info.set_instance_seqno(instance.instance_seqno());
+  lease_info.set_instance_seqno(req.instance().instance_seqno());
   lease_info.set_lease_relinquished(false);
   return std::move(l);
 }
@@ -1438,7 +1580,7 @@ void ObjectLockInfo::Load(const SysObjectLockEntryPB& metadata) {
     std::lock_guard l(mutex_);
     ysql_lease_deadline_ =
         MonoTime::Now() +
-        MonoDelta::FromMilliseconds(GetAtomicFlag(&FLAGS_master_ysql_operation_lease_ttl_ms));
+        MonoDelta::FromMilliseconds(FLAGS_master_ysql_operation_lease_ttl_ms);
   }
 }
 
@@ -1476,6 +1618,21 @@ const ReplicationSlotName CDCStreamInfo::GetCdcsdkYsqlReplicationSlotName() cons
   return ReplicationSlotName(l->pb.cdcsdk_ysql_replication_slot_name());
 }
 
+bool CDCStreamInfo::IsCdcsdkYsqlPublicationsBoundStream() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_publications_bound_stream();
+}
+
+const std::string CDCStreamInfo::GetCdcsdkYsqlBoundPublicationName() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_bound_publication_name();
+}
+
+bool CDCStreamInfo::CdcsdkYsqlIncludesNewTables() const {
+  auto l = LockForRead();
+  return l->pb.cdcsdk_ysql_include_new_tables();
+}
+
 bool CDCStreamInfo::IsConsistentSnapshotStream() const {
   auto l = LockForRead();
   return l->pb.has_cdcsdk_stream_metadata() &&
@@ -1496,6 +1653,17 @@ bool CDCStreamInfo::IsDynamicTableAdditionDisabled() const {
   auto l = LockForRead();
   return l->pb.has_cdcsdk_disable_dynamic_table_addition() &&
          l->pb.cdcsdk_disable_dynamic_table_addition();
+}
+
+bool CDCStreamInfo::IsTablesWithoutPrimaryKeyAllowed() const {
+  auto l = LockForRead();
+  return l->pb.has_allow_tables_without_primary_key() && l->pb.allow_tables_without_primary_key();
+}
+
+bool CDCStreamInfo::DetectPublicationChangesImplicitly() const {
+  auto l = LockForRead();
+  return l->pb.has_detect_publication_changes_implicitly() &&
+         l->pb.detect_publication_changes_implicitly();
 }
 
 std::string CDCStreamInfo::ToString() const {
@@ -1551,7 +1719,7 @@ bool PersistentUniverseReplicationInfo::IsAutomaticDdlMode() const {
 // ================================================================================================
 std::string UniverseReplicationInfo::ToString() const {
   auto l = LockForRead();
-  return strings::Substitute("$0 [data=$1] ", id(), l->pb.ShortDebugString());
+  return Format("$0 [data=$1] ", id(), l->pb.ShortDebugString());
 }
 
 void UniverseReplicationInfo::SetSetupUniverseReplicationErrorStatus(const Status& status) {
@@ -1666,7 +1834,7 @@ void PersistentUniverseReplicationBootstrapInfo::set_into_tables_data(
 // ================================================================================================
 std::string UniverseReplicationBootstrapInfo::ToString() const {
   auto l = LockForRead();
-  return strings::Substitute("$0 [data=$1] ", id(), l->pb.ShortDebugString());
+  return Format("$0 [data=$1] ", id(), l->pb.ShortDebugString());
 }
 
 void UniverseReplicationBootstrapInfo::SetReplicationBootstrapErrorStatus(const Status& status) {
@@ -1710,7 +1878,7 @@ bool SnapshotInfo::IsDeleteInProgress() const {
   return LockForRead()->is_deleting();
 }
 
-TabletInfoPtr MakeTabletInfo(
+TabletInfoPtr MakeUnlockedTabletInfo(
     const TableInfoPtr& table,
     const TabletId& tablet_id) {
   auto tablet = std::make_shared<TabletInfo>(
@@ -1719,8 +1887,14 @@ TabletInfoPtr MakeTabletInfo(
   VLOG_WITH_FUNC(2)
       << "Table: " << table->ToString() << ", tablet: " << tablet->ToString();
 
-  tablet->mutable_metadata()->StartMutation();
+  return tablet;
+}
 
+TabletInfoPtr MakeTabletInfo(
+    const TableInfoPtr& table,
+    const TabletId& tablet_id) {
+  auto tablet = MakeUnlockedTabletInfo(table, tablet_id);
+  tablet->mutable_metadata()->StartMutation();
   return tablet;
 }
 
@@ -1744,7 +1918,7 @@ void SetupTabletInfo(
 
   auto& cstate = *metadata.mutable_committed_consensus_state();
   cstate.set_current_term(consensus::kMinimumTerm);
-  cstate.mutable_config()->set_opid_index(consensus::kInvalidOpIdIndex);
+  cstate.mutable_config()->set_committed_op_index(consensus::kInvalidOpIdIndex);
 }
 
 TabletInfoPtr CreateTabletInfo(

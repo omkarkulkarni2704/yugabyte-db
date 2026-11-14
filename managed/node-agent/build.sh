@@ -5,11 +5,11 @@ set -euo pipefail
 
 export GO111MODULE=on
 
-readonly protoc_version=21.5
+# https://protobuf.dev/support/version-support/
+readonly protoc_version=33.0
 readonly package_name='node-agent'
 readonly default_platforms=("linux/amd64" "linux/arm64")
-readonly skip_dirs=("third-party" "proto" "generated" "build" "resources" "ybops" "target" \
-                    "pywheels")
+readonly skip_dirs=("third-party" "proto" "generated" "build" "resources" "ybops" "target")
 
 readonly base_dir=$(dirname "$0")
 pushd "$base_dir"
@@ -20,6 +20,7 @@ export PROJECT_DIR="$project_dir"
 export GOPATH=$project_dir/third-party
 export GOBIN=$GOPATH/bin
 export PATH=$GOBIN:$PATH
+export GO_LDFLAGS="-w"
 mkdir -p "$GOBIN"
 
 readonly build_output_dir="${project_dir}/build"
@@ -41,10 +42,19 @@ readonly build_os=$(to_lower "$(uname -s)")
 readonly build_arch=$(to_lower "$(uname -m)")
 
 setup_protoc() {
+    install_protoc=false
     if [ ! -f "$GOBIN"/protoc ]; then
+        install_protoc=true
+    else
+        installed_version=$("$GOBIN"/protoc --version | awk -F ' ' '{print $2}')
+        if [ "$installed_version" != "$protoc_version" ]; then
+            install_protoc=true
+        fi
+    fi
+    if [ "$install_protoc" = true ]; then
         pushd "$project_dir"
-        go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.28
-        go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.2
+        go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.10
+        go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.0
         local release_url=https://github.com/protocolbuffers/protobuf/releases
         local protoc_os=$build_os
         if [ "$protoc_os" = "darwin" ]; then
@@ -98,14 +108,47 @@ build_pymodule() {
     popd
 }
 
-get_executable_name() {
+get_executable_name(){
+    local num_args="$#"
     local os=$1
     local arch=$2
-    executable=${package_name}-${os}-${arch}
+    local suffix=""
+    if [ "$num_args" -gt 2 ]; then
+        suffix="-$3"
+    fi
+    executable=${package_name}${suffix}-${os}-${arch}
     if [ "$os" = "windows" ]; then
         executable+='.exe'
     fi
     echo "$executable"
+}
+
+get_node_agent_executable_name(){
+    local os=$1
+    local arch=$2
+    local name=$(get_executable_name "$os" "$arch")
+    echo "$name"
+}
+
+get_ynp_executable_name(){
+    local os=$1
+    local arch=$2
+    local name=$(get_executable_name "$os" "$arch" "ynp")
+    echo "$name"
+}
+
+stage_shared_templates() {
+    # gcp-fed-creds.json.j2 is owned by YBA (managed/src/main/resources/federation) so YBA and
+    # node-agent render the same external_account credential from one source. Stage YBA's copy into
+    # the node-agent templates (this file is git-ignored under resources/templates/server).
+    local shared_src="$project_dir/../src/main/resources/federation/gcp-fed-creds.json.j2"
+    local dest_dir="$project_dir/resources/templates/server"
+    if [ -f "$shared_src" ]; then
+        mkdir -p "$dest_dir"
+        cp -f "$shared_src" "$dest_dir/gcp-fed-creds.json.j2"
+    else
+        echo "WARN: shared template not found at $shared_src"
+    fi
 }
 
 prepare() {
@@ -113,43 +156,40 @@ prepare() {
     generate_golang_grpc_files
 }
 
+# The FIPS 140-3 validated build of the Go Cryptographic Module: v1.0.0 is CMVP certificate
+# #5247. Building with it links that module and defaults the binary to GODEBUG=fips140=on, which
+# "go version -m <binary>" records. Overridable so a build can be pointed at a newer module once
+# one is certified, but the default is the certified one - not the newest.
+GOFIPS140_VERSION="${GOFIPS140_VERSION:-v1.0.0}"
+GO_LDFLAGS_ARGS=()
+if [[ -n "$GO_LDFLAGS" ]]; then
+    GO_LDFLAGS_ARGS=(-ldflags "$GO_LDFLAGS")
+fi
+
+build_ynp_go() {
+    local exec_name=$(get_ynp_executable_name "$os" "$arch")
+    local executable="$build_output_dir/$exec_name"
+    pushd "$project_dir"
+    echo "Building ${exec_name}"
+    env GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 GOFIPS140="$GOFIPS140_VERSION" \
+    go build "${GO_LDFLAGS_ARGS[@]}" -o "$executable" "$project_dir"/ynp/cmd/main.go
+    if [ $? -ne 0 ]; then
+        echo "Build failed for $exec_name"
+        exit 1
+    fi
+    popd
+}
+
 build_for_platform() {
     local os=$1
     local arch=$2
-    exec_name=$(get_executable_name "$os" "$arch")
-    echo "Building ${exec_name}"
-    executable="$build_output_dir/$exec_name"
+    build_ynp_go
+    local exec_name=$(get_node_agent_executable_name "$os" "$arch")
+    local executable="$build_output_dir/$exec_name"
     pushd "$project_dir"
-    WHEEL_DIR="./pywheels"
-    mkdir -p "$WHEEL_DIR"
-    # Read requirements.txt and download packages
-    while IFS= read -r pkg || [ -n "$pkg" ]; do
-        echo "Downloading $pkg..."
-
-        # Special handling for setuptools - download as wheel
-        if [[ "$pkg" == setuptools* || "$pkg" == wheel* ]]; then
-            echo "Downloading setuptools as wheel (no build dependencies)..."
-            python3 -m pip download "$pkg" --only-binary=:all: --dest "$WHEEL_DIR"
-        else
-            echo "Downloading $pkg as source distribution..."
-            python3 -m pip download "$pkg" --no-binary=:all: --dest "$WHEEL_DIR"
-        fi
-    done < ynp_requirements.txt
-
-    while IFS= read -r pkg || [ -n "$pkg" ]; do
-        echo "Downloading $pkg..."
-
-        # Special handling for setuptools - download as wheel
-        if [[ "$pkg" == setuptools* || "$pkg" == wheel* ]]; then
-            echo "Downloading setuptools as wheel (no build dependencies)..."
-            python3 -m pip download "$pkg" --only-binary=:all: --dest "$WHEEL_DIR"
-        else
-            echo "Downloading $pkg as source distribution..."
-            python3 -m pip download "$pkg" --no-binary=:all: --dest "$WHEEL_DIR"
-        fi
-    done < ynp_requirements_3.6.txt
-    env GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 \
-    go build -o "$executable" "$project_dir"/cmd/cli/main.go
+    echo "Building ${exec_name}"
+    env GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 GOFIPS140="$GOFIPS140_VERSION" \
+    go build "${GO_LDFLAGS_ARGS[@]}" -o "$executable" "$project_dir"/cmd/cli/main.go
     if [ $? -ne 0 ]; then
         echo "Build failed for $exec_name"
         exit 1
@@ -189,27 +229,57 @@ format() {
     popd
 }
 
+run_test() {
+    local dir=$1
+    pushd "$project_dir"
+    echo "Running tests in ${dir}..."
+    set +e
+    go clean -testcache
+    mkdir -p "target/test-reports/${dir}"
+    local json_file="target/test-reports/${dir}/tmp_results.json"
+    local xml_file="target/test-reports/${dir}/node_agent_test_results.xml"
+    go test -json -short --tags testonly ./"$dir"/... > "$json_file"
+    if [ -s "$json_file" ]; then
+        go-junit-report -parser gojson -set-exit-code -iocopy -out "$xml_file" < "$json_file"
+    fi
+    status=$?
+    set -e
+    popd
+    return $status
+}
+
 run_tests() {
+    local testone_path="${1-}"
     # Run all tests if one fails.
     local failed_tests=()
+    go install github.com/jstemmer/go-junit-report/v2@v2.1.0
     pushd "$project_dir"
-    for dir in */ ; do
-        # Remove trailing slash.
-        dir=$(echo "${dir}" | sed 's/\/$//')
-        if [[ "${skip_dirs[@]}" =~ "${dir}" ]]; then
-            echo "Skipping directory ${dir}"
-            continue
-        fi
-        echo "Running tests in ${dir}..."
-        set +e
-        go clean -testcache && go test -short --tags testonly -v ./"$dir"/...
-        status=$?
-        if [ $status -ne 0 ]; then
-            echo "Tests failed for $dir"
-            failed_tests+=("$dir")
-        fi
-        set -e
-    done
+    mkdir -p target/test-reports
+    if [ -n "$testone_path" ]; then
+        # E.g testone app/task/module.
+        local test_files=$(find "${testone_path}" -name '*_test.go')
+        for test_file in $test_files; do
+            local test_dir=$(dirname "$test_file")
+            run_test "$test_dir"
+        done
+    else
+        for dir in */ ; do
+            # Remove trailing slash.
+            dir=$(echo "${dir}" | sed 's/\/$//')
+            if [[ "${skip_dirs[@]}" =~ "${dir}" ]]; then
+                echo "Skipping directory ${dir}"
+                continue
+            fi
+            if [ -n "$testone_path" ] && [ "$dir" != "$testone_path" ]; then
+                echo "Skipping directory ${dir} for testone"
+                continue
+            fi
+            run_test "$dir"
+            if [ $? -ne 0 ]; then
+                failed_tests+=("$dir")
+            fi
+        done
+    fi
     popd
     if [ ${#failed_tests[@]} -ne 0 ]; then
         echo "Failed tests: ${failed_tests[*]}"
@@ -229,11 +299,8 @@ package_for_platform() {
     bin_dir="${version_dir}/bin"
     templates_dir="${version_dir}/templates"
     echo "Packaging ${staging_dir_name}"
-    os_exec_name=$(get_executable_name "$os" "$arch")
-    exec_name="node-agent"
-    if [ $os == "windows" ]; then
-        exec_name+='.exe'
-    fi
+    node_agent_exec_name=$(get_node_agent_executable_name "$os" "$arch")
+    ynp_exec_name=$(get_ynp_executable_name "$os" "$arch")
     pushd "$build_output_dir"
     echo "Creating staging directory ${staging_dir_name}"
     rm -rf "$staging_dir_name"
@@ -241,13 +308,17 @@ package_for_platform() {
     mkdir -p "$script_dir"
     mkdir -p "$bin_dir"
     mkdir -p "$templates_dir"
-    cp -rf "$os_exec_name" "${bin_dir}/$exec_name"
+    cp -rf "$node_agent_exec_name" "${bin_dir}/node-agent"
+    cp -rf "$ynp_exec_name" "${bin_dir}/node-provisioner"
     # Follow the symlinks.
     cp -Lf ../version.txt "${version_dir}"/version.txt
     cp -Lf ../version_metadata.json "${version_dir}"/version_metadata.json
+    # Stage YBA's canonical gcp-fed-creds.json.j2 into resources/templates/server so the copy below
+    # picks it up. Only the package needs it (the node renders it at runtime); the build/test flows
+    # don't, so this is here rather than in prepare().
+    stage_shared_templates
     pushd "$project_dir/resources"
     cp -rf templates/* "$templates_dir/"
-    cp -rf ../pywheels "${script_dir}"/pywheels
     cp -rf preflight_check.sh "${script_dir}"/preflight_check.sh
     cp -rf node-agent-installer.sh "${bin_dir}"/node-agent-installer.sh
     cp -rf ynp "${script_dir}"/ynp
@@ -255,16 +326,13 @@ package_for_platform() {
     cp -rf earlyoom-installer.sh "${script_dir}"/earlyoom-installer.sh
     cp -rf configure_earlyoom_service.sh "${script_dir}"/configure_earlyoom_service.sh
     cp -rf node-agent-provision.yaml "${script_dir}"/node-agent-provision.yaml
-    cp -rf ../ynp_requirements.txt "${script_dir}"/ynp_requirements.txt
-    cp -rf ../ynp_requirements_3.6.txt "${script_dir}"/ynp_requirements_3.6.txt
-    pushd "$project_dir"
-    cp -rf ../devops/roles/configure-cluster-server/templates/* "${script_dir}"/ynp/modules/provision/systemd/templates/
-    cp -rf ../devops/roles/install_mount_ephemeral_drives_script/templates/mount_ephemeral_drives.sh.j2 "${script_dir}"/ynp/modules/provision/mount_ephemeral_drives/templates/run.j2
-    popd
+    cp -rf templates/server/* "${script_dir}"/ynp/modules/provision/systemd/templates/
+    cp -rf templates/server/* "${script_dir}"/ynp/modules/provision/rootsystemd/templates/
     chmod 755 "${script_dir}"/*.sh
     chmod 755 "${bin_dir}"/*.sh
     popd
-    tar -zcf "${staging_dir_name}.tar.gz" -C "$staging_dir_name" .
+    # Create the tar.gz package without ./ prefix.
+    tar -zcf "${staging_dir_name}.tar.gz" -C "$staging_dir_name" "$version"
     popd
 }
 
@@ -292,17 +360,19 @@ prepare=false
 build=false
 clean=false
 test=false
+testone=false
 package=false
 version=0
 update_dependencies=false
 build_pymodule=false
+testone_path=""
 
 
 show_help() {
     cat >&2 <<-EOT
 
 Usage:
-./build.sh <fmt|prepare|build|clean|test|package <version>|update-dependencies|build-pymodule>
+./build.sh <fmt|prepare|build|clean|test|testone <package>|package <version>|update-dependencies|build-pymodule>
 EOT
 exit 1
 }
@@ -326,6 +396,13 @@ while [[ $# -gt 0 ]]; do
       ;;
     test)
       test=true
+      ;;
+    testone)
+      testone=true
+      shift
+      if [[ $# -gt 0 ]]; then
+        testone_path=$1
+      fi
       ;;
     package)
       package=true
@@ -404,6 +481,17 @@ if [ "$test" == "true" ]; then
     echo "Running tests..."
     prepare
     run_tests
+fi
+
+if [ "$testone" == "true" ]; then
+    if [ -z "$testone_path"  ]; then
+        echo "Test path is not specified for testone"
+        exit 1
+    fi
+    help_needed=false
+    echo "Running test for ${testone_path}..."
+    prepare
+    run_tests "$testone_path"
 fi
 
 if [ "$package" == "true" ]; then

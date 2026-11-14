@@ -338,7 +338,10 @@ InitWalSender(void)
 	lag_tracker = MemoryContextAllocZero(TopMemoryContext, sizeof(LagTracker));
 
 	if (IsYugaByteEnabled())
-		MyProc->yb_ash_metadata.query_id = YBCGetConstQueryId(QUERY_ID_TYPE_WALSENDER);
+		MyProc->yb_ash_metadata.qp =
+			(YbcAshQueryPlanPair){
+			YBCGetConstQueryId(QUERY_ID_TYPE_WALSENDER),
+			YB_ASH_DEFAULT_PLAN_ID};
 }
 
 /*
@@ -1026,19 +1029,6 @@ reportErrorIfLsnTypeNotEnabled()
 }
 
 /*
- * YB: Throw an error if replication slot doesn't allow ordering modes.
- */
-static void
-reportErrorIfOrderingModeNotEnabled()
-{
-	if (!yb_allow_replication_slot_ordering_modes)
-		ereport(ERROR,
-				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("ordering mode parameter not allowed when "
-						"ysql_yb_allow_replication_slot_ordering_modes is disabled")));
-}
-
-/*
  * Process extra options given to CREATE_REPLICATION_SLOT.
  */
 static void
@@ -1047,7 +1037,8 @@ parseCreateReplSlotOptions(CreateReplicationSlotCmd *cmd,
 						   CRSSnapshotAction *snapshot_action,
 						   bool *two_phase,
 						   YbCRSLsnType *lsn_type,
-						   YbCRSOrderingMode *ordering_mode)
+						   YbCRSOrderingMode *ordering_mode,
+						   char **yb_publication_name)
 {
 	ListCell   *lc;
 	bool		snapshot_action_given = false;
@@ -1153,6 +1144,17 @@ parseCreateReplSlotOptions(CreateReplicationSlotCmd *cmd,
 						 errmsg("unrecognized value for CREATE_REPLICATION_SLOT option \"%s\": \"%s\"",
 								defel->defname, action)));
 		}
+		/* YB */
+		else if (strcmp(defel->defname, "yb_publication") == 0)
+		{
+			if (*yb_publication_name != NULL ||
+				cmd->kind != REPLICATION_KIND_LOGICAL)
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR),
+						 errmsg("conflicting or redundant options")));
+
+			*yb_publication_name = defGetString(defel);
+		}
 		else
 			elog(ERROR, "unrecognized option: %s", defel->defname);
 	}
@@ -1179,28 +1181,22 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 	bool		reserve_wal = false;
 	bool		two_phase = false;
 	CRSSnapshotAction snapshot_action = CRS_EXPORT_SNAPSHOT;
-	YbCRSLsnType lsn_type = CRS_SEQUENCE;
-	YbCRSOrderingMode yb_ordering_mode = YB_CRS_TRANSACTION;
 	DestReceiver *dest;
 	TupOutputState *tstate;
 	TupleDesc	tupdesc;
 	Datum		values[4];
 	bool		nulls[4];
 
+	/* YB declarations */
+	YbCRSLsnType lsn_type = CRS_SEQUENCE;
+	YbCRSOrderingMode yb_ordering_mode = YB_CRS_TRANSACTION;
+	char	   *yb_publication_name = NULL;
+
 	Assert(!MyReplicationSlot);
 
-	/*
-	 * YB: Exporting a snapshot is not supported yet. So we change the default
-	 * for YSQL. A valid default is needed because drivers such as the Java
-	 * JDBC driver do not allow chosing the snapshot action during creation of
-	 * a replication slot. The only action available to the user is the default
-	 * action, so it must work.
-	 */
-	if (IsYugaByteEnabled())
-		snapshot_action = CRS_USE_SNAPSHOT;
-
 	parseCreateReplSlotOptions(cmd, &reserve_wal, &snapshot_action, &two_phase,
-							   &lsn_type, &yb_ordering_mode);
+							   &lsn_type, &yb_ordering_mode,
+							   &yb_publication_name);
 
 	if (cmd->kind == REPLICATION_KIND_PHYSICAL)
 	{
@@ -1212,7 +1208,8 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 		ReplicationSlotCreate(cmd->slotname, false,
 							  cmd->temporary ? RS_TEMPORARY : RS_PERSISTENT,
 							  false,
-							  cmd->plugin, snapshot_action, NULL, lsn_type, yb_ordering_mode);
+							  cmd->plugin, snapshot_action, NULL, lsn_type, yb_ordering_mode,
+							  NULL /* yb_publication_name */ );
 	}
 	else
 	{
@@ -1235,12 +1232,10 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 			ReplicationSlotCreate(cmd->slotname, true,
 								  cmd->temporary ? RS_TEMPORARY : RS_EPHEMERAL,
 								  two_phase, cmd->plugin, snapshot_action, NULL,
-								  lsn_type, yb_ordering_mode);
+								  lsn_type, yb_ordering_mode,
+								  NULL /* yb_publication_name */ );
 		}
 	}
-
-	const bool	yb_is_pg_export_snapshot_enabled =
-		*YBCGetGFlags()->ysql_enable_pg_export_snapshot;
 
 	if (cmd->kind == REPLICATION_KIND_LOGICAL)
 	{
@@ -1265,7 +1260,7 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 			need_full_snapshot = true;
 		}
 		else if (snapshot_action == CRS_USE_SNAPSHOT &&
-				 (!IsYugaByteEnabled() || yb_is_pg_export_snapshot_enabled))
+				 (!IsYugaByteEnabled() || yb_enable_pg_export_snapshot))
 		{
 			if (IsYugaByteEnabled())
 			{
@@ -1336,7 +1331,7 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 			ReplicationSlotCreate(cmd->slotname, true, RS_PERSISTENT, two_phase,
 								  cmd->plugin, snapshot_action,
 								  &yb_consistent_snapshot_time, lsn_type,
-								  yb_ordering_mode);
+								  yb_ordering_mode, yb_publication_name);
 
 			if (snapshot_action == CRS_EXPORT_SNAPSHOT)
 				snapshot_name = YbSnapBuildExportSnapshotWithReadTime(yb_consistent_snapshot_time);
@@ -1352,7 +1347,7 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 						 (unsigned long long) yb_consistent_snapshot_time);
 				snapshot_name = pstrdup(yb_consistent_snapshot_time_string);
 
-				if (yb_is_pg_export_snapshot_enabled)
+				if (yb_enable_pg_export_snapshot)
 				{
 					/*
 					 * Do the equivalent of PG logic for CRS_USE_SNAPSHOT (in the else branch below) i.e.,
@@ -1511,13 +1506,22 @@ DropReplicationSlot(DropReplicationSlotCmd *cmd)
 				 errdetail("yb_enable_replication_commands is false or a "
 						   "system upgrade is in progress")));
 
-	if (IsYugaByteEnabled() && cmd->wait)
+	/*
+	 * YB: WAIT works via the cluster-wide slot advisory lock taken by
+	 * ReplicationSlotDrop(); without it there is no way to wait for the
+	 * slot to become inactive.
+	 */
+	if (IsYugaByteEnabled() && cmd->wait &&
+		!yb_enable_replication_slot_exclusive_lock)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("waiting for a replication slot is not yet"
-						" supported")));
+						" supported"),
+				 errhint("Enable yb_enable_replication_slot_exclusive_lock to"
+						 " use DROP_REPLICATION_SLOT ... WAIT.")));
 
-	ReplicationSlotDrop(cmd->slotname, !cmd->wait);
+	ReplicationSlotDrop(cmd->slotname, !cmd->wait, /* yb_force = */ false,
+						/* yb_if_exists= */ false);
 }
 
 /*
@@ -1586,6 +1590,15 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 							  WalSndPrepareWrite, WalSndWriteData,
 							  WalSndUpdateProgress);
 	xlogreader = logical_decoding_ctx->reader;
+
+	/*
+	 * YB: Validate that a publication-bound slot is used with exactly its
+	 * bound publication. Like the decoding context creation above, this must
+	 * happen before sending the CopyBothResponse message so that the error is
+	 * reported as a failure of the START_REPLICATION command.
+	 */
+	if (IsYugaByteEnabled())
+		YBCValidateBoundPublication(logical_decoding_ctx->options.yb_publication_names);
 
 	WalSndSetState(WALSNDSTATE_CATCHUP);
 
@@ -2745,6 +2758,28 @@ WalSndCheckTimeOut(void)
 	if (wal_sender_timeout > 0 && last_processing >= timeout)
 	{
 		/*
+		 * YB: A single blocking GetConsistentChanges RPC can span the whole
+		 * timeout, so the stall is entirely server side and the client was
+		 * never asked to reply.  Request a reply and restart the timer once
+		 * before giving up.  waiting_for_ping_response stays set until the
+		 * client answers, so a truly unresponsive client still times out at
+		 * the next expiry.
+		 */
+		if (IsYugaByteEnabled() && !waiting_for_ping_response)
+		{
+			/*
+			 * Fresh timestamp, not last_processing: the latter predates the
+			 * stall, so a second slow RPC would expire the timer before the
+			 * client had a chance to answer this ping.
+			 */
+			last_reply_timestamp = GetCurrentTimestamp();
+			WalSndKeepalive(true, InvalidXLogRecPtr);
+			if (pq_flush_if_writable() != 0)
+				WalSndShutdown();
+			return;
+		}
+
+		/*
 		 * Since typically expiration of replication timeout means
 		 * communication problem, we don't send the error message to the
 		 * standby.
@@ -3365,9 +3400,9 @@ XLogSendLogical(void)
 
 	if (IsYugaByteEnabled())
 	{
-		yb_record = YBCReadRecord(logical_decoding_ctx->reader,
-								  logical_decoding_ctx->options.yb_publication_names,
-								  &errm);
+		yb_record = YBXLogReadRecord(logical_decoding_ctx->reader,
+									 logical_decoding_ctx->options.yb_publication_names,
+									 &errm);
 
 		/*
 		 * Explicitly set record to NULL so that the NULL check below is only
@@ -3395,6 +3430,14 @@ XLogSendLogical(void)
 		LogicalDecodingProcessRecord(logical_decoding_ctx, logical_decoding_ctx->reader);
 
 		sentPtr = logical_decoding_ctx->reader->EndRecPtr;
+
+		/* YB: test hook to send a keepalive after every record. */
+		if (IsYugaByteEnabled() && yb_test_walsender_keepalive_after_each_record)
+		{
+			WalSndKeepalive(false, InvalidXLogRecPtr);
+			if (pq_flush_if_writable() != 0)
+				WalSndShutdown();
+		}
 	}
 
 	/*
@@ -3634,6 +3677,18 @@ WalSndWakeup(void)
 {
 	int			i;
 
+	/*
+	 * YB: We do not rely on WalSndWakeup mechanism to wake up walsenders in YB's
+	 * logical replication. After every GetConsistentChanges call, walsender
+	 * sleeps for a fixed amount of time based on
+	 * yb_walsender_poll_sleep_duration_empty_ms /
+	 * yb_walsender_poll_sleep_duration_nonempty_ms. However, the PG
+	 * checkpointer process calls this function and failures to acquire spin
+	 * lock can lead to unnecessary core dumps. Hence we return early here.
+	 */
+	if (YBIsEnabledInPostgresEnvVar())
+		return;
+
 	for (i = 0; i < max_wal_senders; i++)
 	{
 		Latch	   *latch;
@@ -3801,8 +3856,9 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 	int			num_standbys;
 	int			i;
 
-	YbcReplicationSlotDescriptor *yb_replication_slots = NULL;
-	size_t		yb_numreplicationslots = 0;
+	YbcSlotEntryDescriptor *yb_slot_entries = NULL;
+	size_t		yb_num_slot_entries = 0;
+	bool		yb_slot_entries_fetched = false;
 
 	InitMaterializedSRF(fcinfo, 0);
 
@@ -3811,9 +3867,6 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 	 * date before we're done, but we'll use the data anyway.
 	 */
 	num_standbys = SyncRepGetCandidateStandbys(&sync_standbys);
-
-	if (IsYugaByteEnabled())
-		YBCListReplicationSlots(&yb_replication_slots, &yb_numreplicationslots);
 
 	for (i = 0; i < max_wal_senders; i++)
 	{
@@ -3933,9 +3986,16 @@ pg_stat_get_wal_senders(PG_FUNCTION_ARGS)
 				int64_t		lag_metric = -1;
 				int			slotno;
 
-				for (slotno = 0; slotno < yb_numreplicationslots; slotno++)
+				/* Only fetch slot entries if there is an active walsender. */
+				if (!yb_slot_entries_fetched)
 				{
-					YbcReplicationSlotDescriptor *slot = &yb_replication_slots[slotno];
+					YBCListSlotEntries(&yb_slot_entries, &yb_num_slot_entries);
+					yb_slot_entries_fetched = true;
+				}
+
+				for (slotno = 0; slotno < yb_num_slot_entries; slotno++)
+				{
+					YbcSlotEntryDescriptor *slot = &yb_slot_entries[slotno];
 
 					if (slot->active_pid != pid)
 						continue;
@@ -4005,10 +4065,18 @@ WalSndKeepalive(bool requestReply, XLogRecPtr writePtr)
 {
 	elog(DEBUG2, "sending replication keepalive");
 
+	XLogRecPtr	yb_keepalive_ptr = XLogRecPtrIsInvalid(writePtr) ? sentPtr : writePtr;
+
+	if (IsYugaByteEnabled() &&
+		MyReplicationSlot != NULL &&
+		MyReplicationSlot->yb_lsn_type == CRS_HYBRID_TIME &&
+		yb_keepalive_ptr > 0)
+		yb_keepalive_ptr -= 1;
+
 	/* construct the message... */
 	resetStringInfo(&output_message);
 	pq_sendbyte(&output_message, 'k');
-	pq_sendint64(&output_message, XLogRecPtrIsInvalid(writePtr) ? sentPtr : writePtr);
+	pq_sendint64(&output_message, yb_keepalive_ptr);
 	pq_sendint64(&output_message, GetCurrentTimestamp());
 	pq_sendbyte(&output_message, requestReply ? 1 : 0);
 

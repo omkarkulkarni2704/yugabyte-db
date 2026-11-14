@@ -9,14 +9,19 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Multimap;
 import com.yugabyte.yw.commissioner.Common;
-import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.KubernetesTaskBase.KubernetesPlacement;
 import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
+import com.yugabyte.yw.common.config.UniverseConfKeys;
 import com.yugabyte.yw.common.helm.HelmUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.AZOverrides;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.PerProcessDetails;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntentOverrides;
 import com.yugabyte.yw.models.AvailabilityZone;
 import com.yugabyte.yw.models.Customer;
 import com.yugabyte.yw.models.InstanceType;
@@ -24,6 +29,7 @@ import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Region;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.CloudInfoInterface;
+import com.yugabyte.yw.models.helpers.DeviceInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.PlacementInfo;
 import com.yugabyte.yw.models.helpers.PlacementInfo.PlacementAZ;
@@ -40,8 +46,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -49,6 +58,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -73,6 +84,14 @@ public class KubernetesUtil {
   public static String MIN_VERSION_OTEL_SUPPORT_PREVIEW = "2.25.1.0-b133";
   public static String MIN_VERSION_YBDB_INBUILT_YBC_SUPPORT_PREVIEW = "2.27.0.0-b999";
   public static String MIN_VERSION_YBDB_INBUILT_YBC_SUPPORT_STABLE = "2025.2.0.0-b1";
+  public static String MIN_VERSION_CERT_MANAGER_CERT_ROTATE_PREVIEW = "2.29.0.0-b386";
+  public static String MIN_VERSION_CERT_MANAGER_CERT_ROTATE_STABLE = "2026.1.0.0-b1";
+  public static String MIN_VERSION_FULL_MOVE_SUPPORT_PREVIEW = "2.29.0.0-b603";
+  public static String MIN_VERSION_FULL_MOVE_SUPPORT_STABLE = "2026.1.0.0-b0";
+  public static String MIN_VERSION_NON_ROOT_DB_PREVIEW = "2.31.0.0-b0";
+  public static String MIN_VERSION_NON_ROOT_DB_STABLE = "2026.1.2.0-b0";
+  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW = "2.31.0.0-b615";
+  public static String MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE = "2026.2.0.0-b1";
 
   public static boolean isNonRestartGflagsUpgradeSupported(String universeSoftwareVersion) {
     return Util.compareYBVersions(
@@ -81,6 +100,18 @@ public class KubernetesUtil {
             MIN_VERSION_NON_RESTART_GFLAGS_UPGRADE_SUPPORT_PREVIEW,
             true)
         >= 0;
+  }
+
+  public static boolean isNodeExporterSidecarEnabled(
+      @Nullable String universeSoftwareVersion, Universe universe, RuntimeConfGetter confGetter) {
+    return universeSoftwareVersion != null
+        && confGetter.getConfForScope(universe, UniverseConfKeys.k8sNodeExporterEnabled)
+        && Util.compareYBVersions(
+                universeSoftwareVersion,
+                MIN_VERSION_NODE_EXPORTER_SIDECAR_STABLE,
+                MIN_VERSION_NODE_EXPORTER_SIDECAR_PREVIEW,
+                true)
+            >= 0;
   }
 
   public static boolean isNamespacedServiceSupported(String universeSoftwareVersion) {
@@ -119,6 +150,98 @@ public class KubernetesUtil {
         >= 0;
   }
 
+  public static boolean isCertManagerCertRotateSupported(String universeSoftwareVersion) {
+    return Util.compareYBVersions(
+            universeSoftwareVersion,
+            MIN_VERSION_CERT_MANAGER_CERT_ROTATE_STABLE,
+            MIN_VERSION_CERT_MANAGER_CERT_ROTATE_PREVIEW,
+            true)
+        >= 0;
+  }
+
+  public static boolean isFullMoveSupported(String universeSoftwareVersion) {
+    return Util.compareYBVersions(
+            universeSoftwareVersion,
+            MIN_VERSION_FULL_MOVE_SUPPORT_STABLE,
+            MIN_VERSION_FULL_MOVE_SUPPORT_PREVIEW,
+            true)
+        >= 0;
+  }
+
+  public static boolean isNonRootDbByDefault(String universeSoftwareVersion) {
+    return Util.compareYBVersions(
+            universeSoftwareVersion,
+            MIN_VERSION_NON_ROOT_DB_STABLE,
+            MIN_VERSION_NON_ROOT_DB_PREVIEW,
+            true)
+        >= 0;
+  }
+
+  /** The UID the DB containers will actually run as, derived from a set of Helm values. */
+  @Nullable
+  public static Integer getEffectiveDbRunAsUser(Map<String, Object> helmValues) {
+    if (MapUtils.isEmpty(helmValues)) {
+      return null;
+    }
+    if (isSecurityContextEnabled(helmValues, "containerSecurityContext")) {
+      return getRunAsUser(helmValues, "containerSecurityContext");
+    }
+    boolean isOcp = getNestedBoolean(helmValues, "ocpCompatibility", "enabled");
+    if (isOcp) {
+      return null;
+    }
+    if (isSecurityContextEnabled(helmValues, "podSecurityContext")) {
+      return getRunAsUser(helmValues, "podSecurityContext");
+    }
+    // No securityContext rendered: the containers run as the image's USER, which is root for the
+    // standard images. UBI images default to 10001, but YBA always enables podSecurityContext for
+    // those, so they are handled above.
+    return 0;
+  }
+
+  private static boolean isSecurityContextEnabled(Map<String, Object> values, String key) {
+    return getNestedBoolean(values, key, "enabled");
+  }
+
+  @Nullable
+  private static int getRunAsUser(Map<String, Object> values, String key) {
+    Object runAsUser = getNested(values, key, "runAsUser");
+    if (runAsUser instanceof Number) {
+      return ((Number) runAsUser).intValue();
+    }
+    if (runAsUser instanceof String && StringUtils.isNumeric((String) runAsUser)) {
+      return Integer.parseInt((String) runAsUser);
+    }
+    throw new IllegalStateException(
+        String.format(
+            "%s is enabled but %s.runAsUser is not a usable value in the helm values: %s (%s)",
+            key,
+            key,
+            runAsUser,
+            runAsUser == null ? "absent" : runAsUser.getClass().getSimpleName()));
+  }
+
+  private static boolean getNestedBoolean(Map<String, Object> values, String key, String subKey) {
+    Object value = getNested(values, key, subKey);
+    if (value == null) {
+      return false;
+    }
+    if (value instanceof Boolean) {
+      return (Boolean) value;
+    }
+    throw new IllegalStateException(
+        String.format(
+            "Expected %s.%s to be a boolean in the helm values, got %s (%s)",
+            key, subKey, value, value.getClass().getSimpleName()));
+  }
+
+  @Nullable
+  @SuppressWarnings("unchecked")
+  private static Object getNested(Map<String, Object> values, String key, String subKey) {
+    Object nested = values.get(key);
+    return nested instanceof Map ? ((Map<String, Object>) nested).get(subKey) : null;
+  }
+
   // ToDo: Old k8s provider needs to be fixed, so that we can get
   // rid of the old merging logic, & start treating them same as the
   // new providers.
@@ -142,6 +265,32 @@ public class KubernetesUtil {
       }
     }
 
+    return azToConfig;
+  }
+
+  /**
+   * Every zone of the provider with its config merged as getConfigPerAZ merges it for the tasks.
+   * Zones with no kubeconfig at any level are left out, since no pods can be deployed to them.
+   * Zones keep the provider's region and zone order.
+   */
+  public static Map<UUID, Map<String, String>> getConfigPerProviderZone(Provider provider) {
+    Map<UUID, Map<String, String>> azToConfig = new LinkedHashMap<>();
+    boolean providerHasKubeConfig =
+        CloudInfoInterface.fetchEnvVars(provider).containsKey("KUBECONFIG");
+    for (Region region : Region.getByProvider(provider.getUuid())) {
+      boolean regionHasKubeConfig =
+          providerHasKubeConfig
+              || CloudInfoInterface.fetchEnvVars(region).containsKey("KUBECONFIG");
+      for (AvailabilityZone az : AvailabilityZone.getAZsForRegion(region.getUuid())) {
+        if (!regionHasKubeConfig
+            && !CloudInfoInterface.fetchEnvVars(az).containsKey("KUBECONFIG")) {
+          continue;
+        }
+        PlacementInfo pi = new PlacementInfo();
+        PlacementInfoUtil.addPlacementZone(az.getUuid(), pi);
+        azToConfig.putAll(getConfigPerAZ(pi));
+      }
+    }
     return azToConfig;
   }
 
@@ -546,10 +695,16 @@ public class KubernetesUtil {
           getHelmFullNameWithSuffix(
               isMultiAZ, nodePrefix, universeName, az.getCode(), newNamingStyle, false);
       for (int idx = 0; idx < entry.getValue(); idx++) {
+        PlacementAZ placementAZ =
+            pi.azStream().filter(aZone -> aZone.uuid.equals(az.getUuid())).findFirst().get();
+        String podName =
+            placementAZ.masterStsIndex > 0
+                ? String.format("%syb-master-%d-%d", helmFullName, placementAZ.masterStsIndex, idx)
+                : String.format("%syb-master-%d", helmFullName, idx);
         String masterIP =
             formatPodAddress(
                 azConfig.getOrDefault("KUBE_POD_ADDRESS_TEMPLATE", Util.K8S_POD_FQDN_TEMPLATE),
-                String.format("%syb-master-%d", helmFullName, idx),
+                podName,
                 helmFullName + "yb-masters",
                 namespace,
                 domain);
@@ -661,6 +816,20 @@ public class KubernetesUtil {
         + "-";
   }
 
+  public static String getDataVolumeName(String helmReleaseName, boolean newNamingStyle) {
+    if (!newNamingStyle) {
+      return "datadir0";
+    }
+    return getHelmFullName(helmReleaseName) + "-datadir0";
+  }
+
+  /** The chart's yugabyte.fullname for a release YBA installs with fullnameOverride set. */
+  public static String getHelmFullName(String helmReleaseName) {
+    // trunc then trimSuffix, matching the helm pipeline order: truncation can expose a trailing
+    // "-".
+    return StringUtils.removeEnd(StringUtils.substring(helmReleaseName, 0, 43), "-");
+  }
+
   /**
    * Replaces the placeholders from the template with given values and return the resultant string.
    *
@@ -693,18 +862,18 @@ public class KubernetesUtil {
   }
 
   private static boolean isMCSEnabled(UniverseDefinitionTaskParams universeDetails) {
-    UUID providerUUID = UUID.fromString(universeDetails.getPrimaryCluster().userIntent.provider);
-    Provider provider = Provider.getOrBadRequest(providerUUID);
-    if (provider.getCloudCode().equals(Common.CloudType.kubernetes)) {
-      List<Region> regions = Region.getByProvider(provider.getUuid());
-      for (Region region : regions) {
-        List<AvailabilityZone> zones = AvailabilityZone.getAZsForRegion(region.getUuid());
-        for (AvailabilityZone zone : zones) {
-          if (zone.getDetails().getCloudInfo().getKubernetes() != null
-              && StringUtils.isNotBlank(
-                  zone.getDetails().getCloudInfo().getKubernetes().getKubePodAddressTemplate())) {
-            return true;
-          }
+    if (!Util.isKubernetesBased(universeDetails.getPrimaryCluster())) {
+      return false;
+    }
+    Provider provider = Util.getSingleProvider(universeDetails.getPrimaryCluster());
+    List<Region> regions = Region.getByProvider(provider.getUuid());
+    for (Region region : regions) {
+      List<AvailabilityZone> zones = AvailabilityZone.getAZsForRegion(region.getUuid());
+      for (AvailabilityZone zone : zones) {
+        if (zone.getDetails().getCloudInfo().getKubernetes() != null
+            && StringUtils.isNotBlank(
+                zone.getDetails().getCloudInfo().getKubernetes().getKubePodAddressTemplate())) {
+          return true;
         }
       }
     }
@@ -803,12 +972,14 @@ public class KubernetesUtil {
       boolean isMultiAz,
       boolean newNamingStyle,
       String universeName,
-      boolean isReadOnlyCluster) {
+      boolean isReadOnlyCluster,
+      int stsIndex) {
     String sType = serverType == UniverseTaskBase.ServerType.MASTER ? "yb-master" : "yb-tserver";
+    String sTypeWithStsIndex = stsIndex > 0 ? String.format("%s-%d", sType, stsIndex) : sType;
     String helmFullName =
         getHelmFullNameWithSuffix(
             isMultiAz, nodePrefix, universeName, azCode, newNamingStyle, isReadOnlyCluster);
-    return String.format("%s%s-%d", helmFullName, sType, partition);
+    return String.format("%s%s-%d", helmFullName, sTypeWithStsIndex, partition);
   }
 
   // TODO(bhavin192): should we just override the getNodeName from
@@ -821,12 +992,14 @@ public class KubernetesUtil {
       String azCode,
       UniverseTaskBase.ServerType serverType,
       boolean isMultiAz,
-      boolean isReadCluster) {
+      boolean isReadCluster,
+      int stsIndex) {
     String sType = serverType == UniverseTaskBase.ServerType.MASTER ? "yb-master" : "yb-tserver";
+    String sTypeWithStsIndex = stsIndex > 0 ? String.format("%s-%d", sType, stsIndex) : sType;
     String nodeName =
         isMultiAz
-            ? String.format("%s-%d_%s", sType, partition, azCode)
-            : String.format("%s-%d", sType, partition);
+            ? String.format("%s-%d_%s", sTypeWithStsIndex, partition, azCode)
+            : String.format("%s-%d", sTypeWithStsIndex, partition);
     nodeName = isReadCluster ? String.format("%s%s", nodeName, Universe.READONLY) : nodeName;
     NodeDetails node = new NodeDetails();
     node.nodeName = nodeName;
@@ -860,8 +1033,9 @@ public class KubernetesUtil {
       throws IOException {
 
     Map<UUID, Map<String, Object>> result = new HashMap<>();
-    PlacementInfo placementInfo = cluster.placementInfo;
-    Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+    PlacementInfo placementInfo = cluster.getOverallPlacement();
+
+    Provider provider = Util.getSingleProvider(cluster);
 
     ObjectMapper mapper = new ObjectMapper();
     Yaml yaml = new Yaml();
@@ -918,7 +1092,8 @@ public class KubernetesUtil {
       UniverseDefinitionTaskParams universeParams, ClusterType clusterType) {
     Set<String> namespaces = new HashSet<>();
     for (Cluster cluster : universeParams.clusters) {
-      if (cluster.userIntent.providerType != CloudType.kubernetes) {
+
+      if (!Util.isKubernetesBased(cluster)) {
         continue;
       }
       if ((clusterType != null) && (clusterType != cluster.clusterType)) {
@@ -927,7 +1102,7 @@ public class KubernetesUtil {
       PlacementInfo pi = cluster.placementInfo;
       boolean isReadOnlyCluster = cluster.clusterType == ClusterType.ASYNC;
       KubernetesPlacement placement = new KubernetesPlacement(pi, isReadOnlyCluster);
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+      Provider provider = Util.getSingleProvider(cluster);
       boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
       for (Entry<UUID, Map<String, String>> entry : placement.configs.entrySet()) {
         AvailabilityZone az = AvailabilityZone.getOrBadRequest(entry.getKey());
@@ -965,7 +1140,7 @@ public class KubernetesUtil {
       azsOverridesStr = new HashMap<>();
     }
     for (Cluster cluster : universeParams.clusters) {
-      if (cluster.userIntent.providerType != CloudType.kubernetes) {
+      if (!Util.isKubernetesBased(cluster)) {
         continue;
       }
       if ((clusterType != null) && (clusterType != cluster.clusterType)) {
@@ -975,10 +1150,10 @@ public class KubernetesUtil {
           getFinalOverrides(cluster, universeOverridesStr, azsOverridesStr);
       // Safe to add all to map directly since read only clusters don't have independent overrides
       azUUIDFinalOverrides.putAll(finalOverrides);
-      PlacementInfo pi = cluster.placementInfo;
+      PlacementInfo pi = cluster.getOverallPlacement();
       boolean isReadOnlyCluster = cluster.clusterType == ClusterType.ASYNC;
       KubernetesPlacement placement = new KubernetesPlacement(pi, isReadOnlyCluster);
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
+      Provider provider = Util.getSingleProvider(cluster);
       boolean isMultiAZ = PlacementInfoUtil.isMultiAZ(provider);
       for (Entry<UUID, Map<String, String>> entry : placement.configs.entrySet()) {
         AvailabilityZone az = AvailabilityZone.getOrBadRequest(entry.getKey());
@@ -1462,10 +1637,13 @@ public class KubernetesUtil {
       NodeDetails nodeDetails) {
 
     String serverType = nodeDetails.isTserver ? "tserver" : "master";
-    Double UserIntentcpuCoreCount =
+    UserIntent.K8SNodeResourceSpec resourceSpec =
         nodeDetails.isTserver
-            ? userIntent.tserverK8SNodeResourceSpec.cpuCoreCount
-            : userIntent.masterK8SNodeResourceSpec.cpuCoreCount;
+            ? userIntent.tserverK8SNodeResourceSpec
+            : userIntent.masterK8SNodeResourceSpec;
+    // Using the default spec when there is none, since that is what the pods are deployed with.
+    Double UserIntentcpuCoreCount =
+        (resourceSpec == null ? new UserIntent.K8SNodeResourceSpec() : resourceSpec).cpuCoreCount;
     try {
       Object azOverrides = finalUniverseOverridesAZMap.get(nodeDetails.azUuid);
       // Traverse the overrides map to find the specific CPU core count for the server type
@@ -1479,7 +1657,7 @@ public class KubernetesUtil {
       }
       return (azOverrides == null || azOverrides.toString().isEmpty())
           ? UserIntentcpuCoreCount
-          : Double.parseDouble(azOverrides.toString());
+          : Quantity.getAmountInBytes(new Quantity(azOverrides.toString())).doubleValue();
     } catch (Exception e) {
       log.warn(
           "Failed to get core count for node {} with user intent {} and overrides {}",
@@ -1489,5 +1667,280 @@ public class KubernetesUtil {
           e);
       return UserIntentcpuCoreCount;
     }
+  }
+
+  /*--- Volume related helpers ---*/
+
+  /**
+   * This overrides the base userIntent deviceInfo with K8s unvierse overrides
+   *
+   * @param userIntent
+   * @param placementInfo
+   * @param universeOverridesStr
+   * @param azOverrides
+   */
+  public static void applyVolumeChanges(
+      UserIntent userIntent,
+      PlacementInfo placementInfo,
+      String universeOverridesStr,
+      Map<String, String> azOverrides) {
+    applyUniverseOverridesToBaseDeviceInfo(userIntent, universeOverridesStr);
+    userIntent.setUserIntentOverrides(
+        generateVolumeOverridesForUserIntent(
+            userIntent.getUserIntentOverrides(),
+            placementInfo.getAllAZUUIDs(),
+            universeOverridesStr,
+            azOverrides,
+            null /* skipAZs */));
+    if (userIntent.getUserIntentOverrides() != null) {
+      userIntent.getUserIntentOverrides().removeNonRequiredAZs(placementInfo.getAllAZUUIDs());
+    }
+  }
+
+  /**
+   * Merges universe-level kubernetes overrides (helm-style) into the base TSERVER and MASTER
+   * deviceInfo on the userIntent. This is the universe-overrides-into-base-deviceInfo half of
+   * {@link #applyVolumeChanges}, exposed independently so callers can mix it with custom AZ-level
+   * override resolution (e.g. the operator).
+   */
+  public static void applyUniverseOverridesToBaseDeviceInfo(
+      UserIntent userIntent, String universeOverridesStr) {
+    if (StringUtils.isBlank(universeOverridesStr)) {
+      return;
+    }
+    Consumer<ServerType> overridesApplier =
+        (serverType) -> {
+          DeviceInfo deviceInfo =
+              serverType == ServerType.TSERVER
+                  ? userIntent.deviceInfo
+                  : userIntent.masterDeviceInfo;
+          if (deviceInfo == null) {
+            return;
+          }
+          DeviceInfo universeDeviceInfo = fetchDeviceInfo(universeOverridesStr, serverType);
+          if (universeDeviceInfo != null) {
+            deviceInfo.mergeDeviceInfo(universeDeviceInfo);
+          }
+        };
+    overridesApplier.accept(ServerType.TSERVER);
+    overridesApplier.accept(ServerType.MASTER);
+  }
+
+  /**
+   * This overrides the userIntent AZ overrides with (1) provider AZ storage class, (2) provider
+   * overrides, (3) K8s AZ overrides in order 1 < 2 < 3
+   *
+   * @param userIntent
+   * @param placementInfo
+   * @param universeOverridesStr
+   * @param azOverrides
+   * @param skipAZs
+   * @return
+   */
+  public static UserIntentOverrides generateVolumeOverridesForUserIntent(
+      UserIntentOverrides userIntentOverrides,
+      Set<UUID> azUUIDs,
+      @Nullable String universeOverridesStr,
+      @Nullable Map<String, String> azOverrides,
+      @Nullable Set<UUID> skipAZs) {
+    return generateVolumeOverridesForUserIntent(
+        userIntentOverrides,
+        azUUIDs,
+        universeOverridesStr,
+        azOverrides,
+        skipAZs,
+        EnumSet.of(ServerType.MASTER, ServerType.TSERVER));
+  }
+
+  /**
+   * Same as the 5-arg overload, but only computes overrides for the given {@code serverTypes}.
+   * Useful when the caller wants to keep overrides for some server types untouched (e.g. the
+   * operator path where one server type's overrides come from spec.perAZ and the other should fall
+   * back to provider/universe level overrides).
+   */
+  public static UserIntentOverrides generateVolumeOverridesForUserIntent(
+      UserIntentOverrides userIntentOverrides,
+      Set<UUID> azUUIDs,
+      @Nullable String universeOverridesStr,
+      @Nullable Map<String, String> azOverrides,
+      @Nullable Set<UUID> skipAZs,
+      Set<ServerType> serverTypes) {
+    UserIntentOverrides userIntentOverridesClone =
+        userIntentOverrides == null ? new UserIntentOverrides() : userIntentOverrides.clone();
+
+    BiConsumer<UUID, ServerType> overridesApplier =
+        (azUUID, serverType) -> {
+          if (CollectionUtils.isNotEmpty(skipAZs) && skipAZs.contains(azUUID)) {
+            return;
+          }
+          // return for case when server-type per-process deviceInfo override is already set
+          if (userIntentOverridesClone.getAzOverrides() != null
+              && userIntentOverridesClone.getAzOverrides().get(azUUID) != null
+              && userIntentOverridesClone.getAzOverrides().get(azUUID).getPerProcess() != null
+              && userIntentOverridesClone
+                  .getAzOverrides()
+                  .get(azUUID)
+                  .getPerProcess()
+                  .containsKey(serverType)
+              && userIntentOverridesClone
+                      .getAzOverrides()
+                      .get(azUUID)
+                      .getPerProcess()
+                      .get(serverType)
+                      .getDeviceInfo()
+                  != null) {
+            return;
+          }
+          AvailabilityZone zone = AvailabilityZone.getOrBadRequest(azUUID);
+          DeviceInfo deviceInfo = new DeviceInfo();
+          // Populate from Provider SC
+          Map<String, String> azConfig = CloudInfoInterface.fetchEnvVars(zone);
+          if (StringUtils.isNotBlank(azConfig.get("STORAGE_CLASS"))) {
+            deviceInfo.storageClass = azConfig.get("STORAGE_CLASS");
+          }
+          // Populate from Provider overrides
+          if (StringUtils.isNotBlank(azConfig.get("OVERRIDES"))) {
+            DeviceInfo providerAZDeviceInfo =
+                fetchDeviceInfo(azConfig.get("OVERRIDES"), serverType);
+            if (providerAZDeviceInfo != null) {
+              deviceInfo.mergeDeviceInfo(providerAZDeviceInfo);
+            }
+          }
+          // Universe overrides
+          DeviceInfo universeDeviceInfo = fetchDeviceInfo(universeOverridesStr, serverType);
+          // Unset fields present in universe overrides as they take precedence and will be
+          // populated in default userIntent.
+          if (universeDeviceInfo != null) {
+            deviceInfo.unsetFields(universeDeviceInfo);
+          }
+          // Populate from K8s AZOverrides
+          String azOverride =
+              azOverrides == null ? null : azOverrides.getOrDefault(zone.getCode(), "");
+          DeviceInfo azDeviceInfo = fetchDeviceInfo(azOverride, serverType);
+          if (azDeviceInfo != null) {
+            deviceInfo.mergeDeviceInfo(azDeviceInfo);
+          }
+          if (!deviceInfo.allNull()) {
+            Map<UUID, AZOverrides> userIntentAZOverridesMap =
+                userIntentOverridesClone.getAzOverrides();
+            if (userIntentAZOverridesMap == null) {
+              userIntentAZOverridesMap = new HashMap<>();
+            }
+            AZOverrides userIntentAZOverrides =
+                userIntentAZOverridesMap.getOrDefault(zone.getUuid(), new AZOverrides());
+            Map<ServerType, PerProcessDetails> perProcessMap =
+                userIntentAZOverrides.getPerProcess();
+            if (perProcessMap == null) {
+              perProcessMap = new HashMap<>();
+              userIntentAZOverrides.setPerProcess(perProcessMap);
+            }
+            PerProcessDetails perProcess =
+                perProcessMap.getOrDefault(serverType, new PerProcessDetails());
+            perProcess.setDeviceInfo(deviceInfo);
+            perProcessMap.put(serverType, perProcess);
+            userIntentAZOverridesMap.put(zone.getUuid(), userIntentAZOverrides);
+            userIntentOverridesClone.setAzOverrides(userIntentAZOverridesMap);
+          }
+        };
+    if (serverTypes.contains(ServerType.MASTER)) {
+      azUUIDs.stream().forEach(azUUID -> overridesApplier.accept(azUUID, ServerType.MASTER));
+    }
+    if (serverTypes.contains(ServerType.TSERVER)) {
+      azUUIDs.stream().forEach(azUUID -> overridesApplier.accept(azUUID, ServerType.TSERVER));
+    }
+    return userIntentOverridesClone.allNull() ? null : userIntentOverridesClone;
+  }
+
+  private static DeviceInfo fetchDeviceInfo(String overrides, ServerType serverType) {
+    if (StringUtils.isBlank(overrides)) {
+      return null;
+    }
+    Map<String, Object> overridesMap = HelmUtils.convertYamlToMap(overrides);
+    return extractStorageProperty(
+        overridesMap, serverType == ServerType.TSERVER ? "tserver" : "master");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static DeviceInfo extractStorageProperty(
+      Map<String, Object> overridesMap, String serverType) {
+    if (overridesMap == null || overridesMap.isEmpty()) {
+      return null;
+    }
+
+    Object storageObj = overridesMap.get("storage");
+    if (storageObj == null || !(storageObj instanceof Map)) {
+      return null;
+    }
+
+    Map<String, Object> storageMap = (Map<String, Object>) storageObj;
+    Object componentObj = storageMap.get(serverType);
+    if (componentObj == null || !(componentObj instanceof Map)) {
+      return null;
+    }
+    DeviceInfo deviceInfo = new DeviceInfo();
+
+    Map<String, Object> componentMap = (Map<String, Object>) componentObj;
+    // storageClass
+    Object storageClassObj = componentMap.get("storageClass");
+    if (storageClassObj != null) {
+      deviceInfo.storageClass = storageClassObj.toString();
+    }
+    // count
+    Object countObj = componentMap.get("count");
+    if (countObj != null) {
+      deviceInfo.numVolumes = Integer.parseInt(countObj.toString());
+    }
+    // size
+    Object sizeObj = componentMap.get("size");
+    if (sizeObj != null) {
+      String sizeStr = sizeObj.toString();
+      // Remove "Gi" suffix if present
+      if (sizeStr.endsWith("Gi")) {
+        sizeStr = sizeStr.substring(0, sizeStr.length() - 2);
+      }
+      try {
+        deviceInfo.volumeSize = Integer.parseInt(sizeStr.trim());
+      } catch (NumberFormatException e) {
+        log.warn("Could not parse volume size: {}", sizeStr);
+      }
+    }
+    return deviceInfo;
+  }
+
+  public static boolean needsFullMove(Cluster currCluster, Cluster newCluster) {
+    Set<UUID> curClusterAZUUIDs = currCluster.placementInfo.getAllAZUUIDs();
+    Iterator<PlacementAZ> azIter = newCluster.placementInfo.azStream().iterator();
+    while (azIter.hasNext()) {
+      PlacementAZ az = azIter.next();
+      if (!curClusterAZUUIDs.contains(az.uuid)) {
+        continue;
+      }
+      DeviceInfo oldDeviceInfo, newDeviceInfo;
+      oldDeviceInfo = currCluster.userIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.TSERVER);
+      newDeviceInfo = newCluster.userIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.TSERVER);
+      if (!(newDeviceInfo == null
+          || oldDeviceInfo.equals(newDeviceInfo)
+          || oldDeviceInfo.onlyVolumeSizeChanged(newDeviceInfo))) {
+        return true;
+      }
+      oldDeviceInfo = currCluster.userIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.MASTER);
+      newDeviceInfo = newCluster.userIntent.evaluateDeviceInfoForAz(az.uuid, ServerType.MASTER);
+      if (!(newDeviceInfo == null
+          || oldDeviceInfo.equals(newDeviceInfo)
+          || oldDeviceInfo.onlyVolumeSizeChanged(newDeviceInfo))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public static boolean isUbiImage(String imageRegistry) {
+    return imageRegistry.contains("ubi");
+  }
+
+  public static Map<String, Object> getSecurityContextForUbiImage() {
+    Map<String, Object> podSecurityContext = new HashMap<>();
+    podSecurityContext.put("enabled", true);
+    return podSecurityContext;
   }
 }

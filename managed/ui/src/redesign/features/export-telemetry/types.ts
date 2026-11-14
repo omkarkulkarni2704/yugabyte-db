@@ -7,7 +7,14 @@ export enum TelemetryProviderType {
   AWS_CLOUDWATCH = 'AWS_CLOUDWATCH',
   GCP_CLOUD_MONITORING = 'GCP_CLOUD_MONITORING',
   LOKI = 'LOKI',
-  DYNATRACE = 'DYNATRACE'
+  DYNATRACE = 'DYNATRACE',
+  S3 = 'S3',
+  OTLP = 'OTLP'
+}
+
+export interface HeaderKeyValue {
+  key: string;
+  value: string;
 }
 
 export interface ExportLogFormFields {
@@ -39,8 +46,28 @@ export interface ExportLogFormFields {
     organizationID?: string;
     basicAuth?: BasicAuth;
     // Dynatrace
-    endpointUrl?: string;
     apiToken?: string;
+    // S3 (roleArn is distinct from CloudWatch roleARN)
+    bucket?: string;
+    directoryPrefix?: string;
+    filePrefix?: string;
+    partition?: 'hour' | 'minute';
+    marshaler?: 'OTLP_JSON' | 'SUMO_IC';
+    roleArn?: string;
+    disableSSL?: boolean;
+    forcePathStyle?: boolean;
+    includeUniverseAndNodeInPrefix?: boolean;
+    // OTLP
+    protocol?: string;
+    bearerToken?: { token?: string };
+    logsEndpoint?: string;
+    metricsEndpoint?: string;
+    compression?: string;
+    timeoutSeconds?: number;
+    /** API / collector payload shape */
+    headers?: Record<string, string>;
+    /** Form-only key/value rows for editing headers */
+    headerItems?: HeaderKeyValue[];
   };
 }
 

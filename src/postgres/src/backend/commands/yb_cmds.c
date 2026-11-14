@@ -42,6 +42,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_publication.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
@@ -159,9 +160,6 @@ YBCCreateDatabase(Oid dboid, const char *dbname, Oid src_dboid, Oid next_oid, bo
 
 	if (YBIsDBCatalogVersionMode())
 		YbCreateMasterDBCatalogVersionTableEntry(dboid);
-
-	if (YBIsDBLogicalClientVersionMode())
-		YbCreateMasterDBLogicalClientVersionTableEntry(dboid);
 }
 
 static void
@@ -206,9 +204,6 @@ YBCDropDatabase(Oid dboid, const char *dbname)
 
 	if (YBIsDBCatalogVersionMode())
 		YbDeleteMasterDBCatalogVersionTableEntry(dboid);
-
-	if (YBIsDBLogicalClientVersionMode())
-		YbDeleteMasterDBLogicalClientVersionTableEntry(dboid);
 }
 
 void
@@ -599,13 +594,17 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 		return;					/* Nothing to do. */
 	}
 
+	YbMaybeDisableSkipIntentsForCDCSDK(MyDatabaseId);
+
 	YbcPgStatement handle = NULL;
 	ListCell   *listptr;
 	bool		is_shared_relation = tablespaceId == GLOBALTABLESPACE_OID;
-	Oid			databaseId = YBCGetDatabaseOidFromShared(is_shared_relation);
+	Oid			databaseId =
+		YBCGetDatabaseOidFromShared(is_shared_relation,
+									/* belongs_to_yb_system_db= */ false);
 	bool		is_matview = relkind == RELKIND_MATVIEW;
 	bool		is_colocated_tables_with_tablespace_enabled =
-		*YBCGetGFlags()->ysql_enable_colocated_tables_with_tablespaces;
+		yb_enable_colocated_tables_with_tablespaces;
 
 	char	   *db_name = get_database_name(databaseId);
 	char	   *schema_name = stmt->relation->schemaname;
@@ -786,6 +785,11 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 				 is_colocated_tables_with_tablespace_enabled &&
 				 OidIsValid(binary_upgrade_next_tablegroup_oid))
 		{
+			Oid			preserved_tablegroup_oid = binary_upgrade_next_tablegroup_oid;
+			bool		is_default = binary_upgrade_next_tablegroup_default;
+
+			binary_upgrade_next_tablegroup_default = false;
+
 			/*
 			 * In yb_binary_restore if tablespaceId is not valid but
 			 * binary_upgrade_next_tablegroup_oid is valid, that implies either:
@@ -795,13 +799,24 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 			 * while maintaining the colocation properties, and tablegroup's name
 			 * will be colocation_restore_tablegroupId, while default tablegroup's
 			 * name would still be default.
+			 *
+			 * The implicit tablegroup may already exist from an earlier restore
+			 * step using the colocation_<tablespace_oid> name. Look up by OID
+			 * before falling back to the restore name.
 			 */
-			tablegroup_name =
-				(binary_upgrade_next_tablegroup_default ?
-				 DEFAULT_TABLEGROUP_NAME :
-				 get_restore_tablegroup_name(binary_upgrade_next_tablegroup_oid));
-			binary_upgrade_next_tablegroup_default = false;
-			tablegroupId = get_tablegroup_oid(tablegroup_name, true);
+			tablegroup_name = get_tablegroup_name(preserved_tablegroup_oid);
+			if (tablegroup_name != NULL)
+			{
+				tablegroupId = preserved_tablegroup_oid;
+				binary_upgrade_next_tablegroup_oid = InvalidOid;
+			}
+			else
+			{
+				tablegroup_name = (is_default ?
+								 DEFAULT_TABLEGROUP_NAME :
+								 get_restore_tablegroup_name(preserved_tablegroup_oid));
+				tablegroupId = get_tablegroup_oid(tablegroup_name, true);
+			}
 		}
 		else
 		{
@@ -858,6 +873,7 @@ YBCCreateTable(CreateStmt *stmt, char *tableName, char relkind, TupleDesc desc,
 	}
 
 	YbOptSplit *split_options = stmt->split_options;
+
 	bool		is_sys_catalog_table = YbIsSysCatalogTabletRelationByIds(relationId,
 																		 namespaceId,
 																		 schema_name);
@@ -944,8 +960,7 @@ YBCDropTable(Relation relation)
 	 * safeguard against NotFound errors.
 	 */
 
-	YbcPgStatement handle = NULL;
-	Oid			databaseId = YBCGetDatabaseOid(relation);
+	bool not_found = false;
 
 	/*
 	 * Create table-level tombstone for colocated (via DB or tablegroup)
@@ -953,24 +968,15 @@ YBCDropTable(Relation relation)
 	 */
 	if (yb_props->is_colocated)
 	{
-		bool		not_found = false;
-
-		HandleYBStatusIgnoreNotFound(YBCPgNewTruncateColocated(databaseId,
-															   YbGetRelfileNodeId(relation),
-															   false, &handle,
-															   YB_TRANSACTIONAL),
-									 &not_found);
+		YbcPgStatement handle = YbNewTruncateColocatedIgnoreNotFound(relation, YB_TRANSACTIONAL);
 		/*
-		 * Since the creation of the handle could return a 'NotFound' error,
+		 * Since the creation of the handle could return a NULL in case of 'NotFound' error,
 		 * execute the statement only if the handle is valid.
 		 */
-		const bool	valid_handle = !not_found;
-
-		if (valid_handle)
+		if (handle)
 		{
 			HandleYBStatusIgnoreNotFound(YBCPgDmlBindTable(handle), &not_found);
-			int			rows_affected_count = 0;
-
+			int rows_affected_count = 0;
 			HandleYBStatusIgnoreNotFound(YBCPgDmlExecWriteOp(handle, &rows_affected_count),
 										 &not_found);
 		}
@@ -978,9 +984,9 @@ YBCDropTable(Relation relation)
 
 	/* Drop the table */
 	{
-		bool		not_found = false;
+		YbcPgStatement handle = NULL;
 
-		HandleYBStatusIgnoreNotFound(YBCPgNewDropTable(databaseId,
+		HandleYBStatusIgnoreNotFound(YBCPgNewDropTable(YBCGetDatabaseOid(relation),
 													   YbGetRelfileNodeId(relation),
 													   false /* if_exists */ ,
 													   &handle),
@@ -1071,22 +1077,13 @@ YbOnTruncateUpdateCatalog(Relation rel)
 void
 YbUnsafeTruncate(Relation rel)
 {
-	YbcPgStatement handle;
-	Oid			relfileNodeId = YbGetRelfileNodeId(rel);
-	Oid			databaseId = YBCGetDatabaseOid(rel);
-	bool		isRegionLocal = YBCIsRegionLocal(rel);
-
 	if (IsSystemRelation(rel) || YbGetTableProperties(rel)->is_colocated)
 	{
 		/*
 		 * Create table-level tombstone for colocated/tablegroup/syscatalog
 		 * relations.
 		 */
-		HandleYBStatus(YBCPgNewTruncateColocated(databaseId,
-												 relfileNodeId,
-												 isRegionLocal,
-												 &handle,
-												 YB_TRANSACTIONAL));
+		YbcPgStatement handle = YbNewTruncateColocated(rel, YB_TRANSACTIONAL);
 		HandleYBStatus(YBCPgDmlBindTable(handle));
 		int			rows_affected_count = 0;
 
@@ -1094,10 +1091,10 @@ YbUnsafeTruncate(Relation rel)
 	}
 	else
 	{
+		YbcPgStatement handle;
 		/* Send truncate table RPC to master for non-colocated relations */
-		HandleYBStatus(YBCPgNewTruncateTable(databaseId,
-											 relfileNodeId,
-											 &handle));
+		HandleYBStatus(YBCPgNewTruncateTable(YBCGetDatabaseOid(rel),
+											 YbGetRelfileNodeId(rel), &handle));
 		HandleYBStatus(YBCPgExecTruncateTable(handle));
 	}
 
@@ -1323,39 +1320,61 @@ ybFetchDefaultConstraintExpr(const ColumnDef *column, Relation rel)
 	return result;
 }
 
+/*
+ * Whether an ALTER TABLE subcommand on a partitioned table needs to trickle
+ * down to its child partitions in DocDB.
+ */
+static bool
+YbATCmdAltersPartitions(AlterTableCmd *cmd)
+{
+	switch (cmd->subtype)
+	{
+		case AT_AddColumnRecurse:
+		case AT_DropColumnRecurse:
+		case AT_AddConstraintRecurse:
+		case AT_DropConstraintRecurse:
+		case AT_ValidateConstraintRecurse:
+		case AT_DropExpression:
+			return true;
+		default:
+			return false;
+	}
+}
+
+bool
+YbATAltersPartitions(List **subcmds, int subcmds_size)
+{
+	ListCell   *lcmd;
+
+	for (int cmd_idx = 0; cmd_idx < subcmds_size; ++cmd_idx)
+	{
+		foreach(lcmd, subcmds[cmd_idx])
+		{
+			if (YbATCmdAltersPartitions((AlterTableCmd *) lfirst(lcmd)))
+				return true;
+		}
+	}
+	return false;
+}
+
 static List *
 YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 						int *col, bool *needsYBAlter,
 						YbcPgStatement *rollbackHandle,
-						bool isPartitionOfAlteredTable)
+						bool isPartitionOfAlteredTable,
+						LOCKMODE lockmode)
 {
 	Oid			relationId = RelationGetRelid(rel);
 	Oid			relfileNodeId = YbGetRelfileNodeId(rel);
 
-	if (isPartitionOfAlteredTable)
-	{
-		/*
-		 * This function was invoked on a child partition table to reflect
-		 * the effects of Alter on its parent.
-		 */
-		switch (cmd->subtype)
-		{
-			case AT_AddColumnRecurse:
-			case AT_DropColumnRecurse:
-			case AT_AddConstraintRecurse:
-			case AT_DropConstraintRecurse:
-			case AT_ValidateConstraintRecurse:
-			case AT_DropExpression:
-				break;
-			default:
-				/*
-				 * This is not an alter command on a partitioned table that
-				 * needs to trickle down to its child partitions. Nothing to
-				 * do.
-				 */
-				return handles;
-		}
-	}
+	/*
+	 * When invoked on a child partition table to reflect the effects of
+	 * Alter on its parent, there is nothing to do for commands that don't
+	 * trickle down to the child partitions.
+	 */
+	if (isPartitionOfAlteredTable && !YbATCmdAltersPartitions(cmd))
+		return handles;
+
 	switch (cmd->subtype)
 	{
 		case AT_AddColumn:
@@ -1403,6 +1422,17 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 
 				YbcPgExpr	missing_value = NULL;
 				Node	   *default_expr = ybFetchDefaultConstraintExpr(colDef, rel);
+
+				/*
+				 * Vector missing_value lacks a VectorId, which breaks reverse mapping.
+				 * Reject ADD COLUMN ... DEFAULT for vector.
+				 */
+				if (typeOid == VECTOROID && default_expr != NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot add a vector column with a default value"),
+							 errdetail("ALTER TABLE ADD COLUMN with DEFAULT is not supported for type vector."),
+							 errhint("Add the column without a DEFAULT, then UPDATE existing rows if needed, or recreate the table with the column included.")));
 
 				if (default_expr && yb_enable_add_column_missing_default)
 				{
@@ -1564,6 +1594,20 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 					}
 					ReleaseSysCache(typeTuple);
 				}
+
+				/*
+				 * These take ShareUpdateExclusiveLock, which doesn't conflict
+				 * with concurrent writers, and change nothing those writers
+				 * depend on. A schema version bump would fail them with a
+				 * non-retryable schema version mismatch inside a transaction
+				 * block.
+				 */
+				if (YBCIsObjectLockingEnabled() &&
+					(cmd->subtype == AT_ValidateConstraint ||
+					 cmd->subtype == AT_ValidateConstraintRecurse ||
+					 cmd->subtype == AT_SetStatistics))
+					break;
+
 				/*
 				 * For these cases a YugaByte metadata does not need to be updated
 				 * but we still need to increment the schema version.
@@ -1586,10 +1630,10 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 					cmd->subtype == AT_DetachPartition)
 				{
 					RangeVar   *partition_rv = ((PartitionCmd *) cmd->def)->name;
-					Relation	r = relation_openrv(partition_rv, AccessExclusiveLock);
+					Relation	r = relation_openrv(partition_rv, lockmode);
 					char		relkind = r->rd_rel->relkind;
 
-					relation_close(r, AccessShareLock);
+					relation_close(r, lockmode);
 					/*
 					 * If alter is performed on an index as opposed to a table
 					 * skip schema version increment.
@@ -1603,7 +1647,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 					List	   *affectedPartitions = NIL;
 
 					affectedPartitions = lappend(affectedPartitions,
-												 table_openrv(partition_rv, AccessExclusiveLock));
+												 table_openrv(partition_rv, lockmode));
 
 					/*
 					 * While attaching a partition to the parent partitioned table,
@@ -1619,7 +1663,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 
 						if (OidIsValid(defaultOid))
 						{
-							Relation	defaultPartition = table_open(defaultOid, AccessExclusiveLock);
+							Relation	defaultPartition = table_open(defaultOid, lockmode);
 
 							affectedPartitions = lappend(affectedPartitions, defaultPartition);
 						}
@@ -1638,7 +1682,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 						if (!IsYBBackedRelation(partition) ||
 							partition->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
 						{
-							table_close(partition, AccessExclusiveLock);
+							table_close(partition, lockmode);
 							continue;
 						}
 						dependent_rels = lappend(dependent_rels, partition);
@@ -1653,7 +1697,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				{
 					dependent_rels = lappend(dependent_rels,
 											 table_openrv(((Constraint *) cmd->def)->pktable,
-														  AccessExclusiveLock));
+														  lockmode));
 				}
 				/*
 				 * For drop foreign key case, assigning the primary key table
@@ -1695,7 +1739,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 						relationId != con->confrelid)
 					{
 						dependent_rels = lappend(dependent_rels,
-												 table_open(con->confrelid, AccessExclusiveLock));
+												 table_open(con->confrelid, lockmode));
 					}
 				}
 				/*
@@ -1718,7 +1762,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 										" not yet supported")));
 					}
 					dependent_rels = lappend(dependent_rels,
-											 table_openrv(index->relation, AccessExclusiveLock));
+											 table_openrv(index->relation, lockmode));
 				}
 
 				/*
@@ -1768,7 +1812,7 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 					HandleYBStatus(YBCPgAlterTableIncrementSchemaVersion(alter_cmd_handle));
 					handles = lappend(handles, alter_cmd_handle);
 					YbTrackAlteredTableId(relationId);
-					table_close(dependent_rel, AccessExclusiveLock);
+					table_close(dependent_rel, lockmode);
 				}
 				*needsYBAlter = true;
 				break;
@@ -1792,6 +1836,8 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 				break;
 			}
 
+		case AT_SetStorage:
+			yb_switch_fallthrough();
 		case AT_SetLogged:
 			yb_switch_fallthrough();
 		case AT_SetUnLogged:
@@ -1800,9 +1846,31 @@ YBCPrepareAlterTableCmd(AlterTableCmd *cmd, Relation rel, List *handles,
 
 		case AT_SetRelOptions:
 		case AT_ResetRelOptions:
-			*needsYBAlter = false;
-			ereport(NOTICE,
-					(errmsg("storage parameters are currently ignored in YugabyteDB")));
+			{
+				*needsYBAlter = false;
+				/*
+				 * Emit one NOTICE per unsupported parameter so the user
+				 * knows exactly which option(s) have no effect.
+				 */
+				ListCell   *lc;
+
+				foreach(lc, (List *) cmd->def)
+				{
+					DefElem    *def = (DefElem *) lfirst(lc);
+
+					if (strncmp(def->defname, "yb_auto_analyze_",
+								strlen("yb_auto_analyze_")) == 0)
+						continue;
+
+					if (strcmp(def->defname, "yb_presplit") == 0)
+						continue;
+
+					ereport(NOTICE,
+							(errmsg("storage parameter %s is currently ignored "
+									"for ALTER TABLE in YugabyteDB",
+									def->defname)));
+				}
+			}
 			break;
 
 		case AT_AddOf:
@@ -1840,7 +1908,8 @@ YBCPrepareAlterTable(List **subcmds,
 					 int subcmds_size,
 					 Oid relationId,
 					 YbcPgStatement *rollbackHandle,
-					 bool isPartitionOfAlteredTable)
+					 bool isPartitionOfAlteredTable,
+					 LOCKMODE lockmode)
 {
 	/* Appropriate lock was already taken */
 	Relation	rel = relation_open(relationId, NoLock);
@@ -1871,7 +1940,8 @@ YBCPrepareAlterTable(List **subcmds,
 			handles = YBCPrepareAlterTableCmd((AlterTableCmd *) lfirst(lcmd),
 											  rel, handles, &col,
 											  &subcmd_needs_yb_alter, rollbackHandle,
-											  isPartitionOfAlteredTable);
+											  isPartitionOfAlteredTable,
+											  lockmode);
 			needs_yb_alter |= subcmd_needs_yb_alter;
 		}
 	}
@@ -1976,27 +2046,32 @@ YBCDropIndex(Relation index)
 	 * safeguard against NotFound errors.
 	 */
 
-	YbcPgStatement handle;
-	Oid			indexRelfileNodeId = YbGetRelfileNodeId(index);
-	Oid			databaseId = YBCGetDatabaseOid(index);
-
 	/*
 	 * Create table-level tombstone for colocated (via DB or tablegroup)
 	 * indexes
 	 */
-	if (yb_props->is_colocated)
+	bool not_found = false;
+
+	/*
+	 * Copartitioned indexes (currently ybhnsw) store their rows in a
+	 * separate per-tablet LSM, not in the colocated tablet's DocDB. The
+	 * PGSQL_TRUNCATE_COLOCATED RPC is a no-op for them at the DocDB layer
+	 * (PgsqlWriteOperation::Apply early-returns), but issuing it for each
+	 * child of a partitioned vector-index drop still produces sibling
+	 * transactional writes against the same colocated tablet. The first
+	 * such write carries the txn's isolation metadata, and because the
+	 * apply emits no write_pairs, the transaction is never registered with
+	 * the participant. Subsequent sibling writes (which the YBClient
+	 * batcher strips of isolation metadata after the first request) then
+	 * fail conflict resolution with "Transaction not found" — see
+	 * GH#30640. Skipping the truncate altogether for copartitioned indexes
+	 * avoids the empty-batch + isolation race; the actual storage is
+	 * cleaned up by the DROP_INDEX master RPC below.
+	 */
+	if (yb_props->is_colocated && !index->rd_indam->yb_amiscopartitioned)
 	{
-		bool		not_found = false;
-
-		HandleYBStatusIgnoreNotFound(YBCPgNewTruncateColocated(databaseId,
-															   indexRelfileNodeId,
-															   false,
-															   &handle,
-															   YB_TRANSACTIONAL),
-									 &not_found);
-		const bool	valid_handle = !not_found;
-
-		if (valid_handle)
+		YbcPgStatement handle = YbNewTruncateColocatedIgnoreNotFound(index, YB_TRANSACTIONAL);
+		if (handle)
 		{
 			HandleYBStatusIgnoreNotFound(YBCPgDmlBindTable(handle), &not_found);
 			int			rows_affected_count = 0;
@@ -2006,14 +2081,20 @@ YBCDropIndex(Relation index)
 		}
 	}
 
+	/*
+	 * Reset not_found so that a NotFound from the colocated truncate above
+	 * does not cause us to skip the actual drop-index RPC below.
+	 */
+	not_found = false;
+
 	/* Drop the index table */
 	{
-		bool		not_found = false;
+		YbcPgStatement handle;
 
-		HandleYBStatusIgnoreNotFound(YBCPgNewDropIndex(databaseId,
-													   indexRelfileNodeId,
+		HandleYBStatusIgnoreNotFound(YBCPgNewDropIndex(YBCGetDatabaseOid(index),
+													   YbGetRelfileNodeId(index),
 													   false,	/* if_exists */
-													   YbDdlRollbackEnabled(),	/* ddl_rollback_enabled */
+													   YbDdlRollbackEnabled(),
 													   &handle),
 									 &not_found);
 		if (not_found)
@@ -2053,6 +2134,10 @@ YbBackfillIndex(YbBackfillIndexStmt *stmt, DestReceiver *dest)
 	Oid			save_userid;
 	int			save_sec_context;
 	int			save_nestlevel;
+	double		index_tuples;
+	double		num_rows_scanned = 0;
+	Datum		values[3];
+	bool		nulls[3] = {0};
 
 	if (*YBCGetGFlags()->ysql_disable_index_backfill)
 		ereport(ERROR,
@@ -2110,12 +2195,13 @@ YbBackfillIndex(YbBackfillIndexStmt *stmt, DestReceiver *dest)
 	indexInfo->ii_BrokenHotChain = false;
 
 	out_param = YbCreateExecOutParam();
-	index_backfill(heapRel,
-				   indexRel,
-				   indexInfo,
-				   false,
-				   stmt->bfinfo,
-				   out_param);
+	index_tuples = yb_index_backfill(heapRel,
+									 indexRel,
+									 indexInfo,
+									 false,
+									 stmt->bfinfo,
+									 out_param,
+									 &num_rows_scanned);
 
 	index_close(indexRel, RowExclusiveLock);
 	table_close(heapRel, AccessShareLock);
@@ -2126,10 +2212,16 @@ YbBackfillIndex(YbBackfillIndexStmt *stmt, DestReceiver *dest)
 	/* Restore userid and security context */
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 
-	/* output tuples */
+	/* output tuple */
 	tstate = begin_tup_output_tupdesc(dest, YbBackfillIndexResultDesc(stmt),
 									  &TTSOpsVirtual);
-	do_text_output_oneline(tstate, out_param->bfoutput->data);
+
+	values[0] = CStringGetTextDatum(out_param->bfoutput->data);
+	values[1] = Float8GetDatum(index_tuples);
+	values[2] = Float8GetDatum(num_rows_scanned);
+
+	/* send it to dest */
+	do_tup_output(tstate, values, nulls);
 	end_tup_output(tstate);
 }
 
@@ -2137,73 +2229,72 @@ TupleDesc
 YbBackfillIndexResultDesc(YbBackfillIndexStmt *stmt)
 {
 	TupleDesc	tupdesc;
-	Oid			result_type = TEXTOID;
 
-	/* Need a tuple descriptor representing a single TEXT or XML column */
-	tupdesc = CreateTemplateTupleDesc(1);
+	tupdesc = CreateTemplateTupleDesc(3);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "BACKFILL SPEC",
-					   result_type, -1, 0);
+					   TEXTOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "ROWS INSERTED",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "ROWS SCANNED",
+					   FLOAT8OID, -1, 0);
 	return tupdesc;
-}
-
-void
-YbDropAndRecreateIndex(Oid index_oid, Oid new_rel_id, Relation old_rel,
-					   AttrMap *new_to_old_attmap)
-{
-	Relation	index_rel = index_open(index_oid, AccessExclusiveLock);
-
-	/* Construct the new CREATE INDEX stmt */
-	IndexStmt  *index_stmt = generateClonedIndexStmt(NULL,	/* heapRel, we provide
-															 * an oid instead */
-													 index_rel,
-													 new_to_old_attmap,
-													 NULL); /* parent constraint OID
-															 * pointer */
-
-	const char *index_name = RelationGetRelationName(index_rel);
-	const char *index_namespace_name = get_namespace_name(index_rel->rd_rel->relnamespace);
-
-	index_stmt->idxname = pstrdup(index_name);
-
-	index_close(index_rel, AccessExclusiveLock);
-
-	/* Drop old index */
-
-	DropStmt   *stmt = makeNode(DropStmt);
-
-	stmt->removeType = OBJECT_INDEX;
-	stmt->missing_ok = false;
-	stmt->objects = list_make1(list_make2(makeString(pstrdup(index_namespace_name)),
-										  makeString(pstrdup(index_name))));
-	stmt->behavior = DROP_CASCADE;
-	stmt->concurrent = false;
-
-	RemoveRelations(stmt);
-
-	/* Create the new index */
-
-	DefineIndex(new_rel_id,
-				index_stmt,
-				InvalidOid,		/* no predefined OID */
-				InvalidOid,		/* no parent index */
-				InvalidOid,		/* no parent constraint */
-				false,			/* is_alter_table */
-				false,			/* check_rights */
-				false,			/* check_not_in_use */
-				false,			/* skip_build */
-				true /* quiet */ );
 }
 
 /* ------------------------------------------------------------------------- */
 /*  System validation. */
 void
-YBCValidatePlacement(const char *placement_info, bool check_satisfiable)
+YBCValidatePlacements(const char *live_placement_info,
+					  const char *read_replica_placement_info,
+					  bool check_satisfiable)
 {
-	HandleYBStatus(YBCPgValidatePlacement(placement_info, check_satisfiable));
+	HandleYBStatus(YBCPgValidatePlacements(live_placement_info,
+										   read_replica_placement_info,
+										   check_satisfiable));
 }
 
 /* ------------------------------------------------------------------------- */
 /*  Replication Slot Functions. */
+
+/*
+ * Resolve the publication a slot is being bound to: whether it is a FOR ALL
+ * TABLES publication, and otherwise its member tables as relfilenodes.  Errors
+ * out if the publication does not exist.  The array is allocated in the
+ * caller's memory context.
+ */
+static void
+YbGetPublicationRelfileNodes(const char *publication_name, Oid **relfilenodes,
+							 size_t *num_tables, bool *all_tables)
+{
+	MemoryContext caller_context = CurrentMemoryContext;
+	bool		is_in_txn = IsTransactionOrTransactionBlock();
+	Publication *publication;
+	List	   *tables = NIL;
+	ListCell   *lc;
+	size_t		table_idx = 0;
+
+	/* The walsender runs replication commands outside of a transaction. */
+	if (!is_in_txn)
+		StartTransactionCommand();
+
+	publication = GetPublicationByName(publication_name, false /* missing_ok */ );
+	*all_tables = publication->alltables;
+	if (!publication->alltables)
+		tables = GetPublicationRelations(publication->oid,
+										 publication->pubviaroot ?
+										 PUBLICATION_PART_ROOT :
+										 PUBLICATION_PART_LEAF);
+
+	*num_tables = list_length(tables);
+	*relfilenodes = MemoryContextAlloc(caller_context,
+									   sizeof(Oid) * Max(*num_tables, 1));
+	foreach(lc, tables)
+		(*relfilenodes)[table_idx++] =
+			YbGetRelfileNodeIdFromRelId(lfirst_oid(lc));
+
+	if (!is_in_txn)
+		AbortCurrentTransaction();
+	MemoryContextSwitchTo(caller_context);
+}
 
 void
 YBCCreateReplicationSlot(const char *slot_name,
@@ -2211,9 +2302,14 @@ YBCCreateReplicationSlot(const char *slot_name,
 						 CRSSnapshotAction snapshot_action,
 						 uint64_t *consistent_snapshot_time,
 						 YbCRSLsnType lsn_type,
-						 YbCRSOrderingMode yb_ordering_mode)
+						 YbCRSOrderingMode yb_ordering_mode,
+						 Oid database_oid,
+						 const char *yb_publication_name)
 {
 	YbcPgStatement handle;
+	Oid		   *publication_relfilenodes = NULL;
+	size_t		num_publication_tables = 0;
+	bool		publication_all_tables = false;
 
 	YbcPgReplicationSlotSnapshotAction repl_slot_snapshot_action;
 
@@ -2245,13 +2341,30 @@ YBCCreateReplicationSlot(const char *slot_name,
 	if (yb_ordering_mode == YB_CRS_ROW)
 		repl_slot_ordering_mode = YB_REPLICATION_SLOT_ORDERING_MODE_ROW;
 
+	/*
+	 * The master starts a publication bound slot with exactly these tables, so
+	 * it never has to look the publication up itself.
+	 */
+	if (yb_publication_name != NULL)
+		YbGetPublicationRelfileNodes(yb_publication_name,
+									 &publication_relfilenodes,
+									 &num_publication_tables,
+									 &publication_all_tables);
+
 	HandleYBStatus(YBCPgNewCreateReplicationSlot(slot_name,
 												 plugin_name,
-												 MyDatabaseId,
+												 database_oid,
 												 repl_slot_snapshot_action,
 												 repl_slot_lsn_type,
 												 repl_slot_ordering_mode,
+												 yb_publication_name,
+												 publication_relfilenodes,
+												 num_publication_tables,
+												 publication_all_tables,
 												 &handle));
+
+	if (publication_relfilenodes != NULL)
+		pfree(publication_relfilenodes);
 
 	YbcStatus	status = YBCPgExecCreateReplicationSlot(handle, consistent_snapshot_time);
 
@@ -2270,10 +2383,30 @@ YBCCreateReplicationSlot(const char *slot_name,
 		ereport(ERROR,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 				 errmsg("all replication slots are in use"),
-				 errhint("Free one or increase max_replication_slots.")));
+				 errhint("Free one or increase gflag \"--max_replication_slots\" "
+						 "on master and tserver.")));
+	}
+
+	if (yb_publication_name != NULL && YBCStatusIsNotSupported(status))
+	{
+		YBCFreeStatus(status);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("replication slot cannot be bound to a publication"),
+				 errdetail("Binding a replication slot to a publication requires "
+						   "the yb-master flag "
+						   "cdcsdk_enable_publication_scoped_replication_slots "
+						   "to be enabled.")));
 	}
 
 	HandleYBStatus(status);
+}
+
+void
+YBCListSlotEntries(YbcSlotEntryDescriptor **slot_entries,
+				   size_t *num_slot_entries)
+{
+	HandleYBStatus(YBCPgListSlotEntries(slot_entries, num_slot_entries));
 }
 
 void
@@ -2284,33 +2417,51 @@ YBCListReplicationSlots(YbcReplicationSlotDescriptor **replication_slots,
 											 numreplicationslots));
 }
 
-void
+bool
 YBCGetReplicationSlot(const char *slot_name,
-					  YbcReplicationSlotDescriptor **replication_slot)
+					  YbcReplicationSlotDescriptor **replication_slot,
+					  bool if_exists)
 {
+	YbcStatus status = YBCPgGetReplicationSlot(slot_name, replication_slot);
+
+	if (if_exists && YBCStatusIsNotFound(status))
+	{
+		elog(LOG, "replication slot \"%s\" not found", slot_name);
+		YBCFreeStatus(status);
+		return false;
+	}
+
 	char		error_message[NAMEDATALEN + 64] = "";
 
 	snprintf(error_message, sizeof(error_message),
 			 "replication slot \"%s\" does not exist", slot_name);
 
-	HandleYBStatusWithCustomErrorForNotFound(YBCPgGetReplicationSlot(slot_name,
-																	 replication_slot),
-											 error_message);
+	HandleYBStatusWithCustomErrorForNotFound(status, error_message);
+	return true;
 }
 
 void
-YBCDropReplicationSlot(const char *slot_name)
+YBCDropReplicationSlot(const char *slot_name, bool if_exists)
 {
 	YbcPgStatement handle;
+	HandleYBStatus(YBCPgNewDropReplicationSlot(slot_name, &handle));
+
+	YbcStatus status = YBCPgExecDropReplicationSlot(handle);
+
+	if (if_exists && YBCStatusIsNotFound(status))
+	{
+		elog(LOG, "replication slot \"%s\" does not exist, skipping drop",
+			 slot_name);
+		YBCFreeStatus(status);
+		return;
+	}
+
 	char		error_message[NAMEDATALEN + 64] = "";
 
 	snprintf(error_message, sizeof(error_message),
 			 "replication slot \"%s\" does not exist", slot_name);
 
-	HandleYBStatus(YBCPgNewDropReplicationSlot(slot_name,
-											   &handle));
-	HandleYBStatusWithCustomErrorForNotFound(YBCPgExecDropReplicationSlot(handle),
-											 error_message);
+	HandleYBStatusWithCustomErrorForNotFound(status, error_message);
 }
 
 /*

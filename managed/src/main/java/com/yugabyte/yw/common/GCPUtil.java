@@ -36,13 +36,13 @@ import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse;
 import com.yugabyte.yw.common.backuprestore.ybc.YbcBackupUtil.YbcBackupResponse.ResponseCloudStoreSpec;
 import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
 import com.yugabyte.yw.models.Provider;
 import com.yugabyte.yw.models.Universe;
+import com.yugabyte.yw.models.configs.CustomerConfig;
 import com.yugabyte.yw.models.configs.data.CustomerConfigData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData.RegionLocations;
+import com.yugabyte.yw.models.helpers.CloudInfoInterface.VPCType;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.provider.GCPCloudInfo;
 import java.io.BufferedReader;
@@ -58,6 +58,7 @@ import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -67,7 +68,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -95,6 +95,9 @@ public class GCPUtil implements CloudUtil {
   public static final String GCS_CREDENTIALS_JSON_FIELDNAME = "GCS_CREDENTIALS_JSON";
   private static final String GS_PROTOCOL_PREFIX = "gs://";
   private static final String HTTPS_PROTOCOL_PREFIX = "https://storage.googleapis.com/";
+  // Well-known link-local metadata endpoint (AWS IMDS / cloud metadata), not a configurable value.
+  // Used to build the external_account credential_source and to recognize IMDS-reach failures.
+  private static final String AWS_IMDS_ADDRESS = "169.254.169.254";
   private static final String PRICING_JSON_URL =
       "https://downloads.yugabyte.com/gcp_price_list/pricelist_gcp.json";
 
@@ -109,8 +112,28 @@ public class GCPUtil implements CloudUtil {
 
   public static final String NETWORK_SELFLINK =
       "https://www.googleapis.com/compute/v1/projects/%s/global/networks/%s";
+  public static final String SUBNETWORK_SELFLINK =
+      "https://www.googleapis.com/compute/v1/projects/%s/regions/%s/subnetworks/%s";
 
   public static final List<String> YB_DEFAULT_INSTANCE_TAGS = Arrays.asList("cluster-server");
+
+  /** The project of the provider's VPC network: the shared VPC host project when there is one. */
+  public static String getVpcProject(GCPCloudInfo cloudInfo) {
+    return StringUtils.isNotEmpty(cloudInfo.getSharedVPCProject())
+        ? cloudInfo.getSharedVPCProject()
+        : cloudInfo.getGceProject();
+  }
+
+  /** The provider's VPC network, or an empty string when YBA creates the network. */
+  public static String getVpcNetwork(GCPCloudInfo cloudInfo) {
+    if (cloudInfo.getVpcType() == VPCType.EXISTING) {
+      return cloudInfo.getDestVpcId();
+    }
+    if (cloudInfo.getVpcType() == VPCType.HOSTVPC) {
+      return cloudInfo.getHostVpcId();
+    }
+    return "";
+  }
 
   public static final String ENFORCEMENT_BEFORE_CLASSIC_FIREWALL = "BEFORE_CLASSIC_FIREWALL";
   public static final String ENFORCEMENT_AFTER_CLASSIC_FIREWALL = "AFTER_CLASSIC_FIREWALL";
@@ -136,6 +159,11 @@ public class GCPUtil implements CloudUtil {
   }
 
   @Override
+  public boolean isIamEnabled(CustomerConfig config) {
+    return ((CustomerConfigStorageGCSData) config.getDataObject()).useGcpIam;
+  }
+
+  @Override
   public CloudLocationInfo getCloudLocationInfo(
       String region, CustomerConfigData configData, @Nullable String backupLocation) {
     CustomerConfigStorageGCSData s3Data = (CustomerConfigStorageGCSData) configData;
@@ -150,8 +178,29 @@ public class GCPUtil implements CloudUtil {
     return new CloudLocationInfo(bucket, cloudPath);
   }
 
+  /**
+   * Whether YBA must federate to reach this bucket, i.e. YBA runs on AWS and the bucket is on GCP.
+   * A YBA already on GCP reaches the bucket with its own identity, so it must take the native path:
+   * the external_account credential_source is AWS IMDS, which does not exist there.
+   */
+  public static boolean isCrossCloudFederationConfig(CustomerConfigStorageGCSData gcsData) {
+    return gcsData != null && gcsData.useCrossCloudFederation;
+  }
+
   public static Storage getStorageService(CustomerConfigStorageGCSData gcsData) throws IOException {
     if (gcsData.useGcpIam) {
+      if (isCrossCloudFederationConfig(gcsData)
+          && StringUtils.isNotBlank(gcsData.crossCloudFederationAudience)) {
+        // Cross-cloud WIF: build external_account creds in-process from the audience. YBA uses its
+        // own AWS instance identity (must be bound to the bucket's WIF principalSet).
+        // GoogleCredentials.fromStream dispatches on the "external_account" type.
+        try (InputStream is =
+            new ByteArrayInputStream(
+                buildExternalAccountJson(gcsData.crossCloudFederationAudience)
+                    .getBytes(StandardCharsets.UTF_8))) {
+          return getStorageService(is, null);
+        }
+      }
       return getStorageService();
     } else {
       try (InputStream is =
@@ -159,6 +208,33 @@ public class GCPUtil implements CloudUtil {
         return getStorageService(is, null);
       }
     }
+  }
+
+  // Classpath location of the external_account template shared with node-agent. node-agent/build.sh
+  // stages a copy of this same file into the node-agent templates, so YBA and the DB node render
+  // identical credential JSON from one source.
+  private static final String GCP_FED_CREDS_TEMPLATE = "federation/gcp-fed-creds.json.j2";
+
+  /**
+   * Builds the GCP external_account (Workload Identity Federation) credential JSON by loading the
+   * shared {@code gcp-fed-creds.json.j2} template and substituting the audience, so YBA and the DB
+   * node (which renders the same file) federate identically.
+   */
+  static String buildExternalAccountJson(String audience) {
+    String template;
+    try (InputStream is =
+        GCPUtil.class.getClassLoader().getResourceAsStream(GCP_FED_CREDS_TEMPLATE)) {
+      if (is == null) {
+        throw new IllegalStateException("Missing classpath resource: " + GCP_FED_CREDS_TEMPLATE);
+      }
+      template = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to load " + GCP_FED_CREDS_TEMPLATE, e);
+    }
+    // Only {{ audience }} varies; {region} stays literal (the GCP auth library fills it in). A
+    // plain
+    // substitution matches node-agent's gonja rendering of the same file byte for byte.
+    return template.replace("{{ audience }}", audience);
   }
 
   public static Storage getStorageService() {
@@ -215,9 +291,38 @@ public class GCPUtil implements CloudUtil {
     }
   }
 
+  /**
+   * True only when a GCS call failed because YBA could not assume the node's federated identity or
+   * reach the AWS token endpoint (e.g. YBA is not on AWS). Deliberately narrow: real GCS errors
+   * (bucket missing, permission denied) do NOT match, so the precheck stays strict on them.
+   */
+  private static boolean isFederationIdentityFailure(Throwable t) {
+    for (Throwable c = t; c != null; c = c.getCause()) {
+      String msg = c.getMessage();
+      if (msg != null
+          && (msg.contains("AWS Session Token")
+              || msg.contains("AWS security credentials")
+              || msg.contains("Unable to load AWS")
+              || msg.contains(AWS_IMDS_ADDRESS))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   @Override
   public boolean canCredentialListObjects(
       CustomerConfigData configData, Map<String, String> regionLocationsMap) {
+    boolean isGcsIam =
+        configData instanceof CustomerConfigStorageGCSData
+            && ((CustomerConfigStorageGCSData) configData).useGcpIam;
+    if (isGcsIam
+        && StringUtils.isBlank(
+            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
+      // useGcpIam config with no resolvable federation audience (config-level validation, or
+      // same-cloud GKE): YBA cannot list the bucket. Skip; the node/YBC does the real check.
+      return true;
+    }
     if (MapUtils.isEmpty(regionLocationsMap)) {
       return true;
     }
@@ -233,6 +338,16 @@ public class GCPUtil implements CloudUtil {
           String prefix = cLInfo.cloudPath;
           tryListObjects(storage, bucketName, prefix);
         } catch (Exception e) {
+          if (isGcsIam && isFederationIdentityFailure(e)) {
+            // YBA cannot assume the node's federated identity (e.g. YBA is not on AWS, so it cannot
+            // fetch an AWS session token). Defer authoritative validation to the DB node / YBC. A
+            // real GCS error (bucket missing, permission denied) falls through and fails the check.
+            log.warn(
+                "YBA cannot federate to list objects for GCS config at {} (deferring to node): {}",
+                location,
+                e.getMessage());
+            return true;
+          }
           log.error(
               String.format(
                   "GCP Credential cannot list objects in the specified backup location %s",
@@ -243,6 +358,12 @@ public class GCPUtil implements CloudUtil {
       }
       return true;
     } catch (StorageException | IOException e) {
+      if (isGcsIam) {
+        log.warn(
+            "YBA could not build a GCS client for the federated config (deferring to node): {}",
+            e.getMessage());
+        return true;
+      }
       log.error("Failed to create GCS client", e.getMessage());
       return false;
     }
@@ -251,6 +372,16 @@ public class GCPUtil implements CloudUtil {
   @Override
   public void checkListObjectsWithYbcSuccessMarkerCloudStore(
       CustomerConfigData configData, YbcBackupResponse.ResponseCloudStoreSpec csSpec) {
+    boolean isGcsIam =
+        configData instanceof CustomerConfigStorageGCSData
+            && ((CustomerConfigStorageGCSData) configData).useGcpIam;
+    if (isGcsIam
+        && StringUtils.isBlank(
+            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
+      // useGcpIam with no resolvable audience: YBA can't list the bucket; node-side YBC validation
+      // covers it. Skip.
+      return;
+    }
     Map<String, ResponseCloudStoreSpec.BucketLocation> regionPrefixesMap =
         csSpec.getBucketLocationsMap();
     Map<String, String> configRegions = getRegionLocationsMap(configData);
@@ -267,6 +398,14 @@ public class GCPUtil implements CloudUtil {
           try {
             tryListObjects(storage, bucketName, prefix);
           } catch (Exception e) {
+            if (isGcsIam && isFederationIdentityFailure(e)) {
+              // YBA cannot assume the node's federated identity; defer to YBC. A real GCS error
+              // falls through and fails.
+              log.warn(
+                  "YBA cannot federate to list the YBC success marker (deferring to node): {}",
+                  e.getMessage());
+              return;
+            }
             String msg =
                 String.format(
                     "Cannot list objects in cloud location with bucket %s and cloud directory %s",
@@ -278,6 +417,12 @@ public class GCPUtil implements CloudUtil {
         }
       }
     } catch (StorageException | IOException e) {
+      if (isGcsIam) {
+        log.warn(
+            "YBA could not build a GCS client for the federated config (deferring to node): {}",
+            e.getMessage());
+        return;
+      }
       throw new PlatformServiceException(
           PRECONDITION_FAILED, "Failed to create GCS client: " + e.getLocalizedMessage());
     }
@@ -436,6 +581,16 @@ public class GCPUtil implements CloudUtil {
       Set<String> locations,
       String fileName,
       boolean checkExistsOnAll) {
+    boolean isGcsIam =
+        configData instanceof CustomerConfigStorageGCSData
+            && ((CustomerConfigStorageGCSData) configData).useGcpIam;
+    if (isGcsIam
+        && StringUtils.isBlank(
+            ((CustomerConfigStorageGCSData) configData).crossCloudFederationAudience)) {
+      // useGcpIam with no resolvable audience: YBA can't reach the bucket. Federation backups are
+      // always YBC, so report present and let the node-side YBC path do the authoritative check.
+      return true;
+    }
     try {
       Storage storage = getStorageService((CustomerConfigStorageGCSData) configData);
       AtomicInteger count = new AtomicInteger(0);
@@ -458,8 +613,20 @@ public class GCPUtil implements CloudUtil {
                 return count;
               })
           .anyMatch(i -> checkExistsOnAll ? (i.get() == locations.size()) : (i.get() == 1));
-    } catch (IOException e) {
-      throw new RuntimeException("Error checking files on locations", e);
+    } catch (Exception e) {
+      if (isGcsIam && isFederationIdentityFailure(e)) {
+        // YBA cannot assume the node's federated identity; defer to YBC. A real GCS error still
+        // falls through and is thrown below.
+        log.warn(
+            "YBA cannot federate to check file existence (deferring to node): {}", e.getMessage());
+        return true;
+      }
+      if (e instanceof IOException) {
+        throw new RuntimeException("Error checking files on locations", e);
+      }
+      throw (e instanceof RuntimeException)
+          ? (RuntimeException) e
+          : new RuntimeException("Error checking files on locations", e);
     }
   }
 
@@ -518,7 +685,9 @@ public class GCPUtil implements CloudUtil {
     if (StringUtils.isNotBlank(gcsData.gcsCredentialsJson)) {
       gcsCredsMap.put(YBC_GOOGLE_APPLICATION_CREDENTIALS_FIELDNAME, gcsData.gcsCredentialsJson);
     } else if (gcsData.useGcpIam) {
-      gcsCredsMap.put(YBC_GOOGLE_IAM_FIELDNAME, String.valueOf(gcsData.useGcpIam));
+      // useGcpIam: GKE workload identity or cross-cloud federation both resolve via YBC's default
+      // credentials chain (GOOGLE_APPLICATION_CREDENTIALS set on the node) = the IAM path.
+      gcsCredsMap.put(YBC_GOOGLE_IAM_FIELDNAME, "true");
     } else {
       throw new RuntimeException(
           "Neither 'GCS_CREDENTIALS_JSON' nor 'USE_GCP_IAM' are present in the backup config.");
@@ -568,15 +737,15 @@ public class GCPUtil implements CloudUtil {
         HttpURLConnection con = (HttpURLConnection) url.openConnection();
         con.setRequestMethod("GET");
         con.connect();
-        BufferedReader in = new BufferedReader(new InputStreamReader(con.getInputStream()));
-        String inputLine;
-        StringBuffer content = new StringBuffer();
-        while ((inputLine = in.readLine()) != null) {
-          content.append(inputLine);
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(con.getInputStream()))) {
+          String inputLine;
+          StringBuffer content = new StringBuffer();
+          while ((inputLine = in.readLine()) != null) {
+            content.append(inputLine);
+          }
+          JsonNode response = Json.mapper().readTree(content.toString());
+          PRICE_JSON = response.get("gcp_price_list");
         }
-        in.close();
-        JsonNode response = Json.mapper().readTree(content.toString());
-        PRICE_JSON = response.get("gcp_price_list");
       }
       JsonNode prices = PRICE_JSON.findValue(instanceType);
       Double spotPrice = prices.findValue(region).asDouble();
@@ -606,7 +775,12 @@ public class GCPUtil implements CloudUtil {
             EXPECTATION_FAILED, "Error while creating Storage service from GCS Data!");
       }
 
-      validateOnLocation(storage, YbcBackupUtil.DEFAULT_REGION_STRING, configData, permissions);
+      validateOnLocation(
+          storage,
+          YbcBackupUtil.DEFAULT_REGION_STRING,
+          configData,
+          permissions,
+          gcsData.immutableStorage);
 
       if (CollectionUtils.isNotEmpty(gcsData.regionLocations)) {
         for (RegionLocations location : gcsData.regionLocations) {
@@ -615,7 +789,8 @@ public class GCPUtil implements CloudUtil {
                 EXPECTATION_FAILED, "Region of a location cannot be empty.");
           }
 
-          validateOnLocation(storage, location.region, configData, permissions);
+          validateOnLocation(
+              storage, location.region, configData, permissions, gcsData.immutableStorage);
         }
       }
     } else {
@@ -631,7 +806,8 @@ public class GCPUtil implements CloudUtil {
       Storage storage,
       String bucketName,
       String prefix,
-      List<ExtraPermissionToValidate> permissions) {
+      List<ExtraPermissionToValidate> permissions,
+      boolean skipDelete) {
     Optional<ExtraPermissionToValidate> unsupportedPermission =
         permissions.stream()
             .filter(
@@ -661,7 +837,9 @@ public class GCPUtil implements CloudUtil {
       validateListBlobs(storage, bucketName, completeFileName);
     }
 
-    validateDelete(storage, bucketName, completeFileName);
+    if (!skipDelete) {
+      validateDelete(storage, bucketName, completeFileName);
+    }
   }
 
   /**
@@ -672,9 +850,10 @@ public class GCPUtil implements CloudUtil {
       Storage storage,
       String region,
       CustomerConfigData configData,
-      List<ExtraPermissionToValidate> permissions) {
+      List<ExtraPermissionToValidate> permissions,
+      boolean skipDelete) {
     CloudLocationInfo cLInfo = getCloudLocationInfo(region, configData, null);
-    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions);
+    validateOnBucket(storage, cLInfo.bucket, cLInfo.cloudPath, permissions, skipDelete);
   }
 
   /**
@@ -747,39 +926,19 @@ public class GCPUtil implements CloudUtil {
     return new String(readBytes);
   }
 
-  public UniverseInterruptionResult spotInstanceUniverseStatus(Universe universe) {
-    UniverseInterruptionResult result = new UniverseInterruptionResult(universe.getName());
-
-    UserIntent userIntent = universe.getUniverseDetails().getPrimaryCluster().userIntent;
-    Provider primaryClusterProvider =
-        Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
-    GCPCloudInfo primaryGcpInfo = primaryClusterProvider.getDetails().getCloudInfo().getGcp();
+  public void addSpotInstanceUniverseStatus(
+      UniverseInterruptionResult result,
+      NodeDetails nodeDetails,
+      Universe universe,
+      Provider provider) {
+    GCPCloudInfo primaryGcpInfo = provider.getDetails().getCloudInfo().getGcp();
     String startTime = universe.getCreationDate().toInstant().toString().substring(0, 10);
-    UUID primaryClusterUUID = universe.getUniverseDetails().getPrimaryCluster().uuid;
-
-    // For nodes in primary cluster
-    for (final NodeDetails nodeDetails : universe.getNodesInCluster(primaryClusterUUID)) {
-      result.addNodeStatus(
-          nodeDetails.nodeName,
-          isSpotInstanceInterrupted(
-                  nodeDetails.nodeName, nodeDetails.getZone(), startTime, primaryGcpInfo)
-              ? InterruptionStatus.Interrupted
-              : InterruptionStatus.NotInterrupted);
-    }
-    // For nodes in read replicas
-    for (Cluster cluster : universe.getUniverseDetails().getReadOnlyClusters()) {
-      Provider provider = Provider.getOrBadRequest(UUID.fromString(cluster.userIntent.provider));
-      GCPCloudInfo gcpInfo = provider.getDetails().getCloudInfo().getGcp();
-      for (final NodeDetails nodeDetails : universe.getNodesInCluster(cluster.uuid)) {
-        result.addNodeStatus(
-            nodeDetails.nodeName,
-            isSpotInstanceInterrupted(
-                    nodeDetails.nodeName, nodeDetails.getZone(), startTime, gcpInfo)
-                ? InterruptionStatus.Interrupted
-                : InterruptionStatus.NotInterrupted);
-      }
-    }
-    return result;
+    result.addNodeStatus(
+        nodeDetails.nodeName,
+        isSpotInstanceInterrupted(
+                nodeDetails.nodeName, nodeDetails.getZone(), startTime, primaryGcpInfo)
+            ? InterruptionStatus.Interrupted
+            : InterruptionStatus.NotInterrupted);
   }
 
   private boolean isSpotInstanceInterrupted(
@@ -1100,8 +1259,19 @@ public class GCPUtil implements CloudUtil {
       }
 
       if (mostRecentBackup == null) {
-        log.warn("Could not find YB Anywhere backup in gs://{}", cLInfo.bucket);
-        return null;
+        throw new PlatformServiceException(
+            BAD_REQUEST, "Could not find YB Anywhere backup in GCS bucket");
+      }
+
+      if (!runtimeConfGetter.getGlobalConf(GlobalConfKeys.allowYbaRestoreWithOldBackup)) {
+        if (mostRecentBackup
+            .getUpdateTimeOffsetDateTime()
+            .isBefore(OffsetDateTime.now().minusDays(1))) {
+          throw new PlatformServiceException(
+              BAD_REQUEST,
+              "YB Anywhere restore is not allowed when backup file is more than 1 day old, enable"
+                  + " runtime flag yb.yba_backup.allow_restore_with_old_backup to continue");
+        }
       }
 
       log.info(
@@ -1114,11 +1284,13 @@ public class GCPUtil implements CloudUtil {
       return localFile;
 
     } catch (StorageException e) {
-      log.error("Error downloading YB Anywhere backup: {}", e.getMessage(), e);
-    } catch (Exception e) {
-      log.error("Unexecpted exception downloading YB Anywhere backup: {}", e.getMessage(), e);
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR, "GCS error downloading YB Anywhere backup: " + e.getMessage());
+    } catch (IOException e) {
+      throw new PlatformServiceException(
+          INTERNAL_SERVER_ERROR,
+          "IO error occurred while downloading YB Anywhere backup: " + e.getMessage());
     }
-    return null;
   }
 
   public boolean downloadRemoteReleases(

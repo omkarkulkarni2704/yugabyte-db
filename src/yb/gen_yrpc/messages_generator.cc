@@ -17,8 +17,11 @@
 #include <google/protobuf/io/printer.h>
 
 #include "yb/gen_yrpc/model.h"
+#include "yb/gen_yrpc/trace_generator.h"
 
 #include "yb/gutil/stl_util.h"
+
+#include "yb/util/format.h"
 
 using google::protobuf::internal::WireFormatLite;
 using namespace std::literals;
@@ -34,7 +37,7 @@ const std::string kFieldCase =
     "$message_name$::$field_containing_oneof_cap_name$Case::k$field_camelcase_name$";
 
 std::string SetHasField(const google::protobuf::FieldDescriptor* field) {
-  return field->containing_oneof()
+  return field->real_containing_oneof()
       ? "$field_containing_oneof_name$_case_ = " + kFieldCase + ";"
       : "has_fields_.Set($message_name$Fields::k$field_camelcase_name$);";
 }
@@ -67,7 +70,7 @@ class Message {
 
     for (int j = 0; j != message_->field_count(); ++j) {
       const auto* field = message_->field(j);
-      if (field->is_repeated() || StoreAsPointer(field) || field->containing_oneof()) {
+      if (field->is_repeated() || StoreAsPointer(field) || field->real_containing_oneof()) {
         continue;
       }
       if (!need_has_fields_enum_) {
@@ -112,7 +115,7 @@ class Message {
         "Status ParseFromCodedStream("
             "google::protobuf::io::CodedInputStream* cis) override;\n"
         "size_t SerializedSize() const override;\n"
-        "uint8_t* SerializeToArray(uint8_t* out) const override;\n"
+        "uint8_t* DoSerializeToArray(uint8_t* out) const override;\n"
         "void AppendToDebugString(std::string* out) const override;\n"
         "\n"
         "void Clear() override;\n"
@@ -158,8 +161,8 @@ class Message {
       const auto* field = message_->field(j);
       ScopedSubstituter field_substituter(printer, field);
 
-      if (last_oneof != field->containing_oneof()) {
-        last_oneof = field->containing_oneof();
+      if (last_oneof != field->real_containing_oneof()) {
+        last_oneof = field->real_containing_oneof();
         if (last_oneof) {
           printer(
               "$message_name$::$field_containing_oneof_cap_name$Case "
@@ -175,7 +178,16 @@ class Message {
 
       if (IsSimple(field)) {
         printer(
+            "using $field_camelcase_name$ReturnType = $field_stored_type$;\n"
             "$field_stored_type$ $field_name$() const {\n"
+            );
+        if (field->containing_oneof()) {
+          printer(
+              "  if (!has_$field_name$()) {\n"
+              "    return $field_default_value$;\n"
+              "  }\n");
+        }
+        printer(
             "  return $field_accessor$;\n"
             "}\n"
             "\n");
@@ -183,7 +195,7 @@ class Message {
           printer(
               "void dup_$field_name$($field_stored_type$ value) {\n"
               "  " + set_has_field + "\n"
-              "  $field_accessor$ = arena_.DupSlice(value);\n"
+              "  $field_accessor$ = arena_->DupSlice(value);\n"
               "}\n\n"
               "void ref_$field_name$($field_stored_type$ value) {\n"
               "  " + set_has_field + "\n"
@@ -200,9 +212,10 @@ class Message {
         }
       } else if (StoreAsPointer(field)) {
         printer(
+            "using $field_camelcase_name$ReturnType = const $field_stored_type$&;\n"
             "const $field_stored_type$& $field_name$() const {\n"
             "  return ");
-        if (field->containing_oneof()) {
+        if (field->real_containing_oneof()) {
           printer("$field_containing_oneof_name$_case_ == " + kFieldCase);
         } else {
           printer("$field_accessor$");
@@ -213,7 +226,7 @@ class Message {
             "}\n\n"
             "$field_stored_type$& ref_$field_name$($field_stored_type$* value) {\n"
         );
-        if (field->containing_oneof()) {
+        if (field->real_containing_oneof()) {
           printer("  " + set_has_field + "\n");
         }
         printer(
@@ -223,7 +236,15 @@ class Message {
         );
       } else {
         printer(
-            "const $field_stored_type$& $field_name$() const {\n"
+            "using $field_camelcase_name$ReturnType = const $field_stored_type$&;\n"
+            "const $field_stored_type$& $field_name$() const {\n");
+        if (field->containing_oneof()) {
+          printer(
+              "  if (!has_$field_name$()) {\n"
+              "    return $field_default_value$;\n"
+              "  }\n");
+        }
+        printer(
             "  return $field_accessor$;\n"
             "}\n\n"
         );
@@ -236,14 +257,14 @@ class Message {
       ScopedIndent mutable_ident(printer);
 
       if (StoreAsPointer(field)) {
-        if (field->containing_oneof()) {
+        if (field->real_containing_oneof()) {
           printer("if (!has_$field_name$()) {\n"
                   "  " + set_has_field + "\n");
         } else {
           printer("if (!$field_name$_) {\n");
         }
         printer(
-          "  $field_accessor$ = arena_.NewObject<$field_stored_type$>(&arena_);\n"
+          "  $field_accessor$ = arena_->NewArenaObject<$field_stored_type$>();\n"
           "}\n"
           "return $field_accessor$;\n"
         );
@@ -261,7 +282,7 @@ class Message {
 
       if (!field->is_repeated() || IsPointerField(field)) {
         printer("bool has_$field_name$() const {\n");
-        if (field->containing_oneof()) {
+        if (field->real_containing_oneof()) {
           printer(
               "  return $field_containing_oneof_name$_case_ == "
               "$message_name$::$field_containing_oneof_cap_name$Case::k$field_camelcase_name$;\n");
@@ -272,7 +293,7 @@ class Message {
         }
         printer("}\n\n");
         printer("void clear_$field_name$() {\n");
-        if (field->containing_oneof()) {
+        if (field->real_containing_oneof()) {
           printer(
             "  if (!has_$field_name$()) {\n"
             "    return;\n"
@@ -311,7 +332,7 @@ class Message {
         } else if (StoredAsSlice(field)) {
           printer(
               "void add_dup_$field_name$(const ::yb::Slice& value) {\n"
-              "  $field_accessor$.push_back(arena_.DupSlice(value));\n"
+              "  $field_accessor$.push_back(arena_->DupSlice(value));\n"
               "}\n\n"
               "void add_ref_$field_name$(const ::yb::Slice& value) {\n"
               "  $field_accessor$.push_back(value);\n"
@@ -337,7 +358,7 @@ class Message {
     if (NeedArena(message_)) {
       printer(
           "::yb::ThreadSafeArena& arena() const {\n"
-          "  return arena_;\n"
+          "  return *arena_;\n"
           "}\n\n"
       );
     }
@@ -348,6 +369,14 @@ class Message {
         "}\n\n"
     );
 
+    if (MessageHasTracingAttributes(message_)) {
+      printer(
+          "std::vector<std::pair<std::string, std::string>> TracingAttributes() const;\n"
+          "void AppendTracingAttributes(\n"
+          "    const std::string& prefix, ::yb::rpc::TracingAttributeCollector* out) const;\n\n"
+      );
+    }
+
     public_scope.Reset();
 
     printer(" private:\n");
@@ -356,7 +385,7 @@ class Message {
 
     if (NeedArena(message_)) {
       printer(
-          "::yb::ThreadSafeArena& arena_;\n"
+          "::yb::ThreadSafeArena* arena_;\n"
       );
     }
     if (need_has_fields_enum_) {
@@ -370,7 +399,7 @@ class Message {
 
     for (int j = 0; j != message_->field_count(); ++j) {
       const auto* field = message_->field(j);
-      if (!StoredAsSlice(field) || !field->containing_oneof()) {
+      if (!StoredAsSlice(field) || !field->real_containing_oneof()) {
         continue;
       }
       ScopedSubstituter field_substituter(printer, field);
@@ -392,8 +421,8 @@ class Message {
     for (int j = 0; j != message_->field_count();) {
       const auto* field = message_->field(j);
       ScopedSubstituter field_substituter(printer, field);
-      if (field->containing_oneof() != current_oneof) {
-        current_oneof = field->containing_oneof();
+      if (field->real_containing_oneof() != current_oneof) {
+        current_oneof = field->real_containing_oneof();
         if (current_oneof) {
           printer("union {\n");
           printer.Indent();
@@ -406,7 +435,7 @@ class Message {
           printer(" = nullptr");
         }
         printer(";\n");
-      } else if (StoredAsSlice(field) && field->containing_oneof()) {
+      } else if (StoredAsSlice(field) && field->real_containing_oneof()) {
         printer("alignas($field_stored_type$) char $field_name$_[sizeof($field_stored_type$)];\n");
       } else if (IsSimple(field)) {
         printer("$field_stored_type$ $field_name$_");
@@ -423,12 +452,27 @@ class Message {
         }
       }
       ++j;
-      if (j == message_->field_count() || message_->field(j)->containing_oneof() != current_oneof) {
+      if (j == message_->field_count() ||
+          message_->field(j)->real_containing_oneof() != current_oneof) {
         FinishOneOf(printer, current_oneof);
       }
     }
 
     private_scope.Reset("};\n\n");
+
+    if (message_->options().map_entry()) {
+      printer(
+          "inline $message_lw_name$::KeyReturnType ExtractKey(const $message_lw_name$& pair) {\n"
+          "  return pair.key();\n"
+          "}\n"
+          "\n"
+          "inline $message_lw_name$::ValueReturnType ExtractValue"
+              "(const $message_lw_name$& pair) {\n"
+          "  return pair.value();\n"
+          "}\n"
+          "\n"
+      );
+    }
 
     generated_ = true;
   }
@@ -460,6 +504,9 @@ class Message {
     if (!message_->options().map_entry()) {
       ToGoogleProtobuf(printer);
     }
+    if (MessageHasTracingAttributes(message_)) {
+      TracingAttributes(printer);
+    }
   }
 
  private:
@@ -468,7 +515,7 @@ class Message {
     bool first = true;
     if (NeedArena(message_)) {
       NextCtorField(printer, &first);
-      printer("arena_(*arena)");
+      printer("arena_(arena)");
     }
     for (int j = 0; j != message_->field_count(); ++j) {
       const auto* field = message_->field(j);
@@ -490,7 +537,7 @@ class Message {
     bool first = true;
     if (NeedArena(message_)) {
       NextCtorField(printer, &first);
-      printer("arena_(*arena)");
+      printer("arena_(arena)");
     }
     if (need_has_fields_enum_) {
       NextCtorField(printer, &first);
@@ -498,7 +545,7 @@ class Message {
     }
     for (int j = 0; j != message_->field_count(); ++j) {
       const auto* field = message_->field(j);
-      if (field->containing_oneof()) {
+      if (field->real_containing_oneof()) {
         continue;
       }
       NextCtorField(printer, &first);
@@ -621,12 +668,12 @@ class Message {
   void CopyFields(YBPrinter printer, Lightweight lightweight, OneOfOnly oneof_only) const {
     for (int j = 0; j != message_->field_count(); ++j) {
       const auto* field = message_->field(j);
-      if (oneof_only && !field->containing_oneof()) {
+      if (oneof_only && !field->real_containing_oneof()) {
         continue;
       }
       ScopedSubstituter field_substituter(printer, field);
 
-      auto source = lightweight && (!StoredAsSlice(field) || !field->containing_oneof())
+      auto source = lightweight && (!StoredAsSlice(field) || !field->real_containing_oneof())
           ? "rhs.$field_accessor$"s : "rhs.$field_name$()"s;
       if (!lightweight && message_->options().map_entry()) {
         if (field->name() == "key") {
@@ -641,7 +688,7 @@ class Message {
               "$field_accessor$.clear();\n"
               "$field_accessor$.reserve(" + source + ".size());\n"
               "for (const auto& entry : " + source + ") {\n"
-              "  $field_accessor$.push_back(arena_.DupSlice(entry));\n"
+              "  $field_accessor$.push_back(arena_->DupSlice(entry));\n"
               "}\n"
           );
         } else if (lightweight) {
@@ -681,7 +728,7 @@ class Message {
               "if (rhs.has_$field_name$()) {\n"
               "  mutable_$field_name$()->CopyFrom("s + (lightweight ? "*" : "") + source + ");\n"
           );
-          if (field->containing_oneof()) {
+          if (field->real_containing_oneof()) {
               printer("  " + SetHasField(field) + "\n");
           }
         } else {
@@ -693,11 +740,11 @@ class Message {
           if (IsMessage(field)) {
             printer("  $field_name$_.CopyFrom(" + source + ");\n");
           } else if (StoredAsSlice(field)) {
-            printer("  $field_accessor$ = arena_.DupSlice(" + source + ");\n");
+            printer("  $field_accessor$ = arena_->DupSlice(" + source + ");\n");
           } else {
             printer("  $field_accessor$ = " + source + ";\n");
           }
-          if (!lightweight || field->containing_oneof()) {
+          if (!lightweight || field->real_containing_oneof()) {
             printer("  " + SetHasField(field) + "\n");
           }
         }
@@ -938,7 +985,7 @@ class Message {
 
   void Serialize(YBPrinter printer) const {
     printer(
-        "uint8_t* $message_lw_name$::SerializeToArray(uint8_t* out) const {\n");
+        "uint8_t* $message_lw_name$::DoSerializeToArray(uint8_t* out) const {\n");
 
     ScopedIndent method_indent(printer);
 
@@ -1088,9 +1135,27 @@ class Message {
     method_indent.Reset("}\n\n");
   }
 
+  // Collects trace-tagged fields (recursing into nested messages) as (dotted-path, text-value)
+  // pairs; bytes hex-encoded unless bytes_as_string. The pb free-function form lives in the
+  // .trace.{h,cc} the trace generator emits for every proto file.
+  void TracingAttributes(YBPrinter printer) const {
+    printer(
+        "std::vector<std::pair<std::string, std::string>> "
+            "$message_lw_name$::TracingAttributes() const {\n"
+        "  ::yb::rpc::TracingAttributeCollector collector;\n"
+        "  AppendTracingAttributes(\"req.\", &collector);\n"
+        "  return collector.Finish();\n"
+        "}\n"
+        "\n"
+        "void $message_lw_name$::AppendTracingAttributes(\n"
+        "    const std::string& prefix, ::yb::rpc::TracingAttributeCollector* out) const {\n"
+    );
+    TracingAttributesBody(printer, message_, Lightweight::kTrue);
+  }
+
   bool StoreAsPointer(const google::protobuf::FieldDescriptor* field) const {
     return cycle_dependencies_.count(field) || IsPointerField(field) ||
-           (field->containing_oneof() && field->message_type());
+           (field->real_containing_oneof() && field->message_type());
   }
 
   const google::protobuf::Descriptor* message_;
@@ -1124,6 +1189,10 @@ class MessagesGenerator::Impl {
         "// THIS FILE IS AUTOGENERATED FROM $path$\n"
         "\n"
         "#pragma once\n"
+        "\n"
+        "#include <string>\n"
+        "#include <utility>\n"
+        "#include <vector>\n"
         "\n"
     );
 

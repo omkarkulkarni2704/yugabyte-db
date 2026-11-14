@@ -35,10 +35,10 @@
 #include "yb/util/logging.h"
 
 #include "yb/gutil/casts.h"
-#include "yb/gutil/stringprintf.h"
 #include "yb/gutil/sysinfo.h"
 #include "yb/gutil/walltime.h"
 
+#include "yb/util/format.h"
 #include "yb/util/result.h"
 #include "yb/util/thread_restrictions.h"
 
@@ -152,23 +152,37 @@ bool MonoDelta::IsNegative() const {
   return nano_delta_ < 0;
 }
 
+bool MonoDelta::IsPositive() const {
+  DCHECK(Initialized());
+  return Initialized() && nano_delta_ > 0;
+}
+
 std::string MonoDelta::ToPrettyString() const {
   if (!Initialized()) {
     return "<uninitialized>";
   }
+  auto AugmentTail = [](const char* suffix, std::string str) {
+    while (str.back() == '0') {
+      str.pop_back();
+    }
+    if (str.back() == '.') {
+      str.pop_back();
+    }
+    return str + suffix;
+  };
   if (nano_delta_ < MonoTime::kNanosecondsPerMillisecond) {
-    return StringPrintf(
-        "%.3fus", static_cast<double>(nano_delta_) / MonoTime::kNanosecondsPerMicrosecond);
+    return AugmentTail("us", FixedPoint(
+        static_cast<double>(nano_delta_) / MonoTime::kNanosecondsPerMicrosecond, 3));
   }
   if (nano_delta_ < MonoTime::kNanosecondsPerSecond) {
-    return StringPrintf(
-        "%.3fms", static_cast<double>(nano_delta_) / MonoTime::kNanosecondsPerMillisecond);
+    return AugmentTail("ms", FixedPoint(
+        static_cast<double>(nano_delta_) / MonoTime::kNanosecondsPerMillisecond, 3));
   }
   return ToString();
 }
 
 std::string MonoDelta::ToString() const {
-  return Initialized() ? StringPrintf("%.3fs", ToSeconds()) : "<uninitialized>";
+  return Initialized() ? FixedPoint(ToSeconds(), 3) + "s" : "<uninitialized>";
 }
 
 MonoDelta::MonoDelta(int64_t delta)
@@ -300,24 +314,12 @@ void MonoDelta::ToTimeSpec(struct timespec *ts) const {
 /// MonoTime
 ///
 
-const MonoTime MonoTime::kMin = MonoTime::Min();
-const MonoTime MonoTime::kMax = MonoTime::Max();
-const MonoTime MonoTime::kUninitialized = MonoTime();
-
 MonoTime MonoTime::Now() {
   return MonoTime(std::chrono::steady_clock::now());
 }
 
 MonoTime MonoTime::NowPlus(MonoDelta delta) {
   return delta ? Now() + delta : MonoTime();
-}
-
-MonoTime MonoTime::Max() {
-  return MonoTime(std::chrono::steady_clock::time_point::max());
-}
-
-MonoTime MonoTime::Min() {
-  return MonoTime(std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(1)));
 }
 
 bool MonoTime::IsMax() const {
@@ -371,7 +373,7 @@ std::string MonoTime::ToString() const {
     return "MonoTime::kMax";
   if (IsMin())
     return "MonoTime::kMin";
-  return StringPrintf("%.3fs", ToSeconds());
+  return FixedPoint(ToSeconds(), 3) + "s";
 }
 
 std::string MonoTime::ToFormattedString(const std::string& format) const {

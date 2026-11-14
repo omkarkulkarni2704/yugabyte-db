@@ -14,7 +14,9 @@ import com.yugabyte.yw.common.AWSUtil;
 import com.yugabyte.yw.common.AZUtil;
 import com.yugabyte.yw.common.BeanValidator;
 import com.yugabyte.yw.common.GCPUtil;
+import com.yugabyte.yw.common.OCIUtil;
 import com.yugabyte.yw.common.StorageUtilFactory;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
 import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.models.Backup;
 import com.yugabyte.yw.models.Schedule;
@@ -30,10 +32,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
+@Slf4j
 @Singleton
 public class CustomerConfigValidator extends BaseBeanValidator {
 
@@ -42,6 +46,8 @@ public class CustomerConfigValidator extends BaseBeanValidator {
 
   private final RuntimeConfGetter runtimeConfGetter;
   public final AWSUtil awsUtil;
+  public final AZUtil azUtil;
+  public final OCIUtil ociUtil;
 
   private final Map<Class<? extends CustomerConfigData>, ConfigDataValidator> validators =
       new HashMap<>();
@@ -52,12 +58,16 @@ public class CustomerConfigValidator extends BaseBeanValidator {
       StorageUtilFactory storageUtilFactory,
       RuntimeConfGetter runtimeConfGetter,
       AWSUtil awsUtil,
-      GCPUtil gcpUtil) {
+      AZUtil azUtil,
+      GCPUtil gcpUtil,
+      OCIUtil ociUtil) {
     super(beanValidator);
     this.factory = createCloudFactory();
     this.storageUtilFactory = storageUtilFactory;
     this.runtimeConfGetter = runtimeConfGetter;
     this.awsUtil = awsUtil;
+    this.azUtil = azUtil;
+    this.ociUtil = ociUtil;
 
     validators.put(
         CustomerConfigStorageGCSData.class,
@@ -71,11 +81,14 @@ public class CustomerConfigValidator extends BaseBeanValidator {
         CustomerConfigStorageAzureData.class,
         new CustomerConfigStorageAzureValidator(beanValidator, factory, storageUtilFactory));
     validators.put(
+        CustomerConfigStorageOCIData.class,
+        new CustomerConfigStorageOCIValidator(beanValidator, awsUtil, ociUtil));
+    validators.put(
         CustomerConfigStorageGCSData.class,
         new CustomerConfigStorageGCSValidator(beanValidator, factory, gcpUtil));
     validators.put(
         CustomerConfigPasswordPolicyData.class,
-        new CustomerConfigPasswordPolicyValidator(beanValidator));
+        new CustomerConfigPasswordPolicyValidator(beanValidator, runtimeConfGetter));
     validators.put(
         CustomerConfigAlertsPreferencesData.class,
         new CustomerConfigAlertsPreferencesValidator(beanValidator, runtimeConfGetter));
@@ -92,6 +105,11 @@ public class CustomerConfigValidator extends BaseBeanValidator {
    *
    * <p>The URLs validation allows empty scheme. In such case the check is made with DEFAULT_SCHEME
    * added before the URL.
+   *
+   * <p>{@link GlobalConfKeys#skipStorageConfigValidation} skips the storage checks above, as an
+   * escape hatch for storage that YBA itself cannot reach. It disarms nothing else: field level
+   * validation of the payload still runs, as do the config name conflict and read-only backup
+   * location checks, and non-storage config types are unaffected.
    *
    * @param customerConfig
    */
@@ -120,8 +138,34 @@ public class CustomerConfigValidator extends BaseBeanValidator {
       }
     }
 
+    validateConfigData(customerConfig);
+    validateConfigDataWithValidator(customerConfig);
+  }
+
+  /** Checks the field constraints of the config's data, with field names prefixed by "data.". */
+  public void validateConfigData(CustomerConfig customerConfig) {
+    beanValidator.validate(customerConfig.getDataObject(), "data");
+  }
+
+  /**
+   * Runs the validator registered for the config's data type, if any. For a storage config, it
+   * checks the locations and reaches out to the storage with the config's credentials, unless
+   * {@link GlobalConfKeys#skipStorageConfigValidation} is set.
+   */
+  public void validateConfigDataWithValidator(CustomerConfig customerConfig) {
+    // Scoped to storage configs, and run after the checks above: only the storage validators
+    // depend on anything outside YBA, so they are the only ones an unreachable-storage escape
+    // hatch has any business disarming.
+    if (customerConfig.getType() == ConfigType.STORAGE
+        && runtimeConfGetter.getGlobalConf(GlobalConfKeys.skipStorageConfigValidation)) {
+      log.warn(
+          "Skipping validation of storage config {} as {} is set",
+          customerConfig.getConfigName(),
+          GlobalConfKeys.skipStorageConfigValidation.getKey());
+      return;
+    }
+
     CustomerConfigData data = customerConfig.getDataObject();
-    beanValidator.validate(data, "data");
     ConfigDataValidator validator = validators.get(data.getClass());
     if (validator != null) {
       validator.validate(data);
@@ -130,13 +174,8 @@ public class CustomerConfigValidator extends BaseBeanValidator {
 
   public void validateConfigRemoval(CustomerConfig customerConfig) {
     if (customerConfig.getType() == ConfigType.STORAGE) {
-      List<Backup> backupList = Backup.getInProgressAndCompleted(customerConfig.getCustomerUUID());
-      backupList =
-          backupList.stream()
-              .filter(
-                  b -> b.getBackupInfo().storageConfigUUID.equals(customerConfig.getConfigUUID()))
-              .collect(Collectors.toList());
-      if (!backupList.isEmpty()) {
+      if (Backup.existsInProgressOrCompletedWithStorageConfig(
+          customerConfig.getCustomerUUID(), customerConfig.getConfigUUID())) {
         beanValidator
             .error()
             .global(
@@ -178,8 +217,9 @@ public class CustomerConfigValidator extends BaseBeanValidator {
 
     @Override
     public BlobContainerClient createBlobContainerClient(
-        String azUrl, String azSasToken, String container) throws BlobStorageException {
-      return AZUtil.createBlobContainerClient(azUrl, azSasToken, container);
+        CustomerConfigStorageAzureData configData, String azureUrl, String container)
+        throws BlobStorageException {
+      return azUtil.createBlobContainerClient(configData, azureUrl, container);
     }
 
     @Override

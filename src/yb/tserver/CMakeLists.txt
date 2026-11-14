@@ -83,6 +83,7 @@ YRPC_GENERATE(
   PROTO_FILES remote_bootstrap.proto)
 set(REMOTE_BOOTSTRAP_YRPC_LIBS
   consensus_proto
+  log_proto
   yrpc
   protobuf
   rpc_header_proto
@@ -104,11 +105,30 @@ YRPC_GENERATE(
   PROTO_FILES pg_client.proto)
 set(PG_CLIENT_YRPC_LIBS
   master_proto
+  tserver_service_proto
   yrpc)
 ADD_YB_LIBRARY(pg_client_proto
   SRCS ${PG_CLIENT_YRPC_SRCS}
   DEPS ${PG_CLIENT_YRPC_LIBS}
   NONLINK_DEPS ${PG_CLIENT_YRPC_TGTS})
+
+#########################################
+# thin_client_proto
+#########################################
+
+YRPC_GENERATE(
+  THIN_CLIENT_YRPC_SRCS THIN_CLIENT_YRPC_HDRS THIN_CLIENT_YRPC_TGTS
+  MESSAGES TRUE
+  SOURCE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..
+  BINARY_ROOT ${CMAKE_CURRENT_BINARY_DIR}/../..
+  PROTO_FILES thin_client.proto)
+set(THIN_CLIENT_YRPC_LIBS
+  pg_client_proto
+  yrpc)
+ADD_YB_LIBRARY(thin_client_proto
+  SRCS ${THIN_CLIENT_YRPC_SRCS}
+  DEPS ${THIN_CLIENT_YRPC_LIBS}
+  NONLINK_DEPS ${THIN_CLIENT_YRPC_TGTS})
 
 #########################################
 # tserver_admin_proto
@@ -135,6 +155,7 @@ ADD_YB_LIBRARY(tserver_admin_proto
 
 YRPC_GENERATE(
   TSERVER_YRPC_SRCS TSERVER_YRPC_HDRS TSERVER_YRPC_TGTS
+  MESSAGES TRUE
   SOURCE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..
   BINARY_ROOT ${CMAKE_CURRENT_BINARY_DIR}/../..
   PROTO_FILES tserver_service.proto)
@@ -210,14 +231,16 @@ ADD_YB_LIBRARY(pg_cron_leader_service_proto
 #########################################
 
 set(TSERVER_SHARED_SRCS
-  tserver_flags.cc
+  tserver_cgroup_manager.cc
   tserver_error.cc
+  tserver_flags.cc
   tserver_shared_mem.cc)
 set(TSERVER_SHARED_LIBS
   yb_docdb_shared
   yb_util
   yb_util_shmem
-  consensus_error)
+  consensus_proto
+  tserver_proto)
 ADD_YB_LIBRARY(tserver_shared
   SRCS ${TSERVER_SHARED_SRCS}
   DEPS ${TSERVER_SHARED_LIBS})
@@ -231,22 +254,29 @@ include_directories(${YB_BUILD_ROOT}/postgres/include/server)
 
 set(TSERVER_SRCS
   backup_service.cc
+  connectivity_poller.cc
   db_server_base.cc
   full_compaction_manager.cc
   heartbeater.cc
   heartbeater_factory.cc
   master_leader_poller.cc
   metrics_snapshotter.cc
+  pg_cache_util.cc
   pg_client_service.cc
   pg_client_session.cc
+  pg_client_session_util.cc
   pg_create_table.cc
+  pg_db_cache.cc
   pg_mutation_counter.cc
+  pg_request_sequencer.cc
   pg_response_cache.cc
+  pg_session_guard.cc
   pg_sequence_cache.cc
   pg_shared_mem_pool.cc
   pg_table_cache.cc
   pg_table_mutation_count_sender.cc
   pg_txn_snapshot_manager.cc
+  tier_migration_reconciler.cc
   tserver_xcluster_context.cc
   read_query.cc
   remote_bootstrap_anchor_client.cc
@@ -259,20 +289,26 @@ set(TSERVER_SRCS
   remote_bootstrap_snapshots.cc
   remote_snapshot_transfer_client.cc
   service_util.cc
+  session_registry.cc
+  snapshot_preflush.cc
+  tablet_flusher.cc
   tablet_limits.cc
   tablet_memory_manager.cc
   tablet_server.cc
   tablet_server_options.cc
   tablet_service.cc
   tablet_validator.cc
+  thin_client_service.cc
   ts_data_size_metrics.cc
   ts_local_lock_manager.cc
+  ts_snapshots_page_handler.cc
   ts_tablet_manager.cc
   tserver-path-handlers.cc
   tserver_auto_flags_manager.cc
   tserver_metrics_heartbeat_data_provider.cc
   server_main_util.cc
   stateful_services/pg_auto_analyze_service.cc
+  stateful_services/pg_auto_analyze_table.cc
   stateful_services/pg_cron_leader_service.cc
   stateful_services/stateful_service_base.cc
   stateful_services/test_echo_service.cc
@@ -288,6 +324,8 @@ set(TSERVER_SRCS
   xcluster_output_client.cc
   xcluster_write_implementations.cc
   ysql_advisory_lock_table.cc
+  ysql_call_home_stats.cc
+  ysql_lease_manager.cc
   ysql_lease_poller.cc)
 
 set(TSERVER_DEPS
@@ -307,13 +345,17 @@ set(TSERVER_DEPS
   server_common
   server_process
   tablet
+  thin_client_proto
   tserver_admin_proto
   tserver_proto
   tserver_service_proto
   xcluster_producer_proto
   yb_ash
   yb_client
+  pq_utils
   yb_pggate_flags
+  yb_pggate_util
+  yb_ysql_binary_runner
   yrpc
   ysql_upgrade
 )
@@ -347,6 +389,7 @@ set(TSERVER_MAIN_DEPS
     yb_process_wrapper
     yb_pgwrapper
     ysql_conn_mgr_wrapper
+    dist_rag_wrapper
     ${YB_BASE_LIBS})
 
 ADD_YB_LIBRARY(tserver_main_impl
@@ -403,20 +446,27 @@ ADD_YB_LIBRARY(tserver_mock
 set(YB_TEST_LINK_LIBS
   rpc_test_util
   tserver
+  yb_common_test_util
   tserver_mock
   tserver_test_util
   yb_client # yb::client::YBTableName
   yb-tserver_util
   tablet_test_util
   ${YB_MIN_TEST_LIBS})
+ADD_YB_TEST(pg_response_cache-test)
 ADD_YB_TEST(remote_bootstrap_file_downloader-test)
 ADD_YB_TEST(remote_bootstrap_rocksdb_client-test)
 ADD_YB_TEST(remote_bootstrap_rocksdb_session-test)
 ADD_YB_TEST(remote_bootstrap_service-test)
+ADD_YB_TEST(session_registry-test)
 ADD_YB_TEST(tablet_server-test)
 ADD_YB_TEST(tablet_server-stress-test RUN_SERIAL true)
 ADD_YB_TEST(ts_local_lock_manager-test)
 ADD_YB_TEST(ts_tablet_manager-test)
+if (NOT APPLE)
+  # We disable this test when running on Apple platform as it does not support cgroups.
+  ADD_YB_TEST(tserver_cgroup_manager-test)
+endif()
 ADD_YB_TEST(header_manager_impl-test)
 ADD_YB_TEST(backup_service-test)
 ADD_YB_TEST(clone_operation-test)
@@ -431,3 +481,5 @@ ADD_YB_TEST(remote_bootstrap_rocksdb_client-test_ent)
 ADD_YB_TEST(xcluster_consumer_replication_error-test)
 ADD_YB_TEST(xcluster_consumer_auto_flags_info-test)
 ADD_YB_TEST(xcluster_ddl_queue_handler-test)
+
+ADD_YB_TEST(pg_request_sequencer-test)

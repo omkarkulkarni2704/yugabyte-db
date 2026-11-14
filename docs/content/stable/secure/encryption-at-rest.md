@@ -4,6 +4,8 @@ headerTitle: Encryption at rest
 linkTitle: Encryption at rest
 description: Enable encryption at rest in a YugabyteDB cluster with a user-generated key.
 headcontent: Encrypt your YugabyteDB cluster
+aliases:
+  - /secure/encryption-at-rest
 menu:
   stable:
     identifier: encryption-at-rest
@@ -15,7 +17,7 @@ type: docs
 {{< page-finder/head text="Encryption at rest" subtle="across different products">}}
   {{< page-finder/list icon="/icons/database-hover.svg" text="YugabyteDB" current="" >}}
   {{< page-finder/list icon="/icons/server-hover.svg" text="YugabyteDB Anywhere" url="../../yugabyte-platform/security/enable-encryption-at-rest/" >}}
-  {{< page-finder/list icon="/icons/cloud-hover.svg" text="YugabyteDB Aeon" url="/preview/yugabyte-cloud/cloud-secure-clusters/managed-ear/" >}}
+  {{< page-finder/list icon="/icons/cloud-hover.svg" text="YugabyteDB Aeon" url="/stable/yugabyte-cloud/cloud-secure-clusters/managed-ear/" >}}
 {{< /page-finder/head >}}
 
 You can enable and disable encryption at rest in a YugabyteDB cluster with a self-generated key.
@@ -102,7 +104,7 @@ You can rotate the new key as follows:
     yb-admin --master_addresses $MASTER_ADDRESSES rotate_universe_key_in_memory <key_id_2>
     ```
 
-    Because this key is only used for new data and can only eventually encrypt older data through compactions, it is best to ensure old keys remain secure.
+    The new universe key encrypts new data. Existing files stay under the previous universe key until compaction rewrites them. There is no indicator of how much data is still under an earlier universe key. Keep every rotated universe key; the cluster needs it to read that data.
 
 1. Verify the new key. To do this, check that the new key is encrypting the cluster, as follows:
 
@@ -119,6 +121,8 @@ You can rotate the new key as follows:
     `<key_id_2>` must be different from the previous `<key_id>`.
 
 ## Disable encryption
+
+Disabling encryption at rest stops encryption of new data. Data already on disk stays encrypted until compaction rewrites it, and the cluster still needs the universe keys to read that data.
 
 You can disable cluster-wide encryption as follows:
 
@@ -141,8 +145,7 @@ You can disable cluster-wide encryption as follows:
     ```
 
 
-{{< note title="Note" >}}
+{{< note title="Keep your keys" >}}
 
-Store your keys securely, including those that have been rotated. If you want to restore distributed snapshots of an encrypted cluster to a new cluster, 
-you need to copy the keys used for encryption (including rotated keys) to the new cluster. (Backup, restore, and key management are automated in YugabyteDB Anywhere.)
+Store your keys securely, including those that have been rotated. The cluster needs those keys to read data that has not yet been rewritten under the latest universe key. If you want to restore distributed snapshots of an encrypted cluster to a new cluster, you need to copy the keys used for encryption (including rotated keys) to the new cluster. (Backup, restore, and key management are automated in YugabyteDB Anywhere.)
 {{< /note >}}

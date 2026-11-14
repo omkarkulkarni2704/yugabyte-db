@@ -10,14 +10,18 @@
 
 package com.yugabyte.yw.commissioner.tasks.subtasks;
 
+import com.google.common.collect.ImmutableList;
 import com.yugabyte.yw.commissioner.BaseTaskDependencies;
 import com.yugabyte.yw.commissioner.Common;
 import com.yugabyte.yw.commissioner.Common.CloudType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.commissioner.tasks.payload.NodeAgentRpcPayload;
+import com.yugabyte.yw.common.NodeAgentClient;
 import com.yugabyte.yw.common.NodeManager;
-import com.yugabyte.yw.common.config.GlobalConfKeys;
-import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.common.ShellProcessContext;
+import com.yugabyte.yw.common.ShellResponse;
+import com.yugabyte.yw.common.Util;
+import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.models.NodeAgent;
 import com.yugabyte.yw.models.NodeInstance;
 import com.yugabyte.yw.models.Provider;
@@ -25,14 +29,17 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Universe.UniverseUpdater;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.nodeagent.DestroyServerInput;
+import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 import javax.inject.Inject;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
 public class AnsibleDestroyServer extends NodeTaskBase {
+
+  private static final int DESTROY_REMOTE_COMMAND_TIMEOUT_SECS = 300;
+
   @Inject
   protected AnsibleDestroyServer(BaseTaskDependencies baseTaskDependencies) {
     super(baseTaskDependencies);
@@ -78,6 +85,78 @@ public class AnsibleDestroyServer extends NodeTaskBase {
     saveUniverseDetails(updater);
   }
 
+  // DestroyServer cannot stop node-agent itself. Stop it over SSH before purge on non-manual
+  // onprem while the node is still reachable.
+  private void maybeUninstallNodeAgent(Universe universe, NodeDetails nodeDetails) {
+    if (nodeDetails.cloudInfo == null || StringUtils.isEmpty(nodeDetails.cloudInfo.private_ip)) {
+      return;
+    }
+    UniverseDefinitionTaskParams.Cluster cluster =
+        universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid);
+    Provider provider = Util.getProviderForNode(nodeDetails, cluster);
+    if (!provider.isNonManualOnprem()) {
+      return;
+    }
+    Optional<NodeAgent> nodeAgentOpt = NodeAgent.maybeGetByIp(nodeDetails.cloudInfo.private_ip);
+    if (nodeAgentOpt.isEmpty()) {
+      return;
+    }
+    // Use SSH connection to stop node agent service, as the node agent cannot stop itself.
+    ShellProcessContext shellContext =
+        ShellProcessContext.builder()
+            .useSshConnectionOnly(true)
+            .timeoutSecs(DESTROY_REMOTE_COMMAND_TIMEOUT_SECS)
+            .logCmdOutput(true)
+            .build();
+    String sshUser = imageBundleUtil.findEffectiveSshUser(provider, universe, nodeDetails);
+    if (StringUtils.isNotEmpty(nodeDetails.sshUserOverride)) {
+      sshUser = nodeDetails.sshUserOverride;
+    }
+    if (StringUtils.isNotEmpty(sshUser)) {
+      shellContext = shellContext.toBuilder().sshUser(sshUser).build();
+    }
+    // For onprem non-manual, it is always root-systemd.
+    StringBuilder cmdBuilder = new StringBuilder();
+    cmdBuilder.append("sudo systemctl disable --now yb-node-agent.service && ");
+    cmdBuilder.append("sudo rm -rf /etc/systemd/system/yb-node-agent.service && ");
+    cmdBuilder.append("sudo systemctl daemon-reload && ");
+    cmdBuilder.append("sudo rm -rf ").append("'").append(nodeAgentOpt.get().getHome()).append("'");
+    String stopCmd = cmdBuilder.toString();
+    List<String> command = ImmutableList.of("/bin/bash", "-c", stopCmd);
+    log.info(
+        "Stopping node agent service on node {} (IP {}) via SSH as user {}: {}",
+        taskParams().nodeName,
+        nodeDetails.cloudInfo.private_ip,
+        shellContext.getSshUser(),
+        stopCmd);
+    try {
+      ShellResponse response =
+          nodeUniverseManager.runCommand(nodeDetails, universe, command, shellContext);
+      if (response.isSuccess()) {
+        log.info(
+            "Successfully stopped node agent service on node {} (IP {}) via SSH as user {}",
+            taskParams().nodeName,
+            nodeDetails.cloudInfo.private_ip,
+            shellContext.getSshUser());
+      } else {
+        log.warn(
+            "Failed to stop node agent service on node {} (IP {}) via SSH as user {}: {}",
+            taskParams().nodeName,
+            nodeDetails.cloudInfo.private_ip,
+            shellContext.getSshUser(),
+            response.message);
+      }
+    } catch (Exception e) {
+      // Best effort to stop node agent service, log the error and ignore error.
+      log.warn(
+          "Failed to stop node agent service on node {} (IP {}) via SSH as user {}: {}",
+          taskParams().nodeName,
+          nodeDetails.cloudInfo.private_ip,
+          shellContext.getSshUser(),
+          e.getMessage());
+    }
+  }
+
   @Override
   public void run() {
     Universe universe = Universe.getOrBadRequest(taskParams().getUniverseUUID());
@@ -89,9 +168,10 @@ public class AnsibleDestroyServer extends NodeTaskBase {
           universe.getUniverseUUID());
       return;
     }
-    UserIntent userIntent =
-        universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid).userIntent;
-    if (userIntent.providerType == Common.CloudType.onprem
+    UniverseDefinitionTaskParams.Cluster cluster =
+        universe.getUniverseDetails().getClusterByUuid(nodeDetails.placementUuid);
+    CloudType cloudType = cluster.getProviderCloudType(nodeDetails);
+    if (cloudType == Common.CloudType.onprem
         && (nodeDetails.cloudInfo == null
             || StringUtils.isEmpty(nodeDetails.cloudInfo.private_ip))) {
       // Node IP was never updated, nothing was changed. For onprem, it can just be cleared.
@@ -106,20 +186,26 @@ public class AnsibleDestroyServer extends NodeTaskBase {
     }
     boolean cleanupFailed = true;
     try {
-      Optional<NodeAgent> optional =
-          (userIntent.providerType != CloudType.onprem
-                  || confGetter.getGlobalConf(GlobalConfKeys.nodeAgentDisableConfigureServer))
-              ? Optional.empty()
-              : nodeUniverseManager.maybeGetNodeAgent(
-                  getUniverse(), nodeDetails, true /*check feature flag*/);
-      if (optional.isPresent()) {
-        Provider provider = Provider.getOrBadRequest(UUID.fromString(userIntent.provider));
+      Provider provider = Util.getProviderForNode(nodeDetails, cluster);
+      boolean cleanupOnly =
+          provider.getCloudCode() == CloudType.onprem
+              && NodeAgentClient.isCloudTypeSupported(provider.getCloudCode());
+      if (cleanupOnly) {
+        // Use node agent to only clean up the node.
+        NodeAgent nodeAgent =
+            nodeAgentClient.getAndUpgradeOrThrow(nodeDetails.cloudInfo.private_ip);
+        log.info(
+            "Running destroy server for node {} with IP {} and node agent {}",
+            taskParams().nodeName,
+            nodeDetails.cloudInfo.private_ip,
+            nodeAgent);
         DestroyServerInput.Builder builder = DestroyServerInput.newBuilder();
         builder.setIsProvisioningCleanup(!provider.getDetails().skipProvisioning);
         builder.setYbHomeDir(provider.getYbHome());
         nodeAgentClient.runDestroyServer(
-            optional.get(), builder.build(), NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
+            nodeAgent, builder.build(), NodeAgentRpcPayload.DEFAULT_CONFIGURE_USER);
       } else {
+        // Terminate the instance.
         getNodeManager()
             .nodeCommand(NodeManager.NodeCommandType.Destroy, taskParams())
             .processErrors();
@@ -129,14 +215,14 @@ public class AnsibleDestroyServer extends NodeTaskBase {
       if (!taskParams().isForceDelete) {
         throw e;
       } else {
-        log.debug(
+        log.warn(
             "Ignoring error deleting instance {} due to isForceDelete being set.",
             taskParams().nodeName,
             e);
       }
     }
 
-    if (taskParams().deleteRootVolumes && userIntent.providerType != Common.CloudType.onprem) {
+    if (taskParams().deleteRootVolumes && cloudType != Common.CloudType.onprem) {
       try {
         getNodeManager()
             .nodeCommand(NodeManager.NodeCommandType.Delete_Root_Volumes, taskParams())
@@ -145,7 +231,7 @@ public class AnsibleDestroyServer extends NodeTaskBase {
         if (!taskParams().isForceDelete) {
           throw e;
         } else {
-          log.debug(
+          log.warn(
               "Ignoring error deleting volumes for {} due to isForceDelete being set.",
               taskParams().nodeName,
               e);
@@ -153,7 +239,7 @@ public class AnsibleDestroyServer extends NodeTaskBase {
       }
     }
 
-    if (userIntent.providerType == Common.CloudType.onprem
+    if (cloudType == Common.CloudType.onprem
         && nodeDetails.state != NodeDetails.NodeState.Decommissioned) {
       Optional<NodeInstance> nodeInstanceOpt =
           NodeInstance.maybeGetByName(taskParams().nodeName, taskParams().nodeUuid);
@@ -172,12 +258,13 @@ public class AnsibleDestroyServer extends NodeTaskBase {
 
     if (!cleanupFailed) {
       try {
+        maybeUninstallNodeAgent(universe, nodeDetails);
         deleteNodeAgent(nodeDetails);
       } catch (Exception e) {
         if (!taskParams().isForceDelete) {
           throw e;
         } else {
-          log.debug(
+          log.warn(
               "Ignoring error deleting node agent {} due to isForceDelete being set.",
               taskParams().nodeName,
               e);

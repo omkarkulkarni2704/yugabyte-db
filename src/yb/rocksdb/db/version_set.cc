@@ -23,6 +23,7 @@
 
 #include "yb/rocksdb/db/version_set.h"
 #include <memory>
+#include <optional>
 
 #ifndef __STDC_FORMAT_MACROS
 #define __STDC_FORMAT_MACROS
@@ -42,10 +43,6 @@
 #include <boost/container/small_vector.hpp>
 
 #include "yb/gutil/casts.h"
-
-#include "yb/util/callsite_profiling.h"
-#include "yb/util/format.h"
-#include "yb/util/status_format.h"
 
 #include "yb/rocksdb/db/filename.h"
 #include "yb/rocksdb/db/file_numbers.h"
@@ -75,14 +72,25 @@
 #include "yb/rocksdb/util/statistics.h"
 #include "yb/rocksdb/util/stop_watch.h"
 
+#include "yb/util/callsite_profiling.h"
+#include "yb/util/flags.h"
+#include "yb/util/format.h"
+#include "yb/util/math_util.h"
+#include "yb/util/scope_exit.h"
+#include "yb/util/status_format.h"
+#include "yb/util/status_log.h"
 #include "yb/util/sync_point.h"
 #include "yb/util/test_kill.h"
-#include "yb/util/flags.h"
+
+DEFINE_RUNTIME_double(find_target_key_max_deviation_ratio, 0.3,
+    "How far Version::FindTargetKey's result may sit from the requested target, as a fraction of "
+    "the data the next child should receive (target_size minus the lower bound's Cross). 0.3 "
+    "admits a 2-way split as lopsided as 65:35. Must stay below 1.0: at or above the child's whole "
+    "share, a key at the end of the DB becomes an acceptable answer and yields an empty child.");
+TAG_FLAG(find_target_key_max_deviation_ratio, advanced);
 
 DEFINE_RUNTIME_bool(log_version_edits, false,
-                    "Log RocksDB version edits as they are being written");
-
-using std::unique_ptr;
+    "Log RocksDB version edits as they are being written");
 
 namespace rocksdb {
 
@@ -650,10 +658,11 @@ Status Version::GetTableProperties(std::shared_ptr<const TableProperties>* tp,
   return s;
 }
 
-Status Version::GetPropertiesOfAllTables(TablePropertiesCollection* props) {
+Status Version::GetPropertiesOfAllTables(
+    TablePropertiesCollection* props, TablePropertiesErrorHandling error_handling) {
   Status s;
   for (int level = 0; level < storage_info_.num_levels_; level++) {
-    s = GetPropertiesOfAllTables(props, level);
+    s = GetPropertiesOfAllTables(props, level, error_handling);
     if (!s.ok()) {
       return s;
     }
@@ -662,8 +671,9 @@ Status Version::GetPropertiesOfAllTables(TablePropertiesCollection* props) {
   return Status::OK();
 }
 
-Status Version::GetPropertiesOfAllTables(TablePropertiesCollection* props,
-                                         int level) {
+Status Version::GetPropertiesOfAllTables(
+    TablePropertiesCollection* props, int level,
+    TablePropertiesErrorHandling error_handling) {
   for (const auto& file_meta : storage_info_.files_[level]) {
     auto fname =
         TableFileName(vset_->db_options_->db_paths, file_meta->fd.GetNumber(),
@@ -674,7 +684,7 @@ Status Version::GetPropertiesOfAllTables(TablePropertiesCollection* props,
     Status s = GetTableProperties(&table_properties, file_meta, &fname);
     if (s.ok()) {
       props->insert({fname, table_properties});
-    } else {
+    } else if (error_handling == TablePropertiesErrorHandling::kFail) {
       return s;
     }
   }
@@ -763,14 +773,8 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
     cf_meta->file_count += vstorage->LevelFiles(level).size();
     std::vector<SstFileMetaData> files;
     for (const auto& file : vstorage->LevelFiles(level)) {
-      uint32_t path_id = file->fd.GetPathId();
-      std::string file_path;
-      if (path_id < ioptions->db_paths.size()) {
-        file_path = ioptions->db_paths[path_id].path;
-      } else {
-        assert(!ioptions->db_paths.empty());
-        file_path = ioptions->db_paths.back().path;
-      }
+      const auto path_id = EffectivePathId(ioptions->db_paths, file->fd.GetPathId());
+      const std::string& file_path = ioptions->db_paths[path_id].path;
       files.emplace_back(
           file->fd.GetNumber(),
           file_path,
@@ -856,7 +860,7 @@ void Version::AddLevel0Iterators(
         if (!read_options.iterator_filter || read_options.defer_iterator_filter ||
             read_options.iterator_filter->Filter(
                 filter_options, read_options.user_key_for_filter, &filter_key_cache,
-                trwh.table_reader)) {
+                /* filter_cache = */ nullptr, trwh.table_reader)) {
           file_iter = create_iterator_func(&trwh, i);
         } else {
           file_iter = nullptr;
@@ -1309,7 +1313,7 @@ void VersionStorageInfo::EstimateCompactionBytesNeeded(
   // to the next level. The size of the level is estimated as the actual size
   // on the level plus the input bytes from the previous level if there is any.
   // If it exceeds, take the exceeded bytes as compaction input and add the size
-  // of the compaction size to tatal size.
+  // of the compaction size to total size.
   // We keep doing it to Level 2, 3, etc, until the last level and return the
   // accumulated bytes.
 
@@ -1453,14 +1457,14 @@ void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
 
 namespace {
 
-// used to sort files by size
+// Used to sort files by size.
 struct Fsize {
   size_t index;
   FileMetaData* file;
 };
 
-// Compator that is used to sort files based on their size
-// In normal mode: descending size
+// Comparator that is used to sort files based on their size.
+// In normal mode: descending size.
 bool CompareCompensatedSizeDescending(const Fsize& first, const Fsize& second) {
   return (first.file->compensated_file_size >
       second.file->compensated_file_size);
@@ -2184,60 +2188,304 @@ std::string Version::DebugString(bool hex) const {
   return r;
 }
 
-namespace {
+Result<uint64_t> Version::Cross(const Slice& key) {
+  constexpr size_t kLevel = 0;
+  uint64_t result = 0;
 
-struct MiddleKeyWithSize {
-  std::string middle_key;
-  uint64_t size;
-};
+  DCHECK_EQ(storage_info_.num_levels_, 1) << "Cross is not supported for multi-level storage";
 
-static bool compareKeys(MiddleKeyWithSize f1,
-                        MiddleKeyWithSize f2) {
-  return f1.middle_key.compare(f2.middle_key) > 0;
+  for (const auto* file : storage_info_.files_[kLevel]) {
+    // SeekOffsetOf never consults the bloom filter so is_file_last_in_level is a don't-care
+    // no need to check it
+    auto reader_holder = VERIFY_RESULT(table_cache_->GetTableReader(
+        vset_->env_options_, cfd_->internal_comparator(), file->fd, kDefaultQueryId,
+        /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(kLevel),
+        IsFilterSkipped(kLevel, /* is_file_last_in_level = */ true)));
+
+    result += VERIFY_RESULT(reader_holder.table_reader->SeekOffsetOf(key));
+  }
+  return result;
 }
 
-} // namespace
+Result<uint64_t> Version::TotalDataSize() {
+  constexpr size_t kLevel = 0;
+  uint64_t result = 0;
 
-Result<std::string> Version::GetMiddleOfMiddleKeys() {
-  const auto level = storage_info_.num_levels_ - 1;
-  // Largest files are at lowest level.
-  std::vector <MiddleKeyWithSize> sst_files;
-  sst_files.reserve(storage_info_.files_[level].size());
-  uint64_t total_size = 0;
-  // Get middle key and file size for every file
-  for (const auto* file : storage_info_.files_[level]) {
-    TableCache::TableReaderWithHandle trwh = VERIFY_RESULT(table_cache_->GetTableReader(
+  CHECK_EQ(storage_info_.num_levels_, 1)
+      << "TotalDataSize is not supported for multi-level storage";
+
+  for (const auto* file : storage_info_.files_[kLevel]) {
+    auto reader_holder = VERIFY_RESULT(table_cache_->GetTableReader(
         vset_->env_options_, cfd_->internal_comparator(), file->fd, kDefaultQueryId,
-        /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(level),
-        IsFilterSkipped(level, /* is_file_last_in_level = */ true)));
+        /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(kLevel),
+        IsFilterSkipped(kLevel, /* is_file_last_in_level = */ true)));
 
-    const auto result_mkey = trwh.table_reader->GetMiddleKey();
-    if (!result_mkey.ok()) {
-      if (result_mkey.status().IsIncomplete()) {
-        continue;
-      }
-      return result_mkey;
+    result += reader_holder.table_reader->ApproximateOffsetOfDataEnd();
+  }
+  return result;
+}
+
+std::tuple<Result<std::string>, bool> Version::GetMiddleKeyFromFile(
+    const FileMetaData& file, Slice lower_bound) {
+  constexpr int kLevel = 0;
+  auto reader_holder = table_cache_->GetTableReader(
+    vset_->env_options_, cfd_->internal_comparator(), file.fd, kDefaultQueryId,
+    /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(kLevel),
+    IsFilterSkipped(kLevel, /* is_file_last_in_level = */ true));
+  if (!reader_holder.ok()) {
+    return { std::move(reader_holder.status()), false };
+  }
+
+  auto result = reader_holder->table_reader->GetMiddleKey(lower_bound);
+  const auto not_enough_entries = !result.ok() && result.status().IsIncomplete();
+  return { std::move(result), not_enough_entries };
+}
+
+Result<std::string> Version::GetMiddleKey(Slice lower_bound) {
+  // Largest files are at lowest level, but we don't expect any level but 0.
+  const auto level = storage_info_.num_levels_ - 1;
+  SCHECK_EQ(level, 0, NotSupported, "Multi-level storage is not supported");
+
+  if (storage_info_.files_[level].size() == 0) {
+    return STATUS_FORMAT(Incomplete, "No SST file at level $0", level);
+  }
+
+  // Flush written message when leaving the method.
+  auto se = yb::ScopeExit([&]{ LogFlush(info_log_); });
+
+  // Helper to print file metadata in the shorten format.
+  static auto format_file = [](const FileMetaData* file) {
+    return yb::Format("$0($1/$2)",
+        file->fd.GetNumber(), BytesToHumanString(file->fd.GetBaseFileSize()),
+        BytesToHumanString(file->fd.GetTotalFileSize() - file->fd.GetBaseFileSize()));
+  };
+
+  // Get middle key for every file.
+  std::vector<std::pair<const FileMetaData*, std::string>> sst_files;
+  std::vector<std::pair<const FileMetaData*, Status>> skipped_files;
+  sst_files.reserve(storage_info_.files_[level].size());
+  skipped_files.reserve(storage_info_.files_[level].size());
+  uint64_t total_size = 0;
+  for (const auto* file : storage_info_.files_[level]) {
+    auto [result, not_enough_entries] = GetMiddleKeyFromFile(*file, lower_bound);
+    if (!result.ok() && !not_enough_entries) {
+      RLOG(InfoLogLevel::ERROR_LEVEL, info_log_,
+          "[%s] GetMiddleKey: failed at file %s, status: %s",
+          cfd_->GetName().c_str(), format_file(file).c_str(),
+          result.status().ToString().c_str());
+      return result;
     }
 
-    const auto file_size = file->fd.GetTotalFileSize();
-    sst_files.push_back({*result_mkey, file_size});
-    total_size += file_size;
+    // We are OK to skip this file because it does not have enough entries.
+    if (not_enough_entries) {
+      skipped_files.push_back({ file, std::move(result.status()) });
+      continue;
+    }
+
+    // Sanity check, the result is expected to be valid at this point.
+    DCHECK(result.ok()) << result.status();
+    RETURN_NOT_OK(result);
+
+    sst_files.push_back({ file, *result });
+    total_size += file->fd.GetTotalFileSize();
   }
+
+  if (!skipped_files.empty()) {
+    RLOG(InfoLogLevel::INFO_LEVEL, info_log_, "[%s] GetMiddleKey: skipped files: %s",
+        cfd_->GetName().c_str(),
+        yb::AsString(skipped_files, [](const auto& i) {
+          return yb::Format("$0: $1", format_file(i.first), i.second); }).c_str());
+  }
+
+  // Need to sort files before logging them, to print in the correct order.
+  std::ranges::sort(sst_files, [](const auto& lhs, const auto& rhs) {
+    const auto& [l_, lhs_key] = lhs;
+    const auto& [r_, rhs_key] = rhs;
+    return lhs_key.compare(rhs_key) > 0;
+  });
 
   if (sst_files.size() == 0) {
-    return STATUS(Incomplete, "Either no SST file or too small SST files.");
+    RLOG(InfoLogLevel::INFO_LEVEL, info_log_,
+        "[%s] GetMiddleKey: candidates: [] total: %s",
+        cfd_->GetName().c_str(), BytesToHumanString(0).c_str());
+    return STATUS(Incomplete, "SST files too small");
   }
 
-  std::sort(sst_files.begin(), sst_files.end(), compareKeys);
+  // Weighted middle of middle based on file size.
   uint64_t sorted_size = 0;
-  // Weighted middle of middle based on file size
-  for (const auto& sst_file : sst_files) {
-    sorted_size += sst_file.size;
-    if (sorted_size > total_size/2) {
-      return sst_file.middle_key;
+  auto it = sst_files.begin();
+  for (; it != sst_files.end(); ++it) {
+    const auto* file = it->first;
+    sorted_size += file->fd.GetTotalFileSize();
+    if (sorted_size > (total_size / 2)) {
+      break;
     }
   }
-  return STATUS(InternalError, "Unexpected error state.");
+
+  // Sanity check, this should not happen.
+  if (it == sst_files.end()) {
+    auto status = STATUS(InternalError, "Unexpected error state");
+    LOG_WITH_FUNC(DFATAL) << status;
+    return status;
+  }
+
+  RLOG(InfoLogLevel::INFO_LEVEL, info_log_,
+      "[%s] GetMiddleKey: SST files: %s total: %s chosen: #%" PRIu64 " key: %s",
+      cfd_->GetName().c_str(),
+      yb::AsString(sst_files, [](const auto& i){ return format_file(i.first); }).c_str(),
+      BytesToHumanString(total_size).c_str(), it->first->fd.GetNumber(),
+      Slice{ it->second }.ToDebugHexString().c_str());
+
+  return std::move(it->second);
+}
+
+Result<std::string> Version::FindTargetKey(
+    Slice lower_bound_internal_key, Slice upper_bound_internal_key, uint64_t target_size) {
+  // All SSTs live at the lowest level; we don't expect any level but 0.
+  const auto level = storage_info_.num_levels_ - 1;
+  DCHECK_EQ(level, 0) << "Multi-level storage is not supported";
+
+  if (storage_info_.files_[level].size() == 0) {
+    return STATUS_FORMAT(Incomplete, "No SST file at level $0", level);
+  }
+
+  std::vector<TableCache::TableReaderWithHandle> table_readers;
+  // SSTs at L0 are not sorted; find the largest key by scanning.
+  const InternalKeyComparator& icmp = *cfd_->internal_comparator();
+  std::string high_buf = storage_info_.files_[level][0]->largest.key.Encode().ToBuffer();
+  for (const auto* file : storage_info_.files_[level]) {
+    if (icmp.Compare(file->largest.key.Encode(), high_buf) > 0) {
+      high_buf = file->largest.key.Encode().ToBuffer();
+    }
+    table_readers.push_back(VERIFY_RESULT(table_cache_->GetTableReader(
+      vset_->env_options_, cfd_->internal_comparator(), file->fd, kDefaultQueryId,
+      /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(level),
+      IsFilterSkipped(level, /* is_file_last_in_level = */ true))));
+  }
+
+  std::string low_buf = lower_bound_internal_key.ToBuffer();
+  // The exclusive upper bound needs no resolving to a real key: Cross() of it measures the data
+  // below it, and the loop below discards any candidate whose Cross() equals the window's.
+  if (!upper_bound_internal_key.empty() &&
+      icmp.Compare(upper_bound_internal_key, high_buf) < 0) {
+    high_buf = upper_bound_internal_key.ToBuffer();
+  }
+
+  SCHECK(
+      low_buf.empty() || icmp.Compare(low_buf, high_buf) <= 0, InvalidArgument,
+      "Empty search window: lower bound is above the upper bound");
+
+  uint64_t low_cross = VERIFY_RESULT(Cross(low_buf));
+  uint64_t high_cross = VERIFY_RESULT(Cross(high_buf));
+
+  if (target_size < low_cross || target_size > high_cross) {
+    return STATUS_FORMAT(
+        Incomplete, "Target Cross $0 is outside the search window [$1, $2]",
+        target_size, low_cross, high_cross);
+  }
+
+  // The data the next child should receive: the caller spaces its targets one child apart starting
+  // at the lower bound, so this is one child's share without needing to know the split factor, and
+  // it self-corrects when an earlier cut landed off target.
+  const uint64_t max_deviation = static_cast<uint64_t>(
+      (target_size - low_cross) * FLAGS_find_target_key_max_deviation_ratio);
+  uint64_t candidates_examined = 0;
+
+  // Walk the files once, draining each of its useful candidates before moving on, and stop when the
+  // list runs out. A later file's candidate can in principle make an earlier one useful again, but
+  // chasing that means restarting the sweep every time a bound moves; the deviation check below is
+  // what decides whether the single pass got close enough.
+  for (const auto& reader : table_readers) {
+    for (;;) {
+      auto candidate = reader.table_reader->GetMiddleKeyWithinBounds(low_buf, high_buf);
+      if (!candidate.ok()) {
+        // Incomplete: this file has no key inside the window.
+        // NotSupported: this file's index cannot search within bounds (non block-based table).
+        // Neither is fatal for the search as a whole -- another file may still be able to help.
+        if (candidate.status().IsIncomplete() || candidate.status().IsNotSupported()) {
+          break;
+        }
+        return candidate.status();
+      }
+
+      const uint64_t candidate_cross = VERIFY_RESULT(Cross(*candidate));
+      ++candidates_examined;
+      VLOG_WITH_FUNC(3) << "candidate: " << Slice(*candidate).ToDebugHexString()
+                        << " cross: " << candidate_cross << " window: [" << low_cross << ", "
+                        << high_cross << "] target: " << target_size;
+
+      // Only a Cross strictly inside the window subdivides it. Anything else means this file is
+      // spent: the window would not move, so the next call returns the same key. Breaking here
+      // carries termination for the inner loop, not just accuracy -- keep it in any refactor.
+      if (candidate_cross <= low_cross || candidate_cross >= high_cross) {
+        break;
+      }
+
+      if (candidate_cross < target_size) {
+        low_buf = std::move(*candidate);
+        low_cross = candidate_cross;
+      } else {
+        high_buf = std::move(*candidate);
+        high_cross = candidate_cross;
+      }
+    }
+  }
+
+  // At the fixed point both bounds are candidates; take whichever measures closer to the target.
+  const uint64_t low_dist = yb::unsigned_abs_diff(low_cross, target_size);
+  const uint64_t high_dist = yb::unsigned_abs_diff(high_cross, target_size);
+  const bool prefer_low = low_dist <= high_dist;
+  const Slice chosen = prefer_low ? Slice(low_buf) : Slice(high_buf);
+  const uint64_t chosen_dist = prefer_low ? low_dist : high_dist;
+
+  // Refuse a cut too far off target to be worth making. This is also what rules out the bounds the
+  // search never improved on: an unmoved high_buf is the scan-derived maximum key, an unmoved
+  // low_buf is the caller's own lower bound, and both sit a whole child's share or more from the
+  // target -- so a ratio below 1.0 rejects them on arithmetic alone, with no need to track where
+  // either bound came from.
+  if (chosen_dist > max_deviation) {
+    return STATUS_FORMAT(
+        Incomplete,
+        "Closest Cross to target $0 is $1, off by $2 which exceeds the allowed deviation $3",
+        target_size, prefer_low ? low_cross : high_cross, chosen_dist, max_deviation);
+  }
+
+  // Accepted candidates are already existing data keys, so this remap only does work when `chosen`
+  // is still one of the initial bounds: the caller's keys, or an SST's largest key, or a shortened
+  // index separator. Map it to the lowest existing key at or above it across all SSTs.
+  std::optional<std::string> resolved;
+  for (const auto& reader : table_readers) {
+    std::unique_ptr<InternalIterator> iter(reader.table_reader->NewIterator(
+        ReadOptions::kDefault, nullptr, /* skip_filters = */ true));
+    iter->Seek(chosen);
+    if (!VERIFY_RESULT(iter->CheckedValid())) {
+      continue;
+    }
+    // Honour the documented contract against the *caller's* upper bound, which is exclusive.
+    // Clamping to high_buf instead would be wrong: high_buf is just wherever the search stopped,
+    // and a legitimate key can sit above it while still being within the requested range.
+    if (!upper_bound_internal_key.empty() &&
+        icmp.Compare(iter->key(), upper_bound_internal_key) >= 0) {
+      continue;
+    }
+    if (!resolved || icmp.Compare(iter->key(), *resolved) < 0) {
+      resolved = iter->key().ToBuffer();
+    }
+  }
+  if (!resolved) {
+    return STATUS(Incomplete, "Failed to locate a data key near the target Cross key");
+  }
+
+  RLOG(InfoLogLevel::INFO_LEVEL, info_log_,
+      "[%s] FindTargetKey: SST files: %zu candidates: %" PRIu64 " target: %s chosen: %s "
+      "off by: %s of %s allowed key: %s",
+      cfd_->GetName().c_str(), table_readers.size(), candidates_examined,
+      BytesToHumanString(target_size).c_str(),
+      BytesToHumanString(prefer_low ? low_cross : high_cross).c_str(),
+      BytesToHumanString(chosen_dist).c_str(), BytesToHumanString(max_deviation).c_str(),
+      Slice{*resolved}.ToDebugHexString().c_str());
+
+  return std::move(*resolved);
 }
 
 Result<TableCache::TableReaderWithHandle> Version::GetLargestSstTableReader() {
@@ -2251,17 +2499,13 @@ Result<TableCache::TableReaderWithHandle> Version::GetLargestSstTableReader() {
     }
   }
   if (!largest_sst_meta) {
-    return STATUS(Incomplete, "No SST files.");
+    return STATUS(Incomplete, "No SST files");
   }
 
   return table_cache_->GetTableReader(
       vset_->env_options_, cfd_->internal_comparator(), largest_sst_meta->fd, kDefaultQueryId,
       /* no_io = */ false, cfd_->internal_stats()->GetFileReadHist(level),
       IsFilterSkipped(level, /* is_file_last_in_level = */ true));
-}
-
-Result<std::string> Version::GetMiddleKey() {
-  return GetMiddleOfMiddleKeys();
 }
 
 Result<TableReader*> Version::TEST_GetLargestSstTableReader() {
@@ -2379,7 +2623,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
   assert(!manifest_writers_.empty());
   assert(manifest_writers_.front() == &w);
 
-  UserFrontierPtr flushed_frontier_override;
+  yb::storage::UserFrontierPtr flushed_frontier_override;
   if (edit->IsColumnFamilyManipulation()) {
     // No group commits for column family add or drop.
     LogAndApplyCFHelper(edit);
@@ -2395,8 +2639,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
         // Also, group commits across column families are not supported.
         break;
       }
-      FrontierModificationMode frontier_mode = FrontierModificationMode::kUpdate;
-      const bool force_flushed_frontier = writer->edit->force_flushed_frontier_;
+      const bool force_flushed_frontier = writer->edit->IsForceFlushedFrontier();
       if (force_flushed_frontier) {
         if (writer != &w) {
           // No group commit for edits that force a particular value of flushed frontier, either.
@@ -2465,7 +2708,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
       // Create a new manifest file.
       RLOG(InfoLogLevel::INFO_LEVEL, db_options_->info_log,
           "Creating manifest %" PRIu64 "\n", pending_manifest_file_number_);
-      unique_ptr<WritableFile> descriptor_file;
+      std::unique_ptr<WritableFile> descriptor_file;
       EnvOptions opt_env_opts = env_->OptimizeForManifestWrite(env_options_);
       descriptor_log_file_name_ = DescriptorFileName(dbname_, pending_manifest_file_number_);
       s = NewWritableFile(
@@ -2475,7 +2718,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
         descriptor_file->SetPreallocationBlockSize(
             db_options_->manifest_preallocation_size);
 
-        unique_ptr<WritableFileWriter> file_writer(
+        std::unique_ptr<WritableFileWriter> file_writer(
             new WritableFileWriter(std::move(descriptor_file), opt_env_opts));
         descriptor_log_.reset(new log::Writer(
             std::move(file_writer), /* log_number */ 0, /* recycle_log_files */ false));
@@ -2584,7 +2827,7 @@ Status VersionSet::LogAndApply(ColumnFamilyData* column_family_data,
     if (flushed_frontier_override) {
       flushed_frontier_ = flushed_frontier_override;
     } else if (edit->flushed_frontier_) {
-      UpdateFlushedFrontier(edit->flushed_frontier_);
+      UpdateFlushedFrontier(edit->flushed_frontier_, edit->frontier_modification_mode_);
     }
   } else {
     RLOG(InfoLogLevel::ERROR_LEVEL, db_options_->info_log,
@@ -2652,8 +2895,8 @@ void VersionSet::LogAndApplyHelper(
   edit->SetNextFile(next_file_number_.load());
   edit->SetLastSequence(LastSequence());
 
-  if (flushed_frontier_ && !edit->force_flushed_frontier_) {
-    edit->UpdateFlushedFrontier(flushed_frontier_);
+  if (flushed_frontier_ && !edit->IsForceFlushedFrontier()) {
+    edit->ModifyFlushedFrontier(flushed_frontier_, edit->frontier_modification_mode_);
   }
 
   builder->Apply(edit);
@@ -2778,7 +3021,7 @@ Status VersionSet::Recover(
   bool have_prev_log_number = false;
   bool have_next_file = false;
   bool have_last_sequence = false;
-  UserFrontierPtr flushed_frontier;
+  yb::storage::UserFrontierPtr flushed_frontier;
   uint64_t next_file = 0;
   uint64_t last_sequence = 0;
   uint64_t log_number = 0;
@@ -2935,7 +3178,7 @@ Status VersionSet::Recover(
 
       if (edit.flushed_frontier_) {
         UpdateUserFrontier(
-            &flushed_frontier, edit.flushed_frontier_, UpdateUserValueType::kLargest);
+            &flushed_frontier, edit.flushed_frontier_, yb::storage::UpdateUserValueType::kLargest);
         VLOG(1) << "Updating flushed frontier with that from edit: "
                 << edit.flushed_frontier_->ToString()
                 << ", new flushed frontier: " << flushed_frontier->ToString();
@@ -3048,15 +3291,15 @@ Status VersionSet::Import(const std::string& source_dir,
     return status;
   }
   std::vector<FileMetaData> files;
-  std::vector<std::pair<SequenceNumber, SequenceNumber>> segments;
   for (;;) {
     status = manifest_reader.Next();
     if (!status.ok()) {
       break;
     }
     auto& current = *manifest_reader;
-    if (!current.GetDeletedFiles().empty()) {
-      return STATUS(Corruption, "Deleted files should be empty");
+    // Deletes before adds, as in VersionBuilder, so a file moved between levels is kept.
+    for (const auto& [level, number] : current.GetDeletedFiles()) {
+      std::erase_if(files, [number](const auto& file) { return file.fd.GetNumber() == number; });
     }
     for (const auto& file : current.GetNewFiles()) {
       auto filemeta = file.second;
@@ -3070,7 +3313,6 @@ Status VersionSet::Import(const std::string& source_dir,
                              seqno);
       }
       files.push_back(filemeta);
-      segments.emplace_back(filemeta.smallest.seqno, filemeta.largest.seqno);
     }
   }
   if (!status.IsEndOfFile()) {
@@ -3081,6 +3323,10 @@ Status VersionSet::Import(const std::string& source_dir,
     return STATUS_FORMAT(NotFound, "Imported DB is empty: $0", source_dir);
   }
 
+  std::vector<std::pair<SequenceNumber, SequenceNumber>> segments;
+  for (const auto& file : files) {
+    segments.emplace_back(file.smallest.seqno, file.largest.seqno);
+  }
   std::vector<LiveFileMetaData> live_files;
   GetLiveFilesMetaData(&live_files);
   for (const auto& file : live_files) {
@@ -3157,9 +3403,9 @@ Status VersionSet::ListColumnFamilies(std::vector<std::string>* column_families,
 
   std::string dscname = dbname + "/" + current;
 
-  unique_ptr<SequentialFileReader> file_reader;
+  std::unique_ptr<SequentialFileReader> file_reader;
   {
-    unique_ptr<SequentialFile> file;
+    std::unique_ptr<SequentialFile> file;
     s = env->NewSequentialFile(dscname, &file, soptions);
     if (!s.ok()) {
       return s;
@@ -3296,10 +3542,10 @@ Status VersionSet::ReduceNumberOfLevels(const std::string& dbname,
 Status VersionSet::DumpManifest(const Options& options, const std::string& dscname,
                                 bool verbose, bool hex) {
   // Open the specified manifest file.
-  unique_ptr<SequentialFileReader> file_reader;
+  std::unique_ptr<SequentialFileReader> file_reader;
   Status s;
   {
-    unique_ptr<SequentialFile> file;
+    std::unique_ptr<SequentialFile> file;
     s = options.env->NewSequentialFile(dscname, &file, env_options_);
     if (!s.ok()) {
       return s;
@@ -3313,7 +3559,7 @@ Status VersionSet::DumpManifest(const Options& options, const std::string& dscna
   uint64_t next_file = 0;
   uint64_t last_sequence = 0;
   uint64_t previous_log_number = 0;
-  UserFrontierPtr flushed_frontier;
+  yb::storage::UserFrontierPtr flushed_frontier;
   int count __attribute__((unused)) = 0;
   std::unordered_map<uint32_t, std::string> comparators;
   std::unordered_map<uint32_t, BaseReferencedVersionBuilder*> builders;
@@ -3505,8 +3751,11 @@ void VersionSet::SetLastSequenceNoSanityChecking(SequenceNumber s) {
 }
 
 // Set the last flushed op id / hybrid time / history cutoff to the specified set of values.
-void VersionSet::UpdateFlushedFrontier(UserFrontierPtr values) {
-  EnsureNonDecreasingFlushedFrontier(FlushedFrontier(), *values);
+void VersionSet::UpdateFlushedFrontier(
+    yb::storage::UserFrontierPtr values, FrontierModificationMode mode) {
+  if (mode != FrontierModificationMode::kUpdateIgnoreBackwards) {
+    EnsureNonDecreasingFlushedFrontier(FlushedFrontier(), *values);
+  }
   UpdateFlushedFrontierNoSanityChecking(std::move(values));
 }
 
@@ -3535,7 +3784,8 @@ Status AddEdit(const VersionEdit& edit, const DBOptions* db_options, log::Writer
 
 } // namespace
 
-Status VersionSet::WriteSnapshot(log::Writer* log, UserFrontierPtr flushed_frontier_override) {
+Status VersionSet::WriteSnapshot(
+    log::Writer* log, yb::storage::UserFrontierPtr flushed_frontier_override) {
   // TODO: Break up into multiple records to reduce memory usage on recovery?
 
   // WARNING: This method doesn't hold a mutex!
@@ -3629,8 +3879,7 @@ uint64_t VersionSet::ApproximateSize(Version* v, const Slice& start,
     // scan all files from the starting position until the ending position
     // inferred from the sorted order
     for (uint64_t i = idx_start; i < files_brief.num_files; i++) {
-      uint64_t val;
-      val = ApproximateSize(v, files_brief.files[i], end);
+      uint64_t val = ApproximateSize(v, files_brief.files[i], end);
       if (!val) {
         // the files after this will not have the range
         break;
@@ -3671,27 +3920,26 @@ uint64_t VersionSet::ApproximateSize(Version* v, const FdWithBoundaries& f, cons
   // pre-condition
   assert(v);
 
-  uint64_t result = 0;
   if (v->cfd_->internal_comparator()->Compare(f.largest.key, key) <= 0) {
     // Entire file is before "key", so just add the file size
-    result = f.fd.GetTotalFileSize();
-  } else if (v->cfd_->internal_comparator()->Compare(f.smallest.key, key) > 0) {
-    // Entire file is after "key", so ignore
-    result = 0;
-  } else {
-    // "key" falls in the range for this table.  Add the
-    // approximate offset of "key" within the table.
-    TableReader* table_reader_ptr;
-    InternalIterator* iter = v->cfd_->table_cache()->NewIterator(
-        ReadOptions(), env_options_, v->cfd_->internal_comparator(), f.fd,
-        Slice() /* filter */,
-        &table_reader_ptr);
-    if (table_reader_ptr != nullptr) {
-      result = table_reader_ptr->ApproximateOffsetOf(key);
-    }
-    delete iter;
+    return f.fd.GetTotalFileSize();
   }
-  return result;
+  if (v->cfd_->internal_comparator()->Compare(f.smallest.key, key) > 0) {
+    // Entire file is after "key", so ignore
+    return 0;
+  }
+
+  // "key" falls in the range for this table.  Add the
+  // approximate offset of "key" within the table.
+  TableReader* table_reader_ptr;
+  std::unique_ptr<InternalIterator> iter(v->cfd_->table_cache()->NewIterator(
+      ReadOptions(), env_options_, v->cfd_->internal_comparator(), f.fd,
+      Slice() /* filter */,
+      &table_reader_ptr));
+  if (table_reader_ptr == nullptr) {
+    return 0;
+  }
+  return table_reader_ptr->ApproximateOffsetOf(key);
 }
 
 void VersionSet::AddLiveFiles(std::vector<FileDescriptor>* live_list) {
@@ -3877,10 +4125,8 @@ void VersionSet::GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) {
     for (int level = 0; level < cfd->NumberLevels(); level++) {
       for (const auto& file :
            cfd->current()->storage_info()->LevelFiles(level)) {
-        const auto path_id = file->fd.GetPathId();
-        const auto& db_path = path_id < db_options_->db_paths.size()
-                                  ? db_options_->db_paths[path_id].path
-                                  : db_options_->db_paths.back().path;
+        const auto path_id = EffectivePathId(db_options_->db_paths, file->fd.GetPathId());
+        const auto& db_path = db_options_->db_paths[path_id].path;
         // TODO: replace base_size with an accurate metadata size for uncompressed data.
         // Look into: BlockBasedTableBuilder
         const auto uncompressed_size =
@@ -3889,6 +4135,22 @@ void VersionSet::GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) {
             cfd->GetName(), level, file->fd.GetNumber(), db_path, file->fd.GetTotalFileSize(),
             file->fd.GetBaseFileSize(), uncompressed_size, ConvertBoundaryValues(file->smallest),
             ConvertBoundaryValues(file->largest), file->imported, file->being_compacted);
+      }
+    }
+  }
+}
+
+void VersionSet::GetLiveFileNumbersNotOnPath(uint32_t path_id, std::vector<uint64_t>* out) {
+  const auto& db_paths = db_options_->db_paths;
+  for (auto cfd : *column_family_set_) {
+    if (cfd->IsDropped()) {
+      continue;
+    }
+    for (int level = 0; level < cfd->NumberLevels(); level++) {
+      for (const auto* file : cfd->current()->storage_info()->LevelFiles(level)) {
+        if (EffectivePathId(db_paths, file->fd.GetPathId()) != path_id) {
+          out->push_back(file->fd.GetNumber());
+        }
       }
     }
   }
@@ -3979,19 +4241,20 @@ void VersionSet::EnsureNonDecreasingLastSequence(
 }
 
 void VersionSet::EnsureNonDecreasingFlushedFrontier(
-    const UserFrontier* prev_value,
-    const UserFrontier& new_value) {
+    const yb::storage::UserFrontier* prev_value,
+    const yb::storage::UserFrontier& new_value) {
   if (!prev_value) {
     return;
   }
-  if (!prev_value->IsUpdateValid(new_value, UpdateUserValueType::kLargest)) {
+  if (!prev_value->IsUpdateValid(new_value, yb::storage::UpdateUserValueType::kLargest)) {
     LOG(DFATAL) << "Attempt to decrease flushed frontier " << prev_value->ToString() << " to "
                 << new_value.ToString();
   }
 }
 
-void VersionSet::UpdateFlushedFrontierNoSanityChecking(UserFrontierPtr value) {
-  UpdateUserFrontier(&flushed_frontier_, std::move(value), UpdateUserValueType::kLargest);
+void VersionSet::UpdateFlushedFrontierNoSanityChecking(yb::storage::UserFrontierPtr value) {
+  UpdateUserFrontier(
+      &flushed_frontier_, std::move(value), yb::storage::UpdateUserValueType::kLargest);
 }
 
 }  // namespace rocksdb

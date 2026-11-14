@@ -5,6 +5,7 @@ import com.yugabyte.yw.common.operator.utils.OperatorUtils;
 import com.yugabyte.yw.common.operator.utils.OperatorWorkQueue;
 import com.yugabyte.yw.common.utils.Pair;
 import com.yugabyte.yw.models.Customer;
+import io.fabric8.kubernetes.api.model.HasMetadata;
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.client.CustomResource;
 import io.fabric8.kubernetes.client.KubernetesClient;
@@ -14,6 +15,8 @@ import io.fabric8.kubernetes.client.informers.ResourceEventHandler;
 import io.fabric8.kubernetes.client.informers.SharedIndexInformer;
 import io.fabric8.kubernetes.client.informers.cache.Lister;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -30,6 +33,8 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
   private final Class<T> clazz;
   protected final Integer reconcileExceptionBackoffMS = 5000;
 
+  protected final ResourceTracker resourceTracker = new ResourceTracker();
+
   public AbstractReconciler(
       KubernetesClient client,
       YBInformerFactory informerFactory,
@@ -45,7 +50,7 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
     this.operatorUtils = operatorUtils;
     this.workqueue = new OperatorWorkQueue(clazz.getSimpleName());
     this.namespace = namespace;
-    this.resourceInformer.addEventHandler(this);
+    this.resourceInformer.addEventHandler(HaAwareResourceEventHandler.wrap(operatorUtils, this));
   }
 
   // Abstract methods
@@ -58,6 +63,28 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
   protected abstract void handleResourceDeletion(
       T resource, Customer cust, OperatorWorkQueue.ResourceAction action) throws Exception;
 
+  public Set<KubernetesResourceDetails> getTrackedResources() {
+    return resourceTracker.getTrackedResources();
+  }
+
+  public ResourceTracker getResourceTracker() {
+    return resourceTracker;
+  }
+
+  /**
+   * Tracks {@code dependency} (typically a Secret) as a dependency of the resource being
+   * reconciled, so that HA failover restores and cleans up the two together.
+   *
+   * @param owner the resource being reconciled, which the dependency was read for
+   * @param dependency the resource {@code owner} depends on
+   */
+  protected void trackDependency(T owner, HasMetadata dependency) {
+    resourceTracker.trackDependency(
+        KubernetesResourceDetails.fromResource(owner),
+        dependency,
+        operatorUtils.getLocalPlatformInstanceUuid().orElse(null));
+  }
+
   // Implemented methods
   @Override
   public void run() {
@@ -65,6 +92,11 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
     while (!Thread.currentThread().isInterrupted()) {
       if (resourceInformer.hasSynced()) {
         break;
+      }
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
     }
     while (true) {
@@ -132,6 +164,9 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
    * @param resource specified resource
    */
   protected void reconcile(T resource, OperatorWorkQueue.ResourceAction action) {
+    if (HaAwareResourceEventHandler.skip(operatorUtils)) {
+      return;
+    }
     String resourceName = resource.getMetadata().getName();
     String resourceNamespace = resource.getMetadata().getNamespace();
     log.info(
@@ -142,16 +177,28 @@ public abstract class AbstractReconciler<T extends CustomResource<?, ?>>
 
     try {
       Customer cust = operatorUtils.getOperatorCustomer();
+      KubernetesResourceDetails resourceDetails = KubernetesResourceDetails.fromResource(resource);
+      UUID localInstanceUuid = operatorUtils.getLocalPlatformInstanceUuid().orElse(null);
+
       // checking to see if the resource was deleted.
       if (action == OperatorWorkQueue.ResourceAction.DELETE
           || resource.getMetadata().getDeletionTimestamp() != null) {
         handleResourceDeletion(resource, cust, action);
-      } else if (action == OperatorWorkQueue.ResourceAction.CREATE) {
-        createActionReconcile(resource, cust);
-      } else if (action == OperatorWorkQueue.ResourceAction.UPDATE) {
-        updateActionReconcile(resource, cust);
-      } else if (action == OperatorWorkQueue.ResourceAction.NO_OP) {
-        noOpActionReconcile(resource, cust);
+        Set<KubernetesResourceDetails> orphaned =
+            resourceTracker.untrackResource(resourceDetails, localInstanceUuid);
+        log.info("Untracked resource {} and orphaned dependencies: {}", resourceDetails, orphaned);
+      } else {
+        // Track/update the resource for all non-delete actions so that the persisted
+        // YAML in OperatorResource stays current after updates and restarts.
+        resourceTracker.trackResource(resource, localInstanceUuid);
+        log.trace("Tracking resource {}, all tracked: {}", resourceDetails, getTrackedResources());
+        if (action == OperatorWorkQueue.ResourceAction.CREATE) {
+          createActionReconcile(resource, cust);
+        } else if (action == OperatorWorkQueue.ResourceAction.UPDATE) {
+          updateActionReconcile(resource, cust);
+        } else if (action == OperatorWorkQueue.ResourceAction.NO_OP) {
+          noOpActionReconcile(resource, cust);
+        }
       }
     } catch (Exception e) {
       log.error("Got Exception in Operator Action", e);

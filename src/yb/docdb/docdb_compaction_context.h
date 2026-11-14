@@ -37,10 +37,10 @@
 
 #include "yb/server/hybrid_clock.h"
 
+#include "yb/util/metrics_fwd.h"
 #include "yb/util/strongly_typed_bool.h"
 
-namespace yb {
-namespace docdb {
+namespace yb::docdb {
 
 YB_STRONGLY_TYPED_BOOL(IsMajorCompaction);
 YB_STRONGLY_TYPED_BOOL(ShouldRetainDeleteMarkersInMajorCompaction);
@@ -118,6 +118,8 @@ struct CompactionSchemaInfo {
   Uuid cotable_id;
   ColumnIds deleted_cols;
   std::optional<dockv::PackedRowVersion> packed_row_version;
+  bool table_owns_vector_reverse_mapping = false;
+  bool table_writes_vector_reverse_mapping = true;
 
   size_t pack_limit() const; // As usual, when not specified size is in bytes.
 
@@ -157,8 +159,14 @@ class SchemaPackingProvider {
     return Status::OK();
   }
 
+  // Called when a table-level tombstone is written to regular DB (truncate / drop path).
+  // Default is a no-op; RaftGroupMetadata advances the colocated tombstone-time cache watermark.
+  virtual void NotifyTableTombstoneWritten(ColocationId colocation_id, HybridTime write_ht) {}
+  virtual void NotifyTableTombstoneWritten(const Uuid& cotable_id, HybridTime write_ht) {}
+
   virtual ~SchemaPackingProvider() = default;
 };
+
 // A strategy for deciding how the history of old database operations should be retained during
 // compactions. We may implement this differently in production and in tests.
 class HistoryRetentionPolicy {
@@ -168,14 +176,60 @@ class HistoryRetentionPolicy {
   virtual HybridTime ProposedHistoryCutoff() = 0;
 };
 
-using DeleteMarkerRetentionTimeProvider = std::function<HybridTime(
+class DocVectorMetadataIteratorProvider {
+ public:
+  virtual ~DocVectorMetadataIteratorProvider() = default;
+  virtual Result<docdb::IntentAwareIteratorWithBounds> CreateVectorMetadataIterator(
+      const ReadHybridTime& read_ht, docdb::DocDBStatistics* statistics) const = 0;
+};
+
+struct CompactionHybridTimeConstraints {
+  // Min and max time of entries participating in compaction.
+  HybridTime input_min = HybridTime::kMax;
+  HybridTime input_max = HybridTime::kMin;
+  // Min time of entry that does not participate in compaction.
+  HybridTime other_min = HybridTime::kMax;
+  // Min and max time of entries that could be repacked during this compaction.
+  // I.e. we don't have entries that does not participate in compaction within this time interval.
+  // Those constraints are exclusive.
+  HybridTime repack_range_min = HybridTime::kMin;
+  HybridTime repack_range_max = HybridTime::kMax;
+
+  // input range should be already initialized before calling this function.
+  void HandleOtherRange(HybridTime min, HybridTime max);
+  void HandleOtherRange(
+      const storage::UserFrontier& smallest, const storage::UserFrontier& largest);
+
+  std::string ToString() const;
+};
+
+using CompactionHybridTimeLimitsProvider = std::function<CompactionHybridTimeConstraints(
     const std::vector<rocksdb::FileMetaData*>&)>;
+
+// Counters for column tombstones that compaction could not merge into the packed row they
+// shadow. See DocDBCompactionFeed::Feed for why such a tombstone is kept rather than
+// garbage-collected. Either pointer may be null, in which case the event is not recorded.
+// Both count decisions rather than distinct tombstones.
+struct CompactionMetrics {
+  // Includes tombstones over columns schema packing never packs at all -- a YCQL collection,
+  // which ProcessColumn refuses -- which are therefore kept permanently rather than transiently.
+  CounterPtr column_tombstones_kept_unmerged;
+
+  // Only non-zero while docdb_keep_unmerged_column_tombstones_over_packed_row is off, in which
+  // case deleted column values are being resurrected and replicas that compact on opposite sides
+  // of the flag diverge.
+  CounterPtr column_tombstones_dropped_unmerged;
+};
+
+CompactionMetrics CreateCompactionMetrics(const MetricEntityPtr& tablet_metric_entity);
 
 std::shared_ptr<rocksdb::CompactionContextFactory> CreateCompactionContextFactory(
     std::shared_ptr<HistoryRetentionPolicy> retention_policy,
     const KeyBounds* key_bounds,
-    const DeleteMarkerRetentionTimeProvider& delete_marker_retention_provider,
-    SchemaPackingProvider* schema_packing_provider);
+    const CompactionHybridTimeLimitsProvider& compaction_hybrid_time_limit_provider,
+    SchemaPackingProvider* schema_packing_provider,
+    DocVectorMetadataIteratorProvider* vector_metadata_iterator_provider,
+    const CompactionMetrics& metrics);
 
 // A history retention policy that can be configured manually. Useful in tests. This class is
 // useful for testing and is thread-safe.
@@ -200,5 +254,4 @@ class ManualHistoryRetentionPolicy : public HistoryRetentionPolicy {
 
 HybridTime GetHistoryCutoffForKey(Slice coprefix, HistoryCutoff cutoff_info);
 
-}  // namespace docdb
-}  // namespace yb
+}  // namespace yb::docdb

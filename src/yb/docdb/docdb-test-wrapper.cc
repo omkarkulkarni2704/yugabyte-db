@@ -18,7 +18,10 @@
 #include "yb/docdb/docdb-internal.h"
 #include "yb/docdb/docdb-test.h"
 
+#include "yb/util/flags.h"
 #include "yb/util/yb_partition.h"
+
+DECLARE_bool(ysql_enable_cdr_metadata);
 
 namespace yb {
 namespace docdb {
@@ -162,7 +165,7 @@ TEST_P(DocDBTestWrapper, ListInsertAndGetTest) {
   KeyBytes encoded_doc_key = doc_key.Encode();
   AddMapValue("list2", list, &parent);
   AddMapValue("other", "other_value", &parent);
-  ASSERT_OK(InsertSubDocument(DocPath(encoded_doc_key), ValueRef(parent), HybridTime(100)));
+  ASSERT_OK(InsertSubDocument(DocPath(encoded_doc_key), parent, HybridTime(100)));
 
   VerifyDocument(doc_key, HybridTime(250),
       R"#(
@@ -178,7 +181,7 @@ TEST_P(DocDBTestWrapper, ListInsertAndGetTest) {
   QLValuePB list1;
   ASSERT_OK(ExtendSubDocument(
       DocPath(encoded_doc_key, KeyEntryValue("list1")),
-      ValueRef(QLValue::PrimitiveArray(1, "3", 2, 2)),
+      QLValue::PrimitiveArray(1, "3", 2, 2),
       HybridTime(200)));
 
   VerifyDocument(doc_key, HybridTime(250),
@@ -218,10 +221,10 @@ SubDocKey(DocKey([], ["list_test", 231]), ["other"; \
         )#");
   ASSERT_OK(ExtendList(
       DocPath(encoded_doc_key, KeyEntryValue("list2")),
-      ValueRef(QLValue::PrimitiveArray(5, 2), dockv::ListExtendOrder::PREPEND_BLOCK),
+      ValueRef(*MakeLWValue(QLValue::PrimitiveArray(5, 2)), dockv::ListExtendOrder::PREPEND_BLOCK),
       HybridTime(300)));
   ASSERT_OK(ExtendList(DocPath(encoded_doc_key, KeyEntryValue("list2")),
-      ValueRef(QLValue::PrimitiveArray(7, 4), dockv::ListExtendOrder::APPEND),
+      ValueRef(*MakeLWValue(QLValue::PrimitiveArray(7, 4)), dockv::ListExtendOrder::APPEND),
       HybridTime(400)));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(
@@ -289,7 +292,7 @@ SubDocKey(DocKey([], ["list_test", 231]), ["other"; \
       DocPath(encoded_doc_key, KeyEntryValue("list2")), 1, ValueRef(ValueEntryType::kTombstone),
       read_ht, HybridTime(500), rocksdb::kDefaultQueryId));
   ASSERT_OK(ReplaceInList(
-      DocPath(encoded_doc_key, KeyEntryValue("list2")), 2, ValueRef(QLValue::Primitive(17)),
+      DocPath(encoded_doc_key, KeyEntryValue("list2")), 2, QLValue::Primitive(17),
       read_ht, HybridTime(500), rocksdb::kDefaultQueryId));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(
@@ -347,7 +350,7 @@ SubDocKey(DocKey([], ["list_test", 231]), ["other"; \
   KeyBytes encoded_sub_doc_key = sub_doc_key.Encode();
   auto list3 = QLValue::PrimitiveArray(31, 32);
 
-  ASSERT_OK(InsertSubDocument(DocPath(encoded_sub_doc_key), ValueRef(list3), HybridTime(100)));
+  ASSERT_OK(InsertSubDocument(DocPath(encoded_sub_doc_key), list3, HybridTime(100)));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(
       R"#(
@@ -422,7 +425,8 @@ TEST_P(DocDBTestWrapper, ListOverwriteAndInsertTest) {
     for (const auto& child : children) {
       AddMapValue(idx++, child, &list);
     }
-    ValueRef value_ref(list);
+    auto lw_list = MakeLWValue(list);
+    ValueRef value_ref(*lw_list);
     value_ref.set_write_instruction(bfql::TSOpcode::kListAppend);
     ASSERT_OK(InsertSubDocument(
         DocPath(encoded_doc_key, KeyEntryValue("list")), value_ref, HybridTime(logical_time)));
@@ -467,11 +471,11 @@ SubDocKey(DocKey([], ["list_test", 231]), ["list", ArrayIndex(5); \
 
   // Replacing cql index 1 with 17 should work as expected, ignoring overwritten DocDB entries
   ASSERT_OK(ReplaceInList(
-      DocPath(encoded_doc_key, KeyEntryValue("list")), 1, ValueRef(QLValue::Primitive(17)),
+      DocPath(encoded_doc_key, KeyEntryValue("list")), 1, QLValue::Primitive(17),
       ReadHybridTime::SingleTime(HybridTime(400)), HybridTime(500), rocksdb::kDefaultQueryId));
   // Replacing cql index 3 should fail, rather than overwrite an old overwritten index
   ASSERT_NOK(ReplaceInList(
-      DocPath(encoded_doc_key, KeyEntryValue("list")), 3, ValueRef(QLValue::Primitive(17)),
+      DocPath(encoded_doc_key, KeyEntryValue("list")), 3, QLValue::Primitive(17),
       ReadHybridTime::SingleTime(HybridTime(400)), HybridTime(500), rocksdb::kDefaultQueryId));
   VerifyDocument(doc_key, HybridTime(500),
       R"#(
@@ -497,7 +501,8 @@ TEST_P(DocDBTestWrapper, ListInsertAndDeleteTest) {
     for (const auto& child : children) {
       AddMapValue(idx++, child, &list);
     }
-    ValueRef value_ref(list);
+    auto lw_list = MakeLWValue(list);
+    ValueRef value_ref(*lw_list);
     value_ref.set_write_instruction(bfql::TSOpcode::kListAppend);
     ASSERT_OK(InsertSubDocument(
         DocPath(encoded_doc_key, KeyEntryValue("list")), value_ref, HybridTime(logical_time)));
@@ -579,7 +584,8 @@ TEST_P(DocDBTestWrapper, MapInsertAndDeleteTest) {
     for (const auto& child : values) {
       AddMapValue(child.first, child.second, &map_value);
     }
-    ValueRef value_ref(map_value);
+    auto lw_map_value = MakeLWValue(map_value);
+    ValueRef value_ref(*lw_map_value);
     value_ref.set_write_instruction(bfql::TSOpcode::kMapExtend);
     ASSERT_OK(InsertSubDocument(DocPath(encoded_doc_key), value_ref, HybridTime(logical_time)));
   };
@@ -652,13 +658,13 @@ TEST_P(DocDBTestWrapper, GetDocTwoLists) {
   KeyBytes encoded_doc_key = doc_key.Encode();
   QLValuePB parent;
   AddMapValue("key1", list1, &parent);
-  ASSERT_OK(InsertSubDocument(DocPath(encoded_doc_key), ValueRef(parent), HybridTime(100)));
+  ASSERT_OK(InsertSubDocument(DocPath(encoded_doc_key), parent, HybridTime(100)));
 
   SubDocKey sub_doc_key(doc_key, KeyEntryValue("key2"));
   KeyBytes encoded_sub_doc_key = sub_doc_key.Encode();
   auto list2 = QLValue::PrimitiveArray(31, 32);
 
-  ASSERT_OK(InsertSubDocument(DocPath(encoded_sub_doc_key), ValueRef(list2), HybridTime(100)));
+  ASSERT_OK(InsertSubDocument(DocPath(encoded_sub_doc_key), list2, HybridTime(100)));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(
       R"#(
@@ -696,9 +702,9 @@ TEST_P(DocDBTestWrapper, MinorCompactionNoDeletions) {
   for (int i = 1; i <= 6; ++i) {
     auto value_str = Format("v$0", i);
     ASSERT_OK(SetPrimitive(
-        DocPath(encoded_doc_key), ValueRef(QLValue::Primitive(value_str)),
+        DocPath(encoded_doc_key), QLValue::Primitive(value_str),
         HybridTime::FromMicros(i * 1000)));
-    ASSERT_OK(FlushRocksDbAndWait());
+    ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   }
 
   ASSERT_EQ(6, NumSSTableFiles());
@@ -768,11 +774,11 @@ TEST_P(DocDBTestWrapper, MinorCompactionWithDeletions) {
   const auto doc_key = MakeDocKey("k");
   KeyBytes encoded_doc_key(doc_key.Encode());
   for (int i = 1; i <= 6; ++i) {
-    auto value = QLValue::Primitive(Format("v$0", i));
-    auto value_ref = i == 5 ? ValueRef(ValueEntryType::kTombstone) : ValueRef(value);
+    auto value = MakeLWValue(QLValue::Primitive(Format("v$0", i)));
+    auto value_ref = i == 5 ? ValueRef(ValueEntryType::kTombstone) : ValueRef(*value);
     ASSERT_OK(SetPrimitive(
         DocPath(encoded_doc_key), value_ref, HybridTime::FromMicros(i * 1000)));
-    ASSERT_OK(FlushRocksDbAndWait());
+    ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   }
 
   ASSERT_EQ(6, NumSSTableFiles());
@@ -862,7 +868,7 @@ TEST_P(DocDBTestWrapper, BasicTest) {
 
   TestInsertion(
       DocPath(string_valued_doc_key.Encode()),
-      ValueRef(QLValue::Primitive("value1")),
+      ValueRef(*MakeLWValue(QLValue::Primitive("value1"))),
       1000_usec_ht,
       R"#(1. PutCF('Smy_key_where_value_is_a_string\x00\x00\
                     !', 'Svalue1'))#");
@@ -872,7 +878,7 @@ TEST_P(DocDBTestWrapper, BasicTest) {
 
   TestInsertion(
       DocPath(encoded_doc_key, KeyEntryValue("subkey_a")),
-      ValueRef(QLValue::Primitive("value_a")),
+      ValueRef(*MakeLWValue(QLValue::Primitive("value_a"))),
       2000_usec_ht,
       R"#(
 1. PutCF('Smydockey\x00\x00\
@@ -886,7 +892,7 @@ TEST_P(DocDBTestWrapper, BasicTest) {
 
   TestInsertion(
       DocPath(encoded_doc_key, KeyEntryValue("subkey_b"), KeyEntryValue("subkey_c")),
-      ValueRef(QLValue::Primitive("value_bc")),
+      ValueRef(*MakeLWValue(QLValue::Primitive("value_bc"))),
       3000_usec_ht,
       R"#(
 1. PutCF('Smydockey\x00\x00\
@@ -903,7 +909,7 @@ TEST_P(DocDBTestWrapper, BasicTest) {
   // This only has one insertion, because the object at subkey "subkey_b" already exists.
   TestInsertion(
       DocPath(encoded_doc_key, KeyEntryValue("subkey_b"), KeyEntryValue("subkey_d")),
-      ValueRef(QLValue::Primitive("value_bd")),
+      ValueRef(*MakeLWValue(QLValue::Primitive("value_bd"))),
       3500_usec_ht,
       R"#(
 1. PutCF('Smydockey\x00\x00\
@@ -946,7 +952,7 @@ TEST_P(DocDBTestWrapper, BasicTest) {
   // operation and create a new object at subkey_b at the new hybrid_time, hence two writes.
   TestInsertion(
       DocPath(encoded_doc_key, KeyEntryValue("subkey_b"), KeyEntryValue("subkey_c")),
-      ValueRef(QLValue::Primitive("value_bc_prime")),
+      ValueRef(*MakeLWValue(QLValue::Primitive("value_bc_prime"))),
       7000_usec_ht,
       R"#(
 1. PutCF('Smydockey\x00\x00\
@@ -1087,14 +1093,12 @@ SubDocKey(DocKey([], ["mydockey", 123456]), [HT{ physical: 8000 }]) -> {}
 TEST_P(DocDBTestWrapper, MultiOperationDocWriteBatch) {
   const auto encoded_doc_key = MakeDocKey("a").Encode();
   auto dwb = MakeDocWriteBatch();
-  ASSERT_OK(dwb.SetPrimitive(
-      DocPath(encoded_doc_key, KeyEntryValue("b")), ValueRef(QLValue::Primitive("v1"))));
-  ASSERT_OK(dwb.SetPrimitive(
-      DocPath(encoded_doc_key, KeyEntryValue("c"), KeyEntryValue("d")),
-      ValueRef(QLValue::Primitive("v2"))));
-  ASSERT_OK(dwb.SetPrimitive(
-      DocPath(encoded_doc_key, KeyEntryValue("c"), KeyEntryValue("e")),
-      ValueRef(QLValue::Primitive("v3"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(
+      DocPath(encoded_doc_key, KeyEntryValue("b")), QLValue::Primitive("v1")));
+  ASSERT_OK(dwb.TEST_SetPrimitive(
+      DocPath(encoded_doc_key, KeyEntryValue("c"), KeyEntryValue("d")), QLValue::Primitive("v2")));
+  ASSERT_OK(dwb.TEST_SetPrimitive(
+      DocPath(encoded_doc_key, KeyEntryValue("c"), KeyEntryValue("e")), QLValue::Primitive("v3")));
 
   ASSERT_OK(WriteToRocksDB(dwb, 1000_usec_ht));
 
@@ -1119,7 +1123,7 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
   ANNOTATE_UNPROTECTED_WRITE(FLAGS_max_nexts_to_avoid_seek) = 0;
   // Write batch and flush options.
   auto dwb = MakeDocWriteBatch();
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   DocKey key1(0, MakeKeyEntryValues("key1"), KeyEntryValues());
   DocKey key2(0, MakeKeyEntryValues("key2"), KeyEntryValues());
@@ -1132,7 +1136,7 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
   uint64_t total_table_iterators = 0;
 
   auto flush_rocksdb = [this, &total_table_iterators]() {
-    ASSERT_OK(FlushRocksDbAndWait());
+    ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
     total_table_iterators =
         regular_db_options().statistics->getTickerCount(rocksdb::NO_TABLE_CACHE_ITERATORS);
   };
@@ -1157,8 +1161,8 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
 
   dwb.Clear();
   ASSERT_OK(ht.FromUint64(1000));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key1.Encode()), ValueRef(QLValue::Primitive("value"))));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key3.Encode()), ValueRef(QLValue::Primitive("value"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key1.Encode()), QLValue::Primitive("value")));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key3.Encode()), QLValue::Primitive("value")));
   ASSERT_OK(WriteToRocksDB(dwb, ht));
   flush_rocksdb();
 
@@ -1184,8 +1188,8 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
   ASSERT_NO_FATALS(CheckBloom(0, &total_bloom_useful, 1, &total_table_iterators));
   dwb.Clear();
   ASSERT_OK(ht.FromUint64(2000));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key1.Encode()), ValueRef(QLValue::Primitive("value"))));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key2.Encode()), ValueRef(QLValue::Primitive("value"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key1.Encode()), QLValue::Primitive("value")));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key2.Encode()), QLValue::Primitive("value")));
   ASSERT_OK(WriteToRocksDB(dwb, ht));
   flush_rocksdb();
   ASSERT_NO_FATALS(get_doc(key1));
@@ -1198,8 +1202,8 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
 
   dwb.Clear();
   ASSERT_OK(ht.FromUint64(3000));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key2.Encode()), ValueRef(QLValue::Primitive("value"))));
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key3.Encode()), ValueRef(QLValue::Primitive("value"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key2.Encode()), QLValue::Primitive("value")));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key3.Encode()), QLValue::Primitive("value")));
   ASSERT_OK(WriteToRocksDB(dwb, ht));
   flush_rocksdb();
   ASSERT_NO_FATALS(get_doc(key1));
@@ -1213,7 +1217,7 @@ TEST_P(DocDBTestWrapper, BloomFilterTest) {
 TEST_P(DocDBTestWrapper, BloomFilterCorrectness) {
   // Write batch and flush options.
   auto dwb = MakeDocWriteBatch();
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   // We need to write enough keys for fixed-size bloom filter to have more than one block.
   constexpr auto kNumKeys = 100000;
@@ -1250,11 +1254,11 @@ TEST_P(DocDBTestWrapper, BloomFilterCorrectness) {
       const auto value = get_value(i);
       dwb.Clear();
       ASSERT_OK(
-          dwb.SetPrimitive(DocPath(sub_doc_key.doc_key().Encode(), sub_doc_key.subkeys()),
-                           ValueRef(value)));
+          dwb.TEST_SetPrimitive(DocPath(sub_doc_key.doc_key().Encode(), sub_doc_key.subkeys()),
+                                value));
       ASSERT_OK(WriteToRocksDB(dwb, ht));
     }
-    ASSERT_OK(FlushRocksDbAndWait());
+    ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
     for (int32_t i = 0; i < kNumKeys; ++i) {
       const auto sub_doc_key = get_sub_doc_key(i, is_range_key);
@@ -1291,14 +1295,14 @@ TEST_P(DocDBTestWrapper, MergingIterator) {
   // Put smaller key into SST file.
   DocKey key1(123, MakeKeyEntryValues("key1"), KeyEntryValues());
   auto dwb = MakeDocWriteBatch();
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key1.Encode()), ValueRef(QLValue::Primitive("value1"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key1.Encode()), QLValue::Primitive("value1")));
   ASSERT_OK(WriteToRocksDB(dwb, ht));
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   // Put bigger key into memtable.
   DocKey key2(234, MakeKeyEntryValues("key2"), KeyEntryValues());
   dwb.Clear();
-  ASSERT_OK(dwb.SetPrimitive(DocPath(key2.Encode()), ValueRef(QLValue::Primitive("value2"))));
+  ASSERT_OK(dwb.TEST_SetPrimitive(DocPath(key2.Encode()), QLValue::Primitive("value2")));
   ASSERT_OK(WriteToRocksDB(dwb, ht));
 
   // Get key2 from DocDB. Bloom filter will skip SST file and it should invalidate SST file
@@ -1346,9 +1350,9 @@ TEST_P(DocDBTestWrapper, TestDisambiguationOnWriteId) {
 
   // Set a column and then delete the entire row in the same write batch. The row disappears.
   auto dwb = MakeDocWriteBatch();
-  ASSERT_OK(dwb.SetPrimitive(
+  ASSERT_OK(dwb.TEST_SetPrimitive(
       DocPath(kEncodedDocdbTestDocKey1, KeyEntryValue::MakeColumnId(ColumnId(10))),
-      ValueRef(QLValue::Primitive("value1"))));
+      QLValue::Primitive("value1")));
   ASSERT_OK(dwb.SetPrimitive(
       DocPath(kEncodedDocdbTestDocKey1), ValueRef(ValueEntryType::kTombstone)));
   ASSERT_OK(WriteToRocksDBAndClear(&dwb, 1000_usec_ht));
@@ -1376,9 +1380,9 @@ TEST_P(DocDBTestWrapper, TestDisambiguationOnWriteId) {
   // Delete the row first, and then set a column. This row will exist.
   ASSERT_OK(dwb.SetPrimitive(
       DocPath(kEncodedDocdbTestDocKey2), ValueRef(ValueEntryType::kTombstone)));
-  ASSERT_OK(dwb.SetPrimitive(
+  ASSERT_OK(dwb.TEST_SetPrimitive(
       DocPath(kEncodedDocdbTestDocKey2, KeyEntryValue::MakeColumnId(ColumnId(10))),
-      ValueRef(QLValue::Primitive("value2"))));
+      QLValue::Primitive("value2")));
   ASSERT_OK(WriteToRocksDBAndClear(&dwb, 2000_usec_ht));
   // TODO(dtxn) - check both transaction and non-transaction path?
   SubDocKey subdoc_key2(kDocdbTestDocKey2);
@@ -1417,10 +1421,10 @@ TEST_P(DocDBTestWrapper, StaticColumnCompaction) {
   // Add some static columns: s1 and s2 with TTL, s3 and s4 without.
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_hk, KeyEntryValue("s1")),
-      Ttl(one_ms), ValueRef(QLValue::Primitive("v1")), t0));
+      Ttl(one_ms), QLValue::Primitive("v1"), t0));
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_hk, KeyEntryValue("s2")),
-      Ttl(two_ms), ValueRef(QLValue::Primitive("v2")), t0));
+      Ttl(two_ms), QLValue::Primitive("v2"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_hk, KeyEntryValue("s3")),
                          QLValue::Primitive("v3old"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_hk, KeyEntryValue("s4")),
@@ -1429,10 +1433,10 @@ TEST_P(DocDBTestWrapper, StaticColumnCompaction) {
   // Add some non-static columns for pk1: c5 and c6 with TTL, c7 and c8 without.
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_pk1, KeyEntryValue("c5")),
-      Ttl(one_ms), ValueRef(QLValue::Primitive("v51")), t0));
+      Ttl(one_ms), QLValue::Primitive("v51"), t0));
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_pk1, KeyEntryValue("c6")),
-      Ttl(two_ms), ValueRef(QLValue::Primitive("v61")), t0));
+      Ttl(two_ms), QLValue::Primitive("v61"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_pk1, KeyEntryValue("c7")),
                          QLValue::Primitive("v71old"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_pk1, KeyEntryValue("c8")),
@@ -1441,10 +1445,10 @@ TEST_P(DocDBTestWrapper, StaticColumnCompaction) {
   // More non-static columns for another primary key pk2.
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_pk2, KeyEntryValue("c5")),
-      Ttl(one_ms), ValueRef(QLValue::Primitive("v52")), t0));
+      Ttl(one_ms), QLValue::Primitive("v52"), t0));
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_pk2, KeyEntryValue("c6")),
-      Ttl(two_ms), ValueRef(QLValue::Primitive("v62")), t0));
+      Ttl(two_ms), QLValue::Primitive("v62"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_pk2, KeyEntryValue("c7")),
                          QLValue::Primitive("v72"), t0));
   ASSERT_OK(SetPrimitive(DocPath(encoded_pk2, KeyEntryValue("c8")),
@@ -1520,16 +1524,16 @@ TEST_P(DocDBTestWrapper, TestUserTimestamp) {
   // Only optional init marker supported for user timestamp.
   SetInitMarkerBehavior(InitMarkerBehavior::kRequired);
   ASSERT_NOK(SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("s10")),
-                          UserTs(1000), ValueRef(QLValue::Primitive("v10")), 1000_usec_ht));
+                          UserTs(1000), QLValue::Primitive("v10"), 1000_usec_ht));
 
   SetInitMarkerBehavior(InitMarkerBehavior::kOptional);
 
   HybridTime ht = 10000_usec_ht;
   // Use same doc_write_batch to test cache.
   auto doc_write_batch = MakeDocWriteBatch();
-  ASSERT_OK(doc_write_batch.SetPrimitive(
+  ASSERT_OK(doc_write_batch.TEST_SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s1"), KeyEntryValue("s2")),
-      UserTs(1000), ValueRef(QLValue::Primitive("v1"))));
+      UserTs(1000), QLValue::Primitive("v1")));
   ASSERT_OK(doc_write_batch.SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s1")),
       UserTs(500), ValueRef(ValueEntryType::kObject)));
@@ -1545,9 +1549,9 @@ SubDocKey(DocKey([], ["k1"]), ["s1", "s2"; HT{ physical: 10000 }]) -> "v1"; time
   ASSERT_OK(doc_write_batch.SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s3")),
       UserTs(1000), ValueRef(ValueEntryType::kObject)));
-  ASSERT_OK(doc_write_batch.SetPrimitive(
+  ASSERT_OK(doc_write_batch.TEST_SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s3"), KeyEntryValue("s4")),
-      UserTs(500), ValueRef(QLValue::Primitive("v1"))));
+      UserTs(500), QLValue::Primitive("v1")));
   ASSERT_OK(WriteToRocksDB(doc_write_batch, ht));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
@@ -1558,12 +1562,12 @@ SubDocKey(DocKey([], ["k1"]), ["s3"; HT{ physical: 10000 }]) -> {}; timestamp: 1
 
   doc_write_batch.Clear();
   // Use same doc_write_batch to test cache.
-  ASSERT_OK(doc_write_batch.SetPrimitive(
+  ASSERT_OK(doc_write_batch.TEST_SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s3"), KeyEntryValue("s4")),
-      UserTs(2000), ValueRef(QLValue::Primitive("v1"))));
-  ASSERT_OK(doc_write_batch.SetPrimitive(
+      UserTs(2000), QLValue::Primitive("v1")));
+  ASSERT_OK(doc_write_batch.TEST_SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s3"), KeyEntryValue("s5")),
-      UserTs(2000), ValueRef(QLValue::Primitive("v1"))));
+      UserTs(2000), QLValue::Primitive("v1")));
   ASSERT_OK(WriteToRocksDB(doc_write_batch, ht));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
@@ -1597,7 +1601,7 @@ TEST_P(DocDBTestWrapper, TestCompactionWithUserTimestamp) {
 
   // Try insert with lower timestamp.
   ASSERT_OK(SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("s1")),
-                         UserTs(4000), ValueRef(QLValue::Primitive("v13")), t3000));
+                         UserTs(4000), QLValue::Primitive("v13"), t3000));
 
   // No effect on DB.
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
@@ -1612,7 +1616,7 @@ TEST_P(DocDBTestWrapper, TestCompactionWithUserTimestamp) {
 
   // Same insert with lower timestamp now works!
   ASSERT_OK(SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("s1")),
-                         UserTs(4000), ValueRef(QLValue::Primitive("v13")), t3000));
+                         UserTs(4000), QLValue::Primitive("v13"), t3000));
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
       SubDocKey(DocKey([], ["k1"]), ["s1"; HT{ physical: 3000 }]) -> "v13"; timestamp: 4000
       )#");
@@ -1620,7 +1624,7 @@ TEST_P(DocDBTestWrapper, TestCompactionWithUserTimestamp) {
   // Now try the same with TTL.
   ASSERT_OK(SetPrimitive(
       DocPath(encoded_doc_key, KeyEntryValue("s2")),
-      Ttl(MonoDelta::FromMicroseconds(1000)), ValueRef(QLValue::Primitive("v11")), t3000));
+      Ttl(MonoDelta::FromMicroseconds(1000)), QLValue::Primitive("v11"), t3000));
 
   // Insert with TTL.
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
@@ -1630,7 +1634,7 @@ TEST_P(DocDBTestWrapper, TestCompactionWithUserTimestamp) {
 
   // Try insert with lower timestamp.
   ASSERT_OK(SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("s2")),
-                         UserTs(2000), ValueRef(QLValue::Primitive("v13")),
+                         UserTs(2000), QLValue::Primitive("v13"),
                          t3000, ReadHybridTime::SingleTime(t3000)));
 
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
@@ -1646,7 +1650,7 @@ TEST_P(DocDBTestWrapper, TestCompactionWithUserTimestamp) {
 
   // Insert with lower timestamp after compaction works!
   ASSERT_OK(SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("s2")),
-                         UserTs(2000), ValueRef(QLValue::Primitive("v13")), t3000));
+                         UserTs(2000), QLValue::Primitive("v13"), t3000));
   ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
       SubDocKey(DocKey([], ["k1"]), ["s1"; HT{ physical: 3000 }]) -> "v13"; timestamp: 4000
       SubDocKey(DocKey([], ["k1"]), ["s2"; HT{ physical: 3000 }]) -> "v13"; timestamp: 2000
@@ -1812,12 +1816,12 @@ TEST_P(DocDBTestWrapper, ForceFlushedFrontier) {
   // We run with compactions disabled, because they may interefere with force-setting the OpId.
   ASSERT_OK(DisableCompactions());
   op_id_ = {1, 1};
-  rocksdb::UserFrontierPtr flushed_frontier;
+  storage::UserFrontierPtr flushed_frontier;
   for (int i = 1; i < 20; ++i) {
     const auto doc_key = MakeDocKey(i);
     const KeyBytes encoded_doc_key = doc_key.Encode();
     SetupRocksDBState(encoded_doc_key);
-    ASSERT_OK(FlushRocksDbAndWait());
+    ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
     flushed_frontier = rocksdb()->GetFlushedFrontier();
     LOG(INFO) << "Flushed frontier after i=" << i << ": "
               << (flushed_frontier ? flushed_frontier->ToString() : "N/A");
@@ -1835,7 +1839,7 @@ TEST_P(DocDBTestWrapper, ForceFlushedFrontier) {
   ASSERT_EQ(new_consensus_frontier.hybrid_time(), consensus_frontier.hybrid_time());
   ASSERT_EQ(new_consensus_frontier.history_cutoff(),
             consensus_frontier.history_cutoff());
-  rocksdb::UserFrontierPtr new_user_frontier_ptr(new ConsensusFrontier(new_consensus_frontier));
+  storage::UserFrontierPtr new_user_frontier_ptr(new ConsensusFrontier(new_consensus_frontier));
 
   LOG(INFO) << "Attempting to change flushed frontier from " << consensus_frontier
             << " to " << new_consensus_frontier;
@@ -1857,7 +1861,7 @@ TEST_P(DocDBTestWrapper, DISABLED_DumpDB) {
   rocksdb::Options options;
   docdb::InitRocksDBOptions(
       &options, "" /* log_prefix */, tablet_id(), rocksdb::CreateDBStatisticsForTests(),
-      tablet_options);
+      tablet_options, StorageDbType::kRegular);
 
   rocksdb::DB* rocksdb = nullptr;
   std::string db_path = "";
@@ -1894,7 +1898,7 @@ TEST_P(DocDBTestWrapper, SetHybridTimeFilterSingleFile) {
     ASSERT_OK(WriteSimple(i));
   }
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   CloseRocksDB();
 
@@ -1929,7 +1933,7 @@ TEST_P(DocDBTestWrapper, SetHybridTimeFilter) {
     ASSERT_OK(WriteSimple(i));
   }
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   ASSERT_OK(SetHybridTimeFilter(std::nullopt, HybridTime::FromMicros(2000)));
 
@@ -1975,7 +1979,7 @@ TEST_P(DocDBTestWrapper, SetHybridTimeFilter) {
     )#");
 
     if (j == 0) {
-      ASSERT_OK(FlushRocksDbAndWait());
+      ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
     } else if (j == 1) {
       rocksdb::CompactRangeOptions options;
       ASSERT_OK(ForceRocksDBCompact(rocksdb(), options));
@@ -2011,7 +2015,7 @@ TEST_P(DocDBTestWrapper, SetHybridTimeFilterMap) {
             << " of db oids " << db_oids[0] << " and " << db_oids[1]
             << " at hybrid time " << HybridTime::FromMicros(2000);
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   ASSERT_OK(SetHybridTimeFilter(db_oids[1], HybridTime::FromMicros(2000)));
   ASSERT_OK(SetHybridTimeFilter(db_oids[2], HybridTime::FromMicros(2000)));
@@ -2079,7 +2083,7 @@ TEST_P(DocDBTestWrapper, CombinedHybridTimeFilterAndCotablesFilter) {
             << HybridTime::FromMicros(4000) << " and "
             << HybridTime::FromMicros(6000);
 
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
 
   ASSERT_OK(SetHybridTimeFilter(db_oids[1], HybridTime::FromMicros(3000)));
   ASSERT_OK(SetHybridTimeFilter(db_oids[2], HybridTime::FromMicros(7000)));
@@ -2201,7 +2205,7 @@ TEST_F(DocDBTestWrapper, HistoryRetentionWithCotables) {
       "SubDocKey(DocKey(CoTableId=$0, 0x0003, [\"cotablekey2\", 10000], []), "
       "[\"subkey1\"; HT{ physical: 1000 }]) -> \"value1\"", cotable_id2.ToHexString()) };
   ASSERT_OK(ValidateRocksDbEntriesUnordered(&expected));
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   auto frontier = rocksdb()->GetFlushedFrontier();
   ASSERT_EQ(frontier.get(), nullptr);
   HistoryCutoff cutoff = { 3000_usec_ht, 2000_usec_ht };
@@ -2321,7 +2325,7 @@ TEST_F(DocDBTestWrapper, HistoryRetentionWithColocatedTables) {
       "[\"subkey1\"; HT{ physical: 1000 }]) -> \"value1\"", colocation_id3) };
 
   ASSERT_OK(ValidateRocksDbEntriesUnordered(&expected));
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   auto frontier = rocksdb()->GetFlushedFrontier();
   ASSERT_EQ(frontier.get(), nullptr);
   HistoryCutoff cutoff = { HybridTime::kInvalid, 3000_usec_ht };
@@ -2396,7 +2400,7 @@ TEST_F(DocDBTestWrapper, HistoryRetentionWithNonColocatedTables) {
       "SubDocKey(DocKey(0x0002, [\"noncotablekey\", 10000], []), "
       "[\"subkey2\"; HT{ physical: 1000 }]) -> \"value1\"" };
   ASSERT_OK(ValidateRocksDbEntriesUnordered(&expected));
-  ASSERT_OK(FlushRocksDbAndWait());
+  ASSERT_OK(FlushRocksDbAndWait(rocksdb::FlushReason::kTestOnly));
   auto frontier = rocksdb()->GetFlushedFrontier();
   ASSERT_EQ(frontier.get(), nullptr);
   HistoryCutoff cutoff = { HybridTime::kInvalid, 2000_usec_ht };
@@ -2425,6 +2429,204 @@ TEST_F(DocDBTestWrapper, HistoryRetentionWithNonColocatedTables) {
   ASSERT_EQ(consensus_frontier.history_cutoff(), cutoff);
   LOG(INFO) << "Frontier obtained after restart "
             << consensus_frontier.ToString();
+}
+
+// The CDR stamp lives on the DocWriteBatch, so every PostgreSQL write path that applies it reads
+// it from here. These cover the batch itself and DeleteSubDoc; the PostgreSQL paths need a running
+// pggate and are covered separately.
+constexpr uint32_t kCdrOrigin = 42;
+const HybridTime kCdrSourceWriteHt = 2500_usec_ht;
+
+// The pair describes a row version, so it belongs on the row-level entry and nowhere else. A
+// partial update that stamped each changed column would claim the untouched columns were written
+// by that origin too.
+TEST_P(DocDBTestWrapper, CdrMetadataStampsRowLevelEntriesOnly) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  auto dwb = MakeDocWriteBatch();
+  dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_TRUE(dwb.RowControlFields().has_cdr_metadata());
+
+  // What a partial UPDATE applied from a remote origin writes: a liveness entry holding the stamp,
+  // then the changed column on its own.
+  ASSERT_OK(dwb.SetPrimitive(
+      DocPath(encoded_doc_key, KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+      ValueRef(ValueEntryType::kNullLow)));
+  auto c1 = MakeLWValue(QLValue::Primitive("v1"));
+  ASSERT_OK(dwb.SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("c1")), ValueRef(*c1)));
+  ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), [SystemColumnId(0); HT{ physical: 3000 }]) -> null; \
+          cdr source origin: 42; cdr source write ht: { physical: 2500 }
+      SubDocKey(DocKey([], ["row1"]), ["c1"; HT{ physical: 3000 w: 1 }]) -> "v1"
+      )#");
+}
+
+// A tombstone covers the whole row and leaves no column to hang a value on, so the control fields
+// are the only place a delete's origin can be recorded. delete_origin_differs needs it.
+TEST_P(DocDBTestWrapper, CdrMetadataStampsTombstone) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  auto dwb = MakeDocWriteBatch();
+  dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_OK(dwb.DeleteSubDoc(DocPath(encoded_doc_key)));
+  ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), [HT{ physical: 3000 }]) -> DEL; cdr source origin: 42; \
+          cdr source write ht: { physical: 2500 }
+      )#");
+}
+
+// Absence is what identifies a locally-originated write, so a local write must produce exactly the
+// bytes it produced before this feature existed - no stamp, and no extra liveness entry.
+TEST_P(DocDBTestWrapper, LocalWriteCarriesNoCdrMetadata) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  auto dwb = MakeDocWriteBatch();
+  ASSERT_FALSE(dwb.RowControlFields().has_cdr_metadata());
+
+  auto c1 = MakeLWValue(QLValue::Primitive("v1"));
+  ASSERT_OK(dwb.SetPrimitive(DocPath(encoded_doc_key, KeyEntryValue("c1")), ValueRef(*c1)));
+  ASSERT_OK(dwb.DeleteSubDoc(DocPath(encoded_doc_key, KeyEntryValue("c2"))));
+  ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), ["c1"; HT{ physical: 3000 }]) -> "v1"
+      SubDocKey(DocKey([], ["row1"]), ["c2"; HT{ physical: 3000 w: 1 }]) -> DEL
+      )#");
+}
+
+// The invariant the read path rests on: every write emits a row-level entry, so the newest one
+// identifies the last writer. A local update after a remote apply must leave an unstamped entry
+// on top, or the row would go on claiming an origin that no longer wrote it.
+TEST_P(DocDBTestWrapper, NewerLocalWriteSupersedesAnOlderStamp) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  // A replication apply.
+  {
+    auto dwb = MakeDocWriteBatch();
+    dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(encoded_doc_key, KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(ValueEntryType::kNullLow)));
+    ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+  }
+
+  // A later local update, which now also writes the row-level entry.
+  {
+    auto dwb = MakeDocWriteBatch();
+    ASSERT_OK(dwb.SetPrimitive(
+        DocPath(encoded_doc_key, KeyEntryValue::kLivenessColumn), dwb.RowControlFields(),
+        ValueRef(ValueEntryType::kNullLow)));
+    ASSERT_OK(WriteToRocksDB(dwb, 4000_usec_ht));
+  }
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), [SystemColumnId(0); HT{ physical: 4000 }]) -> null
+      SubDocKey(DocKey([], ["row1"]), [SystemColumnId(0); HT{ physical: 3000 }]) -> null; \
+          cdr source origin: 42; cdr source write ht: { physical: 2500 }
+      )#");
+}
+
+// The batch-level gate, not just the encoder's: with the feature off a batch that was handed a
+// stamp must still report itself as carrying none, so nothing downstream treats the write as
+// remote.
+TEST_P(DocDBTestWrapper, CdrMetadataIsGatedByTheFlag) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = false;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  auto dwb = MakeDocWriteBatch();
+  dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_FALSE(dwb.RowControlFields().has_cdr_metadata());
+
+  ASSERT_OK(dwb.DeleteSubDoc(DocPath(encoded_doc_key)));
+  ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), [HT{ physical: 3000 }]) -> DEL
+      )#");
+}
+
+// The flag is read once, when the batch is constructed. A runtime flip lands between write
+// requests rather than inside one, so a single request cannot come out half stamped.
+TEST_P(DocDBTestWrapper, CdrEnablementIsFrozenWhenTheBatchIsConstructed) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  const auto doc_key = MakeDocKey("row1");
+  KeyBytes encoded_doc_key(doc_key.Encode());
+
+  auto dwb = MakeDocWriteBatch();
+  ASSERT_TRUE(dwb.IsCdrEnabled());
+  dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_TRUE(dwb.RowControlFields().has_cdr_metadata());
+
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = false;
+  ASSERT_TRUE(dwb.IsCdrEnabled());
+  ASSERT_TRUE(dwb.RowControlFields().has_cdr_metadata());
+
+  ASSERT_OK(dwb.DeleteSubDoc(DocPath(encoded_doc_key)));
+  ASSERT_OK(WriteToRocksDB(dwb, 3000_usec_ht));
+
+  ASSERT_DOC_DB_DEBUG_DUMP_STR_EQ(R"#(
+      SubDocKey(DocKey([], ["row1"]), [HT{ physical: 3000 }]) -> DEL; cdr source origin: 42; \
+          cdr source write ht: { physical: 2500 }
+      )#");
+
+  // The reverse direction: a batch constructed while the flag was off stays off.
+  auto after = MakeDocWriteBatch();
+  after.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_FALSE(after.IsCdrEnabled());
+  ASSERT_FALSE(after.RowControlFields().has_cdr_metadata());
+}
+
+// A local write never calls SetCdrMetadata, and still owes the read path a row-level entry. So the
+// flag has to be readable on a batch that was never handed a stamp - keying it off SetCdrMetadata
+// would switch the entry off for exactly the writes whose lack of a stamp is the signal.
+TEST_P(DocDBTestWrapper, CdrEnablementDoesNotDependOnSetCdrMetadata) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  auto dwb = MakeDocWriteBatch();
+  ASSERT_TRUE(dwb.IsCdrEnabled());
+  ASSERT_FALSE(dwb.RowControlFields().has_cdr_metadata());
+}
+
+// The stamp belongs to the write request that set it. A cleared batch has no request, so it must
+// not hand the next one the previous one's origin. The flag is not the request's, though - it was
+// frozen for this batch's lifetime - so it survives.
+TEST_P(DocDBTestWrapper, ClearForgetsTheCdrStampButNotTheFlag) {
+  google::FlagSaver flag_saver;
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_cdr_metadata) = true;
+
+  auto dwb = MakeDocWriteBatch();
+  dwb.SetCdrMetadata({.source_origin = kCdrOrigin, .source_write_ht = kCdrSourceWriteHt});
+  ASSERT_TRUE(dwb.RowControlFields().has_cdr_metadata());
+
+  dwb.Clear();
+  ASSERT_FALSE(dwb.RowControlFields().has_cdr_metadata());
+  ASSERT_TRUE(dwb.IsCdrEnabled());
 }
 
 } // namespace docdb

@@ -24,20 +24,17 @@
 #include "yb/client/yb_op.h"
 
 #include "yb/common/common_fwd.h"
-#include "yb/common/read_hybrid_time.h"
 #include "yb/common/schema.h"
-#include "yb/common/snapshot.h"
 
 #include "yb/consensus/consensus.h"
-#include "yb/consensus/consensus.pb.h"
 
 #include "yb/docdb/consensus_frontier.h"
+#include "yb/docdb/properties_collector/sst_stats_aggregator.h"
 #include "yb/docdb/ql_rowwise_iterator_interface.h"
 
 #include "yb/dockv/doc_ttl_util.h"
 #include "yb/dockv/reader_projection.h"
 
-#include "yb/gutil/integral_types.h"
 #include "yb/gutil/ref_counted.h"
 
 #include "yb/integration-tests/cluster_itest_util.h"
@@ -54,7 +51,6 @@
 #include "yb/rocksdb/db.h"
 #include "yb/rocksdb/options.h"
 #include "yb/rocksdb/statistics.h"
-#include "yb/rocksdb/types.h"
 #include "yb/rocksdb/util/task_metrics.h"
 
 #include "yb/rpc/messenger.h"
@@ -72,15 +68,9 @@
 #include "yb/tserver/ts_tablet_manager.h"
 
 #include "yb/util/backoff_waiter.h"
-#include "yb/util/compare_util.h"
-#include "yb/util/enums.h"
 #include "yb/util/flags.h"
 #include "yb/util/metrics.h"
 #include "yb/util/monotime.h"
-#include "yb/util/net/net_fwd.h"
-#include "yb/util/operation_counter.h"
-#include "yb/util/result.h"
-#include "yb/util/size_literals.h"
 #include "yb/util/status_format.h"
 #include "yb/util/strongly_typed_bool.h"
 #include "yb/util/sync_point.h"
@@ -90,10 +80,13 @@
 
 using namespace std::literals; // NOLINT
 
+METRIC_DECLARE_gauge_uint64(docdb_sst_total_entries);
+
 DECLARE_bool(TEST_disable_adding_last_compaction_to_tablet_metadata);
 DECLARE_bool(TEST_disable_adding_user_frontier_to_sst);
 DECLARE_bool(TEST_disable_getting_user_frontier_from_mem_table);
 DECLARE_bool(TEST_pause_before_full_compaction);
+DECLARE_bool(docdb_enable_sst_stats_collector);
 DECLARE_bool(enable_ondisk_compression);
 DECLARE_bool(enable_load_balancing);
 DECLARE_bool(file_expiration_ignore_value_ttl);
@@ -108,7 +101,7 @@ DECLARE_double(auto_compact_percent_obsolete);
 
 DECLARE_int32(auto_compact_check_interval_sec);
 DECLARE_int32(cleanup_split_tablets_interval_sec);
-DECLARE_int32(full_compaction_pool_max_queue_size);
+DECLARE_int32(docdb_sst_stats_resync_interval_sec);
 DECLARE_int32(full_compaction_pool_max_threads);
 DECLARE_int32(priority_thread_pool_size);
 DECLARE_int32(replication_factor);
@@ -187,7 +180,7 @@ class RocksDbListener : public rocksdb::EventListener {
   }
 
  private:
-  typedef std::unordered_map<const rocksdb::DB*, size_t> CountByDbMap;
+  using CountByDbMap = std::unordered_map<const rocksdb::DB *, size_t>;
 
   std::mutex mutex_;
   CountByDbMap num_compactions_completed_ GUARDED_BY(mutex_);
@@ -198,6 +191,7 @@ class RocksDbListener : public rocksdb::EventListener {
 
 } // namespace
 
+// This fixture supports YCQL only.
 class CompactionTest : public YBTest {
  public:
   CompactionTest() {}
@@ -209,6 +203,13 @@ class CompactionTest : public YBTest {
     rocksdb_listener_ = std::make_shared<RocksDbListener>();
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_priority_thread_pool_size) = 2;
+
+    // Pin the full compaction pool size so tests are independent of the CPU-count-derived
+    // default, unless a subclass already chose a value (ScheduledFullCompactionsTest sets 1
+    // before calling this SetUp).
+    if (ANNOTATE_UNPROTECTED_READ(FLAGS_full_compaction_pool_max_threads) < 0) {
+      ANNOTATE_UNPROTECTED_WRITE(FLAGS_full_compaction_pool_max_threads) = 2;
+    }
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cleanup_split_tablets_interval_sec) = 1;
 
@@ -254,7 +255,7 @@ class CompactionTest : public YBTest {
   }
 
   void SetupWorkload(IsolationLevel isolation_level, int num_tablets = kDefaultNumTablets) {
-    workload_.reset(new TestWorkload(cluster_.get()));
+    workload_.reset(new TestYcqlWorkload(cluster_.get()));
     workload_->set_timeout_allowed(true);
     workload_->set_payload_bytes(kPayloadBytes);
     workload_->set_write_batch_size(1);
@@ -392,7 +393,10 @@ class CompactionTest : public YBTest {
       const auto tablet_peers = ts_tablet_manager->GetTabletPeersWithTableId(workload_table_id_);
       TSTabletManager::TabletPtrs workload_tablet_ptrs;
       for (const auto& tablet_peer : tablet_peers) {
-        workload_tablet_ptrs.push_back(tablet_peer->shared_tablet_maybe_null());
+        auto tablet_ptr = tablet_peer->shared_tablet_maybe_null();
+        if (tablet_ptr) {
+          workload_tablet_ptrs.emplace_back(std::move(tablet_ptr));
+        }
       }
       RETURN_NOT_OK(ts_tablet_manager->TriggerAdminCompaction(
           workload_tablet_ptrs,
@@ -406,7 +410,7 @@ class CompactionTest : public YBTest {
   server::ClockPtr clock_{new server::HybridClock()};
   std::unique_ptr<client::TransactionManager> transaction_manager_;
   std::unique_ptr<client::TransactionPool> transaction_pool_;
-  std::unique_ptr<TestWorkload> workload_;
+  std::unique_ptr<TestYcqlWorkload> workload_;
   TableId workload_table_id_;
   std::shared_ptr<RocksDbListener> rocksdb_listener_;
 };
@@ -542,6 +546,162 @@ TEST_F(CompactionTest, ManualCompactionProducesOneFilePerDb) {
   }
 }
 
+// The per-tablet SST statistics aggregate is fed by RocksDB flush and compaction events, so it is
+// exercised against a real tablet here rather than next to the collector's unit tests.
+class SstStatsAggregateTest : public CompactionTest {
+ public:
+  void SetUp() override {
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_docdb_enable_sst_stats_collector) = CollectorEnabled();
+    // This test drives the resync itself; a background pass would race the assertions.
+    ANNOTATE_UNPROTECTED_WRITE(FLAGS_docdb_sst_stats_resync_interval_sec) = 0;
+    CompactionTest::SetUp();
+  }
+
+ protected:
+  virtual bool CollectorEnabled() { return true; }
+
+  TSTabletManager::TabletPtrs WorkloadTablets() {
+    TSTabletManager::TabletPtrs tablets;
+    for (const auto& peer :
+         cluster_->GetTabletManager(0)->GetTabletPeersWithTableId(workload_table_id_)) {
+      if (auto tablet = peer->shared_tablet_maybe_null()) {
+        tablets.push_back(std::move(tablet));
+      }
+    }
+    EXPECT_FALSE(tablets.empty());
+    return tablets;
+  }
+
+  uint64_t TotalEntriesGauge(const tablet::TabletPtr& tablet) {
+    const auto gauge = tablet->GetTabletMetricsEntity()->FindOrNull<FunctionGauge<uint64_t>>(
+        METRIC_docdb_sst_total_entries);
+    EXPECT_NE(gauge, nullptr);
+    return gauge ? gauge->value() : 0;
+  }
+
+  // Asserts that what the listener accumulated matches what a read of the whole live file set
+  // computes, and returns the aggregate.
+  docdb::SstStatsAggregate CheckAgainstLiveFiles(const tablet::TabletPtr& tablet) {
+    const auto stats = tablet->sst_stats();
+    EXPECT_NE(stats, nullptr);
+    // A flush triggered by the last write may still be running, and its completion event reaches
+    // the listener only after the new file is already live.
+    EXPECT_OK(tablet->WaitForFlush());
+    EXPECT_OK(WaitFor(
+        [&] {
+          return stats->Get().aggregate.covered_files == tablet->GetCurrentVersionNumSSTFiles();
+        },
+        10s * kTimeMultiplier, "Wait for SST stats listener to catch up"));
+    const auto before_resync = stats->Get();
+    EXPECT_OK(tablet->ResyncSstStats());
+    const auto after_resync = stats->Get();
+    EXPECT_GT(after_resync.last_resync_micros, before_resync.last_resync_micros);
+    EXPECT_EQ(after_resync.aggregate, before_resync.aggregate);
+    const auto& from_events = before_resync.aggregate;
+    EXPECT_EQ(from_events.covered_files, tablet->GetCurrentVersionNumSSTFiles());
+    EXPECT_EQ(from_events.uncovered_files, 0);
+    EXPECT_EQ(from_events.unsubtracted_files, 0);
+    return from_events;
+  }
+};
+
+TEST_F(SstStatsAggregateTest, TracksFlushAndCompactionOutputs) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  SetupWorkload(IsolationLevel::NON_TRANSACTIONAL);
+  ASSERT_OK(WriteAtLeastFilesPerDb(5));
+
+  for (const auto& tablet : WorkloadTablets()) {
+    // Every live file was written by a flush the listener saw, so the incremental aggregate is
+    // already complete even though nothing has read the file set.
+    ASSERT_EQ(tablet->sst_stats()->Get().last_resync_micros, 0);
+    const auto flushed = CheckAgainstLiveFiles(tablet);
+    ASSERT_GT(flushed.total_entries, 0);
+    ASSERT_GT(flushed.num_rows, 0);
+  }
+
+  ASSERT_OK(ExecuteManualCompaction());
+
+  for (const auto& tablet : WorkloadTablets()) {
+    ASSERT_EQ(tablet->GetCurrentVersionNumSSTFiles(), 1);
+    const auto compacted = CheckAgainstLiveFiles(tablet);
+    ASSERT_GT(compacted.total_entries, 0);
+  }
+}
+
+TEST_F(SstStatsAggregateTest, ReplacesAggregatorAfterTruncate) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  SetupWorkload(IsolationLevel::NON_TRANSACTIONAL, /* num_tablets = */ 1);
+  ASSERT_OK(WriteAtLeastFilesPerDb(2));
+
+  const auto tablets_before = WorkloadTablets();
+  ASSERT_EQ(tablets_before.size(), 1);
+  const auto old_stats = tablets_before.front()->sst_stats();
+  ASSERT_NE(old_stats, nullptr);
+  const auto old_aggregate = old_stats->Get().aggregate;
+  ASSERT_GT(old_aggregate.total_entries, 0);
+  ASSERT_OK(tablets_before.front()->ResyncSstStats());
+  ASSERT_EQ(TotalEntriesGauge(tablets_before.front()), old_aggregate.total_entries);
+
+  const auto table_info = ASSERT_RESULT(FindTable(cluster_.get(), workload_->table_name()));
+  ASSERT_OK(workload_->client().TruncateTable(table_info->id(), /* wait = */ true));
+
+  const auto tablets_after = WorkloadTablets();
+  ASSERT_EQ(tablets_after.size(), 1);
+  const auto new_stats = tablets_after.front()->sst_stats();
+  ASSERT_NE(new_stats, nullptr);
+  ASSERT_NE(new_stats, old_stats);
+  ASSERT_OK(tablets_after.front()->ResyncSstStats());
+  ASSERT_EQ(new_stats->Get().aggregate, docdb::SstStatsAggregate());
+  ASSERT_GT(new_stats->Get().last_resync_micros, 0);
+  ASSERT_EQ(TotalEntriesGauge(tablets_after.front()), 0);
+
+  rocksdb_listener_->Reset();
+  ASSERT_OK(WriteAtLeastFilesPerDb(2));
+  const auto new_aggregate = new_stats->Get().aggregate;
+  ASSERT_GT(new_aggregate.total_entries, 0);
+  ASSERT_EQ(new_aggregate.covered_files, tablets_after.front()->GetCurrentVersionNumSSTFiles());
+  ASSERT_EQ(TotalEntriesGauge(tablets_after.front()), new_aggregate.total_entries);
+  // Holding the old shared_ptr is safe, but its aggregate belongs to the destroyed RocksDB.
+  ASSERT_EQ(old_stats->Get().aggregate, old_aggregate);
+}
+
+class SstStatsCoverageTest : public SstStatsAggregateTest {
+ protected:
+  bool CollectorEnabled() override { return false; }
+};
+
+TEST_F(SstStatsCoverageTest, CountsFilesWrittenBeforeTheCollector) {
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_rocksdb_level0_file_num_compaction_trigger) = -1;
+  SetupWorkload(IsolationLevel::NON_TRANSACTIONAL);
+  ASSERT_OK(WriteAtLeastFilesPerDb(3));
+
+  // Enabling the collector takes effect on tablet open and cannot measure what is already on disk.
+  // Those files have to read as unmeasured; a garbage ratio that ignored them would read as clean.
+  ANNOTATE_UNPROTECTED_WRITE(FLAGS_docdb_enable_sst_stats_collector) = true;
+  ASSERT_OK(cluster_->RestartSync());
+
+  for (const auto& tablet : WorkloadTablets()) {
+    const auto stats = tablet->sst_stats();
+    ASSERT_NE(stats, nullptr);
+    ASSERT_OK(tablet->ResyncSstStats());
+    const auto aggregate = stats->Get().aggregate;
+    ASSERT_EQ(aggregate.covered_files, 0);
+    ASSERT_EQ(aggregate.uncovered_files, tablet->GetCurrentVersionNumSSTFiles());
+    ASSERT_GT(aggregate.uncovered_files, 0);
+    ASSERT_GT(aggregate.uncovered_entries, 0);
+    ASSERT_EQ(aggregate.total_entries, 0);
+  }
+
+  // A compaction rewrites them through the collector, and coverage follows.
+  ASSERT_OK(ExecuteManualCompaction());
+  for (const auto& tablet : WorkloadTablets()) {
+    const auto aggregate = tablet->sst_stats()->Get().aggregate;
+    ASSERT_EQ(aggregate.covered_files, tablet->GetCurrentVersionNumSSTFiles());
+    ASSERT_EQ(aggregate.uncovered_files, 0);
+    ASSERT_GT(aggregate.total_entries, 0);
+  }
+}
+
 void CompactionTest::TestCompactionTaskMetrics(const int num_files, bool manual_compaction) {
   constexpr auto kNumTablets = 7;
 
@@ -550,7 +710,7 @@ void CompactionTest::TestCompactionTaskMetrics(const int num_files, bool manual_
   yb::MetricRegistry registry;
   auto entity = METRIC_ENTITY_test_entity.Instantiate(&registry, "task metrics");
 
-  // Create task metrics for queued, paused, and active tasks.
+  // Create task metrics for active and non-active compaction tasks.
   ROCKSDB_PRIORITY_THREAD_POOL_METRICS_DEFINE(test_entity);
 
   auto priority_thread_pool_metrics =
@@ -687,10 +847,9 @@ TEST_F(CompactionTest, ManualCompactionTaskMetrics) {
 // Test uses sync points and can only run in debug mode.
 #ifndef NDEBUG
 TEST_F(CompactionTest, FilesOverMaxSizeWithTableTTLDoNotGetAutoCompacted) {
-  yb::SyncPoint::GetInstance()->LoadDependency({
-      {"UniversalCompactionPicker::PickCompaction:SkippingCompaction",
-          "CompactionTest::FilesOverMaxSizeDoNotGetAutoCompacted:WaitNoCompaction"}}
-  );
+  yb::SyncPoint::GetInstance()->LoadDependency(
+      {{.predecessor = "UniversalCompactionPicker::PickCompaction:SkippingCompaction",
+        .successor = "CompactionTest::FilesOverMaxSizeDoNotGetAutoCompacted:WaitNoCompaction"}});
   yb::SyncPoint::GetInstance()->EnableProcessing();
 
   const int kNumFilesToWrite = 10;
@@ -794,8 +953,8 @@ TEST_F(CompactionTest, UpdateLastFullCompactionTimeForTableWithoutWrites) {
 }
 
 namespace {
-  // Make the queue size twice as big as the number of tablets so that by default, we will
-  // not overfill the queue.
+  // Used below to size the test workload (number of tablets); chosen to comfortably exceed
+  // kPoolMaxThreads so several tablets must wait their turn in the unbounded compaction queue.
   constexpr auto kQueueSize = kDefaultNumTablets * 2;
   constexpr auto kPoolMaxThreads = 1;
 }  // namespace
@@ -803,9 +962,6 @@ namespace {
 class ScheduledFullCompactionsTest : public CompactionTest {
  public:
   void SetUp() override {
-    // Before cluster setup, set the full compaction queue size to be greater than
-    // the number of tablets.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_full_compaction_pool_max_queue_size) = kQueueSize;
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_full_compaction_pool_max_threads)
         = kPoolMaxThreads;
     // Set the check interval to 0, to ensure there is no conflict with the background
@@ -1270,7 +1426,7 @@ TEST_F(ScheduledFullCompactionsTest, AutoCompactionsBasedOnStatsDelete) {
       RETURN_NOT_OK(table.Open(workload_->table_name(), client_.get()));
       std::vector<client::YBOperationPtr> ops;
       for (int32_t i = 0; i < rows_to_delete; i++) {
-        const client::YBqlWriteOpPtr op = table.NewWriteOp(QLWriteRequestPB::QL_STMT_DELETE);
+        const auto op = table.NewWriteOp(session->arena(), QLWriteRequestPB::QL_STMT_DELETE);
         auto* const req = op->mutable_request();
         QLAddInt32HashValue(req, i);
         ops.push_back(op);
@@ -1926,6 +2082,12 @@ TEST_F(CompactionTest, BackgroundCompactionDuringPostSplitCompaction) {
   // Additional RocksDB listener to guarantee compaction flow.
   struct DBListener : public rocksdb::EventListener {
     bool background_compaction_in_progress = false;
+    // The two child tablets produced by the split share this single listener and increment (and
+    // reset) num_post_split_iterations concurrently. A sibling's no-op reset can bring the counter
+    // back to kTrigger just as the other child's final post-split iteration starts, which would
+    // misidentify that iteration as the background compaction and block it forever (no further
+    // iteration follows the last file). Trigger the background episode at most once to avoid this.
+    bool background_compaction_triggered = false;
     size_t num_post_split_iterations = 0;
     std::mutex mutex;
     std::condition_variable_any compaction_started_cv;
@@ -1934,7 +2096,9 @@ TEST_F(CompactionTest, BackgroundCompactionDuringPostSplitCompaction) {
       UniqueLock lock(mutex);
 
       // Background compaction will be always
-      if (num_post_split_iterations == kTrigger && !background_compaction_in_progress) {
+      if (num_post_split_iterations == kTrigger && !background_compaction_in_progress &&
+          !background_compaction_triggered) {
+        background_compaction_triggered = true;
         LOG(INFO) << "Background compaction started";
         background_compaction_in_progress = true;
 
@@ -2309,12 +2473,15 @@ TEST_F(CompactionTest, RemoveCorruptDataBlocks) {
       size_t size;
     };
     for (auto corrupt_range :
-         {CorruptRange{0, static_cast<size_t>(FLAGS_db_block_size_bytes / 5)},
+         {CorruptRange{.offset = 0, .size = static_cast<size_t>(FLAGS_db_block_size_bytes / 5)},
           CorruptRange{kCorruptionOffset, kCorruptionSize}}) {
       ASSERT_OK(yb::CorruptFile(
           data_file_path, corrupt_range.offset, corrupt_range.size, CorruptionType::kZero));
+      // Corrupt range boundaries are not aligned with on-disk data block boundaries, so the block
+      // holding the start of the range is destroyed on top of the fully covered ones.
       tablet_num_corrupt_data_blocks_estimate +=
-          RoundUpToBlockSize(corrupt_range.size * compression_ratio) / FLAGS_db_block_size_bytes;
+          RoundUpToBlockSize(corrupt_range.size * compression_ratio) / FLAGS_db_block_size_bytes +
+          1;
       // RocksDB record started before or ending after corrupt region is likely to be also corrupt.
       num_max_corrupt_keys_estimate += 2;
     }
@@ -2332,8 +2499,7 @@ TEST_F(CompactionTest, RemoveCorruptDataBlocks) {
             << ", num_max_corrupt_keys_estimate: " << num_max_corrupt_keys_estimate;
 
   // Clear block cache.
-  cluster_->GetTabletManager(0)->TEST_tablet_options()->block_cache->Evict(
-      std::numeric_limits<size_t>::max() / 2);
+  cluster_->GetTabletManager(0)->TEST_tablet_options()->block_cache->EvictAll();
 
   ASSERT_OK(SET_FLAG(allow_compaction_failures_for_tablet_ids, tablet_id));
 

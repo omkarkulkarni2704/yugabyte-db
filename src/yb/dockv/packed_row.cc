@@ -45,7 +45,8 @@ namespace {
 
 using PackedValueWithPrefixV1 = std::pair<Slice, PackedValueV1>;
 using PackedValueWithPrefixV2 = std::pair<Slice, PackedValueV2>;
-using ValuePair = std::pair<Slice, const QLValuePB&>;
+template <class Value>
+using ValuePair = std::pair<Slice, const Value&>;
 
 std::string ValueToString(const QLValuePB& value) {
   return value.ShortDebugString();
@@ -55,7 +56,8 @@ std::string ValueToString(const LWQLValuePB& value) {
   return value.ShortDebugString();
 }
 
-std::string ValueToString(const ValuePair& value) {
+template <class Value>
+std::string ValueToString(const ValuePair<Value>& value) {
   auto result = value.second.ShortDebugString();
   if (!value.first.empty()) {
     Slice control_fields_slice = value.first;
@@ -82,10 +84,6 @@ std::string ValueToString(const PackedValueWithPrefixV1& value) {
     return value.second->ToDebugHexString();
   }
   return value.first.ToDebugHexString() + "+" + value.second->ToDebugHexString();
-}
-
-std::string ValueToString(const DocVectorValue& value) {
-  return value.ToString();
 }
 
 bool IsNull(PackedValueV1 value) {
@@ -119,8 +117,10 @@ bool IsNull(const PackableValue& value) {
 
 class ColumnPackerV1 {
  public:
-  ColumnPackerV1(const ColumnPackingData& column_data, ValueBuffer* buffer)
-      : column_data_(column_data), buffer_(*buffer) {}
+  ColumnPackerV1(
+      const ColumnPackingData& column_data, ValueBuffer* buffer,
+      VectorValueFormat vector_value_format)
+      : column_data_(column_data), buffer_(*buffer), vector_value_format_(vector_value_format) {}
 
   template <class Value>
   Status UpdateHeader(
@@ -142,10 +142,18 @@ class ColumnPackerV1 {
   }
 
   bool PackValue(const QLValuePB& value, size_t limit) {
+    if (column_data_.data_type == DataType::VECTOR &&
+        value.value_case() == QLValuePB::kBinaryValue) {
+      return PackDocdbEncodedVectorValue(value, limit);
+    }
     return DoPackValue(/* prefix= */ nullptr, value, limit);
   }
 
   bool PackValue(const LWQLValuePB& value, size_t limit) {
+    if (column_data_.data_type == DataType::VECTOR &&
+        value.value_case() == QLValuePB::kBinaryValue) {
+      return PackDocdbEncodedVectorValue(value, limit);
+    }
     return DoPackValue(/* prefix= */ nullptr, value, limit);
   }
 
@@ -158,11 +166,10 @@ class ColumnPackerV1 {
   }
 
   Result<bool> PackValue(PackedValueV2 value, size_t limit) {
+    if (column_data_.data_type == DataType::VECTOR) {
+      return PackVectorValueV2(value, limit);
+    }
     return PackValue(VERIFY_RESULT(UnpackQLValue(value, column_data_.data_type)), limit);
-  }
-
-  bool PackValue(const DocVectorValue& value, size_t limit) {
-    return DoPackValue(/* prefix= */ nullptr, value, limit);
   }
 
   template <class Prefix, class Value>
@@ -172,6 +179,10 @@ class ColumnPackerV1 {
 
  private:
   size_t PackedValueSize(const QLValuePB& value) {
+    if (column_data_.data_type == DataType::VECTOR &&
+        value.value_case() == QLValuePB::kBinaryValue) {
+      return value.binary_value().size();
+    }
     return EncodedValueSize(value);
   }
 
@@ -180,6 +191,10 @@ class ColumnPackerV1 {
   }
 
   size_t PackedValueSize(const LWQLValuePB& value) {
+    if (column_data_.data_type == DataType::VECTOR &&
+        value.value_case() == QLValuePB::kBinaryValue) {
+      return value.binary_value().size();
+    }
     return EncodedValueSize(value);
   }
 
@@ -203,14 +218,6 @@ class ColumnPackerV1 {
     value.PackToV1(&buffer_);
   }
 
-  size_t PackedValueSize(const DocVectorValue& value) {
-    return value.EncodedSize();
-  }
-
-  void DoPackValueImpl(const DocVectorValue& value) {
-    value.EncodeTo(&buffer_);
-  }
-
   template <class Prefix, class Value>
   bool DoPackValue(const Prefix& prefix, const Value& value, size_t limit) {
     if (IsNull(value)) {
@@ -224,13 +231,40 @@ class ColumnPackerV1 {
     return true;
   }
 
+  template <class Value>
+  bool PackDocdbEncodedVectorValue(const Value& value, size_t limit) {
+    if (IsNull(value)) {
+      return true;
+    }
+    const auto& bytes = value.binary_value();
+    if (bytes.size() > limit && column_data_.varlen()) {
+      return false;
+    }
+    buffer_.append(bytes);
+    return true;
+  }
+
+  // V2 stores vector values without the value type byte that V1 expects, the rest is identical.
+  bool PackVectorValueV2(PackedValueV2 value, size_t limit) {
+    if (value.IsNull()) {
+      return true;
+    }
+    if (value->size() + 1 > limit && column_data_.varlen()) {
+      return false;
+    }
+    buffer_.AppendWithPrefix(DocVectorValue::ValueTypePrefix(vector_value_format_), *value);
+    return true;
+  }
+
   const ColumnPackingData& column_data_;
   ValueBuffer& buffer_;
+  VectorValueFormat vector_value_format_;
 };
 
 class ColumnPackerV2 {
  public:
-  ColumnPackerV2(const ColumnPackingData& column_data, ValueBuffer* buffer)
+  ColumnPackerV2(
+      const ColumnPackingData& column_data, ValueBuffer* buffer, VectorValueFormat)
       : data_type_(column_data.data_type), buffer_(*buffer) {}
 
   template <class Value>
@@ -245,11 +279,17 @@ class ColumnPackerV2 {
     return Status::OK();
   }
 
-  bool PackValue(const QLValuePB& value, size_t limit) {
+  Result<bool> PackValue(const QLValuePB& value, size_t limit) {
+    if (data_type_ == DataType::VECTOR && value.value_case() == QLValuePB::kBinaryValue) {
+      return PackDocdbEncodedVectorValue(value.binary_value(), limit);
+    }
     return DoPackValue(value, limit);
   }
 
-  bool PackValue(const LWQLValuePB& value, size_t limit) {
+  Result<bool> PackValue(const LWQLValuePB& value, size_t limit) {
+    if (data_type_ == DataType::VECTOR && value.value_case() == QLValuePB::kBinaryValue) {
+      return PackDocdbEncodedVectorValue(value.binary_value(), limit);
+    }
     return DoPackValue(value, limit);
   }
 
@@ -262,12 +302,11 @@ class ColumnPackerV2 {
   }
 
   Result<bool> PackValue(PackedValueV1 value, size_t limit) {
+    if (data_type_ == DataType::VECTOR && IsVectorValueType(DecodeValueEntryType(*value))) {
+      return PackDocdbEncodedVectorValue(*value, limit);
+    }
     // TODO(packed_row) direct repacking
     return PackValue(VERIFY_RESULT(UnpackQLValue(value, data_type_)), limit);
-  }
-
-  bool PackValue(const DocVectorValue& value, size_t limit) {
-    return DoPackValue(value, limit);
   }
 
   template <class Value>
@@ -309,12 +348,17 @@ class ColumnPackerV2 {
     value.PackToV2(&buffer_);
   }
 
-  size_t PackedValueSize(const DocVectorValue& value) {
-    return value.EncodedSize();
+  // A DocDB encoded vector value (V1 value or schema missing value) is the V2 value prefixed with
+  // the value type byte.
+  Result<bool> PackDocdbEncodedVectorValue(Slice value, size_t limit) {
+    SCHECK(IsVectorValueType(DecodeValueEntryType(value)), Corruption,
+           "Unexpected vector value: $0", value.ToDebugHexString());
+    value.consume_byte();
+    return DoPackValue(PackedValueV2(value), limit);
   }
 
-  void DoPackValueImpl(const DocVectorValue& value) {
-    value.EncodeTo(&buffer_);
+  static bool IsVectorValueType(ValueEntryType type) {
+    return type == ValueEntryType::kVector || type == ValueEntryType::kString;
   }
 
   void MarkColumnNull(size_t var_header_start, size_t idx) {
@@ -349,11 +393,12 @@ Status CompleteColumns(size_t packed_columns, Packer* packer) {
   // Fill them with missing default values (if any) or NULLs to keep the same behaviour
   // like we have w/o packed row.
   const auto& packing = packer->packing();
-  if (packed_columns < packing.columns()) {
-    const auto& packing_data = packing.column_packing_data(packing.columns() - 1);
+  for (auto idx = packed_columns; idx < packing.columns(); ++idx) {
+    const auto& packing_data = packing.column_packing_data(idx);
     const auto& missing_value = packing_data.missing_value;
     if (!IsNull(missing_value)) {
-      RETURN_NOT_OK(packer->AddValue(packing_data.id, missing_value));
+      auto added = VERIFY_RESULT(packer->AddValue(packing_data.id, missing_value, kUnlimitedTail));
+      RSTATUS_DCHECK(added, Corruption, "Unable to pack missing value for $0", packing_data);
     } else {
       RSTATUS_DCHECK(
           packing_data.nullable, InvalidArgument, "Non nullable column $0 was not specified",
@@ -373,17 +418,22 @@ size_t PackedSizeLimit(size_t value) {
 
 RowPackerBase::RowPackerBase(
     std::reference_wrapper<const SchemaPacking> packing, size_t packed_size_limit,
-    const ValueControlFields& control_fields)
+    const ValueControlFields& control_fields, bool is_update,
+    VectorValueFormat vector_value_format)
     : packing_(packing),
-      packed_size_limit_(PackedSizeLimit(packed_size_limit)) {
+      packed_size_limit_(PackedSizeLimit(packed_size_limit)),
+      is_update_(is_update),
+      vector_value_format_(vector_value_format) {
   control_fields.AppendEncoded(&result_);
 }
 
 RowPackerBase::RowPackerBase(
     std::reference_wrapper<const SchemaPacking> packing, size_t packed_size_limit,
-    Slice control_fields)
+    Slice control_fields, bool is_update, VectorValueFormat vector_value_format)
     : packing_(packing),
-      packed_size_limit_(PackedSizeLimit(packed_size_limit)) {
+      packed_size_limit_(PackedSizeLimit(packed_size_limit)),
+      is_update_(is_update),
+      vector_value_format_(vector_value_format) {
   result_.Append(control_fields);
 }
 
@@ -425,7 +475,7 @@ Result<bool> RowPackerBase::DoAddValueImpl(
       return false;
     }
 
-    ColumnPacker column_packer(column_data, &result_);
+    ColumnPacker column_packer(column_data, &result_, vector_value_format_);
     size_t prev_size = result_.size();
     if (column_data.id < column_id) {
       RSTATUS_DCHECK(
@@ -466,7 +516,12 @@ Result<bool> RowPackerV1::AddValue(ColumnId column_id, const LWQLValuePB& value)
 
 Result<bool> RowPackerV1::AddValue(
     ColumnId column_id, Slice control_fields, const QLValuePB& value) {
-  return DoAddValue(column_id, ValuePair(control_fields, value), /* tail_size= */ 0);
+  return DoAddValue(column_id, ValuePair<QLValuePB>(control_fields, value), /* tail_size= */ 0);
+}
+
+Result<bool> RowPackerV1::AddValue(
+    ColumnId column_id, Slice control_fields, const LWQLValuePB& value) {
+  return DoAddValue(column_id, ValuePair<LWQLValuePB>(control_fields, value), /* tail_size= */ 0);
 }
 
 Result<bool> RowPackerV1::AddValue(ColumnId column_id, PackedValueV1 value, ssize_t tail_size) {
@@ -492,10 +547,6 @@ Result<bool> RowPackerV1::AddValue(
 }
 
 Result<bool> RowPackerV1::AddValue(ColumnId column_id, const PackableValue& value) {
-  return DoAddValue(column_id, value, /* tail_size= */ 0);
-}
-
-Result<bool> RowPackerV1::AddValue(ColumnId column_id, const DocVectorValue& value) {
   return DoAddValue(column_id, value, /* tail_size= */ 0);
 }
 
@@ -526,7 +577,11 @@ void RowPackerV2::Init(SchemaVersion version) {
   auto* data = pointer_cast<char*>(result_.mutable_data());
   *out++ = ValueEntryTypeAsChar::kPackedRowV2;
   out += FastEncodeUnsignedVarInt(version, out);
-  *out++ = 0; // flags
+  uint8_t flags = 0;
+  if (is_update_) {
+    flags |= kIsUpdateFlag;
+  }
+  *out++ = flags;
   var_header_start_ = out - data;
   memset(out, 0, null_mask_size);
   out += null_mask_size;
@@ -557,10 +612,6 @@ Result<bool> RowPackerV2::AddValue(ColumnId column_id, const LWQLValuePB& value)
 }
 
 Result<bool> RowPackerV2::AddValue(ColumnId column_id, const PackableValue& value) {
-  return DoAddValue(column_id, value, /* tail_size= */ 0);
-}
-
-Result<bool> RowPackerV2::AddValue(ColumnId column_id, const DocVectorValue& value) {
   return DoAddValue(column_id, value, /* tail_size= */ 0);
 }
 
@@ -620,6 +671,20 @@ RowPackerBase& PackerBase(RowPackerVariant* packer_variant) {
     RowPackerBase* base = &packer;
     return base;
   }, *packer_variant);
+}
+
+Result<PackedRowV2Header> ParsePackedRowV2Header(Slice packed_row) {
+  SCHECK(!packed_row.empty(), InvalidArgument, "Packed row is empty");
+
+  const auto version = VERIFY_RESULT(FastDecodeUnsignedVarInt(&packed_row));
+
+  SCHECK(!packed_row.empty(), InvalidArgument, "Packed row too short to contain flags");
+  const uint8_t flags = packed_row.consume_byte();
+
+  return PackedRowV2Header{
+    .schema_version = static_cast<SchemaVersion>(version),
+    .flags = flags
+  };
 }
 
 } // namespace yb::dockv

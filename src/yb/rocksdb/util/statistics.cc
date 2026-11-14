@@ -34,6 +34,11 @@
 #include "yb/util/logging.h"
 #include "yb/util/metrics.h"
 
+DEFINE_RUNTIME_bool(rocksdb_collect_bloom_filter_time_metrics, false,
+    "Collect bloom filter time metrics. Should only be used for perf investigations since those "
+    "metrics are in hot path and could affect queries execution time.");
+TAG_FLAG(rocksdb_collect_bloom_filter_time_metrics, hidden);
+
 namespace rocksdb {
 
 constexpr std::pair<Tickers, const char *> TickersNameMap[] = {
@@ -121,11 +126,7 @@ constexpr std::pair<Tickers, const char *> TickersNameMap[] = {
     {ROW_CACHE_HIT, "rocksdb_row_cache_hit"},
     {ROW_CACHE_MISS, "rocksdb_row_cache_miss"},
     {NO_TABLE_CACHE_ITERATORS, "rocksdb_no_table_cache_iterators"},
-    {BLOCK_CACHE_SINGLE_TOUCH_HIT, "rocksdb_block_cache_single_touch_hit"},
-    {BLOCK_CACHE_SINGLE_TOUCH_ADD, "rocksdb_block_cache_single_touch_add"},
     {BLOCK_CACHE_SINGLE_TOUCH_BYTES_WRITE, "rocksdb_block_cache_single_touch_bytes_write"},
-    {BLOCK_CACHE_MULTI_TOUCH_HIT, "rocksdb_block_cache_multi_touch_hit"},
-    {BLOCK_CACHE_MULTI_TOUCH_ADD, "rocksdb_block_cache_multi_touch_add"},
     {BLOCK_CACHE_MULTI_TOUCH_BYTES_WRITE, "rocksdb_block_cache_multi_touch_bytes_write"},
 
     {COMPACTION_FILES_FILTERED, "rocksdb_compaction_files_filtered"},
@@ -152,6 +153,9 @@ constexpr std::pair<Histograms, const char *> HistogramsNameMap[] = {
     {BYTES_PER_READ, "rocksdb_bytes_per_read"},
     {BYTES_PER_WRITE, "rocksdb_bytes_per_write"},
     {BYTES_PER_MULTIGET, "rocksdb_bytes_per_multiget"},
+    {BLOOM_FILTER_TIME_NANOS, "rocksdb_bloom_filter_time_nanos"},
+    {GET_FIXED_SIZE_FILTER_BLOCK_HANDLE_NANOS, "rocksdb_get_fixed_size_filter_block_handle_nanos"},
+    {GET_FILTER_BLOCK_FROM_CACHE_NANOS, "rocksdb_get_filter_block_from_cache_nanos"},
 };
 
 namespace {
@@ -238,11 +242,15 @@ class StatisticsMetricPrototypes {
           yb::Format("Per-tablet Regular Rocksdb Ticker for $0", ticker_name_regular));
       const auto& description_regular = descriptions_.back();
 
+      // Tickers are cumulative counts, so expose them as counters. This also makes their
+      // pre-aggregated table-level value monotonic across tablet lifecycle events (see the
+      // AtomicGauge destructor), avoiding spurious Prometheus rate() spikes on tablet split/move.
       regular_ticker_prototypes_.emplace_back(
           std::make_unique<GaugePrototype<uint64_t>>(::yb::MetricPrototype::CtorArgs(
               "tablet", ticker_name_regular.c_str(), description_regular.c_str(),
               yb::MetricUnit::kRequests, description_regular.c_str(),
-              yb::MetricLevel::kInfo)));
+              yb::MetricLevel::kInfo,
+              yb::MetricPrototype::OptionalArgs(yb::EXPOSE_AS_COUNTER))));
 
       metric_names_.emplace_back(yb::Format("intentsdb_$0", TickersNameMap[i].second));
       const auto& ticker_name_intents = metric_names_.back();
@@ -255,7 +263,8 @@ class StatisticsMetricPrototypes {
           std::make_unique<GaugePrototype<uint64_t>>(::yb::MetricPrototype::CtorArgs(
               "tablet", ticker_name_intents.c_str(), description_intents.c_str(),
               yb::MetricUnit::kRequests, description_intents.c_str(),
-              yb::MetricLevel::kInfo)));
+              yb::MetricLevel::kInfo,
+              yb::MetricPrototype::OptionalArgs(yb::EXPOSE_AS_COUNTER))));
     }
   }
 
@@ -363,6 +372,9 @@ void StatisticsMetricImpl::recordTick(uint32_t ticker_type, uint64_t count) {
     if (ticker_type == CURRENT_VERSION_SST_FILES_SIZE) {
       tickers_[OLD_BK_COMPAT_CURRENT_VERSION_SST_FILES_SIZE]->IncrementBy(count);
     }
+    if (ticker_type == ITER_BYTES_READ) {
+      tickers_[BYTES_READ]->IncrementBy(count);
+    }
   }
 }
 
@@ -456,6 +468,17 @@ void ScopedStatistics::MergeAndClear(Statistics* target) {
       target->addHistogram(i, histograms_[i]);
       histograms_[i].Reset(yb::PreserveTotalStats::kFalse);
     }
+  }
+}
+
+bool Statistics::HistEnabledForType(uint32_t type) const {
+  switch (type) {
+    case BLOOM_FILTER_TIME_NANOS: [[fallthrough]];
+    case GET_FILTER_BLOCK_FROM_CACHE_NANOS: [[fallthrough]];
+    case GET_FIXED_SIZE_FILTER_BLOCK_HANDLE_NANOS:
+      return FLAGS_rocksdb_collect_bloom_filter_time_metrics;
+    default:
+      return type < HISTOGRAM_ENUM_MAX;
   }
 }
 

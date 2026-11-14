@@ -13,10 +13,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	ybaclient "github.com/yugabyte/platform-go-client"
-	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/ear/earutil"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 	ybaAuthClient "github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/client"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/internal/formatter"
@@ -26,6 +24,7 @@ import (
 
 var tserverGflagsString string
 var cveKMSConfigUUID string
+var kmsConfigUUID string
 var providerType string
 var v1 = viper.New()
 
@@ -54,16 +53,32 @@ var createUniverseCmd = &cobra.Command{
 		}
 		initializeViper(config)
 
+		// The flags are gone, but viper still reads these keys from an old --config-template
+		// (e.g. "universe describe -o cli-yaml" output). Fail instead of silently creating
+		// an unencrypted universe.
+		for _, key := range []string{"enable-volume-encryption", "kms-config"} {
+			if v1.IsSet(key) {
+				logrus.Fatalln(
+					formatter.Colorize(
+						fmt.Sprintf("%s is no longer supported, use "+
+							"encryption-at-rest-kms-config or "+
+							"cloud-volume-encryption-kms-config (AWS only) instead\n", key),
+						formatter.RedColor,
+					),
+				)
+			}
+		}
+
 		universeName := v1.GetString("name")
 
-		if len(strings.TrimSpace(universeName)) == 0 {
+		if util.IsEmptyString(universeName) {
 			cmd.Help()
 			logrus.Fatalln(
 				formatter.Colorize("No universe name found to create\n", formatter.RedColor))
 		}
 
 		providerCode := v1.GetString("provider-code")
-		if len(strings.TrimSpace(providerCode)) == 0 {
+		if util.IsEmptyString(providerCode) {
 			cmd.Help()
 			logrus.Fatalln(
 				formatter.Colorize(
@@ -73,8 +88,8 @@ var createUniverseCmd = &cobra.Command{
 			)
 		}
 
-		if strings.EqualFold(providerCode, util.GCPProviderType) ||
-			strings.EqualFold(providerCode, util.K8sProviderType) {
+		getProviderType()
+		if providerType == util.GCPProviderType || providerType == util.K8sProviderType {
 
 			specialCharsRegex := regexp.MustCompile(`^[a-z0-9-]*$`)
 
@@ -87,15 +102,6 @@ var createUniverseCmd = &cobra.Command{
 					),
 				)
 			}
-		}
-		enableVolumeEncryption := v1.GetBool("enable-volume-encryption")
-		if enableVolumeEncryption {
-			logrus.Warn(
-				formatter.Colorize(
-					"Use --cloud-volume-encryption-kms-config or --encryption-at-rest-kms-config instead",
-					formatter.YellowColor,
-				),
-			)
 		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
@@ -127,9 +133,7 @@ var createUniverseCmd = &cobra.Command{
 		communicationPorts := buildCommunicationPorts()
 		certs, response, err := authAPI.GetListOfCertificates().Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err,
-				"Universe", "Create - List Certificates")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Create - List Certificates")
 		}
 
 		clientRootCACertUUID := ""
@@ -158,7 +162,7 @@ var createUniverseCmd = &cobra.Command{
 		}
 
 		rootCACertUUID := ""
-		rootCA := v1.GetString("client-root-ca")
+		rootCA := v1.GetString("root-ca")
 
 		// find the root certficate UUID from the name
 		if len(rootCA) != 0 {
@@ -177,115 +181,30 @@ var createUniverseCmd = &cobra.Command{
 			}
 		}
 
-		kmsConfigUUID := ""
-		var opType string
-
-		oldKMSUsed := true
-
-		kmsConfigs, err := authAPI.GetListOfKMSConfigs(
-			"Universe",
-			"Create - Get KMS Configurations",
-		)
-		if err != nil {
-			logrus.Fatalf(formatter.Colorize(err.Error()+"\n", formatter.RedColor))
+		// If only one certificate is given, it is used for both; with only a root CA, YBA sets
+		// the client root CA to it. When node-to-node TLS is off, the client root CA replaces
+		// the unused root CA. The client root CA is cleared only after this fallback, so a lone
+		// --client-root-ca is still used as the root CA when client-to-node TLS is off.
+		if len(rootCACertUUID) == 0 ||
+			(!v1.GetBool("enable-node-to-node-encrypt") && len(clientRootCACertUUID) != 0) {
+			rootCACertUUID = clientRootCACertUUID
+		}
+		if !v1.GetBool("enable-client-to-node-encrypt") {
+			clientRootCACertUUID = ""
+		}
+		rootAndClientRootCASame := len(clientRootCACertUUID) == 0 ||
+			rootCACertUUID == clientRootCACertUUID
+		if !rootAndClientRootCASame &&
+			providerType == util.K8sProviderType {
+			logrus.Fatalf(formatter.Colorize(
+				"Kubernetes universes need the same --root-ca and --client-root-ca\n",
+				formatter.RedColor))
 		}
 
-		cveKMSConfigName := v1.GetString("cloud-volume-encryption-kms-config")
-		if !util.IsEmptyString(cveKMSConfigName) {
-			if !strings.EqualFold(providerType, util.AWSProviderType) {
-				logrus.Debug(
-					"cloud-volume-encryption-kms-config can only be set for AWS universes, ignoring value\n",
-				)
-				cveKMSConfigUUID = ""
-			} else {
-				oldKMSUsed = false
-				cveKMSConfigs := earutil.KMSConfigNameAndCodeFilter(cveKMSConfigName, "", kmsConfigs)
-				if len(cveKMSConfigs) == 1 {
-					cveKMSConfigUUID = cveKMSConfigs[0].ConfigUUID
-					logrus.Info("Using kms config: ", fmt.Sprintf("%s %s",
-						cveKMSConfigName,
-						formatter.Colorize(cveKMSConfigUUID, formatter.GreenColor)), "for cloud volume encryption\n")
-				} else if len(cveKMSConfigs) > 1 {
-					logrus.Fatalf(
-						formatter.Colorize(
-							fmt.Sprintf("Multiple kms configurations with same name %s found", cveKMSConfigName),
-							formatter.RedColor))
-				} else {
-					logrus.Fatalf(formatter.Colorize(
-						fmt.Sprintf("No kms configurations with name: %s found\n", cveKMSConfigName),
-						formatter.RedColor,
-					))
-				}
-			}
-		}
-
-		earKMSConfigName := v1.GetString("encryption-at-rest-kms-config")
-		if !util.IsEmptyString(earKMSConfigName) {
-			oldKMSUsed = false
-			earKMSConfigs := earutil.KMSConfigNameAndCodeFilter(earKMSConfigName, "", kmsConfigs)
-			if len(earKMSConfigs) == 1 {
-				kmsConfigUUID = earKMSConfigs[0].ConfigUUID
-				logrus.Info("Using kms config: ", fmt.Sprintf(
-					"%s %s",
-					earKMSConfigName,
-					formatter.Colorize(
-						kmsConfigUUID,
-						formatter.GreenColor,
-					),
-				), "for encryption at rest\n")
-			} else if len(earKMSConfigs) > 1 {
-				logrus.Fatalf(
-					formatter.Colorize(
-						fmt.Sprintf("Multiple kms configurations with same name %s found", earKMSConfigName),
-						formatter.RedColor))
-			} else {
-				logrus.Fatalf(formatter.Colorize(
-					fmt.Sprintf("No kms configurations with name: %s found\n", earKMSConfigName),
-					formatter.RedColor,
-				))
-			}
-		}
-
-		if oldKMSUsed {
-			enableVolumeEncryption := v1.GetBool("enable-volume-encryption")
-			if enableVolumeEncryption {
-				opType = util.EnableOpType
-				kmsConfigName := v1.GetString("kms-config")
-				// find kmsConfigUUID from the name
-				if len(strings.TrimSpace(kmsConfigName)) == 0 {
-					logrus.Fatalf(formatter.Colorize(
-						"No kms config name found to create universe, "+
-							"use --cloud-volume-encryption-kms-config or --encryption-at-rest-kms-config\n",
-						formatter.RedColor,
-					))
-				}
-				kmsConfigsName := earutil.KMSConfigNameAndCodeFilter(kmsConfigName, "", kmsConfigs)
-				if len(kmsConfigsName) == 1 {
-					kmsConfigUUID = kmsConfigsName[0].ConfigUUID
-					logrus.Info(
-						"Using kms config: ",
-						fmt.Sprintf(
-							"%s %s",
-							kmsConfigName,
-							formatter.Colorize(kmsConfigUUID, formatter.GreenColor),
-						),
-						"\n",
-					)
-				} else if len(kmsConfigsName) > 1 {
-					logrus.Fatalf(
-						formatter.Colorize(
-							fmt.Sprintf("Multiple kms configurations with same name %s found", kmsConfigName),
-							formatter.RedColor))
-				} else {
-					logrus.Fatalf(formatter.Colorize(
-						fmt.Sprintf("KMS config %s not found\n", kmsConfigName), formatter.RedColor,
-					))
-				}
-			}
-		}
+		opType := buildKMSConfigs(authAPI)
 
 		cpuArch := v1.GetString("cpu-architecture")
-		if len(strings.TrimSpace(cpuArch)) == 0 {
+		if util.IsEmptyString(cpuArch) {
 			cpuArch = util.X86_64
 		}
 
@@ -298,12 +217,13 @@ var createUniverseCmd = &cobra.Command{
 		}
 
 		requestBody := ybaclient.UniverseConfigureTaskParams{
-			RootCA:             util.GetStringPointer(rootCACertUUID),
-			ClientRootCA:       util.GetStringPointer(clientRootCACertUUID),
-			Clusters:           clusters,
-			CommunicationPorts: communicationPorts,
-			EnableYbc:          util.GetBoolPointer(enableYbc),
-			Arch:               util.GetStringPointer(strings.ToLower(cpuArch)),
+			RootCA:                  util.GetStringPointer(rootCACertUUID),
+			ClientRootCA:            util.GetStringPointer(clientRootCACertUUID),
+			Clusters:                clusters,
+			CommunicationPorts:      communicationPorts,
+			EnableYbc:               util.GetBoolPointer(enableYbc),
+			Arch:                    util.GetStringPointer(strings.ToLower(cpuArch)),
+			RootAndClientRootCASame: util.GetBoolPointer(rootAndClientRootCASame),
 		}
 
 		if !util.IsEmptyString(kmsConfigUUID) {
@@ -316,9 +236,10 @@ var createUniverseCmd = &cobra.Command{
 		rTask, response, err := authAPI.CreateAllClusters().
 			UniverseConfigureTaskParams(requestBody).Execute()
 		if err != nil {
-			errMessage := util.ErrorFromHTTPResponse(response, err, "Universe", "Create")
-			logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+			util.FatalHTTPError(response, err, "Universe", "Create")
 		}
+
+		util.CheckTaskAfterCreation(rTask)
 
 		universeUUID := rTask.GetResourceUUID()
 		taskUUID := rTask.GetTaskUUID()
@@ -342,9 +263,7 @@ var createUniverseCmd = &cobra.Command{
 
 			universeData, response, err = authAPI.ListUniverses().Name(universeName).Execute()
 			if err != nil {
-				errMessage := util.ErrorFromHTTPResponse(response, err,
-					"Universe", "Create - Fetch Universe")
-				logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+				util.FatalHTTPError(response, err, "Universe", "Create - Fetch Universe")
 			}
 
 			universesCtx := formatter.Context{
@@ -362,7 +281,7 @@ var createUniverseCmd = &cobra.Command{
 			Output:  os.Stdout,
 			Format:  ybatask.NewTaskFormat(viper.GetString("output")),
 		}
-		ybatask.Write(taskCtx, []ybaclient.YBPTask{rTask})
+		ybatask.Write(taskCtx, []ybaclient.YBPTask{*rTask})
 	},
 }
 
@@ -379,7 +298,7 @@ func init() {
 		"[Required] The name of the universe to be created.")
 
 	createUniverseCmd.Flags().String("provider-code", "",
-		"[Required] Provider code. Allowed values: aws, gcp, azu, onprem, kubernetes.")
+		"[Required] Provider code. Allowed values: "+util.ProviderCodesString()+".")
 
 	// fss := cliflag.NamedFlagSets{}
 	// createUniverseCmd.AddGroup()
@@ -390,7 +309,7 @@ func init() {
 			"to check the list of providers for the given provider-code. "+
 			"Fetches the first provider in the list by default.")
 	createUniverseCmd.Flags().Bool("dedicated-nodes", false,
-		"[Optional] Place Masters on dedicated nodes, (default false) for aws, azu, gcp, onprem."+
+		"[Optional] Place Masters on dedicated nodes, (default false) for aws, azu, gcp, oci, onprem."+
 			" Defaults to true for kubernetes.")
 	createUniverseCmd.Flags().String("cpu-architecture", "x86_64",
 		"[Optional] CPU architecture for nodes in all clusters. Allowed values: x86_64, aarch64.")
@@ -459,7 +378,8 @@ func init() {
 		"[Optional] Instance Type for the universe nodes. Provide the instance types for each "+
 			"cluster as a separate flag."+
 			" Defaults to \"c5.large\" for aws, \"Standard_DS2_v2\" "+
-			"for azure and \"n1-standard-1\" for gcp. Fetches the first available "+
+			"for azure, \"n1-standard-1\" for gcp and \"VM.Standard.E4.Flex\" for oci. "+
+			"Fetches the first available "+
 			"instance type for onprem providers.")
 	createUniverseCmd.Flags().IntSlice("num-volumes", []int{1, 1},
 		"[Optional] Number of volumes to be mounted on this instance at the default path."+
@@ -474,13 +394,19 @@ func init() {
 			"as a separate flag, in the following format: "+
 			"\"--mount-points 'mount-point-1-for-primary-cluster,mount-point-2-for-primary-cluster' "+
 			"--mount-points 'mount-point-1-for-read-replica,mount-point-2-for-read-replica'\". "+
-			"Defaults to null for aws, azure, gcp. Fetches the first available "+
+			"Defaults to null for aws, azure, gcp, oci. Fetches the first available "+
 			"instance mount points for onprem providers.")
+	storageTypeProviders := "aws/azure/gcp"
+	if util.IsFeatureFlagEnabled(util.PREVIEW) {
+		storageTypeProviders += "/oci"
+	}
 	createUniverseCmd.Flags().StringArray("storage-type", []string{},
 		"[Optional] Storage type (EBS for AWS) used for this instance. Provide the storage type "+
 			" of volumes for each cluster as a separate flag. "+
-			"Run \"yba provider [aws/azure/gcp] instance-type supported-storage\" to check list of supported storage types. "+
-			"Defaults to \"GP3\" for aws, \"Premium_LRS\" for azure and \"Persistent\" for gcp.")
+			"Run \"yba provider ["+storageTypeProviders+"] instance-type supported-storage\" "+
+			"to check list of supported storage types. "+
+			"Defaults to \"GP3\" for aws, \"Premium_LRS\" for azure, \"Persistent\" for gcp "+
+			"and \"OCI_Balanced\" for oci.")
 	createUniverseCmd.Flags().StringArray("storage-class", []string{},
 		"[Optional] Name of the storage class, supported for Kubernetes. Provide "+
 			"the storage type of volumes for each cluster as a separate flag. Defaults"+
@@ -509,7 +435,8 @@ func init() {
 	createUniverseCmd.Flags().String("dedicated-master-instance-type", "",
 		"[Optional] Instance Type for the dedicated master nodes in the primary cluster."+
 			" Defaults to \"c5.large\" for aws, \"Standard_DS2_v2\" "+
-			"for azure and \"n1-standard-1\" for gcp. Fetches the first available "+
+			"for azure, \"n1-standard-1\" for gcp and \"VM.Standard.E4.Flex\" for oci. "+
+			"Fetches the first available "+
 			"instance type for onprem providers.")
 	createUniverseCmd.Flags().Int("dedicated-master-num-volumes", 1,
 		"[Optional] Number of volumes to be mounted on master instance at the default path.")
@@ -520,11 +447,12 @@ func init() {
 		"[Optional] Disk mount points for master nodes. Provide comma-separated strings "+
 			"in the following format: \"--mount-points 'mount-point-1-for-master,"+
 			"mount-point-2-for-master'\""+
-			" Defaults to null for aws, azure, gcp. Fetches the first available "+
+			" Defaults to null for aws, azure, gcp, oci. Fetches the first available "+
 			"instance mount points for onprem providers.")
 	createUniverseCmd.Flags().String("dedicated-master-storage-type", "",
 		"[Optional] Storage type (EBS for AWS) used for master instance. "+
-			"Defaults to \"GP3\" for aws, \"Premium_LRS\" for azure and \"Persistent\" for gcp. "+
+			"Defaults to \"GP3\" for aws, \"Premium_LRS\" for azure, \"Persistent\" for gcp "+
+			"and \"OCI_Balanced\" for oci. "+
 			"Fetches the first available storage type for onprem providers.")
 	createUniverseCmd.Flags().String("dedicated-master-storage-class", "",
 		"[Optional] Name of the storage class for the master instance. "+
@@ -573,26 +501,13 @@ func init() {
 			"communication between a client (ex: Database application, ysqlsh, ycqlsh) "+
 			"and the Universe YSQL -or- YCQL endpoint.")
 	createUniverseCmd.Flags().String("root-ca", "",
-		"[Optional] Root Certificate name for Encryption in Transit, defaults to creating new"+
-			" certificate for the universe if encryption in transit in enabled. Run \"yba eit list\" "+
-			"to check the list of available certificates.")
+		"[Optional] Root Certificate name for Encryption in Transit. If not set, the client root"+
+			" certificate is used, or YBA creates a new certificate when encryption in transit is"+
+			" enabled. Run \"yba eit list\" to check the list of available certificates.")
 	createUniverseCmd.Flags().String("client-root-ca", "",
-		"[Optional] Client Root Certificate name for Encryption in Transit, defaults to creating new"+
-			" certificate for the universe if encryption in transit in enabled. Run \"yba eit list\" "+
-			"to check the list of available certificates.")
-
-	createUniverseCmd.Flags().Bool("enable-volume-encryption", false,
-		"[Optional] Enable encryption for data stored on the tablet servers. (default false)")
-	createUniverseCmd.Flags().String("kms-config", "",
-		"[Optional] Key management service config name. "+
-			formatter.Colorize("Required when enable-volume-encryption is set to true.",
-				formatter.GreenColor))
-
-	createUniverseCmd.Flags().
-		MarkDeprecated("kms-config", "Use --cloud-volume-encryption-kms-config or --encryption-at-rest-kms-config instead.")
-	createUniverseCmd.Flags().
-		MarkDeprecated("enable-volume-encryption",
-			"Use --cloud-volume-encryption-kms-config or --encryption-at-rest-kms-config instead.")
+		"[Optional] Client Root Certificate name for Encryption in Transit. If not set, the root"+
+			" certificate is used, or YBA creates a new certificate when encryption in transit is"+
+			" enabled. Run \"yba eit list\" to check the list of available certificates.")
 
 	createUniverseCmd.Flags().Bool("enable-ipv6", false,
 		"[Optional] Enable IPV6 networking for connections between the DB Servers, supported "+
@@ -653,35 +568,20 @@ func init() {
 
 	// createUniverseCmd.Flags().AddFlagSet(communicationPortsFlags)
 
-	previewFlags := pflag.FlagSet{}
-	previewFlags.String("connection-pooling", "disable",
+	createUniverseCmd.Flags().String("connection-pooling", "disable",
 		"[Optional] Connection Pooling setting for the universe. "+
 			"Enable \"yb.universe.allow_connection_pooling\" runtime configuration"+
 			" to allow enabling connection pooling in universes. Allowed values: enable, disable.")
-	previewFlags.Int("internal-ysql-server-rpc-port", 6433,
+	createUniverseCmd.Flags().Int("internal-ysql-server-rpc-port", 6433,
 		"[Optional] Internal YSQL Server RPC Port used when connection pooling is enabled.")
-	previewFlags.
-		String("cloud-volume-encryption-kms-config", "",
-			"[Optional] Key management service config name to enable cloud volume encryption, "+
-				"supported only for AWS. Run \"yba ear list\" to check the list of available kms configurations.")
-
-	previewFlags.
-		String(
-			"encryption-at-rest-kms-config",
-			"",
-			"[Optional] Key management service config name to enable YugabyteDB Anywhere's own encryption at rest."+
-				" Run \"yba ear list\" to check the list of available kms configurations.",
-		)
-	util.PreviewFlag(
-		createUniverseCmd,
-		&previewFlags,
-		[]string{
-			"connection-pooling",
-			"internal-ysql-server-rpc-port",
-			"cloud-volume-encryption-kms-config",
-			"encryption-at-rest-kms-config",
-		},
-	)
+	createUniverseCmd.Flags().String("cloud-volume-encryption-kms-config", "",
+		"[Optional] Key management service config name to enable cloud volume encryption, "+
+			"supported only for AWS. Run \"yba ear list\" to check the list of available "+
+			"kms configurations.")
+	createUniverseCmd.Flags().String("encryption-at-rest-kms-config", "",
+		"[Optional] Key management service config name to enable YugabyteDB Anywhere's own "+
+			"encryption at rest. Run \"yba ear list\" to check the list of available "+
+			"kms configurations.")
 
 	v1.BindPFlag("name", createUniverseCmd.Flags().Lookup("name"))
 	v1.BindPFlag("cpu-architecture", createUniverseCmd.Flags().Lookup("cpu-architecture"))
@@ -763,12 +663,6 @@ func init() {
 	v1.BindPFlag("root-ca", createUniverseCmd.Flags().Lookup("root-ca"))
 	v1.BindPFlag("client-root-ca", createUniverseCmd.Flags().Lookup("client-root-ca"))
 
-	v1.BindPFlag(
-		"enable-volume-encryption",
-		createUniverseCmd.Flags().Lookup("enable-volume-encryption"),
-	)
-	v1.BindPFlag("kms-config", createUniverseCmd.Flags().Lookup("kms-config"))
-
 	v1.BindPFlag("enable-ipv6", createUniverseCmd.Flags().Lookup("enable-ipv6"))
 	v1.BindPFlag("yb-db-version", createUniverseCmd.Flags().Lookup("yb-db-version"))
 	v1.BindPFlag("use-systemd", createUniverseCmd.Flags().Lookup("use-systemd"))
@@ -801,22 +695,19 @@ func init() {
 	v1.BindPFlag("spot-price", createUniverseCmd.Flags().Lookup("spot-price"))
 	v1.BindPFlag("exposing-service", createUniverseCmd.Flags().Lookup("exposing-service"))
 
-	util.PreviewFlagViperValue(
-		v1,
-		createUniverseCmd,
-		[]string{
-			"connection-pooling",
-			"internal-ysql-server-rpc-port",
-			"encryption-at-rest-kms-config",
-			"cloud-volume-encryption-kms-config",
-		},
-	)
+	v1.BindPFlag("connection-pooling", createUniverseCmd.Flags().Lookup("connection-pooling"))
+	v1.BindPFlag("internal-ysql-server-rpc-port",
+		createUniverseCmd.Flags().Lookup("internal-ysql-server-rpc-port"))
+	v1.BindPFlag("encryption-at-rest-kms-config",
+		createUniverseCmd.Flags().Lookup("encryption-at-rest-kms-config"))
+	v1.BindPFlag("cloud-volume-encryption-kms-config",
+		createUniverseCmd.Flags().Lookup("cloud-volume-encryption-kms-config"))
 
 }
 
 func initializeViper(config string) {
 	var err error
-	if len(strings.TrimSpace(config)) != 0 {
+	if !util.IsEmptyString(config) {
 		v1.SetConfigFile(config)
 		err = v1.ReadInConfig()
 		if err != nil {

@@ -23,7 +23,7 @@ Use the `START_REPLICATION` command to start streaming changes from a logical re
 {{%ebnf%}}
   start_replication,
   log_sequence_number,
-  replication_option
+  start_replication_option
 {{%/ebnf%}}
 
 ## Semantics
@@ -82,5 +82,5 @@ yugabyte=# START_REPLICATION test_slot LOGICAL 0/2 publication_names 'mypublicat
 
 ## See also
 
-- [`CREATE_REPLICATION_SLOT`](../streaming_create_repl_slot)
-- [`DROP_REPLICATION_SLOT`](../streaming_drop_repl_slot)
+- [CREATE_REPLICATION_SLOT](../streaming_create_repl_slot)
+- [DROP_REPLICATION_SLOT](../streaming_drop_repl_slot)

@@ -44,7 +44,7 @@ func DeleteStorageConfigurationValidation(cmd *cobra.Command) {
 	}
 }
 
-func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall string) {
+func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall, storageCode string) {
 	authAPI := ybaAuthClient.NewAuthAPIClientAndCustomer()
 
 	storageName, err := cmd.Flags().GetString("name")
@@ -57,15 +57,10 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall string) {
 	r, response, err := storageConfigListRequest.Execute()
 	if err != nil {
 		callSite := "Storage Configuration"
-		if len(strings.TrimSpace(commandCall)) != 0 {
+		if !util.IsEmptyString(commandCall) {
 			callSite = fmt.Sprintf("%s: %s", callSite, commandCall)
 		}
-		errMessage := util.ErrorFromHTTPResponse(
-			response,
-			err,
-			callSite,
-			"Delete - List Customer Configurations")
-		logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+		util.FatalHTTPError(response, err, callSite, "Delete - List Customer Configurations")
 	}
 
 	storageConfigs := make([]ybaclient.CustomerConfigUI, 0)
@@ -76,19 +71,24 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall string) {
 	}
 	storageConfigsName := make([]ybaclient.CustomerConfigUI, 0)
 	for _, s := range storageConfigs {
-		if strings.Compare(s.GetConfigName(), storageName) == 0 {
-			storageConfigsName = append(storageConfigsName, s)
+		if strings.Compare(s.GetConfigName(), storageName) != 0 {
+			continue
 		}
+		if !util.IsEmptyString(storageCode) &&
+			!strings.EqualFold(s.GetName(), storageCode) {
+			continue
+		}
+		storageConfigsName = append(storageConfigsName, s)
 	}
 	r = storageConfigsName
 
 	if len(r) < 1 {
-		logrus.Fatalf(
-			formatter.Colorize(
-				fmt.Sprintf("No storage configurations with name: %s found\n",
-					storageName),
-				formatter.RedColor,
-			))
+		errMessage := fmt.Sprintf("No storage configurations with name: %s found\n", storageName)
+		if !util.IsEmptyString(storageCode) {
+			errMessage = fmt.Sprintf("No %s storage configurations with name: %s found\n",
+				storageCode, storageName)
+		}
+		logrus.Fatalf(formatter.Colorize(errMessage, formatter.RedColor))
 	}
 
 	var storageUUID string
@@ -99,12 +99,13 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall string) {
 	rTask, response, err := authAPI.DeleteCustomerConfig(storageUUID).Execute()
 	if err != nil {
 		callSite := "Storage Configuration"
-		if len(strings.TrimSpace(commandCall)) != 0 {
+		if !util.IsEmptyString(commandCall) {
 			callSite = fmt.Sprintf("%s: %s", callSite, commandCall)
 		}
-		errMessage := util.ErrorFromHTTPResponse(response, err, callSite, "Delete")
-		logrus.Fatalf(formatter.Colorize(errMessage.Error()+"\n", formatter.RedColor))
+		util.FatalHTTPError(response, err, callSite, "Delete")
 	}
+
+	util.CheckTaskAfterCreation(rTask)
 
 	msg := fmt.Sprintf("The storage configuration %s is being deleted",
 		formatter.Colorize(storageName, formatter.GreenColor))
@@ -130,5 +131,5 @@ func DeleteStorageConfigurationUtil(cmd *cobra.Command, commandCall string) {
 		Output:  os.Stdout,
 		Format:  ybatask.NewTaskFormat(viper.GetString("output")),
 	}
-	ybatask.Write(taskCtx, []ybaclient.YBPTask{rTask})
+	ybatask.Write(taskCtx, []ybaclient.YBPTask{*rTask})
 }

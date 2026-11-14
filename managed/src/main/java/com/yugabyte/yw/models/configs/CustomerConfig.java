@@ -5,10 +5,13 @@ package com.yugabyte.yw.models.configs;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_AZURE;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_GCS;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_NFS;
+import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_OCI;
 import static com.yugabyte.yw.models.helpers.CustomerConfigConsts.NAME_S3;
 import static io.swagger.annotations.ApiModelProperty.AccessMode.READ_ONLY;
 import static play.mvc.Http.Status.BAD_REQUEST;
 
+import api.v2.handlers.HandlerPagingSupport;
+import api.v2.utils.NormalizedPaginationSpec;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,11 +27,15 @@ import com.yugabyte.yw.models.configs.data.CustomerConfigPasswordPolicyData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageAzureData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageGCSData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageNFSData;
+import com.yugabyte.yw.models.configs.data.CustomerConfigStorageOCIData;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data;
 import com.yugabyte.yw.models.configs.data.CustomerConfigStorageS3Data.ProxySetting;
 import com.yugabyte.yw.models.helpers.CommonUtils;
+import com.yugabyte.yw.models.helpers.CustomerConfigConsts;
+import io.ebean.ExpressionList;
 import io.ebean.Finder;
 import io.ebean.Model;
+import io.ebean.PagedList;
 import io.ebean.annotation.DbJson;
 import io.ebean.annotation.Encrypted;
 import io.ebean.annotation.EnumValue;
@@ -51,9 +58,9 @@ import javax.validation.constraints.Size;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.experimental.Accessors;
+import org.apache.commons.collections4.CollectionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.util.CollectionUtils;
 import play.libs.Json;
 
 @Entity
@@ -69,6 +76,10 @@ public class CustomerConfig extends Model {
   public static final String SMTP_INFO = "smtp info";
   public static final String PASSWORD_POLICY = "password policy";
   public static final String CALLHOME_PREFERENCES = "callhome level";
+
+  // Maps array field name → the identity key within each element used to match originals on update.
+  public static final Map<String, String> ARRAY_IDENTITY_FIELDS =
+      CustomerConfigConsts.STORAGE_CONFIG_ARRAY_MERGE_FIELDS;
 
   public enum ConfigType {
     @EnumValue("STORAGE")
@@ -151,8 +162,27 @@ public class CustomerConfig extends Model {
   @Enumerated(EnumType.STRING)
   private ConfigState state = ConfigState.Active;
 
-  public static final Finder<UUID, CustomerConfig> find =
-      new Finder<UUID, CustomerConfig>(CustomerConfig.class) {};
+  // true iff created through a k8s CR and controlled by the
+  // Kubernetes Operator.
+  @Column(name = "is_kubernetes_operator_controlled")
+  @ApiModelProperty(hidden = true)
+  private boolean isKubernetesOperatorControlled = false;
+
+  public void setIsKubernetesOperatorControlled(boolean isKubernetesOperatorControlled) {
+    this.isKubernetesOperatorControlled = isKubernetesOperatorControlled;
+    this.save();
+  }
+
+  public static final Finder<UUID, CustomerConfig> find = new Finder<>(CustomerConfig.class) {};
+
+  public static PagedList<CustomerConfig> getPagedList(
+      UUID customerUUID, NormalizedPaginationSpec normalized) {
+    ExpressionList<CustomerConfig> expr =
+        CustomerConfig.find.query().where().eq("customer_uuid", customerUUID);
+    String order = normalized.order();
+    String orderBy = String.format("coalesce(lower(name), '') %s, config_uuid %s", order, order);
+    return HandlerPagingSupport.getPagedList(expr, normalized, orderBy);
+  }
 
   public Map<String, String> dataAsMap() {
     ObjectMapper mapper = new ObjectMapper();
@@ -186,7 +216,7 @@ public class CustomerConfig extends Model {
   }
 
   public CustomerConfig unmaskAndSetData(ObjectNode data) {
-    this.setData(CommonUtils.unmaskJsonObject(this.getData(), data));
+    this.setData(CommonUtils.unmaskJsonObject(this.getData(), data, ARRAY_IDENTITY_FIELDS));
     return this;
   }
 
@@ -276,6 +306,11 @@ public class CustomerConfig extends Model {
     return getConfigs(customerUUIDs, ConfigType.ALERTS, ALERTS_PREFERENCES);
   }
 
+  /** Returns the alert configs of all customers. */
+  public static List<CustomerConfig> getAllAlertConfigs() {
+    return getConfigs(ConfigType.ALERTS, ALERTS_PREFERENCES);
+  }
+
   public static CustomerConfig getSmtpConfig(UUID customerUUID) {
     return getConfig(customerUUID, ConfigType.ALERTS, SMTP_INFO);
   }
@@ -284,14 +319,17 @@ public class CustomerConfig extends Model {
     return getConfig(customerUUID, ConfigType.PASSWORD_POLICY, PASSWORD_POLICY);
   }
 
+  private static ExpressionList<CustomerConfig> configsQuery(ConfigType type, String name) {
+    return CustomerConfig.find.query().where().eq("type", type.toString()).eq("name", name);
+  }
+
   public static CustomerConfig getConfig(UUID customerUUID, ConfigType type, String name) {
-    return CustomerConfig.find
-        .query()
-        .where()
-        .eq("customer_uuid", customerUUID)
-        .eq("type", type.toString())
-        .eq("name", name)
-        .findOne();
+    return configsQuery(type, name).eq("customer_uuid", customerUUID).findOne();
+  }
+
+  /** Returns the configs of the given type and name of all customers. */
+  public static List<CustomerConfig> getConfigs(ConfigType type, String name) {
+    return configsQuery(type, name).findList();
   }
 
   public static List<CustomerConfig> getConfigs(
@@ -299,13 +337,7 @@ public class CustomerConfig extends Model {
     if (CollectionUtils.isEmpty(customerUUIDs)) {
       return Collections.emptyList();
     }
-    return CustomerConfig.find
-        .query()
-        .where()
-        .in("customer_uuid", customerUUIDs)
-        .eq("type", type.toString())
-        .eq("name", name)
-        .findList();
+    return configsQuery(type, name).in("customer_uuid", customerUUIDs).findList();
   }
 
   public static List<CustomerConfig> getAllStorageConfigsQueuedForDeletion(UUID customerUUID) {
@@ -409,6 +441,8 @@ public class CustomerConfig extends Model {
         return CustomerConfigStorageAzureData.class;
       } else if (NAME_NFS.equals(name)) {
         return CustomerConfigStorageNFSData.class;
+      } else if (NAME_OCI.equals(name)) {
+        return CustomerConfigStorageOCIData.class;
       }
     } else if (type == ConfigType.ALERTS) {
       if (ALERTS_PREFERENCES.equals(name)) {

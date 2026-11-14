@@ -28,17 +28,18 @@ public class TestPgRegressMisc extends BasePgRegressTest {
   protected Map<String, String> getMasterFlags() {
     Map<String, String> flagMap = super.getMasterFlags();
     flagMap.put("TEST_sequential_colocation_ids", "true");
+    toggleDDLMode(flagMap, /* useLegacy */ false);
     return flagMap;
   }
 
   @Override
   protected Map<String, String> getTServerFlags() {
     Map<String, String> flagMap = super.getTServerFlags();
-    // TODO(28543): Remove once transactional ddl is enabled by default.
-    flagMap.put("ysql_yb_ddl_transaction_block_enabled", "true");
-    flagMap.put("allowed_preview_flags_csv", "ysql_yb_ddl_transaction_block_enabled");
     // (Auto-Analyze #28057) Query plans change after enabling auto analyze.
     flagMap.put("ysql_enable_auto_analyze", "false");
+    // The schedule runs DDL inside a transaction block and its expected output assumes the DDL
+    // is part of that transaction, so it needs the new DDL mode in every build type.
+    toggleDDLMode(flagMap, /* useLegacy */ false);
     flagMap.put("ysql_enable_profile", "true");
     return flagMap;
   }
@@ -79,6 +80,11 @@ public class TestPgRegressMisc extends BasePgRegressTest {
 
   @Test
   public void testPgRegressMiscSerial5() throws Exception {
+    // This test requires all queries to run on same backend with conn mgr
+    // otherwise on new backends there are catalog requests which causes a
+    // mismatch in the number of RPCs, leading to a difference in EXPLAIN
+    // output.
+    setConnMgrWarmupModeAndRestartCluster(ConnectionManagerWarmupMode.NONE);
     runPgRegressTest("yb_misc_serial5_schedule");
   }
 
@@ -89,7 +95,7 @@ public class TestPgRegressMisc extends BasePgRegressTest {
         Collections.emptyMap(),
         Collections.singletonMap(
             "ysql_pg_conf_csv",
-            "yb_make_all_ddl_statements_incrementing=true"
+            "yb_test_make_all_ddl_statements_incrementing=true"
         )
     );
     runPgRegressTest("yb_misc_catalog_version_increment_schedule");

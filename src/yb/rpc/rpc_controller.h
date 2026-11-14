@@ -157,6 +157,7 @@ class RpcController {
   int32_t call_id() const;
 
   CallResponsePtr response() const;
+  RefCntBuffer data_holder() const;
 
   Result<CallResponsePtr> CheckedResponse() const;
 
@@ -168,9 +169,23 @@ class RpcController {
   // to reproduce the stuck RPC scenario seen in production.
   void TEST_force_stuck_outbound_call() { TEST_disable_outbound_call_response_processing = true; }
 
+  void set_pool_tag(ThreadPoolTag pool_tag) { pool_tag_ = pool_tag; }
+
+  ThreadPoolTag pool_tag() const { return pool_tag_; }
+
+  // Lets the next local call time out at its deadline instead of waiting for the handler.
+  // The handler could still use the request and response after that, so holder must keep them
+  // alive. The call releases holder when the handler responds.
+  void set_local_call_buffers_holder(std::shared_ptr<void> holder) {
+    local_call_buffers_holder_ = std::move(holder);
+  }
+
  private:
   friend class OutboundCall;
   friend class Proxy;
+
+  // Same as finished(), but must be called while holding lock_.
+  bool FinishedUnlocked() const;
 
   MonoDelta timeout_;
 
@@ -183,6 +198,11 @@ class RpcController {
 
   std::unique_ptr<Sidecars> outbound_sidecars_;
   bool TEST_disable_outbound_call_response_processing = false;
+
+  ThreadPoolTag pool_tag_ = 0;
+
+  // Taken by the next call, so it does not stay referenced from the controller.
+  std::shared_ptr<void> local_call_buffers_holder_;
 
   DISALLOW_COPY_AND_ASSIGN(RpcController);
 };

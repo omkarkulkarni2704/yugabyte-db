@@ -25,11 +25,14 @@
 #include "yb/common/hybrid_time.h"
 #include "yb/common/ql_datatype.h"
 
+#include "yb/dockv/decode_policy.h"
 #include "yb/dockv/dockv_fwd.h"
 
 #include "yb/gutil/integral_types.h"
+
 #include "yb/util/algorithm_util.h"
 #include "yb/util/kv_util.h"
+#include "yb/util/memory/arena_fwd.h"
 #include "yb/util/net/inetaddress.h"
 #include "yb/util/slice.h"
 #include "yb/util/strongly_typed_bool.h"
@@ -39,7 +42,6 @@
 namespace yb::dockv {
 
 class KeyEntryValue;
-using FrozenContainer = KeyEntryValues;
 
 enum class SystemColumnIds : ColumnIdRep {
   kLivenessColumn = 0  // Stores the TTL for QL rows inserted using an INSERT statement.
@@ -87,8 +89,14 @@ class KeyEntryValue {
 
   // Decodes a primitive value from the given slice representing a RocksDB key in our key encoding
   // format and consumes a prefix of the slice.
+  // The template versions report failure according to DecodePolicy<kDescribeErrors>.
+  template <bool kDescribeErrors>
+  static typename DecodePolicy<kDescribeErrors>::StatusType DecodeKey(
+      Slice* slice, KeyEntryValue* out);
   static Status DecodeKey(Slice* slice, KeyEntryValue* out);
 
+  template <bool kDescribeErrors>
+  typename DecodePolicy<kDescribeErrors>::StatusType DecodeFromKey(Slice* slice);
   Status DecodeFromKey(Slice* slice);
   static Result<KeyEntryValue> FullyDecodeFromKey(const Slice& slice);
 
@@ -109,6 +117,7 @@ class KeyEntryValue {
   bool IsDecimal() const;
   bool IsVarInt() const;
   bool IsTimestamp() const;
+  bool IsHybridTime() const;
 
   const std::string& GetString() const;
   uint16_t GetUInt16Hash() const;
@@ -126,6 +135,7 @@ class KeyEntryValue {
   const std::string& GetVarInt() const;
   Timestamp GetTimestamp() const;
   const FrozenContainer& GetFrozen() const;
+  const DocHybridTime& GetHybridTime() const;
 
   static KeyEntryValue NullValue(SortingType sorting_type);
 
@@ -243,5 +253,43 @@ inline KeyEntryValues MakeKeyEntryValues(T... args) {
   AppendKeyEntryValues(&v, args...);
   return v;
 }
+
+struct KeyEntryValueFactory {
+  using ResultType = KeyEntryValue;
+
+  KeyEntryValue operator()(dockv::KeyEntryType type) const {
+    return dockv::KeyEntryValue(type);
+  }
+
+  KeyEntryValue operator()(const QLValuePB& value, SortingType sorting_type) const {
+    return dockv::KeyEntryValue::FromQLValuePBForKey(value, sorting_type);
+  }
+
+  KeyEntryValue operator()(const LWQLValuePB& value, SortingType sorting_type) const {
+    return dockv::KeyEntryValue::FromQLValuePBForKey(value, sorting_type);
+  }
+};
+
+Slice EncodedKeyEntryValue(Arena& arena, const QLValuePB& pb, SortingType sorting_type);
+Slice EncodedKeyEntryValue(Arena& arena, const LWQLValuePB& pb, SortingType sorting_type);
+Slice EncodedHashCode(Arena& arena, uint16_t val);
+
+struct KeyEntryValueAsSliceFactory {
+  using ResultType = Slice;
+
+  Slice operator()(dockv::KeyEntryType type) const;
+
+  Slice operator()(const QLValuePB& pb, SortingType sorting_type) const {
+    return EncodedKeyEntryValue(arena, pb, sorting_type);
+  }
+
+  Slice operator()(const LWQLValuePB& pb, SortingType sorting_type) const {
+    return EncodedKeyEntryValue(arena, pb, sorting_type);
+  }
+
+  Arena& arena;
+};
+
+std::vector<Slice> TEST_KeyEntryValuesToSlices(Arena& arena, const KeyEntryValues& values);
 
 }  // namespace yb::dockv

@@ -7,14 +7,14 @@ type: indexpage
 breadcrumbDisable: true
 ---
 
-YugabyteDB is an open source PostgreSQL-compatible distributed database for cloud native apps. Resilient, scalable, and flexible, it can be deployed across public and private clouds as well as in Kubernetes environments.
+The AI-ready, multi-modal, distributed PostgreSQL database for cloud-native apps. Resilient, scalable, flexible, and 100% open source. Deploy YugabyteDB across public and private clouds, as well as in Kubernetes environments.
 
 {{< sections/2-boxes >}}
   {{< sections/bottom-image-box
     title="Get started locally on your laptop"
     description="Download and install YugabyteDB on your laptop, create a cluster, and build a sample application."
     buttonText="Quick Start"
-    buttonUrl="/preview/quick-start/macos/"
+    buttonUrl="/stable/quick-start/macos/"
     imageAlt="Locally Laptop" imageUrl="/images/homepage/locally-laptop.svg"
   >}}
 
@@ -22,33 +22,33 @@ YugabyteDB is an open source PostgreSQL-compatible distributed database for clou
     title="Explore distributed SQL"
     description="Explore the features of distributed SQL, with examples."
     buttonText="Explore"
-    buttonUrl="/preview/explore/"
+    buttonUrl="explore/"
     imageAlt="Yugabyte cloud" imageUrl="/images/homepage/yugabyte-in-cloud.svg"
   >}}
 {{< /sections/2-boxes >}}
 
-## Develop for YugabyteDB
+## Operations
 
 {{< sections/3-boxes>}}
   {{< sections/3-box-card
-    title="Build a Hello World application"
-    description="Use your favorite programming language to build an application that connects to a YugabyteDB cluster."
-    buttonText="Build"
-    buttonUrl="/preview/develop/tutorials/build-apps/"
+    title="Deploy YugabyteDB"
+    description="Deploy to the public cloud, a private data center, or Kubernetes."
+    buttonText="Deploy"
+    buttonUrl="deploy/"
   >}}
 
   {{< sections/3-box-card
-    title="Connect using drivers and ORMs"
-    description="Connect applications to your database using familiar third-party divers and ORMs and YugabyteDB Smart Drivers."
-    buttonText="Connect"
-    buttonUrl="/preview/develop/drivers-orms/"
+    title="Add advanced capabilities"
+    description="Set up change data capture, built-in connection pooling, PostgreSQL extensions, and more."
+    buttonText="Add"
+    buttonUrl="additional-features/"
   >}}
 
   {{< sections/3-box-card
-    title="Use familiar APIs"
-    description="Get up to speed quickly using YugabyteDB's PostgreSQL-compatible YSQL and Cassandra-based YCQL APIs."
-    buttonText="Develop"
-    buttonUrl="/preview/api/"
+    title="Manage your deployment"
+    description="Back up, scale, and upgrade your deployment."
+    buttonText="Manage"
+    buttonUrl="manage/"
   >}}
 
 {{< /sections/3-boxes >}}
@@ -60,21 +60,21 @@ YugabyteDB is an open source PostgreSQL-compatible distributed database for clou
     title="Architecture"
     description="Learn how YugabyteDB achieves consistency and high availability."
     buttonText="Learn More"
-    buttonUrl="/preview/architecture/"
+    buttonUrl="/stable/architecture/"
   >}}
 
   {{< sections/3-box-card
     title="Secure"
     description="Secure YugabyteDB with authentication, authorization, and encryption."
     buttonText="Secure"
-    buttonUrl="/preview/secure/"
+    buttonUrl="/stable/secure/"
   >}}
 
   {{< sections/3-box-card
     title="Configure"
     description="Configure core database services."
     buttonText="Configure"
-    buttonUrl="/preview/reference/configuration/"
+    buttonUrl="/stable/reference/configuration/"
   >}}
 
 {{< /sections/3-boxes >}}

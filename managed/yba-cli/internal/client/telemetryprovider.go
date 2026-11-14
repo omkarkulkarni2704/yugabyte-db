@@ -10,31 +10,47 @@ import (
 	"net/http"
 
 	ybaclient "github.com/yugabyte/platform-go-client"
+	ybav2client "github.com/yugabyte/platform-go-client/v2"
 	"github.com/yugabyte/yugabyte-db/managed/yba-cli/cmd/util"
 )
 
 // ListAllTelemetryProviders fetches list of telemetry providers associated with the customer
-func (a *AuthAPIClient) ListAllTelemetryProviders() ybaclient.TelemetryProviderApiApiListAllTelemetryProvidersRequest {
-	return a.APIClient.TelemetryProviderApi.ListAllTelemetryProviders(a.ctx, a.CustomerUUID)
+func (a *AuthAPIClient) ListAllTelemetryProviders() ybaclient.TelemetryProviderAPIListAllTelemetryProvidersRequest {
+	return a.APIClient.TelemetryProviderAPI.ListAllTelemetryProviders(a.ctx, a.CustomerUUID)
 }
 
 // GetTelemetryProvider fetches telemetry provider associated with the customer and telemetryProviderUUID
 func (a *AuthAPIClient) GetTelemetryProvider(
 	tpUUID string,
-) ybaclient.TelemetryProviderApiApiGetTelemetryProviderRequest {
-	return a.APIClient.TelemetryProviderApi.GetTelemetryProvider(a.ctx, a.CustomerUUID, tpUUID)
+) ybaclient.TelemetryProviderAPIGetTelemetryProviderRequest {
+	return a.APIClient.TelemetryProviderAPI.GetTelemetryProvider(a.ctx, a.CustomerUUID, tpUUID)
 }
 
 // CreateTelemetry calls the create telemetry provider API
-func (a *AuthAPIClient) CreateTelemetry() ybaclient.TelemetryProviderApiApiCreateTelemetryRequest {
-	return a.APIClient.TelemetryProviderApi.CreateTelemetry(a.ctx, a.CustomerUUID)
+func (a *AuthAPIClient) CreateTelemetry() ybaclient.TelemetryProviderAPICreateTelemetryRequest {
+	return a.APIClient.TelemetryProviderAPI.CreateTelemetry(a.ctx, a.CustomerUUID)
 }
 
 // DeleteTelemetryProvider deletes telemetry provider associated with the telemetryProviderUUID
 func (a *AuthAPIClient) DeleteTelemetryProvider(
 	tpUUID string,
-) ybaclient.TelemetryProviderApiApiDeleteTelemetryProviderRequest {
-	return a.APIClient.TelemetryProviderApi.DeleteTelemetryProvider(a.ctx, a.CustomerUUID, tpUUID)
+) ybaclient.TelemetryProviderAPIDeleteTelemetryProviderRequest {
+	return a.APIClient.TelemetryProviderAPI.DeleteTelemetryProvider(a.ctx, a.CustomerUUID, tpUUID)
+}
+
+// ListTelemetryProviderTypes fetches the provider types this YBA supports, along with
+// whether each is allowed for logs and for metrics. v2 API.
+func (a *AuthAPIClient) ListTelemetryProviderTypes() ybav2client.TelemetryProviderAPIListTelemetryProviderTypesRequest {
+	return a.APIv2Client.TelemetryProviderAPI.ListTelemetryProviderTypes(a.ctx, a.CustomerUUID)
+}
+
+// TelemetryProviderTypesYBAVersionCheck checks if the telemetry provider types API can be used
+func (a *AuthAPIClient) TelemetryProviderTypesYBAVersionCheck() (bool, string, error) {
+	allowedVersions := YBAMinimumVersion{
+		Stable:  util.YBAAllowTelemetryProviderTypesMinStableVersion,
+		Preview: util.YBAAllowTelemetryProviderTypesMinPreviewVersion,
+	}
+	return a.CheckValidYBAVersion(allowedVersions)
 }
 
 // TelemetryProviderYBAVersionCheck checks if the new TelemetryProvider management API can be used

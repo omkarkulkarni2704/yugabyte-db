@@ -7,6 +7,8 @@
  * Scalable PostgreSQL connection pooler.
  */
 
+extern od_keyword_t yb_od_alter_guc_adoption_strategy_keywords[];
+
 extern int od_config_reader_import(od_config_t *, od_rules_t *, od_error_t *,
 				   od_extention_t *, od_global_t *,
 				   od_hba_rules_t *, char *);
@@ -16,6 +18,7 @@ extern void yb_read_conf_from_env_var(od_rules_t *, od_config_t *,
 
 #define OD_READER_ERROR_MAX_LEN 1 << 8
 
+__attribute__((format(printf, 3, 4)))
 static inline void od_config_reader_error(od_config_reader_t *reader,
 					  od_token_t *token, char *fmt, ...)
 {

@@ -14,13 +14,14 @@
 #include "yb/dockv/doc_path.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/util/format.h"
 
 using std::string;
 
 namespace yb::dockv {
 
 std::string DocPath::ToString() const {
-  return strings::Substitute("DocPath($0, $1)",
+  return Format("DocPath($0, $1)",
       BestEffortDocDBKeyToStr(encoded_doc_key_), rocksdb::VectorToString(subkeys_));
 }
 
@@ -32,7 +33,7 @@ void DocPath::AddSubKey(KeyEntryValue&& subkey) {
   subkeys_.emplace_back(std::move(subkey));
 }
 
-DocPath DocPath::DocPathFromRedisKey(uint16_t hash, const string& key, const string& subkey) {
+DocPath DocPath::DocPathFromRedisKey(uint16_t hash, std::string_view key, std::string_view subkey) {
   DocPath doc_path(DocKey::FromRedisKey(hash, key).Encode());
   if (!subkey.empty()) {
     doc_path.AddSubKey(KeyEntryValue(subkey));

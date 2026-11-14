@@ -12,22 +12,35 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static play.mvc.Http.Status.BAD_REQUEST;
 
 import com.cronutils.utils.StringUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableMap;
+import com.yugabyte.yw.cloud.PublicCloudConstants.Architecture;
+import com.yugabyte.yw.commissioner.Common.CloudType;
+import com.yugabyte.yw.common.config.GlobalConfKeys;
+import com.yugabyte.yw.common.config.ProviderConfKeys;
+import com.yugabyte.yw.common.config.RuntimeConfGetter;
 import com.yugabyte.yw.common.utils.FileUtils;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.Cluster;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.ClusterType;
 import com.yugabyte.yw.forms.UniverseDefinitionTaskParams.UserIntent;
+import com.yugabyte.yw.models.AttachDetachSpec;
 import com.yugabyte.yw.models.Customer;
+import com.yugabyte.yw.models.Provider;
+import com.yugabyte.yw.models.ProviderDetails;
 import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.Users;
+import com.yugabyte.yw.models.helpers.CloudSpecificInfo;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
+import com.yugabyte.yw.models.helpers.provider.OnPremCloudInfo;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +49,7 @@ import java.text.SimpleDateFormat;
 import java.time.Duration;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -421,6 +435,42 @@ public class UtilTest extends FakeDBApplication {
   }
 
   @Test
+  public void testYsqlRedactionOfUnterminatedQuotedAndLowercasePasswords() {
+    assertEquals(
+        "CREATE USER u PASSWORD REDACTED", Util.redactYsqlQuery("CREATE USER u PASSWORD 'p@ss'"));
+    assertEquals(
+        "ALTER USER u PASSWORD REDACTED; SELECT 1;",
+        Util.redactYsqlQuery("ALTER USER u PASSWORD 'a'';b'; SELECT 1;"));
+    assertEquals(
+        "create user u PASSWORD REDACTED", Util.redactYsqlQuery("create user u password 'x y'"));
+    // The shape NodeUniverseManager logs: the query inside ysqlsh -c "...", $ escaped for bash.
+    assertEquals(
+        "ysqlsh -d 'yugabyte' -c \"CREATE USER s PASSWORD REDACTED\"",
+        Util.redactYsqlQuery("ysqlsh -d 'yugabyte' -c \"CREATE USER s PASSWORD 'Up1\\$ ''q'\""));
+    // Older '"'"'-escaped form with a quote inside the password.
+    assertEquals(
+        "ALTER USER u PASSWORD REDACTED; SELECT 1;",
+        Util.redactYsqlQuery("ALTER USER u PASSWORD '\"'\"'a'\"'\"''\"'\"'b'\"'\"'; SELECT 1;"));
+  }
+
+  @Test
+  public void testYsqlRedactionOfDoubledQuotedPasswords() {
+    // ManageCatalogUpgradeSuperUser writes the password inside a format() string.
+    assertEquals(
+        "EXECUTE format('CREATE ROLE r WITH LOGIN PASSWORD REDACTED VALID UNTIL ''%s'';', time);",
+        Util.redactYsqlQuery(
+            "EXECUTE format('CREATE ROLE r WITH LOGIN PASSWORD ''Ab1!@^*zQ9'' VALID UNTIL"
+                + " ''%s'';', time);"));
+    assertEquals(
+        "EXECUTE format('ALTER ROLE r PASSWORD REDACTED');",
+        Util.redactYsqlQuery("EXECUTE format('ALTER ROLE r PASSWORD ''Ab1!@^*zQ9''');"));
+    // A plain password that starts with two quotes is not a doubled literal.
+    assertEquals(
+        "ALTER USER u WITH PASSWORD REDACTED; SELECT 1;",
+        Util.redactYsqlQuery("ALTER USER u WITH PASSWORD '''''Secret1'; SELECT 1;"));
+  }
+
+  @Test
   @Parameters({
     "3ns, 3",
     "2us, 2000",
@@ -522,5 +572,625 @@ public class UtilTest extends FakeDBApplication {
     // Empty containers like array and object remain as it is
     JsonNode emptyContainers = Util.convertStringToJson("{\"no\": {}, \"na\": []}");
     assertEquals(emptyContainers, Util.addJsonPathToLeafNodes(emptyContainers));
+  }
+
+  @Test
+  public void testIsUniverseOwner_MatchingUUIDs() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    UUID currentYwUuid = UUID.randomUUID();
+    UUID storedYwUuid = currentYwUuid; // Same UUID
+
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(storedYwUuid);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    assertTrue(
+        "Should return true when UUIDs match",
+        Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter));
+  }
+
+  @Test
+  public void testIsUniverseOwner_DifferentUUIDs() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    UUID currentYwUuid = UUID.randomUUID();
+    UUID storedYwUuid = UUID.randomUUID(); // Different UUID
+
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(storedYwUuid);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    assertFalse(
+        "Should return false when UUIDs don't match",
+        Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter));
+  }
+
+  @Test
+  public void testIsUniverseOwner_NullCurrentYwUuid() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    when(configHelper.getYugawareUUID()).thenReturn(null);
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Should throw exception when current YW UUID is null",
+            PlatformServiceException.class,
+            () -> Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter));
+
+    assertTrue(
+        "Exception should mention UUID not found",
+        exception.getMessage().contains("Current YugabyteDB Anywhere UUID not found"));
+  }
+
+  @Test
+  public void testIsUniverseOwner_NullStoredYwUuid() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    UUID currentYwUuid = UUID.randomUUID();
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+    when(universe.getName()).thenReturn("test-universe");
+
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(null);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    // When stored UUID is null (YCQL-only universe), assume owned and return true
+    assertTrue(
+        "Should return true when stored YW UUID is null (YCQL-only universe, skip validation)",
+        Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter));
+  }
+
+  @Test
+  public void testGetStoredYwUuid_ValidResponse() {
+    Universe universe = mock(Universe.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    UUID expectedUuid = UUID.randomUUID();
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(expectedUuid);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    UUID result = Util.getStoredYwUuid(universe, ysqlQueryExecutor, confGetter);
+
+    assertEquals("Should return the UUID from consistency info", expectedUuid, result);
+  }
+
+  @Test
+  public void testGetStoredYwUuid_NullConsistencyInfo() {
+    Universe universe = mock(Universe.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    when(universe.getName()).thenReturn("test-universe");
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(null);
+
+    // When consistency info is null (e.g., YCQL-only universe), should return null gracefully
+    UUID result = Util.getStoredYwUuid(universe, ysqlQueryExecutor, confGetter);
+    assertNull("Should return null when consistency info is null (YCQL-only universe)", result);
+  }
+
+  @Test
+  public void testGetStoredYwUuid_ExceptionThrown() {
+    Universe universe = mock(Universe.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    when(universe.getName()).thenReturn("test-universe");
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class)))
+        .thenThrow(new RuntimeException("Database error"));
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Should throw PlatformServiceException when query fails",
+            PlatformServiceException.class,
+            () -> Util.getStoredYwUuid(universe, ysqlQueryExecutor, confGetter));
+
+    assertTrue(
+        "Exception should mention error querying YW UUID",
+        exception.getMessage().contains("Error querying YW UUID"));
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_DetachedUniverse() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = true;
+
+    // Set up primary cluster with valid version to ensure validation runs
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2024.2.0.0-b1"; // Valid version for attach/detach
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Should throw exception for detached universe",
+            PlatformServiceException.class,
+            () ->
+                Util.validateUniverseOwnershipAndNotDetached(
+                    universe, configHelper, ysqlQueryExecutor, confGetter));
+
+    assertTrue(
+        "Exception should mention detached universe",
+        exception.getMessage().contains("is detached"));
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_NotOwner() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = false;
+
+    // Set up primary cluster with valid version to ensure validation runs
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2024.2.0.0-b1"; // Valid version for attach/detach
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    UUID currentYwUuid = UUID.randomUUID();
+    UUID storedYwUuid = UUID.randomUUID(); // Different UUID
+
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(storedYwUuid);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Should throw exception when not owner",
+            PlatformServiceException.class,
+            () ->
+                Util.validateUniverseOwnershipAndNotDetached(
+                    universe, configHelper, ysqlQueryExecutor, confGetter));
+
+    assertTrue(
+        "Exception should mention different YBA instance",
+        exception.getMessage().contains("belongs to different YugabyteDB Anywhere instance"));
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_ValidOwner() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = false;
+
+    // Set up primary cluster with valid version to ensure validation runs
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2024.2.0.0-b1"; // Valid version for attach/detach
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    UUID currentYwUuid = UUID.randomUUID();
+    UUID storedYwUuid = currentYwUuid; // Same UUID
+
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(storedYwUuid);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    // Should not throw any exception
+    Util.validateUniverseOwnershipAndNotDetached(
+        universe, configHelper, ysqlQueryExecutor, confGetter);
+  }
+
+  @Test
+  public void testIsUniverseOwner_DetachedUniverseUuid() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    UUID currentYwUuid = UUID.randomUUID();
+    when(configHelper.getYugawareUUID()).thenReturn(currentYwUuid);
+    when(universe.getName()).thenReturn("test-universe");
+
+    // Stored UUID is DETACHED_UNIVERSE_UUID (orphaned universe)
+    YsqlQueryExecutor.ConsistencyInfoResp consistencyInfo =
+        mock(YsqlQueryExecutor.ConsistencyInfoResp.class);
+    when(consistencyInfo.getYwUUID()).thenReturn(AttachDetachSpec.DETACHED_UNIVERSE_UUID);
+    when(ysqlQueryExecutor.getConsistencyInfo(any(Universe.class))).thenReturn(consistencyInfo);
+
+    PlatformServiceException exception =
+        assertThrows(
+            "Should throw exception for orphaned universe (DETACHED_UNIVERSE_UUID)",
+            PlatformServiceException.class,
+            () -> Util.isUniverseOwner(universe, configHelper, ysqlQueryExecutor, confGetter));
+
+    assertTrue(
+        "Exception should mention orphaned universe",
+        exception.getMessage().contains("has no owner")
+            && exception.getMessage().contains("orphaned"));
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_OldDbVersion() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = false;
+
+    // Set up universe with old DB version (before attach/detach support)
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2.18.0.0-b1"; // Old version
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    // Should not throw - validation should be skipped for old versions
+    Util.validateUniverseOwnershipAndNotDetached(
+        universe, configHelper, ysqlQueryExecutor, confGetter);
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_NullDbVersion() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = false;
+
+    // Set up universe with null DB version
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = null; // Null version
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    // Should not throw - validation should be skipped for null versions
+    Util.validateUniverseOwnershipAndNotDetached(
+        universe, configHelper, ysqlQueryExecutor, confGetter);
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_YcqlOnlyUniverse() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature enabled
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(true);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = false;
+
+    // Set up YCQL-only universe (YSQL disabled)
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2024.2.0.0-b1"; // Valid version
+    userIntent.enableYSQL = false; // YCQL-only
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    // Mock configHelper to return a valid UUID (needed if validation progresses to isUniverseOwner)
+    when(configHelper.getYugawareUUID()).thenReturn(UUID.randomUUID());
+
+    // Should not throw - validation should be skipped for YCQL-only universes
+    Util.validateUniverseOwnershipAndNotDetached(
+        universe, configHelper, ysqlQueryExecutor, confGetter);
+  }
+
+  @Test
+  public void testvalidateUniverseOwnershipAndNotDetached_FeatureDisabled() {
+    Universe universe = mock(Universe.class);
+    ConfigHelper configHelper = mock(ConfigHelper.class);
+    YsqlQueryExecutor ysqlQueryExecutor = mock(YsqlQueryExecutor.class);
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+
+    // Mock attach/detach feature DISABLED
+    when(confGetter.getGlobalConf(GlobalConfKeys.attachDetachEnabled)).thenReturn(false);
+
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    taskParams.universeDetached = true;
+
+    // Set up universe with valid version
+    UniverseDefinitionTaskParams.UserIntent userIntent =
+        new UniverseDefinitionTaskParams.UserIntent();
+    userIntent.ybSoftwareVersion = "2024.2.0.0-b1";
+    taskParams.upsertPrimaryCluster(userIntent, null, null);
+
+    when(universe.getUniverseDetails()).thenReturn(taskParams);
+    when(universe.getName()).thenReturn("test-universe");
+
+    // validation should be skipped entirely when feature is disabled
+    Util.validateUniverseOwnershipAndNotDetached(
+        universe, configHelper, ysqlQueryExecutor, confGetter);
+  }
+
+  private static Provider buildProvider(CloudType cloudType, boolean enableMultiTenancy) {
+    Provider provider = mock(Provider.class);
+    ProviderDetails details = new ProviderDetails();
+    ProviderDetails.CloudInfo cloudInfo = new ProviderDetails.CloudInfo();
+    if (cloudType == CloudType.onprem) {
+      OnPremCloudInfo onpremInfo = new OnPremCloudInfo();
+      onpremInfo.enableMultiTenancy = enableMultiTenancy;
+      cloudInfo.onprem = onpremInfo;
+    }
+    details.setCloudInfo(cloudInfo);
+    when(provider.getDetails()).thenReturn(details);
+    when(provider.getCloudCode()).thenReturn(cloudType);
+    return provider;
+  }
+
+  private static UserIntent buildUserIntent(CloudType cloudType, boolean cpuCgroupConfigured) {
+    UserIntent userIntent = new UserIntent();
+    userIntent.providerType = cloudType;
+    userIntent.setCpuCgroupConfigured(cpuCgroupConfigured);
+    return userIntent;
+  }
+
+  @Test
+  public void testConfigureCgroup_alreadyConfigured_returnsTrue() {
+    // If the cluster is already marked as cgroup-configured, the method should
+    // short-circuit to true regardless of provider type or runtime config.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.aws, true);
+    Provider provider = buildProvider(CloudType.aws, false);
+
+    assertTrue(Util.configureCgroup(userIntent, provider, true, confGetter));
+    assertTrue(Util.configureCgroup(userIntent, provider, false, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_onpremWithMultiTenancyEnabled_returnsTrue() {
+    // On-prem providers with multi-tenancy enabled at the provider level should
+    // always get cgroup configured, regardless of the runtime flag.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.onprem, false);
+    Provider provider = buildProvider(CloudType.onprem, true);
+
+    assertTrue(Util.configureCgroup(userIntent, provider, true, confGetter));
+    assertTrue(Util.configureCgroup(userIntent, provider, false, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_onpremWithoutMultiTenancy_provisionFlagTrue_returnsFalse() {
+    // On-prem without multi-tenancy falls through to the runtime flag check when
+    // provisioning; if the provider scope flag is enabled, cgroup is configured.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.onprem, false);
+    Provider provider = buildProvider(CloudType.onprem, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(true);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, true, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_onpremWithoutMultiTenancy_provisionFlagFalse_returnsFalse() {
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.onprem, false);
+    Provider provider = buildProvider(CloudType.onprem, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(false);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, true, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_onpremNotForProvision_returnsFalse() {
+    // Outside the provisioning path the runtime flag is not consulted; the result
+    // defaults to false unless the universe is already cgroup-configured or the
+    // on-prem provider has multi-tenancy enabled.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.onprem, false);
+    Provider provider = buildProvider(CloudType.onprem, false);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, false, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_kubernetes_alwaysFalse() {
+    // Kubernetes providers never use the cgroup configuration path.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.kubernetes, false);
+    Provider provider = buildProvider(CloudType.kubernetes, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(true);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, true, confGetter));
+    assertFalse(Util.configureCgroup(userIntent, provider, false, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_aws_provisionFlagTrue_returnsTrue() {
+    // For public cloud providers during provisioning, the runtime flag controls
+    // whether cgroup is configured.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.aws, false);
+    Provider provider = buildProvider(CloudType.aws, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(true);
+
+    assertTrue(Util.configureCgroup(userIntent, provider, true, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_aws_provisionFlagFalse_returnsFalse() {
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.aws, false);
+    Provider provider = buildProvider(CloudType.aws, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(false);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, true, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_aws_notForProvision_returnsFalse() {
+    // Outside provisioning (e.g. ConfigureServer subtask path without override)
+    // the runtime flag is not consulted for public clouds either.
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.aws, false);
+    Provider provider = buildProvider(CloudType.aws, false);
+
+    assertFalse(Util.configureCgroup(userIntent, provider, false, confGetter));
+  }
+
+  @Test
+  public void testConfigureCgroup_gcp_provisionFlagTrue_returnsTrue() {
+    RuntimeConfGetter confGetter = mock(RuntimeConfGetter.class);
+    UserIntent userIntent = buildUserIntent(CloudType.gcp, false);
+    Provider provider = buildProvider(CloudType.gcp, false);
+    when(confGetter.getConfForScope(provider, ProviderConfKeys.enableCgroupConfiguration))
+        .thenReturn(true);
+
+    assertTrue(Util.configureCgroup(userIntent, provider, true, confGetter));
+  }
+
+  @Test
+  public void testGetPostgresCompatiblePassword() {
+    Set<String> passwords = new HashSet<>();
+    for (int i = 0; i < 500; i++) {
+      String password = Util.getPostgresCompatiblePassword();
+      assertEquals(Util.POSTGRES_PASSWORD_LENGTH, password.length());
+      assertFalse("contains '$$': " + password, password.contains("$$"));
+      assertFalse("contains '$': " + password, password.contains("$"));
+      for (char c : password.toCharArray()) {
+        assertTrue(
+            "unexpected char '" + c + "' in " + password,
+            Util.POSTGRES_PASSWORD_ALLOWED_CHARS.indexOf(c) >= 0);
+      }
+      passwords.add(password);
+    }
+    assertEquals(500, passwords.size());
+  }
+
+  @Test
+  public void testTaskParamsUpdater_sameArchAcrossProviders_succeeds() {
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    Util.TaskParamsUpdater updater = new Util.TaskParamsUpdater(taskParams);
+    Provider first = providerWithUuid(UUID.randomUUID());
+    Provider second = providerWithUuid(UUID.randomUUID());
+
+    updater.setArch(first, Architecture.x86_64);
+    updater.setArch(second, Architecture.x86_64);
+
+    assertEquals(Architecture.x86_64, taskParams.arch);
+  }
+
+  @Test
+  public void testTaskParamsUpdater_differentArchAcrossProviders_fails() {
+    UniverseDefinitionTaskParams taskParams = new UniverseDefinitionTaskParams();
+    Util.TaskParamsUpdater updater = new Util.TaskParamsUpdater(taskParams);
+    UUID firstUuid = UUID.randomUUID();
+    UUID secondUuid = UUID.randomUUID();
+    Provider first = providerWithUuid(firstUuid);
+    Provider second = providerWithUuid(secondUuid);
+
+    updater.setArch(first, Architecture.x86_64);
+    PlatformServiceException exception =
+        assertThrows(
+            PlatformServiceException.class, () -> updater.setArch(second, Architecture.aarch64));
+
+    assertEquals(BAD_REQUEST, exception.getHttpStatus());
+    assertTrue(exception.getMessage().contains("Architecture"));
+    assertTrue(exception.getMessage().contains(firstUuid + " has x86_64"));
+    assertTrue(exception.getMessage().contains(secondUuid + " has aarch64"));
+  }
+
+  private static Provider providerWithUuid(UUID uuid) {
+    Provider provider = mock(Provider.class);
+    when(provider.getUuid()).thenReturn(uuid);
+    return provider;
+  }
+
+  private static NodeDetails nodeWithIps(String privateIp, String secondaryPrivateIp) {
+    NodeDetails node = new NodeDetails();
+    node.cloudInfo = new CloudSpecificInfo();
+    node.cloudInfo.private_ip = privateIp;
+    node.cloudInfo.secondary_private_ip = secondaryPrivateIp;
+    return node;
+  }
+
+  @Test
+  public void testGetSecondaryToPrivateIps() {
+    NodeDetails noCloudInfo = new NodeDetails();
+    Map<String, String> ips =
+        Util.getSecondaryToPrivateIps(
+            List.of(
+                nodeWithIps("10.0.0.1", "192.168.0.1"),
+                nodeWithIps("10.0.0.2", "192.168.0.2"),
+                nodeWithIps("10.0.0.3", null),
+                nodeWithIps("10.0.0.4", "null"),
+                nodeWithIps("10.0.0.5", "10.0.0.5"),
+                nodeWithIps(null, "192.168.0.6"),
+                nodeWithIps("null", "192.168.0.7"),
+                nodeWithIps("10.0.0.8", ""),
+                noCloudInfo));
+    assertEquals(Map.of("192.168.0.1", "10.0.0.1", "192.168.0.2", "10.0.0.2"), ips);
   }
 }

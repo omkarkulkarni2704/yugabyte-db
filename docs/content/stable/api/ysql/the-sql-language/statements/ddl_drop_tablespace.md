@@ -7,6 +7,8 @@ menu:
   stable_api:
     identifier: ddl_drop_tablespace
     parent: statements
+aliases:
+  - /stable/api/ysql/commands/ddl_drop_tablespace/
 type: docs
 ---
 
@@ -41,4 +43,4 @@ See [Tablespaces](../../../../../explore/going-beyond-sql/tablespaces/) and [Row
 
 ## See also
 
-- [`CREATE TABLESPACE`](../ddl_create_tablespace)
+- [CREATE TABLESPACE](../ddl_create_tablespace)

@@ -13,8 +13,10 @@
 package org.yb.pgsql;
 
 import org.apache.commons.lang3.RandomUtils;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 import com.yugabyte.core.TransactionState;
 import com.yugabyte.util.PSQLException;
 import com.yugabyte.util.PSQLState;
@@ -23,7 +25,7 @@ import org.slf4j.LoggerFactory;
 import org.yb.minicluster.MiniYBClusterBuilder;
 import org.yb.util.RandomUtil;
 import org.yb.util.BuildTypeUtil;
-import org.yb.YBTestRunner;
+import org.yb.YBParameterizedTestRunner;
 
 import java.sql.Array;
 import java.sql.Connection;
@@ -47,10 +49,22 @@ import java.util.TreeMap;
 
 import static org.yb.AssertionWrappers.*;
 
-@RunWith(value=YBTestRunner.class)
+@RunWith(value = YBParameterizedTestRunner.class)
 public class TestPgTransactions extends BasePgSQLTest {
 
   private static final Logger LOG = LoggerFactory.getLogger(TestPgTransactions.class);
+  // Object locking, concurrent DDL and transactional DDL are enabled/ disabled together, per the
+  // cross-flag validators in common_flags.cc, so a single parameter drives all three.
+  private final boolean useLegacyDDLMode;
+
+  public TestPgTransactions(boolean useLegacyDDLMode) {
+    this.useLegacyDDLMode = useLegacyDDLMode;
+  }
+
+  @Parameterized.Parameters(name = "useLegacyDDLMode={0}")
+  public static List<Object[]> parameters() {
+    return Arrays.asList(new Object[]{true}, new Object[]{false});
+  }
 
   private static boolean isYBTransactionError(PSQLException ex) {
     // TODO: Refactor the function to check for specific error codes instead of checking multiple
@@ -82,7 +96,15 @@ public class TestPgTransactions extends BasePgSQLTest {
     appendToYsqlPgConf(flags, maxQueryLayerRetriesConf(2));
     // Auto Analyze makes testSerializableReadDelayWrite time out on a few build.
     flags.put("ysql_enable_auto_analyze", "false");
+    toggleDDLMode(flags, useLegacyDDLMode);
     return flags;
+  }
+
+  @Override
+  protected Map<String, String> getMasterFlags() {
+    Map<String, String> flagMap = super.getMasterFlags();
+    toggleDDLMode(flagMap, useLegacyDDLMode);
+    return flagMap;
   }
 
   @Override
@@ -1307,5 +1329,65 @@ public class TestPgTransactions extends BasePgSQLTest {
     );
 
     restartClusterWithFlags(Collections.emptyMap(), Collections.emptyMap());
+  }
+
+  // Test for #30739.
+  @Test
+  public void testCatalogSnapshotDoesNotCorruptReadPoint() throws Exception {
+    Assume.assumeTrue("This test requires concurrent DDL to be off", useLegacyDDLMode);
+
+    try (Statement setup = connection.createStatement()) {
+      setup.execute("CREATE TYPE test_mood AS ENUM ('sad', 'ok', 'happy')");
+      setup.execute("CREATE TABLE test (id INT PRIMARY KEY, val INT, " +
+                    "m test_mood DEFAULT 'happy')");
+      setup.execute("INSERT INTO test VALUES (1, 0, 'happy')");
+    }
+
+    AtomicBoolean stop = new AtomicBoolean(false);
+    AtomicBoolean writerFailed = new AtomicBoolean(false);
+
+    Thread writer = new Thread(() -> {
+      try (Connection wConn = getConnectionBuilder().connect();
+           Statement wStmt = wConn.createStatement()) {
+        int i = 0;
+        while (!stop.get()) {
+          wStmt.execute(
+            String.format("UPDATE test SET val = %d WHERE id = 1", ++i));
+        }
+      } catch (Exception e) {
+        LOG.error("Writer thread failed", e);
+        writerFailed.set(true);
+      }
+    });
+    writer.start();
+
+    try {
+      try (Connection rConn = getConnectionBuilder().connect();
+           Statement rStmt = rConn.createStatement()) {
+        for (int attempt = 0; attempt < 20; attempt++) {
+          ResultSet rs = rStmt.executeQuery(
+              "SELECT t.val AS val_before, " +
+              "       (SELECT val FROM test WHERE id = t.id) AS val_after " +
+              "FROM test t " +
+              "WHERE t.id = 1 " +
+              "  AND pg_sleep(1) IS NOT NULL " +
+              "  AND enum_range(t.m) IS NOT NULL");
+          assertTrue(rs.next());
+          int valBefore = rs.getInt("val_before");
+          int valAfter = rs.getInt("val_after");
+          LOG.info("Attempt " + attempt + ": val_before=" + valBefore +
+                   ", val_after=" + valAfter);
+          assertEquals(
+              "Read point corrupted by GetCatalogSnapshot mid-statement: " +
+              "val_before=" + valBefore + " val_after=" + valAfter,
+              valBefore, valAfter);
+        }
+      }
+    } finally {
+      stop.set(true);
+      writer.join(5000);
+    }
+
+    assertFalse("Writer thread failed unexpectedly", writerFailed.get());
   }
 }

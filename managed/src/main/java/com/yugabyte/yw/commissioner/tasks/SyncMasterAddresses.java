@@ -39,7 +39,7 @@ public class SyncMasterAddresses extends UniverseDefinitionTaskBase {
               .filter(n -> n.autoSyncMasterAddrs)
               .collect(Collectors.toSet());
       Cluster primaryCluster = universe.getUniverseDetails().getPrimaryCluster();
-      if (primaryCluster.userIntent.providerType == CloudType.local) {
+      if (primaryCluster.userIntent.getAllCloudTypes().contains(CloudType.local)) {
         isLocalProvider = true;
         nonMasterNodes.stream().map(NodeDetails::getNodeName).forEach(n -> nodesToStop.add(n));
       } else {
@@ -89,6 +89,8 @@ public class SyncMasterAddresses extends UniverseDefinitionTaskBase {
               .collect(Collectors.toSet());
       createMasterAddressUpdateTask(
           universe, pendingMasters, pendingTservers, false /* ignore error */);
+      // Drop the master target from stopped stray masters. Best effort.
+      queueOtelCollectorConfigRewrite(nonMasterActiveNodes, true /* ignoreErrors */);
       createUpdateUniverseFieldsTask(u -> u.getNodes().forEach(n -> n.autoSyncMasterAddrs = false));
       createMarkUniverseUpdateSuccessTasks(universe.getUniverseUUID());
       getRunnableTask().runSubTasks();

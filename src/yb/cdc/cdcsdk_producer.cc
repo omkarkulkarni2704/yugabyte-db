@@ -12,6 +12,8 @@
 
 #include "yb/cdc/cdc_producer.h"
 
+#include <boost/algorithm/string/predicate.hpp>
+
 #include "yb/cdc/xrepl_stream_metadata.h"
 
 #include "yb/client/client.h"
@@ -19,21 +21,25 @@
 
 #include "yb/common/colocated_util.h"
 #include "yb/common/common_util.h"
+#include "yb/common/constants.h"
 #include "yb/common/opid.h"
 #include "yb/common/ql_type.h"
 #include "yb/common/schema_pbutil.h"
+#include "yb/common/transaction.h"
 
 #include "yb/consensus/consensus.h"
 #include "yb/consensus/consensus.messages.h"
 #include "yb/consensus/log_cache.h"
-#include "yb/consensus/replicate_msgs_holder.h"
 #include "yb/consensus/raft_consensus.h"
+#include "yb/consensus/replicate_msgs_holder.h"
 
+#include "yb/docdb/doc_read_context.h"
 #include "yb/docdb/doc_rowwise_iterator.h"
 #include "yb/docdb/docdb_util.h"
 #include "yb/docdb/docdb.h"
 
 #include "yb/dockv/doc_key.h"
+#include "yb/dockv/packed_row.h"
 #include "yb/dockv/packed_value.h"
 #include "yb/dockv/reader_projection.h"
 
@@ -41,9 +47,9 @@
 
 #include "yb/qlexpr/ql_expr.h"
 
+#include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_metadata.h"
 #include "yb/tablet/tablet_peer.h"
-#include "yb/tablet/tablet.h"
 #include "yb/tablet/tablet_types.pb.h"
 #include "yb/tablet/transaction_participant.h"
 
@@ -55,38 +61,35 @@
 
 using std::string;
 
-DEFINE_RUNTIME_int32(cdc_snapshot_batch_size, 250, "Batch size for the snapshot operation in CDC");
+DEPRECATE_FLAG(int32, cdc_snapshot_batch_size, "02_2026");
 
 DEFINE_RUNTIME_bool(stream_truncate_record, false, "Enable streaming of TRUNCATE record");
 
-DEFINE_RUNTIME_bool(
-    enable_single_record_update, true,
+DEFINE_RUNTIME_bool(enable_single_record_update, true,
     "Enable packing updates corresponding to a row in single CDC record");
 
-DEFINE_RUNTIME_bool(
-    cdc_populate_safepoint_record, true,
+DEFINE_RUNTIME_bool(cdc_populate_safepoint_record, true,
     "If 'true' we will also send a 'SAFEPOINT' record at the end of each GetChanges call.");
 
-DEFINE_NON_RUNTIME_bool(
-    cdc_enable_consistent_records, true,
+DEFINE_NON_RUNTIME_bool(cdc_enable_consistent_records, true,
     "If 'true' we will ensure that the records are order by the commit_time.");
 
-DEFINE_RUNTIME_uint64(
-    cdc_stream_records_threshold_size_bytes, 4_MB,
+DEFINE_RUNTIME_uint64(cdc_stream_records_threshold_size_bytes, 4_MB,
     "The threshold for the size of the response of a GetChanges call. The actual size may be a "
     "little higher than this value.");
 
-DEFINE_test_flag(
-    bool, cdc_snapshot_failure, false,
+DEFINE_RUNTIME_uint64(cdc_snapshot_records_threshold_size_bytes, 4_MB,
+    "The threshold for the size of the CDC snapshot GetChanges response. The actual size may be "
+    "slightly higher than this value.");
+
+DEFINE_test_flag(bool, cdc_snapshot_failure, false,
     "For testing only, When it is set to true, the CDC snapshot operation will fail.");
 
-DEFINE_RUNTIME_bool(
-    cdc_populate_end_markers_transactions, true,
+DEFINE_RUNTIME_bool(cdc_populate_end_markers_transactions, true,
     "If 'true', we will also send 'BEGIN' and 'COMMIT' records for both single shard and multi "
     "shard transactions");
 
-DEFINE_NON_RUNTIME_int64(
-    cdc_resolve_intent_lag_threshold_ms, 5 * 60 * 1000,
+DEFINE_NON_RUNTIME_int64(cdc_resolve_intent_lag_threshold_ms, 500,
     "The lag threshold in milli seconds between the hybrid time returned by "
     "GetMinStartHTRunningTxnsForCDCProducer and LeaderSafeTime, when we decide the "
     "ConsistentStreamSafeTime for CDCSDK by resolving all committed intetns");
@@ -102,12 +105,26 @@ DEFINE_RUNTIME_bool(cdc_send_null_before_image_if_not_exists,
                     false,
                     "When this flag is set to true, GetChanges will return a null before image if "
                     "it is not able to find one.");
+DEFINE_NON_RUNTIME_bool(cdc_enable_intra_transactional_before_image,
+                        false,
+                        "If 'true', before image is populated for the intra-transactional DMLs.");
+
+DEFINE_RUNTIME_bool(cdc_enable_savepoint_rollback_filtering, true,
+                    "If 'true', CDC streaming will filter out intents from aborted "
+                    "subtransactions (rolled-back savepoints). This prevents CDC consumers "
+                    "from receiving data that was never actually committed. This flag is only "
+                    "used for YSQL tables.");
+
+DEFINE_test_flag(bool, cdc_make_consistent_stream_safe_time_invalid, false,
+                 "When set to true, GetConsistentStreamSafeTime will always return invalid value. "
+                 "This simulates the scenario when a GetChanges call is being served during tablet "
+                 "shutdown.");
 
 DECLARE_bool(ysql_enable_packed_row);
 DECLARE_bool(ysql_yb_enable_replica_identity);
+DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
 
-namespace yb {
-namespace cdc {
+namespace yb::cdc {
 
 using consensus::ReplicateMsgPtr;
 using consensus::ReplicateMsgs;
@@ -116,6 +133,14 @@ using dockv::SchemaPackingStorage;
 
 namespace {
 YB_DEFINE_ENUM(OpType, (INSERT)(UPDATE)(DELETE));
+
+Result<bool> IsPackedRowUpdate(const dockv::ValueEntryType value_type, Slice value_slice) {
+  if (value_type != dockv::ValueEntryType::kPackedRowV2) {
+    return false;
+  }
+
+  return VERIFY_RESULT(dockv::ParsePackedRowV2Header(value_slice)).IsUpdate();
+}
 
 void SetOperation(RowMessage* row_message, OpType type, const Schema& schema) {
   switch (type) {
@@ -172,7 +197,7 @@ Status AddColumnToMap(
     if (!IsNull(ql_value) && col_schema.pg_type_oid() != 0 /*kInvalidOid*/) {
       RETURN_NOT_OK(docdb::SetValueFromQLBinaryWrapper(
           ql_value, col_schema.pg_type_oid(), enum_oid_label_map, composite_atts_map,
-          cdc_datum_message));
+          *cdc_datum_message));
     } else {
       cdc_datum_message->set_column_type(col_schema.pg_type_oid());
       cdc_datum_message->set_pg_type(col_schema.pg_type_oid());
@@ -498,8 +523,8 @@ Status PopulateBeforeImageForUpdateOp(
 }
 
 Status DoPopulateBeforeImage(
-    const tablet::TabletPeerPtr& tablet_peer, HybridTime read_time,
-    RowMessage* row_message, HybridTime cdc_sdk_safe_time,
+    const tablet::TabletPeerPtr& tablet_peer, const HybridTime& read_time,
+    const TransactionId& transaction_id, RowMessage* row_message, HybridTime cdc_sdk_safe_time,
     const EnumOidLabelMap& enum_oid_label_map,
     const CompositeAttsMap& composite_atts_map, CDCSDKRequestSource request_source,
     const dockv::SubDocKey& decoded_primary_key, const Schema& schema,
@@ -515,12 +540,33 @@ Status DoPopulateBeforeImage(
   auto docdb = tablet->doc_db();
   auto pending_op = tablet->CreateScopedRWOperationNotBlockingRocksDbShutdownStart();
 
-  const auto log_prefix = tablet->LogPrefix();
   auto doc_read_context = table_info->doc_read_context;
   dockv::ReaderProjection projection(schema);
+
+  // For before image reads, we need to read the state BEFORE the transaction's changes.
+  HybridTime actual_read_time = read_time.Decremented();
+
+  // Create proper transaction context with the given transaction_id
+  TransactionOperationContext txn_op_context;
+  if (!transaction_id.IsNil() && FLAGS_cdc_enable_intra_transactional_before_image) {
+    auto* txn_participant = tablet->transaction_participant();
+    if (txn_participant) {
+      txn_op_context = TransactionOperationContext(transaction_id, txn_participant);
+    } else {
+      return STATUS_FORMAT(
+          InternalError, "Transaction participant not found for transaction id: $0",
+          transaction_id);
+    }
+  }
+  auto read_operation_data = docdb::ReadOperationData::FromSingleReadTime(actual_read_time);
+  if (FLAGS_cdc_enable_intra_transactional_before_image) {
+    read_operation_data.read_time.in_txn_limit = actual_read_time;
+    read_operation_data.use_ht_file_filter = false;
+  }
+
   docdb::DocRowwiseIterator iter(
-      projection, *doc_read_context, TransactionOperationContext(), docdb,
-      docdb::ReadOperationData::FromSingleReadTime(read_time), pending_op);
+      projection, *doc_read_context, txn_op_context, docdb,
+      read_operation_data, pending_op);
   iter.SetSchema(schema);
 
   const dockv::DocKey& doc_key = decoded_primary_key.doc_key();
@@ -534,12 +580,12 @@ Status DoPopulateBeforeImage(
   // before image.
   auto result = VERIFY_RESULT(iter.FetchNext(&row));
   if (!result) {
-    if (cdc_sdk_safe_time > read_time) {
+    if (cdc_sdk_safe_time > actual_read_time) {
       return STATUS_FORMAT(
           InternalError,
           "Failed to get the beforeimage for tablet_id: $0 due to compaction, cdc_sdk_safe_time: "
           "$1, read_time: $2",
-          tablet_peer->tablet_id(), cdc_sdk_safe_time, read_time);
+          tablet_peer->tablet_id(), cdc_sdk_safe_time, actual_read_time);
     }
 
     if (FLAGS_cdc_send_null_before_image_if_not_exists) {
@@ -574,28 +620,32 @@ Status DoPopulateBeforeImage(
 
 template <class... Args>
 Status PopulateBeforeImage(
-    const tablet::TabletPeerPtr& tablet_peer, HybridTime commit_time, RowMessage* row_message,
+    const tablet::TabletPeerPtr& tablet_peer,
+    const HybridTime& read_time,
+    const TransactionId& transaction_id,
+    RowMessage* row_message,
     Args&&... args) {
   auto cdc_sdk_safe_time = tablet_peer->get_cdc_sdk_safe_time();
   VLOG(2) << "Get BeforeImage for tablet: " << tablet_peer->tablet_id()
-          << " with read time: " << commit_time
+          << " with read time: " << read_time
           << " cdc_sdk_safe_time: " << cdc_sdk_safe_time
           << " for change record type: " << row_message->op();
-  if (!commit_time) {
+  if (!read_time.is_valid()) {
+    LOG(WARNING) << "Read time is invalid for tablet: " << tablet_peer->tablet_id();
     return Status::OK();
   }
   auto status = DoPopulateBeforeImage(
-      tablet_peer, commit_time.Decremented(), row_message, cdc_sdk_safe_time,
+      tablet_peer, read_time, transaction_id, row_message, cdc_sdk_safe_time,
       std::forward<Args>(args)...);
   if (!status.ok()) {
     LOG(WARNING) << "Failed to get the BeforeImage for tablet: " << tablet_peer->tablet_id()
-                 << " with read time: " << commit_time
+                 << " with read time: " << read_time
                  << " for change record type: " << row_message->op()
                  << " row_message: " << row_message->DebugString()
                  << " with error status: " << status;
   } else {
     VLOG(2) << "Successfully got the BeforeImage for tablet: " << tablet_peer->tablet_id()
-            << " with read time: " << commit_time
+            << " with read time: " << read_time
             << " for change record type: " << row_message->op()
             << " row_message: " << row_message->DebugString();
   }
@@ -617,9 +667,13 @@ Result<size_t> DoPopulatePackedRows(
   for (size_t i = 0; i != packing.columns(); ++i) {
     auto column_value = decoder.FetchValue(i);
     const auto& column_data = packing.column_packing_data(i);
+    const ColumnSchema& col = VERIFY_RESULT(schema.column_by_id(column_data.id));
+    if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+        col.marked_for_deletion()) {
+      continue;
+    }
 
     auto pv = VERIFY_RESULT(UnpackPrimitiveValue(column_value, column_data.data_type));
-    const ColumnSchema& col = VERIFY_RESULT(schema.column_by_id(column_data.id));
     modified_columns->insert(col.name());
 
     if (column_value.IsNull()) {
@@ -630,7 +684,9 @@ Result<size_t> DoPopulatePackedRows(
     RETURN_NOT_OK(AddColumnToMap(
         tablet_peer, col, pv, enum_oid_label_map, composite_atts_map, request_source,
         row_message->add_new_tuple(), nullptr));
-    row_message->add_old_tuple();
+      if (row_message->op() == RowMessage_Op_INSERT) {
+        row_message->add_old_tuple();
+      }
   }
 
   return packing.columns();
@@ -709,8 +765,11 @@ void FillDDLInfo(
   }
 
   row_message->set_schema_version(schema_version);
-  // SchemaPB::pgschema_name is deprecated. See GHI: #12770.
-  row_message->set_pgschema_name(schema_pb.deprecated_pgschema_name());
+  // TODO(GHI#26196): Revist once the PR for removing deprecated_pg_schema_name is landed.
+  const auto& pgschema_name = current_schema_details.schema->SchemaName();
+  LOG_IF(DFATAL, pgschema_name.empty())
+      << "pgschema_name is empty for table " << table_id << " (" << table_name << ")";
+  row_message->set_pgschema_name(pgschema_name);
   CDCSDKTablePropertiesPB* cdc_sdk_table_properties_pb =
       row_message->mutable_schema()->mutable_tab_info();
 
@@ -803,10 +862,13 @@ bool IsColocatedTableQualifiedForStreaming(
 
 Result<CDCRecordType> GetRecordTypeForPopulatingBeforeImage(
     const StreamMetadata& metadata, const TableId& table_id) {
-  if (FLAGS_ysql_yb_enable_replica_identity && IsReplicationSlotStream(metadata)) {
+  // record_type is set only for gRPC streams without a replica_identity_map (legacy/backfilled/
+  // yb-admin). Logical and PG-syntax gRPC streams use replica_identity_map instead.
+  auto record_type = metadata.GetRecordType();
+  if (FLAGS_ysql_yb_enable_replica_identity && !record_type.has_value()) {
     auto replica_identity_map = metadata.GetReplicaIdentities();
     if (replica_identity_map.find(table_id) != replica_identity_map.end()) {
-      PgReplicaIdentity replica_identity = metadata.GetReplicaIdentities().at(table_id);
+      PgReplicaIdentity replica_identity = replica_identity_map.at(table_id);
       switch (replica_identity) {
         case PgReplicaIdentity::CHANGE:
           return CDCRecordType::CHANGE;
@@ -824,17 +886,27 @@ Result<CDCRecordType> GetRecordTypeForPopulatingBeforeImage(
       return STATUS_FORMAT(InternalError, "Replica Identity not found for table: $0", table_id);
     }
   } else {
-    return metadata.GetRecordType();
+    RSTATUS_DCHECK(
+        record_type.has_value(), InternalError,
+        "record_type must be set for a stream that does not use replica identities");
+    return *record_type;
   }
 }
 
-bool SchemaPackingStorageContainsVersion(
-    SchemaPackingStorage* schema_packing_storage, uint32_t schema_version) {
-  auto result = schema_packing_storage->GetPacking(schema_version);
-  if (!result.ok()) {
-    DCHECK(result.status().IsNotFound());
+// Copies the schema packing for the given schema version from the tablet metadata into
+// 'schema_packing_storage'.
+bool TryResolveSchemaPackingFromTabletMetadata(
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const TableId& table_id,
+    SchemaVersion version, SchemaPackingStorage* schema_packing_storage) {
+  auto table_info = tablet_peer->tablet_metadata()->GetTableInfo(table_id);
+  if (!table_info.ok()) {
     return false;
   }
+  auto packing = (*table_info)->doc_read_context->schema_packing_storage.GetPacking(version);
+  if (!packing.ok()) {
+    return false;
+  }
+  schema_packing_storage->AddPacking(version, *packing);
   return true;
 }
 
@@ -844,19 +916,32 @@ Result<std::pair<SchemaVersion, Schema>> GetSchemaAndVersion(
     SchemaPackingStorage* schema_packing_storage, bool is_packed_row, Slice packed_row,
     client::YBClient* client, GetChangesResponsePB* resp,
     CDCThroughputMetrics* throughput_metrics) {
-  bool update_schema_packing_storage = false;
+  // A packed row embeds the schema version it was packed with. Its packing is tried to be resolved
+  // from, in order:
+  // - the schema_packing_storage cache,
+  // - the tablet metadata (version-keyed, exact), and lastly
+  // - the sys catalog at the row's hybrid time (best effort, may return a different version than
+  // the row was packed with).
+  bool resolve_schema_packing_from_sys_catalog = false;
+  SchemaVersion pr_schema_version = std::numeric_limits<SchemaVersion>::max();
   if (is_packed_row) {
-    auto pr_schema_version = VERIFY_RESULT(FastDecodeUnsignedVarInt(&packed_row));
-    // Check if packed row schema version is present in the schema_packing_storage. If not
-    // present, invalidate the cached_schema_details so that we fetch schema with required
-    // version from sys catalog.
-    if (!SchemaPackingStorageContainsVersion(
-            schema_packing_storage, narrow_cast<SchemaVersion>(pr_schema_version))) {
-      update_schema_packing_storage = true;
-      auto it = cached_schema_details->find(table_id);
-      if (it != cached_schema_details->end()) {
-        (*cached_schema_details).erase(it);
-      }
+    pr_schema_version =
+        narrow_cast<SchemaVersion>(VERIFY_RESULT(FastDecodeUnsignedVarInt(&packed_row)));
+    resolve_schema_packing_from_sys_catalog =
+        !schema_packing_storage->HasVersion(pr_schema_version) &&
+        !TryResolveSchemaPackingFromTabletMetadata(
+            tablet_peer, table_id, pr_schema_version, schema_packing_storage);
+
+    // The cached entry holds a single schema version per table, but with transactional DDL, a
+    // transaction containing DDL writes rows under more than one version. A schema from a different
+    // version cannot resolve this row's column ids, so drop it and fetch the one this row was
+    // written with.
+    auto it = cached_schema_details->find(table_id);
+    if (it != cached_schema_details->end() &&
+        (resolve_schema_packing_from_sys_catalog ||
+         (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+          it->second.schema_version != pr_schema_version))) {
+      (*cached_schema_details).erase(it);
     }
   }
 
@@ -866,11 +951,64 @@ Result<std::pair<SchemaVersion, Schema>> GetSchemaAndVersion(
   auto schema_version = schema_details.schema_version;
   auto schema = *schema_details.schema;
 
-  if (update_schema_packing_storage) {
-    schema_packing_storage->AddSchema(schema_version, schema);
+  if (resolve_schema_packing_from_sys_catalog) {
+    if (schema_version != pr_schema_version) {
+      YB_LOG_EVERY_N_SECS_OR_VLOG(WARNING, 300, 1)
+          << "Schema version from sys catalog (" << schema_version
+          << ") does not match the packed row's schema version (" << pr_schema_version
+          << ") for table " << table_id
+          << "; the packing for the row's version is not available on the tablet";
+    }
+    // In the mismatch case above, the fetched version may already be present, e.g. added by a
+    // previous decode attempt of the same row or learned from a CHANGE_METADATA_OP. Add the schema
+    // packing only if it is not already present.
+    if (!schema_packing_storage->HasVersion(schema_version)) {
+      schema_packing_storage->AddSchema(schema_version, schema);
+    }
   }
 
   return std::make_pair(schema_version, *schema_details.schema);
+}
+
+bool IsDuplicateDDLForColumnsMarkedForDeletion(
+    const Schema& schema, const Schema* previous_schema) {
+  if (!YsqlDdlRollbackEnabled()) {
+    return false;
+  }
+
+  const auto& columns = schema.columns();
+  if (std::none_of(columns.begin(), columns.end(), [](const ColumnSchema& column) {
+        return column.marked_for_deletion();
+      })) {
+    return false;
+  }
+
+  // If there is nothing cached to compare against (e.g. after a restart), then send it. This is
+  // just a duplicate DDL record.
+  if (!previous_schema || !schema.EquivalentForDataCopy(*previous_schema)) {
+    return false;
+  }
+
+  VLOG(1) << "Skipping DDL record for a CHANGE_METADATA_OP that only marks columns for deletion";
+  return true;
+}
+
+bool IsColumnIdNotFound(const Status& status) {
+  return status.IsInvalidArgument() &&
+         status.message().ToBuffer().find("Column id ") == 0;
+}
+
+Result<std::pair<SchemaVersion, Schema>> ReloadSchemaAtIntentTime(
+    const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const TableId& table_id,
+    uint64 read_hybrid_time, SchemaDetailsMap* cached_schema_details, client::YBClient* client,
+    GetChangesResponsePB* resp, CDCThroughputMetrics* throughput_metrics) {
+  VLOG(1) << "Cached schema for table " << table_id
+          << " is missing a column id, reading sys catalog at hybrid time " << read_hybrid_time;
+  cached_schema_details->erase(table_id);
+  return GetSchemaAndVersion(
+      tablet_peer, table_id, read_hybrid_time, cached_schema_details,
+      /*schema_packing_storage=*/nullptr, /*is_packed_row=*/false, Slice(), client, resp,
+      throughput_metrics);
 }
 
 Result<tablet::TableInfoPtr> WarnIfNotFoundOrReturn(
@@ -883,19 +1021,26 @@ Result<tablet::TableInfoPtr> WarnIfNotFoundOrReturn(
     return result;
   }
 
-  LOG(WARNING) << "Did not find table info for table with colocation / cotable id: " << id
+  LOG(WARNING) << "Did not find table info for table with colocation / cotable / table id: " << id
                << " and tablet id: " << tablet_id
-               << ". This could be because the object corresponding to colocation id has "
-                  "been deleted.";
+               << ". This could be because the object corresponding to the id has been deleted.";
+  // TODO(#31908): callers treat this nullptr as a dropped or rewritten colocated table and skip the
+  // record, which is safe only while a lagging stream cannot stream such a table's remaining
+  // events.  Once that is supported, callers must resolve the table as of the record instead.
   return nullptr;
+}
+
+// The id is either a ColocationId or a TableId, matching the GetTableInfo overloads.
+template <class Id>
+Result<tablet::TableInfoPtr> GetTableInfoForColocatedTable(
+    const Id& id, tablet::TabletPtr tablet_ptr) {
+  auto table_info_result = tablet_ptr->metadata()->GetTableInfo(id);
+  return WarnIfNotFoundOrReturn(table_info_result, AsString(id), tablet_ptr->tablet_id());
 }
 
 Result<tablet::TableInfoPtr> GetTableInfoForColocatedTable(
     const dockv::SubDocKey& decoded_key, tablet::TabletPtr tablet_ptr) {
-  const auto& colocation_id = decoded_key.doc_key().colocation_id();
-  auto table_info_result = tablet_ptr->metadata()->GetTableInfo(colocation_id);
-  return WarnIfNotFoundOrReturn(
-      table_info_result, std::to_string(colocation_id), tablet_ptr->tablet_id());
+  return GetTableInfoForColocatedTable(decoded_key.doc_key().colocation_id(), tablet_ptr);
 }
 
 Result<tablet::TableInfoPtr> GetTableInfoForSysCatalogTable(
@@ -909,6 +1054,7 @@ Result<tablet::TableInfoPtr> GetTableInfoForSysCatalogTable(
 Status PopulateCDCSDKIntentRecord(
     const OpId& op_id,
     const TransactionId& transaction_id,
+    uint32_t xrepl_origin_id,
     const std::vector<docdb::IntentKeyValueForCDC>& intents,
     const StreamMetadata& metadata,
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
@@ -996,9 +1142,10 @@ Status PopulateCDCSDKIntentRecord(
     // Compare key hash with previously seen key hash to determine whether the write pair
     // is part of the same row or not.
     Slice primary_key(key.data(), key_size);
-    if (GetAtomicFlag(&FLAGS_enable_single_record_update)) {
+    if (FLAGS_enable_single_record_update) {
       new_cdc_record_needed =
           (prev_key != primary_key) ||
+          (IsPackedRow(value_type) && row_message->op() == RowMessage_Op_DELETE) ||
           (value_type == dockv::ValueEntryType::kTombstone && decoded_key.num_subkeys() == 0) ||
           prev_intent_phy_time != intent.intent_ht.hybrid_time().GetPhysicalValueMicros();
     } else {
@@ -1012,11 +1159,14 @@ Status PopulateCDCSDKIntentRecord(
         if (proto_record.IsInitialized() && row_message->IsInitialized() &&
             row_message->op() == RowMessage_Op_UPDATE) {
           if (record_type != cdc::CDCRecordType::CHANGE) {
+            auto read_time = FLAGS_cdc_enable_intra_transactional_before_image
+                                 ? prev_intent.intent_ht.hybrid_time()
+                                 : commit_time;
             RETURN_NOT_OK(PopulateBeforeImage(
-                tablet_peer, commit_time, row_message,
+                tablet_peer, read_time, transaction_id, row_message,
                 enum_oid_label_map, composite_atts_map, request_source, prev_decoded_key, schema,
                 schema_version, modified_columns, record_type, table_info));
-            if (!commit_time) {
+            if (!read_time) {
               for (size_t index = 0; index < schema.num_columns(); ++index) {
                 row_message->add_old_tuple();
               }
@@ -1045,13 +1195,12 @@ Status PopulateCDCSDKIntentRecord(
                          : VERIFY_RESULT(GetTableInfoForColocatedTable(decoded_key, tablet));
         // If the table_info is null, then it means that the decoded_key belongs to a dropped
         // object on the colocated tablet.
-        if (!table_info) {
+        if (!table_info || !IsColocatedTableQualifiedForStreaming(table_info->table_id, metadata)) {
+          *write_id = intent.write_id;
+          *reverse_index_key = intent.reverse_index_key;
           continue;
         }
         table_id = table_info->table_id;
-        if (!IsColocatedTableQualifiedForStreaming(table_id, metadata)) {
-          continue;
-        }
 
         schema_packing_storage = &schema_packing_storages->at(table_id);
         std::tie(schema_version, schema) = VERIFY_RESULT(GetSchemaAndVersion(
@@ -1071,7 +1220,8 @@ Status PopulateCDCSDKIntentRecord(
         }
       } else if (IsPackedRow(value_type)) {
         is_packed_row_record = true;
-        SetOperation(row_message, OpType::INSERT, schema);
+        const bool is_update = VERIFY_RESULT(IsPackedRowUpdate(value_type, value_slice));
+        SetOperation(row_message, is_update ? OpType::UPDATE : OpType::INSERT, schema);
         col_count = schema.num_key_columns();
       } else {
         if (column_id_opt && column_id_opt->type() == dockv::KeyEntryType::kSystemColumnId &&
@@ -1092,12 +1242,24 @@ Status PopulateCDCSDKIntentRecord(
       row_message->set_commit_time(commit_time.ToPB());
       row_message->set_record_time(intent.intent_ht.hybrid_time().ToUint64());
 
+      if (xrepl_origin_id) {
+        row_message->set_xrepl_origin_id(xrepl_origin_id);
+      }
+
       if (IsOldRowNeededOnDelete(record_type) &&
          (row_message->op() == RowMessage_Op_DELETE)) {
+        auto read_time = FLAGS_cdc_enable_intra_transactional_before_image
+                             ? intent.intent_ht.hybrid_time()
+                             : commit_time;
         RETURN_NOT_OK(PopulateBeforeImage(
-            tablet_peer, commit_time, row_message, enum_oid_label_map,
+            tablet_peer, read_time, transaction_id, row_message, enum_oid_label_map,
             composite_atts_map, request_source, decoded_key, schema, schema_version,
             modified_columns, record_type, table_info));
+        if (!read_time) {
+          for (size_t index = 0; index < schema.num_columns(); ++index) {
+            row_message->add_old_tuple();
+          }
+        }
 
         if (row_message->old_tuple_size() == 0) {
           RETURN_NOT_OK(AddPrimaryKey(
@@ -1138,8 +1300,15 @@ Status PopulateCDCSDKIntentRecord(
         RETURN_NOT_OK(decoded_value.Decode(intent.value_buf));
 
         if (column_id_opt && column_id_opt->type() == dockv::KeyEntryType::kColumnId) {
-          const ColumnSchema& col =
-              VERIFY_RESULT(schema.column_by_id(column_id_opt->GetColumnId()));
+          auto column = schema.column_by_id(column_id_opt->GetColumnId());
+          if (!column.ok() && FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+              IsColumnIdNotFound(column.status())) {
+            std::tie(schema_version, schema) = VERIFY_RESULT(ReloadSchemaAtIntentTime(
+                tablet_peer, table_id, intent.intent_ht.hybrid_time().ToUint64(),
+                cached_schema_details, client, resp, throughput_metrics));
+            column = schema.column_by_id(column_id_opt->GetColumnId());
+          }
+          const ColumnSchema& col = VERIFY_RESULT(std::move(column));
           modified_columns.insert(col.name());
 
           auto it = null_value_columns.find(col.name());
@@ -1200,11 +1369,14 @@ Status PopulateCDCSDKIntentRecord(
            row_message->op() == RowMessage_Op_DELETE)) {
         if ((record_type != cdc::CDCRecordType::CHANGE) &&
             (row_message->op() == RowMessage_Op_UPDATE)) {
+          auto read_time = FLAGS_cdc_enable_intra_transactional_before_image
+                               ? prev_intent.intent_ht.hybrid_time()
+                               : commit_time;
           RETURN_NOT_OK(PopulateBeforeImage(
-              tablet_peer, commit_time, row_message,
+              tablet_peer, read_time, transaction_id, row_message,
               enum_oid_label_map, composite_atts_map, request_source, decoded_key, schema,
               schema_version, modified_columns, record_type, table_info));
-          if (!commit_time) {
+          if (!read_time) {
             for (size_t index = 0; index < schema.num_columns(); ++index) {
               row_message->add_old_tuple();
             }
@@ -1225,11 +1397,14 @@ Status PopulateCDCSDKIntentRecord(
     row_message->set_table(table_name);
     row_message->set_table_id(table_id);
     if (record_type != cdc::CDCRecordType::CHANGE) {
+      auto read_time = FLAGS_cdc_enable_intra_transactional_before_image
+                           ? prev_intent.intent_ht.hybrid_time()
+                           : commit_time;
       RETURN_NOT_OK(PopulateBeforeImage(
-          tablet_peer, commit_time, row_message, enum_oid_label_map,
+          tablet_peer, read_time, transaction_id, row_message, enum_oid_label_map,
           composite_atts_map, request_source, prev_decoded_key, schema, schema_version,
           modified_columns, record_type, table_info));
-      if (!commit_time) {
+      if (!read_time) {
         for (size_t index = 0; index < schema.num_columns(); ++index) {
           row_message->add_old_tuple();
         }
@@ -1248,13 +1423,16 @@ Status PopulateCDCSDKIntentRecord(
 }
 
 void FillBeginRecordForSingleShardTransaction(
-    const uint64_t& commit_timestamp, GetChangesResponsePB* resp,
+    const uint64_t& commit_timestamp, uint32_t xrepl_origin_id, GetChangesResponsePB* resp,
     CDCThroughputMetrics* throughput_metrics) {
   CDCSDKProtoRecordPB* proto_record = resp->add_cdc_sdk_proto_records();
   RowMessage* row_message = proto_record->mutable_row_message();
 
   row_message->set_op(RowMessage_Op_BEGIN);
   row_message->set_commit_time(commit_timestamp);
+  if (xrepl_origin_id) {
+    row_message->set_xrepl_origin_id(xrepl_origin_id);
+  }
   // No need to add record_time to the Begin record since it does not have any intent associated
   // with it.
 
@@ -1263,13 +1441,16 @@ void FillBeginRecordForSingleShardTransaction(
 }
 
 void FillCommitRecordForSingleShardTransaction(
-    const OpId& op_id, const uint64_t& commit_timestamp, GetChangesResponsePB* resp,
-    CDCThroughputMetrics* throughput_metrics) {
+    const OpId& op_id, const uint64_t& commit_timestamp, uint32_t xrepl_origin_id,
+    GetChangesResponsePB* resp, CDCThroughputMetrics* throughput_metrics) {
   CDCSDKProtoRecordPB* proto_record = resp->add_cdc_sdk_proto_records();
   RowMessage* row_message = proto_record->mutable_row_message();
 
   row_message->set_op(RowMessage_Op_COMMIT);
   row_message->set_commit_time(commit_timestamp);
+  if (xrepl_origin_id) {
+    row_message->set_xrepl_origin_id(xrepl_origin_id);
+  }
   // No need to add record_time to the Commit record since it does not have any intent associated
   // with it.
 
@@ -1293,8 +1474,14 @@ Status PopulateCDCSDKWriteRecord(
     GetChangesResponsePB* resp,
     client::YBClient* client,
     CDCThroughputMetrics* throughput_metrics) {
+  uint32_t xrepl_origin_id = 0;
+  if (msg->write().has_xrepl_origin_id()) {
+    xrepl_origin_id = msg->write().xrepl_origin_id();
+  }
+
   if (FLAGS_cdc_populate_end_markers_transactions) {
-    FillBeginRecordForSingleShardTransaction(msg->hybrid_time(), resp, throughput_metrics);
+    FillBeginRecordForSingleShardTransaction(
+        msg->hybrid_time(), xrepl_origin_id, resp, throughput_metrics);
   }
 
   auto tablet_ptr = VERIFY_RESULT(tablet_peer->shared_tablet());
@@ -1322,6 +1509,7 @@ Status PopulateCDCSDKWriteRecord(
   auto table_name = tablet_ptr->metadata()->table_name();
   auto table_id = tablet_ptr->metadata()->table_id();
   SchemaPackingStorage* schema_packing_storage = &schema_packing_storages->at(table_id);
+
   // TODO: This function and PopulateCDCSDKIntentRecord have a lot of code in common. They should
   // be refactored to use some common row-column iterator.
   int record_batch_idx = 0;
@@ -1396,9 +1584,9 @@ Status PopulateCDCSDKWriteRecord(
       if (row_message != nullptr && row_message->op() == RowMessage::UPDATE) {
         if (record_type != cdc::CDCRecordType::CHANGE) {
           RETURN_NOT_OK(PopulateBeforeImage(
-              tablet_peer, HybridTime::FromPB(msg->hybrid_time()), row_message,
-              enum_oid_label_map, composite_atts_map, request_source, prev_decoded_key, schema,
-              schema_version, modified_columns, record_type, table_info));
+              tablet_peer, HybridTime::FromPB(msg->hybrid_time()), TransactionId::Nil(),
+              row_message, enum_oid_label_map, composite_atts_map, request_source, prev_decoded_key,
+              schema, schema_version, modified_columns, record_type, table_info));
         } else {
           for (int new_tuple_index = 0; new_tuple_index < row_message->new_tuple_size();
                ++new_tuple_index) {
@@ -1426,11 +1614,16 @@ Status PopulateCDCSDKWriteRecord(
       SetCDCSDKOpId(msg->id().term(), msg->id().index(), record_batch_idx, "", cdc_sdk_op_id_pb);
       is_packed_row_record = false;
 
+      if (xrepl_origin_id) {
+        row_message->set_xrepl_origin_id(xrepl_origin_id);
+      }
+
       // Check whether operation is WRITE or DELETE.
       if (value_type == dockv::ValueEntryType::kTombstone && decoded_key.num_subkeys() == 0) {
         SetOperation(row_message, OpType::DELETE, schema);
       } else if (IsPackedRow(value_type)) {
-        SetOperation(row_message, OpType::INSERT, schema);
+        const bool is_update = VERIFY_RESULT(IsPackedRowUpdate(value_type, value_slice));
+        SetOperation(row_message, is_update ? OpType::UPDATE : OpType::INSERT, schema);
         is_packed_row_record = true;
       } else {
         dockv::KeyEntryValue column_id;
@@ -1448,7 +1641,7 @@ Status PopulateCDCSDKWriteRecord(
       if (IsOldRowNeededOnDelete(record_type) &&
           (row_message->op() == RowMessage_Op_DELETE)) {
         RETURN_NOT_OK(PopulateBeforeImage(
-            tablet_peer, HybridTime::FromPB(msg->hybrid_time()), row_message,
+            tablet_peer, HybridTime::FromPB(msg->hybrid_time()), TransactionId::Nil(), row_message,
             enum_oid_label_map, composite_atts_map, request_source, decoded_key, schema,
             schema_version, modified_columns, record_type, table_info));
 
@@ -1536,7 +1729,7 @@ Status PopulateCDCSDKWriteRecord(
   if (row_message && row_message->op() == RowMessage_Op_UPDATE) {
     if (record_type != cdc::CDCRecordType::CHANGE) {
       RETURN_NOT_OK(PopulateBeforeImage(
-          tablet_peer, HybridTime::FromPB(msg->hybrid_time()), row_message,
+          tablet_peer, HybridTime::FromPB(msg->hybrid_time()), TransactionId::Nil(), row_message,
           enum_oid_label_map, composite_atts_map, request_source, prev_decoded_key, schema,
           schema_version, modified_columns, record_type, table_info));
     } else {
@@ -1565,7 +1758,8 @@ Status PopulateCDCSDKWriteRecord(
     }
 
     FillCommitRecordForSingleShardTransaction(
-        OpId(msg->id().term(), msg->id().index()), msg->hybrid_time(), resp, throughput_metrics);
+        OpId(msg->id().term(), msg->id().index()), msg->hybrid_time(), xrepl_origin_id, resp,
+        throughput_metrics);
   }
 
   return Status::OK();
@@ -1607,7 +1801,7 @@ Status PopulateCDCSDKWriteRecordWithInvalidSchemaRetry(
       }
     }
 
-    auto status = PopulateCDCSDKWriteRecord(
+    status = PopulateCDCSDKWriteRecord(
         msg, metadata, tablet_peer, enum_oid_label_map, composite_atts_map, request_source,
         cached_schema_details, schema_packing_storages, resp, client, throughput_metrics);
   }
@@ -1692,6 +1886,7 @@ void SetKeyWriteId(string key, int32_t write_id, CDCSDKCheckpointPB* checkpoint)
 
 void FillBeginRecord(
     const TransactionId& transaction_id, const uint64_t& commit_timestamp,
+    uint32_t xrepl_origin_id, const SubtxnSet& aborted, CDCSDKRequestSource request_source,
     GetChangesResponsePB* resp, CDCThroughputMetrics* throughput_metrics) {
   CDCSDKProtoRecordPB* proto_record = resp->add_cdc_sdk_proto_records();
   RowMessage* row_message = proto_record->mutable_row_message();
@@ -1699,6 +1894,15 @@ void FillBeginRecord(
   row_message->set_op(RowMessage_Op_BEGIN);
   row_message->set_transaction_id(transaction_id.ToString());
   row_message->set_commit_time(commit_timestamp);
+  if (xrepl_origin_id) {
+    row_message->set_xrepl_origin_id(xrepl_origin_id);
+  }
+  // The walsender's catalog reads within the transaction need it to skip the intents of
+  // subtransactions rolled back to a savepoint.
+  if (FLAGS_TEST_ysql_yb_enable_replication_slot_transactional_ddl &&
+      request_source == CDCSDKRequestSource::WALSENDER && !aborted.IsEmpty()) {
+    aborted.ToPB(row_message->mutable_aborted_subtxns()->mutable_set());
+  }
   // No need to add record_time to the Begin record since it does not have any intent associated
   // with it.
 
@@ -1707,8 +1911,8 @@ void FillBeginRecord(
 }
 
 void FillCommitRecord(
-    const OpId& op_id, const TransactionId& transaction_id, const uint64_t& commit_timestamp,
-    CDCSDKCheckpointPB* checkpoint, GetChangesResponsePB* resp,
+    const OpId& op_id, const TransactionId& transaction_id, uint32_t xrepl_origin_id,
+    const uint64_t& commit_timestamp, CDCSDKCheckpointPB* checkpoint, GetChangesResponsePB* resp,
     CDCThroughputMetrics* throughput_metrics) {
   CDCSDKProtoRecordPB* proto_record = resp->add_cdc_sdk_proto_records();
   RowMessage* row_message = proto_record->mutable_row_message();
@@ -1716,6 +1920,9 @@ void FillCommitRecord(
   row_message->set_op(RowMessage_Op_COMMIT);
   row_message->set_transaction_id(transaction_id.ToString());
   row_message->set_commit_time(commit_timestamp);
+  if (xrepl_origin_id) {
+    row_message->set_xrepl_origin_id(xrepl_origin_id);
+  }
   // No need to add record_time to the Commit record since it does not have any intent associated
   // with it.
 
@@ -1728,31 +1935,27 @@ void FillCommitRecord(
 }
 
 Status ProcessIntents(
-    const OpId& op_id,
-    const TransactionId& transaction_id,
-    const StreamMetadata& metadata,
-    const EnumOidLabelMap& enum_oid_label_map,
-    const CompositeAttsMap& composite_atts_map,
-    CDCSDKRequestSource request_source,
-    GetChangesResponsePB* resp,
-    ScopedTrackedConsumption* consumption,
-    CDCSDKCheckpointPB* checkpoint,
+    const OpId& op_id, const TransactionId& transaction_id, uint32_t xrepl_origin_id,
+    const SubtxnSet& aborted, const StreamMetadata& metadata,
+    const EnumOidLabelMap& enum_oid_label_map, const CompositeAttsMap& composite_atts_map,
+    CDCSDKRequestSource request_source, GetChangesResponsePB* resp,
+    ScopedTrackedConsumption* consumption, CDCSDKCheckpointPB* checkpoint,
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
     std::vector<docdb::IntentKeyValueForCDC>* keyValueIntents,
-    docdb::ApplyTransactionState* stream_state,
-    client::YBClient* client,
-    SchemaDetailsMap* cached_schema_details,
-    TableSchemaPackingStorage* schema_packing_storages,
-    HybridTime commit_time,
-    CDCThroughputMetrics* throughput_metrics) {
+    docdb::ApplyTransactionState* stream_state, client::YBClient* client,
+    SchemaDetailsMap* cached_schema_details, TableSchemaPackingStorage* schema_packing_storages,
+    HybridTime commit_time, CDCThroughputMetrics* throughput_metrics) {
   auto tablet = VERIFY_RESULT(tablet_peer->shared_tablet());
   if (stream_state->key.empty() && stream_state->write_id == 0 &&
       FLAGS_cdc_populate_end_markers_transactions) {
-    FillBeginRecord(transaction_id, commit_time.ToUint64(), resp, throughput_metrics);
+    FillBeginRecord(
+        transaction_id, commit_time.ToUint64(), xrepl_origin_id, aborted, request_source, resp,
+        throughput_metrics);
     TEST_SYNC_POINT("AddBeginRecord::End");
   }
 
-  RETURN_NOT_OK(tablet->GetIntentsForCDC(transaction_id, keyValueIntents, stream_state));
+  RETURN_NOT_OK(tablet->GetIntentsForCDC(transaction_id, aborted, keyValueIntents,
+    stream_state));
   VLOG(1) << "The size of intentKeyValues for transaction id: " << transaction_id
           << ", with apply record op_id : " << op_id << ", is: " << (*keyValueIntents).size();
 
@@ -1789,17 +1992,27 @@ Status ProcessIntents(
   // Need to populate the CDCSDKRecords
   if (!keyValueIntents->empty()) {
     RETURN_NOT_OK(PopulateCDCSDKIntentRecord(
-        op_id, transaction_id, *keyValueIntents, metadata, tablet_peer, enum_oid_label_map,
-        composite_atts_map, request_source, cached_schema_details, schema_packing_storages, resp,
-        consumption, &write_id, &reverse_index_key, commit_time, client, end_of_transaction,
-        throughput_metrics));
+        op_id, transaction_id, xrepl_origin_id, *keyValueIntents, metadata, tablet_peer,
+        enum_oid_label_map, composite_atts_map, request_source, cached_schema_details,
+        schema_packing_storages, resp, consumption, &write_id, &reverse_index_key, commit_time,
+        client, end_of_transaction, throughput_metrics));
   }
 
   if (end_of_transaction) {
     if (FLAGS_cdc_populate_end_markers_transactions) {
+      if (keyValueIntents->empty() && !resp->mutable_cdc_sdk_proto_records()->empty()) {
+        VLOG(2) << "Removing the added BEGIN record because there are no intents to add";
+        auto size = resp->cdc_sdk_proto_records_size();
+        auto& last_record = resp->cdc_sdk_proto_records(size - 1);
+        if (last_record.has_row_message() && last_record.row_message().op() == RowMessage::BEGIN) {
+          resp->mutable_cdc_sdk_proto_records()->RemoveLast();
+          return Status::OK();
+        }
+      }
       TEST_SYNC_POINT("FillCommitRecord::Start");
       FillCommitRecord(
-          op_id, transaction_id, commit_time.ToUint64(), checkpoint, resp, throughput_metrics);
+          op_id, transaction_id, xrepl_origin_id, commit_time.ToUint64(), checkpoint, resp,
+          throughput_metrics);
     }
   } else {
     SetKeyWriteId(reverse_index_key, write_id, checkpoint);
@@ -1808,30 +2021,24 @@ Status ProcessIntents(
   return Status::OK();
 }
 
-Status PrcoessIntentsWithInvalidSchemaRetry(
-    const OpId& op_id,
-    const TransactionId& transaction_id,
-    const StreamMetadata& metadata,
-    const EnumOidLabelMap& enum_oid_label_map,
-    const CompositeAttsMap& composite_atts_map,
-    CDCSDKRequestSource request_source,
-    GetChangesResponsePB* resp,
-    ScopedTrackedConsumption* consumption,
-    CDCSDKCheckpointPB* checkpoint,
+Status ProcessIntentsWithInvalidSchemaRetry(
+    const OpId& op_id, const TransactionId& transaction_id, uint32_t xrepl_origin_id,
+    const SubtxnSet& aborted, const StreamMetadata& metadata,
+    const EnumOidLabelMap& enum_oid_label_map, const CompositeAttsMap& composite_atts_map,
+    CDCSDKRequestSource request_source, GetChangesResponsePB* resp,
+    ScopedTrackedConsumption* consumption, CDCSDKCheckpointPB* checkpoint,
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer,
     std::vector<docdb::IntentKeyValueForCDC>* keyValueIntents,
-    docdb::ApplyTransactionState* stream_state,
-    client::YBClient* client,
-    SchemaDetailsMap* cached_schema_details,
-    TableSchemaPackingStorage* schema_packing_storages,
-    HybridTime commit_time,
-    CDCThroughputMetrics* throughput_metrics) {
+    docdb::ApplyTransactionState* stream_state, client::YBClient* client,
+    SchemaDetailsMap* cached_schema_details, TableSchemaPackingStorage* schema_packing_storages,
+    HybridTime commit_time, CDCThroughputMetrics* throughput_metrics) {
   const auto& records_size_before = resp->cdc_sdk_proto_records_size();
 
   auto status = ProcessIntents(
-      op_id, transaction_id, metadata, enum_oid_label_map, composite_atts_map, request_source, resp,
-      consumption, checkpoint, tablet_peer, keyValueIntents, stream_state, client,
-      cached_schema_details, schema_packing_storages, commit_time, throughput_metrics);
+      op_id, transaction_id, xrepl_origin_id, aborted, metadata, enum_oid_label_map,
+      composite_atts_map, request_source, resp, consumption, checkpoint, tablet_peer,
+      keyValueIntents, stream_state, client, cached_schema_details, schema_packing_storages,
+      commit_time, throughput_metrics);
 
   if (!status.ok()) {
     VLOG_WITH_FUNC(1) << "Received error status: " << status.ToString()
@@ -1853,9 +2060,10 @@ Status PrcoessIntentsWithInvalidSchemaRetry(
     }
 
     status = ProcessIntents(
-        op_id, transaction_id, metadata, enum_oid_label_map, composite_atts_map, request_source,
-        resp, consumption, checkpoint, tablet_peer, keyValueIntents, stream_state, client,
-        cached_schema_details, schema_packing_storages, commit_time, throughput_metrics);
+        op_id, transaction_id, xrepl_origin_id, aborted, metadata, enum_oid_label_map,
+        composite_atts_map, request_source, resp, consumption, checkpoint, tablet_peer,
+        keyValueIntents, stream_state, client, cached_schema_details, schema_packing_storages,
+        commit_time, throughput_metrics);
   }
 
   return status;
@@ -1905,7 +2113,7 @@ Status PopulateCDCSDKSnapshotRecord(
         if (col_schema.pg_type_oid() != 0 /*kInvalidOid*/) {
           RETURN_NOT_OK(docdb::SetValueFromQLBinaryWrapper(
               *value, col_schema.pg_type_oid(), enum_oid_label_map, composite_atts_map,
-              cdc_datum_message));
+              *cdc_datum_message));
         } else {
           cdc_datum_message->set_column_type(col_schema.pg_type_oid());
           cdc_datum_message->set_pg_type(col_schema.pg_type_oid());
@@ -2016,8 +2224,9 @@ Status GetConsistentWALRecords(
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const MemTrackerPtr& mem_tracker,
     consensus::ReplicateMsgsHolder* msgs_holder, ScopedTrackedConsumption* consumption,
     uint64_t* consistent_safe_time, const OpId& historical_max_op_id,
-    bool* wait_for_wal_update, OpId* last_seen_op_id, int64_t& last_readable_opid_index,
-    const int64_t& safe_hybrid_time_req, const CoarseTimePoint& deadline,
+    bool* wait_for_wal_update, OpId* last_seen_op_id, OpId* last_skipped_op_id,
+    int64_t& last_readable_opid_index, const int64_t& safe_hybrid_time_req,
+    int64_t max_index_in_sort_window_req, const CoarseTimePoint& deadline,
     std::vector<std::shared_ptr<yb::consensus::LWReplicateMsg>>* consistent_wal_records,
     std::vector<std::shared_ptr<yb::consensus::LWReplicateMsg>>* all_checkpoints,
     HybridTime* last_read_wal_op_record_time, bool* is_entire_wal_read) {
@@ -2064,6 +2273,8 @@ Status GetConsistentWALRecords(
 
       if (IsIntent(msg) || (IsUpdateTransactionOp(msg) &&
                             msg->transaction_state().status() != TransactionStatus::APPLYING)) {
+        last_skipped_op_id->term = msg->id().term();
+        last_skipped_op_id->index = msg->id().index();
         continue;
       }
 
@@ -2096,7 +2307,7 @@ Status GetConsistentWALRecords(
 
     if (read_ops.messages.size() > 0) {
       *msgs_holder = consensus::ReplicateMsgsHolder(
-          nullptr, std::move(read_ops.messages), std::move((*consumption)));
+          /*ops=*/nullptr, std::move(read_ops.messages), std::move((*consumption)));
     }
 
     // Handle the case where WAL doesn't have the apply record for all the committed transactions.
@@ -2121,7 +2332,15 @@ Status GetConsistentWALRecords(
       last_read_segment_footer_safe_time = consistent_stream_safe_time_footer;
     }
 
-    if (!consistent_wal_records->empty()) {
+    // In the happy path, where the WAL ops happen to be in sorted order, this condition will be
+    // trivially true, since we will read the WAL beyond the max_index_in_sort_window_req in this
+    // call.
+    // However, in case of out of order applies, we want to ensure that subsequent GetChanges calls
+    // serviced by any peer of the tablet, see the same sorted WAL ops, irrespective of their
+    // segment boundaries.
+    bool reached_max_index = last_seen_op_id->index >= max_index_in_sort_window_req;
+
+    if (reached_max_index && !consistent_wal_records->empty()) {
       auto record = consistent_wal_records->front();
       if (FLAGS_cdc_read_wal_segment_by_segment &&
           GetTransactionCommitTime(record) <= consistent_stream_safe_time_footer.ToUint64()) {
@@ -2137,6 +2356,12 @@ Status GetConsistentWALRecords(
     }
 
   } while (last_seen_op_id->index < last_readable_opid_index);
+
+  // If we could not read far enough to cover the max_index_in_sort_window_req, do not stream
+  // anything in this call.
+  if (last_seen_op_id->index < max_index_in_sort_window_req) {
+    *wait_for_wal_update = true;
+  }
 
   // Skip updating consistent safe time when entire WAL is read and we can ship all records
   // till the consistent safe time computed in cdc producer.
@@ -2193,7 +2418,7 @@ Status GetWALRecords(
 
   if (read_ops.messages.size() > 0) {
     *msgs_holder = consensus::ReplicateMsgsHolder(
-        nullptr, std::move(read_ops.messages), std::move((*consumption)));
+        /*ops=*/nullptr, std::move(read_ops.messages), std::move((*consumption)));
   }
 
   return Status::OK();
@@ -2281,37 +2506,36 @@ bool CanUpdateCheckpointOpId(
   return update_checkpoint;
 }
 
-Result<uint64_t> GetConsistentStreamSafeTime(
+Result<HybridTime> GetConsistentStreamSafeTime(
     const std::shared_ptr<tablet::TabletPeer>& tablet_peer, const tablet::TabletPtr& tablet_ptr,
     const HybridTime& leader_safe_time, const int64_t& safe_hybrid_time_req,
     const CoarseTimePoint& deadline, bool* txn_load_in_progress) {
-  HybridTime consistent_stream_safe_time = tablet_ptr->GetMinStartHTRunningTxnsForCDCProducer();
-  // GetMinStartHTRunningTxnsForCDCProducer returns kInvalid when loading of transactions is not yet
-  // complete.
-  if (!consistent_stream_safe_time.is_valid()) {
-    *txn_load_in_progress = true;
-    return HybridTime::kInitial.ToUint64();
+  if (FLAGS_TEST_cdc_make_consistent_stream_safe_time_invalid) {
+    return HybridTime::kInvalid;
   }
 
-  // GetMinStartHTRunningTxnsForCDCProducer returns kMax when there are no running transactions. In
-  // this case use leader_safe_time,
-  consistent_stream_safe_time = consistent_stream_safe_time == HybridTime::kMax
-                                    ? leader_safe_time
-                                    : consistent_stream_safe_time;
-
+  HybridTime consistent_stream_safe_time = tablet_ptr->GetMinStartHTRunningTxnsForCDCProducer();
   VLOG_WITH_FUNC(3) << "Getting consistent_stream_safe_time. consistent_stream_safe_time: "
                     << consistent_stream_safe_time.ToUint64()
                     << ", safe_hybrid_time_req: " << safe_hybrid_time_req
                     << ", leader_safe_time: " << leader_safe_time.ToUint64()
                     << ", tablet_id: " << tablet_peer->tablet_id();
 
+  // GetMinStartHTRunningTxnsForCDCProducer returns kInvalid when loading of transactions is not yet
+  // complete.
   if (!consistent_stream_safe_time.is_valid()) {
-    VLOG_WITH_FUNC(3) << "We'll use the leader_safe_time as the consistent_stream_safe_time, since "
-                         "GetMinStartHTRunningTxnsForCDCProducer returned an invalid "
-                         "value";
-    return leader_safe_time.ToUint64();
-  } else if (
-      (safe_hybrid_time_req > 0 &&
+    *txn_load_in_progress = true;
+    return HybridTime::kInitial;
+  }
+
+  // GetMinStartHTRunningTxnsForCDCProducer returns kMax when there are no running transactions. In
+  // this case use leader_safe_time. Otherwise, take the min of consistent_stream_safe_time and
+  // leader_safe_time.
+  consistent_stream_safe_time = consistent_stream_safe_time == HybridTime::kMax
+                                    ? leader_safe_time
+                                    : std::min(consistent_stream_safe_time, leader_safe_time);
+
+  if ((safe_hybrid_time_req > 0 &&
        consistent_stream_safe_time.ToUint64() < (uint64_t)safe_hybrid_time_req) ||
       (int64_t)leader_safe_time.GetPhysicalValueMillis() -
               (int64_t)consistent_stream_safe_time.GetPhysicalValueMillis() >
@@ -2325,15 +2549,15 @@ Result<uint64_t> GetConsistentStreamSafeTime(
     RETURN_NOT_OK(
         tablet_ptr->transaction_participant()->ResolveIntents(leader_safe_time, deadline));
 
-    return leader_safe_time.ToUint64();
+    return leader_safe_time;
   }
 
   return safe_hybrid_time_req > 0
              // It is possible for us to receive a transaction with begin time lower than
              // a previously fetched leader_safe_time. So, we need a max of safe time from
              // request and consistent_stream_safe_time here.
-             ? std::max(consistent_stream_safe_time.ToUint64(), (uint64_t)safe_hybrid_time_req)
-             : consistent_stream_safe_time.ToUint64();
+             ? std::max(consistent_stream_safe_time, HybridTime((uint64_t)safe_hybrid_time_req))
+             : consistent_stream_safe_time;
 }
 
 void SetSafetimeFromRequestIfInvalid(
@@ -2431,19 +2655,20 @@ Status HandleGetChangesForSnapshotRequest(
 
     if (time.read.ToUint64() == 0) {
       // This means there is no data from the sansphot.
-      SetCheckpoint(data.op_id.term, data.op_id.index, 0, "", 0, checkpoint, nullptr);
+      SetCheckpoint(
+          data.op_id.term, data.op_id.index, 0, "", 0, checkpoint, /*last_streamed_op_id=*/nullptr);
     } else {
       *safe_hybrid_time_resp = data.log_ht;
       // This should go to cdc_state table.
       // Below condition update the checkpoint in cdc_state table.
       SetCheckpoint(
-          data.op_id.term, data.op_id.index, -1, "", time.read.ToUint64(), checkpoint, nullptr);
+          data.op_id.term, data.op_id.index, -1, "", time.read.ToUint64(), checkpoint,
+          /*last_streamed_op_id=*/nullptr);
     }
 
     *checkpoint_updated = true;
   } else {
     // Snapshot is already taken.
-    HybridTime ht;
     time = ReadHybridTime::FromUint64(from_op_id.snapshot_time());
     *safe_hybrid_time_resp = HybridTime(from_op_id.snapshot_time());
     const auto& next_key = from_op_id.key();
@@ -2464,8 +2689,8 @@ Status HandleGetChangesForSnapshotRequest(
       *table_name = VERIFY_RESULT(GetColocatedTableName(tablet_peer, colocated_table_id));
     }
 
-    int limit = FLAGS_cdc_snapshot_batch_size;
-    int fetched = 0;
+    auto threshold = FLAGS_cdc_snapshot_records_threshold_size_bytes;
+    uint64_t bytes_fetched = 0;
     std::vector<qlexpr::QLTableRow> rows;
     qlexpr::QLTableRow row;
     dockv::ReaderProjection projection(*schema_details.schema);
@@ -2478,12 +2703,13 @@ Status HandleGetChangesForSnapshotRequest(
         tablet_ptr->CreateCDCSnapshotIterator(projection, time, next_key, colocated_table_id));
     auto table_id =
         colocated_table_id.empty() ? tablet_ptr->metadata()->table_id() : colocated_table_id;
-    while (fetched < limit && VERIFY_RESULT(iter->FetchNext(&row))) {
+    while (bytes_fetched < threshold && VERIFY_RESULT(iter->FetchNext(&row))) {
       RETURN_NOT_OK(PopulateCDCSDKSnapshotRecord(
           resp, &row, *schema_details.schema, *table_name, table_id, time, enum_oid_label_map,
           composite_atts_map, from_op_id, next_key, tablet_ptr->table_type() == PGSQL_TABLE_TYPE,
           throughput_metrics));
-      fetched++;
+      bytes_fetched +=
+          resp->cdc_sdk_proto_records(resp->cdc_sdk_proto_records_size() - 1).ByteSizeLong();
     }
     dockv::SubDocKey sub_doc_key = VERIFY_RESULT(iter->GetSubDocKey());
 
@@ -2493,7 +2719,9 @@ Status HandleGetChangesForSnapshotRequest(
       LOG(INFO) << "Done with snapshot operation for tablet_id: " << tablet_id
                 << " stream_id: " << stream_id << ", from_op_id: " << from_op_id.DebugString();
       // Get the checkpoint or read the checkpoint from the table/cache.
-      SetCheckpoint(from_op_id.term(), from_op_id.index(), 0, "", 0, checkpoint, nullptr);
+      SetCheckpoint(
+          from_op_id.term(), from_op_id.index(), 0, "", 0, checkpoint,
+          /*last_streamed_op_id=*/nullptr);
       *checkpoint_updated = true;
     } else {
       VLOG(1) << "Setting next sub doc key is " << sub_doc_key.Encode().ToStringBuffer();
@@ -2501,17 +2729,12 @@ Status HandleGetChangesForSnapshotRequest(
       checkpoint->set_write_id(-1);
       SetCheckpoint(
           from_op_id.term(), from_op_id.index(), -1, sub_doc_key.Encode().ToStringBuffer(),
-          time.read.ToUint64(), checkpoint, nullptr);
+          time.read.ToUint64(), checkpoint, /*last_streamed_op_id=*/nullptr);
       *checkpoint_updated = true;
     }
   }
 
   return Status::OK();
-}
-
-bool IsReplicationSlotStream(const StreamMetadata& stream_metadata) {
-  return stream_metadata.GetReplicationSlotName().has_value() &&
-         !stream_metadata.GetReplicationSlotName()->empty();
 }
 
 // Response safe time follows the invaraint:
@@ -2573,6 +2796,7 @@ Status GetChangesForCDCSDK(
     int64_t safe_hybrid_time_req,
     std::optional<uint64_t> consistent_snapshot_time,
     int wal_segment_index_req,
+    int64_t max_index_in_sort_window_req,
     int64_t* last_readable_opid_index,
     const TableId& colocated_table_id,
     CoarseTimePoint deadline,
@@ -2585,13 +2809,16 @@ Status GetChangesForCDCSDK(
   auto op_id = OpId::FromPB(from_op_id);
   VLOG(1) << "GetChanges request has from_op_id: " << AsString(from_op_id)
           << ", safe_hybrid_time: " << safe_hybrid_time_req
-          << ", wal_segment_index: " << wal_segment_index_req << " for tablet_id: " << tablet_id;
+          << ", wal_segment_index: " << wal_segment_index_req
+          << ", max_index_in_sort_window: " << max_index_in_sort_window_req
+          << " for tablet_id: " << tablet_id;
   ScopedTrackedConsumption consumption;
   CDCSDKCheckpointPB checkpoint;
   // 'checkpoint_updated' decides if the response checkpoint should be copied from
   // previously declared 'checkpoint' or the 'from_op_id'.
   bool checkpoint_updated = false;
   int wal_segment_index = GetWalSegmentIndex(wal_segment_index_req);
+  int64_t max_wal_op_index_read = op_id.index;
   bool report_tablet_split = false, snapshot_operation = false, pending_intents = false,
        wait_for_wal_update = false, txn_load_in_progress = false;
 
@@ -2605,9 +2832,13 @@ Status GetChangesForCDCSDK(
   } else {
     leader_safe_time = *leader_safe_time_result;
   }
-  uint64_t consistent_stream_safe_time = VERIFY_RESULT(GetConsistentStreamSafeTime(
+  HybridTime consistent_stream_safe_hybrid_time = VERIFY_RESULT(GetConsistentStreamSafeTime(
       tablet_peer, tablet_ptr, leader_safe_time, safe_hybrid_time_req, deadline,
       &txn_load_in_progress));
+  if (!consistent_stream_safe_hybrid_time.is_valid()) {
+    wait_for_wal_update = true;
+  }
+  uint64_t consistent_stream_safe_time = consistent_stream_safe_hybrid_time.ToUint64();
   OpId historical_max_op_id = tablet_ptr->transaction_participant()
                                   ? tablet_ptr->transaction_participant()->GetHistoricalMaxOpId()
                                   : OpId::Invalid();
@@ -2634,33 +2865,47 @@ Status GetChangesForCDCSDK(
     OpId last_seen_op_id;
     last_seen_op_id.term = from_op_id.term();
     last_seen_op_id.index = from_op_id.index();
+    OpId last_skipped_op_id = OpId::Invalid();
     HybridTime commit_timestamp;
+    uint32_t xrepl_origin_id = 0;
 
     size_t next_checkpoint_index = 0;
     std::vector<std::shared_ptr<yb::consensus::LWReplicateMsg>> wal_records, all_checkpoints;
 
     DCHECK(last_readable_opid_index);
-    if (FLAGS_cdc_enable_consistent_records)
+    if (FLAGS_cdc_enable_consistent_records) {
       RETURN_NOT_OK(GetConsistentWALRecords(
           tablet_peer, mem_tracker, msgs_holder, &consumption, &consistent_stream_safe_time,
-          historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, *last_readable_opid_index,
-          safe_hybrid_time_req, deadline, &wal_records, &all_checkpoints,
-          &last_read_wal_op_record_time, &is_entire_wal_read));
-    else
+          historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, &last_skipped_op_id,
+          *last_readable_opid_index, safe_hybrid_time_req, max_index_in_sort_window_req, deadline,
+          &wal_records, &all_checkpoints, &last_read_wal_op_record_time, &is_entire_wal_read));
+      max_wal_op_index_read = last_seen_op_id.index;
+    } else {
       // 'skip_intents' is true here because we want the first transaction to be the partially
       // streamed transaction.
       RETURN_NOT_OK(GetWALRecords(
           tablet_peer, mem_tracker, msgs_holder, &consumption, consistent_stream_safe_time,
           &last_seen_op_id, &last_readable_opid_index, safe_hybrid_time_req, deadline, true,
           &wal_records, &all_checkpoints));
-
-    // We don't need to wait for wal to get updated in this case because we will anyways stream
-    // only until we complete this transaction.
-    wait_for_wal_update = false;
+      }
 
     have_more_messages = HaveMoreMessages(true);
 
-    if (wal_records.size() > (size_t)wal_segment_index &&
+    if (wal_records.empty()) {
+      RSTATUS_DCHECK(
+          wait_for_wal_update, IllegalState,
+          Format(
+            "Did not receive any WAL record for from_op_id: $0 for tablet_id: $1 and stream_id: $2",
+            OpId::FromPB(from_op_id),
+            tablet_id,
+            stream_id));
+
+      VLOG(1) << "Returning empty response while resuming partial txn."
+              << " tablet_id: " << tablet_id << ", stream_id: " << stream_id
+              << ", from_op_id: " << OpId::FromPB(from_op_id)
+              << ", last_seen_op_id: " << last_seen_op_id.ToString();
+    } else if (
+        wal_records.size() > (size_t)wal_segment_index &&
         wal_records[wal_segment_index]->op_type() ==
             consensus::OperationType::UPDATE_TRANSACTION_OP &&
         wal_records[wal_segment_index]->transaction_state().has_commit_hybrid_time()) {
@@ -2671,45 +2916,55 @@ Status GetChangesForCDCSDK(
               << msg->id().ShortDebugString() << ", tablet_id: " << tablet_id
               << ", transaction_id: " << txn_id;
       commit_timestamp = HybridTime::FromPB(msg->transaction_state().commit_hybrid_time());
+      if (msg->transaction_state().has_xrepl_origin_id()) {
+        xrepl_origin_id = msg->transaction_state().xrepl_origin_id();
+      }
 
       op_id.term = msg->id().term();
       op_id.index = msg->id().index();
-    } else {
-      LOG(DFATAL) << "Unable to read the transaction commit time for tablet_id: " << tablet_id
-                  << " with stream_id: " << stream_id
-                  << " because there is no RAFT log message read from WAL with from_op_id: "
-                  << OpId::FromPB(from_op_id) << ", which can impact the safe time.";
-      if (wal_records.size() > 0) {
-        VLOG(1) << "Expected message with UPDATE_TRANSACTION_OP but instead received a message"
-                << "with op: " << wal_records[wal_segment_index]->op_type();
+
+      RETURN_NOT_OK(
+          reverse_index_key_slice.consume_byte(dockv::KeyEntryTypeAsChar::kTransactionId));
+      auto transaction_id = VERIFY_RESULT(DecodeTransactionId(&reverse_index_key_slice));
+
+      auto aborted_subtxns =
+          FLAGS_cdc_enable_savepoint_rollback_filtering
+              ? VERIFY_RESULT(SubtxnSet::FromPB(
+                    wal_records[wal_segment_index]->transaction_state().aborted().set()))
+              : SubtxnSet();
+
+      RETURN_NOT_OK(ProcessIntentsWithInvalidSchemaRetry(
+          op_id, transaction_id, xrepl_origin_id, aborted_subtxns, stream_metadata,
+          enum_oid_label_map, composite_atts_map, request_source, resp, &consumption, &checkpoint,
+          tablet_peer, &keyValueIntents, &stream_state, client, cached_schema_details,
+          schema_packing_storages, commit_timestamp, throughput_metrics));
+
+      if (checkpoint.write_id() == 0 && checkpoint.key().empty() && wal_records.size()) {
+        AcknowledgeStreamedMultiShardTxn(
+            wal_records[wal_segment_index], ShouldUpdateSafeTime(wal_records, wal_segment_index),
+            safe_hybrid_time_req, &next_checkpoint_index, all_checkpoints, &checkpoint,
+            last_streamed_op_id, &safe_hybrid_time_resp, &wal_segment_index);
+      } else {
+        pending_intents = true;
+        VLOG(1) << "Couldn't stream all records with this GetChanges call for tablet_id: "
+                << tablet_id << ", transaction_id: " << transaction_id.ToString()
+                << ", commit_time: " << commit_timestamp
+                << ". The remaining records will be streamed in susequent GetChanges calls.";
+        SetSafetimeFromRequestIfInvalid(safe_hybrid_time_req, &safe_hybrid_time_resp);
       }
-    }
-
-    RETURN_NOT_OK(reverse_index_key_slice.consume_byte(dockv::KeyEntryTypeAsChar::kTransactionId));
-    auto transaction_id = VERIFY_RESULT(DecodeTransactionId(&reverse_index_key_slice));
-
-    RETURN_NOT_OK(PrcoessIntentsWithInvalidSchemaRetry(
-        op_id, transaction_id, stream_metadata, enum_oid_label_map, composite_atts_map,
-        request_source, resp, &consumption, &checkpoint, tablet_peer, &keyValueIntents,
-        &stream_state, client, cached_schema_details, schema_packing_storages, commit_timestamp,
-        throughput_metrics));
-
-    if (checkpoint.write_id() == 0 && checkpoint.key().empty() && wal_records.size()) {
-      AcknowledgeStreamedMultiShardTxn(
-          wal_records[wal_segment_index], ShouldUpdateSafeTime(wal_records, wal_segment_index),
-          safe_hybrid_time_req, &next_checkpoint_index, all_checkpoints, &checkpoint,
-          last_streamed_op_id, &safe_hybrid_time_resp, &wal_segment_index);
+      checkpoint_updated = true;
     } else {
-      pending_intents = true;
-      VLOG(1) << "Couldn't stream all records with this GetChanges call for tablet_id: "
-              << tablet_id << ", transaction_id: " << transaction_id.ToString()
-              << ", commit_time: " << commit_timestamp
-              << ". The remaining records will be streamed in susequent GetChanges calls.";
-      SetSafetimeFromRequestIfInvalid(safe_hybrid_time_req, &safe_hybrid_time_resp);
+      return STATUS_FORMAT(
+          InternalError,
+          "Unexpectedly did not find a WAL message corresponding to from_op_id: $0 "
+          "for tablet_id: $1 and stream_id: $2",
+          OpId::FromPB(from_op_id),
+          tablet_id,
+          stream_id);
     }
-    checkpoint_updated = true;
   } else {
     OpId last_seen_op_id = op_id;
+    OpId last_skipped_op_id = OpId::Invalid();
     bool saw_non_actionable_message = false;
     std::unordered_set<std::string> streamed_txns;
 
@@ -2719,8 +2974,7 @@ Status GetChangesForCDCSDK(
       LOG(INFO) << "Tablet split detected for tablet " << tablet_id
                 << ", moving to children tablets immediately";
 
-      return STATUS_FORMAT(
-        TabletSplit, "Tablet split detected on $0", tablet_id);
+      return STATUS_FORMAT(TabletSplit, "Tablet split detected on $0", tablet_id);
     }
 
     std::vector<std::shared_ptr<yb::consensus::LWReplicateMsg>> wal_records, all_checkpoints;
@@ -2731,9 +2985,13 @@ Status GetChangesForCDCSDK(
     do {
       size_t next_checkpoint_index = 0;
 
-      consistent_stream_safe_time = VERIFY_RESULT(GetConsistentStreamSafeTime(
+      consistent_stream_safe_hybrid_time = VERIFY_RESULT(GetConsistentStreamSafeTime(
           tablet_peer, tablet_ptr, leader_safe_time, safe_hybrid_time_req, deadline,
           &txn_load_in_progress));
+      if (!consistent_stream_safe_hybrid_time.is_valid()) {
+        wait_for_wal_update = true;
+      }
+      consistent_stream_safe_time = consistent_stream_safe_hybrid_time.ToUint64();
 
       if (txn_load_in_progress) {
         LOG(INFO) << "Loading of transactions is in progress for tablet: " << tablet_id
@@ -2742,19 +3000,21 @@ Status GetChangesForCDCSDK(
       }
 
       DCHECK(last_readable_opid_index);
-      if (FLAGS_cdc_enable_consistent_records)
+      if (FLAGS_cdc_enable_consistent_records) {
         RETURN_NOT_OK(GetConsistentWALRecords(
             tablet_peer, mem_tracker, msgs_holder, &consumption, &consistent_stream_safe_time,
-            historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, *last_readable_opid_index,
-            safe_hybrid_time_req, deadline, &wal_records, &all_checkpoints,
-            &last_read_wal_op_record_time, &is_entire_wal_read));
-      else
+            historical_max_op_id, &wait_for_wal_update, &last_seen_op_id, &last_skipped_op_id,
+            *last_readable_opid_index, safe_hybrid_time_req, max_index_in_sort_window_req, deadline,
+            &wal_records, &all_checkpoints, &last_read_wal_op_record_time, &is_entire_wal_read));
+        max_wal_op_index_read = last_seen_op_id.index;
+      } else {
         // 'skip_intents' is false otherwise in case the complete wal segment is filled with
         // intents we will break the loop thinking that WAL has no more records.
         RETURN_NOT_OK(GetWALRecords(
             tablet_peer, mem_tracker, msgs_holder, &consumption, consistent_stream_safe_time,
             &last_seen_op_id, &last_readable_opid_index, safe_hybrid_time_req, deadline, false,
             &wal_records, &all_checkpoints));
+        }
 
       if (wait_for_wal_update) {
         VLOG_WITH_FUNC(1)
@@ -2770,7 +3030,19 @@ Status GetChangesForCDCSDK(
                           << "last_seen_op_id: " << last_seen_op_id << ", last_readable_opid_index "
                           << *last_readable_opid_index << ", safe_hybrid_time "
                           << safe_hybrid_time_req << ", consistent_safe_time "
-                          << consistent_stream_safe_time;
+                          << consistent_stream_safe_time << ", last_skipped_op_id: "
+                          << last_skipped_op_id;
+
+        // This means that all the records read from the WAL were either intents or aborted
+        // transactions' UPDATE_TRANSACTION_OPs. These would always be filtered out, so we move the
+        // cdc_sdk_checkpoint forward to the last skipped op id.
+        if (last_skipped_op_id.valid()) {
+          checkpoint_updated = true;
+          checkpoint.set_term(last_skipped_op_id.term);
+          checkpoint.set_index(last_skipped_op_id.index);
+          VLOG_WITH_FUNC(1) << "Advancing checkpoint to last skipped op id: " << last_skipped_op_id
+                            << " on tablet: " << tablet_id;
+        }
         break;
       }
 
@@ -2794,8 +3066,7 @@ Status GetChangesForCDCSDK(
         if (resp_records_size >= resp_max_size) {
           VLOG(1) << "Response records size crossed the thresold size. Will stream rest of the "
                      "records in next GetChanges Call. resp_records_size: "
-                  << resp_records_size
-                  << ", threshold: " << resp_max_size
+                  << resp_records_size << ", threshold: " << resp_max_size
                   << ", resp_num_records: " << resp_num_records << ", tablet_id: " << tablet_id;
           break;
         }
@@ -2847,6 +3118,11 @@ Status GetChangesForCDCSDK(
               auto txn_id = VERIFY_RESULT(
                   FullyDecodeTransactionId(msg->transaction_state().transaction_id()));
 
+              auto aborted_subtxns =
+                  FLAGS_cdc_enable_savepoint_rollback_filtering
+                      ? VERIFY_RESULT(SubtxnSet::FromPB(msg->transaction_state().aborted().set()))
+                      : SubtxnSet();
+
               // It is possible for a transaction to have two APPLYs in WAL. This check
               // prevents us from streaming the same transaction twice in the same GetChanges
               // call.
@@ -2863,6 +3139,10 @@ Status GetChangesForCDCSDK(
               docdb::ApplyTransactionState new_stream_state;
 
               *commit_timestamp = HybridTime::FromPB(msg->transaction_state().commit_hybrid_time());
+              uint32_t xrepl_origin_id = 0;
+              if (msg->transaction_state().has_xrepl_origin_id()) {
+                xrepl_origin_id = msg->transaction_state().xrepl_origin_id();
+              }
               op_id.term = msg->id().term();
               op_id.index = msg->id().index();
 
@@ -2870,11 +3150,12 @@ Status GetChangesForCDCSDK(
                       << msg->id().ShortDebugString() << ", tablet_id: " << tablet_id
                       << ", transaction_id: " << txn_id << ", commit_time: " << *commit_timestamp;
 
-              RETURN_NOT_OK(PrcoessIntentsWithInvalidSchemaRetry(
-                  op_id, txn_id, stream_metadata, enum_oid_label_map, composite_atts_map,
-                  request_source, resp, &consumption, &checkpoint, tablet_peer, &intents,
-                  &new_stream_state, client, cached_schema_details, schema_packing_storages,
-                  *commit_timestamp, throughput_metrics));
+              RETURN_NOT_OK(ProcessIntentsWithInvalidSchemaRetry(
+                  op_id, txn_id, xrepl_origin_id, aborted_subtxns, stream_metadata,
+                  enum_oid_label_map, composite_atts_map, request_source, resp, &consumption,
+                  &checkpoint, tablet_peer, &intents, &new_stream_state, client,
+                  cached_schema_details, schema_packing_storages, *commit_timestamp,
+                  throughput_metrics));
               streamed_txns.insert(txn_id.ToString());
 
               if (new_stream_state.write_id != 0 && !new_stream_state.key.empty()) {
@@ -2919,12 +3200,75 @@ Status GetChangesForCDCSDK(
 
           case consensus::OperationType::CHANGE_METADATA_OP: {
             VLOG(3) << "Will stream a DDL record. " << msg->ShortDebugString();
+            if (!msg->change_metadata_request().has_schema()) {
+              // A change metadata op without a schema (for example a mark_backfill_done op
+              // or a colocated table add_table/remove_table_id) carries no schema change to
+              // stream.  Skip it instead of running the schema path below, which would cache
+              // an empty schema under version 0 and emit an empty schema DDL record if the
+              // sys catalog lookup fails.
+              VLOG(3) << "Skipping schema-less CHANGE_METADATA_OP. " << msg->ShortDebugString();
+              AcknowledgeStreamedMsg(
+                  msg, ShouldUpdateSafeTime(wal_records, index), safe_hybrid_time_req,
+                  &next_checkpoint_index, all_checkpoints, &checkpoint, last_streamed_op_id,
+                  &safe_hybrid_time_resp, &wal_segment_index);
+              checkpoint_updated = true;
+              break;
+            }
+            // A vector index lives in its indexed table's tablets, so schema changes of the index
+            // (e.g. ALTER INDEX RENAME) show up here. The index has no rows of its own on this
+            // stream, and the code below would cache its schema under the indexed table's id.
+            // Vector indexes are the only tables with a colocation id in a non-colocated tablet.
+            const auto& colocated_table_id =
+                msg->change_metadata_request().schema().colocated_table_id();
+            if (!tablet_ptr->metadata()->colocated() && colocated_table_id.has_colocation_id() &&
+                colocated_table_id.colocation_id() != kColocationIdNotSet) {
+              auto table_info =
+                  tablet_ptr->metadata()->GetTableInfo(colocated_table_id.colocation_id());
+              RSTATUS_DCHECK(
+                  !table_info.ok() || (*table_info)->IsVectorIndex(), IllegalState,
+                  "Table with colocation id $0 in non-colocated tablet $1 is not a vector index",
+                  colocated_table_id.colocation_id(), tablet_id);
+              VLOG(1) << "Skipping CHANGE_METADATA_OP for vector index "
+                      << msg->change_metadata_request().alter_table_id().ToBuffer()
+                      << " on tablet " << tablet_id;
+              AcknowledgeStreamedMsg(
+                  msg, ShouldUpdateSafeTime(wal_records, index), safe_hybrid_time_req,
+                  &next_checkpoint_index, all_checkpoints, &checkpoint, last_streamed_op_id,
+                  &safe_hybrid_time_resp, &wal_segment_index);
+              checkpoint_updated = true;
+              break;
+            }
             RETURN_NOT_OK(SchemaFromPB(
                 msg->change_metadata_request().schema().ToGoogleProtobuf(), &current_schema));
             TabletId table_id = tablet_ptr->metadata()->table_id();
             if (tablet_ptr->metadata()->colocated()) {
-              auto table_info = CHECK_RESULT(tablet_ptr->metadata()->GetTableInfo(
-                  msg->change_metadata_request().alter_table_id().ToBuffer()));
+              auto table_info = VERIFY_RESULT(GetTableInfoForColocatedTable(
+                  msg->change_metadata_request().alter_table_id().ToBuffer(), tablet_ptr));
+              if (!table_info) {
+                // The table this op alters is no longer in the tablet metadata.  This happens
+                // when a colocated table is dropped after writing this op but before the
+                // stream reads it, since the lookup above reflects the current metadata and
+                // not the metadata as of the op.  The table is gone, so there is nothing to
+                // stream for it.
+                LOG(INFO) << "Skipping CHANGE_METADATA_OP for a table that is no longer in the "
+                          << "tablet metadata. " << msg->ShortDebugString();
+                AcknowledgeStreamedMsg(
+                    msg, ShouldUpdateSafeTime(wal_records, index), safe_hybrid_time_req,
+                    &next_checkpoint_index, all_checkpoints, &checkpoint, last_streamed_op_id,
+                    &safe_hybrid_time_resp, &wal_segment_index);
+                checkpoint_updated = true;
+                break;
+              }
+              if (!IsColocatedTableQualifiedForStreaming(table_info->table_id, stream_metadata)) {
+                VLOG(1) << "Skipping CHANGE_METADATA_OP for table " << table_info->table_id
+                        << " that is not part of the stream on tablet " << tablet_id;
+                AcknowledgeStreamedMsg(
+                    msg, ShouldUpdateSafeTime(wal_records, index), safe_hybrid_time_req,
+                    &next_checkpoint_index, all_checkpoints, &checkpoint, last_streamed_op_id,
+                    &safe_hybrid_time_resp, &wal_segment_index);
+                checkpoint_updated = true;
+                break;
+              }
               table_id = table_info->table_id;
               table_name = table_info->table_name;
             }
@@ -2932,11 +3276,13 @@ Status GetChangesForCDCSDK(
             // We cross-verify the scheam details from the replicated message with the schema
             // details from the SysCatalog table.
             auto previous_schema_version = std::numeric_limits<uint32_t>::max();
+            std::shared_ptr<Schema> previous_schema;
             uint32_t changed_schema_version;
             {
               auto iter = cached_schema_details->find(table_id);
               if (iter != cached_schema_details->end()) {
                 previous_schema_version = iter->second.schema_version;
+                previous_schema = iter->second.schema;
               }
             }
 
@@ -2959,26 +3305,12 @@ Status GetChangesForCDCSDK(
             }
 
             auto schema_packing_storage = &schema_packing_storages->at(table_id);
-            if (!SchemaPackingStorageContainsVersion(
-                    schema_packing_storage, changed_schema_version)) {
+            if (!schema_packing_storage->HasVersion(changed_schema_version)) {
               schema_packing_storage->AddSchema(changed_schema_version, current_schema);
             }
 
-            bool has_columns_marked_for_deletion = false;
-            if (YsqlDdlRollbackEnabled()) {
-              for (auto column : current_schema.columns()) {
-                if (column.marked_for_deletion()) {
-                  has_columns_marked_for_deletion = true;
-                  LOG(INFO)
-                      << "The CHANGE_METADATA_OP contains a column marked for deletion. Will NOT "
-                         "populate a DDL record corresponding to it.";
-                  break;
-                }
-              }
-            }
-
             if (previous_schema_version != changed_schema_version &&
-                !has_columns_marked_for_deletion &&
+                !IsDuplicateDDLForColumnsMarkedForDeletion(current_schema, previous_schema.get()) &&
                 !boost::ends_with(table_name, kTablegroupParentTableNameSuffix) &&
                 !boost::ends_with(table_name, kColocationParentTableNameSuffix)) {
               RETURN_NOT_OK(PopulateCDCSDKDDLRecord(
@@ -3112,9 +3444,7 @@ Status GetChangesForCDCSDK(
   if (!snapshot_operation && report_tablet_split) {
     LOG(INFO) << "Tablet split detected for tablet " << tablet_id
               << ", moving to children tablets immediately";
-    return STATUS_FORMAT(
-      TabletSplit, "Tablet split detected on $0", tablet_id
-    );
+    return STATUS_FORMAT(TabletSplit, "Tablet split detected on $0", tablet_id);
   }
 
   if (consumption) {
@@ -3131,8 +3461,9 @@ Status GetChangesForCDCSDK(
                              leader_safe_time, safe_hybrid_time_resp, have_more_messages,
                              consistent_stream_safe_time, snapshot_operation);
 
-  if (!snapshot_operation && !CheckResponseSafeTimeCorrectness(
-                                 last_read_wal_op_record_time, safe_time, is_entire_wal_read)) {
+  if (!snapshot_operation && safe_time != computed_safe_hybrid_time_req &&
+      !CheckResponseSafeTimeCorrectness(
+          last_read_wal_op_record_time, safe_time, is_entire_wal_read)) {
     LOG(DFATAL) << "Stream_id: " << stream_id << ", tablet_id: " << tablet_id
                 << ", response safe time: " << safe_time
                 << " is greater than last read WAL OP's record time: "
@@ -3153,6 +3484,11 @@ Status GetChangesForCDCSDK(
   checkpoint_updated ? resp->mutable_cdc_sdk_checkpoint()->CopyFrom(checkpoint)
                      : resp->mutable_cdc_sdk_checkpoint()->CopyFrom(from_op_id);
   resp->set_wal_segment_index(wal_segment_index);
+
+  // We should never move the max_index_in_sort_window backwards as that could lead to us missing
+  // out on sending data.
+  resp->set_max_index_in_sort_window(
+      std::max<int64_t>(max_wal_op_index_read, max_index_in_sort_window_req));
 
   if (last_streamed_op_id->index > 0) {
     last_streamed_op_id->ToPB(resp->mutable_checkpoint()->mutable_op_id());
@@ -3181,11 +3517,11 @@ Status GetChangesForCDCSDK(
           << resp->cdc_sdk_checkpoint().ShortDebugString()
           << ", safe_hybrid_time: " << resp->safe_hybrid_time()
           << ", wal_segment_index: " << resp->wal_segment_index()
+          << ", max_index_in_sort_window: " << resp->max_index_in_sort_window()
           << ", num_records: " << resp->cdc_sdk_proto_records_size()
           << ", tablet_id: " << tablet_id;
 
   return Status::OK();
-}
+}  // NOLINT(readability/fn_size)
 
-}  // namespace cdc
-}  // namespace yb
+} // namespace yb::cdc

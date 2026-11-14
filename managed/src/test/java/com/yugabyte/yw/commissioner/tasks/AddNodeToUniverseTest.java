@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -31,6 +32,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
+import com.yugabyte.yw.commissioner.Commissioner;
+import com.yugabyte.yw.commissioner.tasks.UniverseTaskBase.ServerType;
 import com.yugabyte.yw.commissioner.tasks.params.NodeTaskParams;
 import com.yugabyte.yw.common.ApiUtils;
 import com.yugabyte.yw.common.NodeActionType;
@@ -50,8 +53,11 @@ import com.yugabyte.yw.models.Universe;
 import com.yugabyte.yw.models.helpers.NodeDetails;
 import com.yugabyte.yw.models.helpers.NodeDetails.NodeState;
 import com.yugabyte.yw.models.helpers.TaskType;
+import com.yugabyte.yw.nodeagent.ConfigureNodeExporterInput;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -64,6 +70,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
 import org.slf4j.Logger;
@@ -106,7 +113,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
       when(mockClient.listMasterRaftPeers()).thenReturn(listMastersResponse);
       mockClockSyncResponse(mockNodeUniverseManager);
       mockLocaleCheckResponse(mockNodeUniverseManager);
-
+      mockDbNodePortConnectivityResponse(mockNodeUniverseManager);
       when(mockClient.getLeaderMasterHostAndPort()).thenReturn(HostAndPort.fromHost("10.0.0.1"));
     } catch (Exception e) {
       fail();
@@ -196,9 +203,69 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.CheckLeaderlessTablets,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
-          TaskType.SetNodeState, // to Adding
-          TaskType.SetNodeStatus, // to Adding for 'To Be Added'
-          TaskType.AnsibleCreateServer,
+          TaskType.AnsibleUpdateNodeInfo,
+          TaskType.RunHooks,
+          TaskType.SetupYNP,
+          TaskType.YNPProvisioning,
+          TaskType.InstallNodeAgent,
+          TaskType.SetNodeStatus, // to ServerSetup
+          TaskType.RunHooks,
+          TaskType.CheckDbNodePortConnectivity,
+          TaskType.CheckLocale,
+          TaskType.CheckGlibc,
+          TaskType.AnsibleConfigureServers, // Gflags - master
+          TaskType.AnsibleConfigureServers, // Gflags - tServer
+          TaskType.SetNodeStatus, // ToJoinCluster
+          TaskType.WaitForClockSync, // Ensure clock skew is low enough
+          TaskType.MarkRollbackUnsafe,
+          TaskType.AnsibleClusterServerCtl, // start process
+          TaskType.UpdateNodeProcess,
+          TaskType.WaitForServer,
+          TaskType.WaitForServer, // wait for postgres to be up
+          TaskType.SwamperTargetsFileUpdate,
+          TaskType.ModifyBlackList, // unblacklist
+          TaskType.WaitForTServerHeartBeats,
+          TaskType.SetNodeState,
+          TaskType.UniverseUpdateSucceeded);
+
+  private static final List<JsonNode> ADD_NODE_TASK_EXPECTED_RESULTS =
+      ImmutableList.of(
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // provisioned
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // CheckDbNodePortConnectivity
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // MarkRollbackUnsafe
+          Json.toJson(ImmutableMap.of("process", "tserver", "command", "start")),
+          Json.toJson(ImmutableMap.of("processType", "TSERVER", "isAdd", true)),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // unblacklist
+          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of("state", "Live")),
+          Json.toJson(ImmutableMap.of()));
+
+  // On-prem skips CheckDbNodePortConnectivity when a live node exists in the AZ.
+  private static final List<TaskType> ADD_NODE_TASK_SEQUENCE_ON_PREM =
+      ImmutableList.of(
+          TaskType.InstanceExistCheck,
+          TaskType.CheckLeaderlessTablets,
+          TaskType.UpdateConsistencyCheck,
+          TaskType.FreezeUniverse,
           TaskType.AnsibleUpdateNodeInfo,
           TaskType.RunHooks,
           TaskType.SetupYNP,
@@ -212,23 +279,21 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.AnsibleConfigureServers, // Gflags - tServer
           TaskType.SetNodeStatus, // ToJoinCluster
           TaskType.WaitForClockSync, // Ensure clock skew is low enough
+          TaskType.MarkRollbackUnsafe,
           TaskType.AnsibleClusterServerCtl, // start process
           TaskType.UpdateNodeProcess,
           TaskType.WaitForServer,
           TaskType.WaitForServer, // wait for postgres to be up
           TaskType.SwamperTargetsFileUpdate,
-          TaskType.ModifyBlackList,
+          TaskType.ModifyBlackList, // unblacklist
           TaskType.WaitForTServerHeartBeats,
           TaskType.SetNodeState,
           TaskType.UniverseUpdateSucceeded);
 
-  private static final List<JsonNode> ADD_NODE_TASK_EXPECTED_RESULTS =
+  private static final List<JsonNode> ADD_NODE_TASK_ON_PREM_EXPECTED_RESULTS =
       ImmutableList.of(
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of("state", "Adding")),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -244,12 +309,13 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // MarkRollbackUnsafe
           Json.toJson(ImmutableMap.of("process", "tserver", "command", "start")),
           Json.toJson(ImmutableMap.of("processType", "TSERVER", "isAdd", true)),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // unblacklist
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of("state", "Live")),
           Json.toJson(ImmutableMap.of()));
@@ -260,7 +326,6 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.PreflightNodeCheck,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
-          TaskType.SetNodeState,
           TaskType.SetNodeStatus,
           TaskType.AnsibleCreateServer,
           TaskType.AnsibleUpdateNodeInfo,
@@ -276,12 +341,13 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.AnsibleConfigureServers, // Gflags - tServer
           TaskType.SetNodeStatus, // ToJoinCluster
           TaskType.WaitForClockSync, // Ensure clock skew is low enough
+          TaskType.MarkRollbackUnsafe,
           TaskType.AnsibleClusterServerCtl, // start process (master/tServer)
           TaskType.UpdateNodeProcess, // update process name in DB
           TaskType.WaitForServer, // wait for process to come up
           TaskType.WaitForServer, // wait for postgres to be up
           TaskType.SwamperTargetsFileUpdate,
-          TaskType.ModifyBlackList,
+          TaskType.ModifyBlackList, // unblacklist
           TaskType.WaitForTServerHeartBeats,
           TaskType.SetNodeState, // Live
           TaskType.UniverseUpdateSucceeded);
@@ -307,13 +373,13 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // MarkRollbackUnsafe
           Json.toJson(ImmutableMap.of("process", "tserver", "command", "start")),
           Json.toJson(ImmutableMap.of("processType", "TSERVER", "isAdd", true)),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // unblacklist
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of("state", "Live")),
           Json.toJson(ImmutableMap.of()));
@@ -324,9 +390,6 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.CheckLeaderlessTablets,
           TaskType.UpdateConsistencyCheck,
           TaskType.FreezeUniverse,
-          TaskType.SetNodeState,
-          TaskType.SetNodeStatus,
-          TaskType.AnsibleCreateServer,
           TaskType.AnsibleUpdateNodeInfo,
           TaskType.RunHooks,
           TaskType.SetupYNP,
@@ -334,6 +397,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.InstallNodeAgent,
           TaskType.SetNodeStatus, // provisioned
           TaskType.RunHooks,
+          TaskType.CheckDbNodePortConnectivity,
           TaskType.CheckLocale,
           TaskType.CheckGlibc,
           TaskType.AnsibleConfigureServers, // install software, under-replicated
@@ -342,6 +406,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.SetNodeStatus, // To join cluster
           TaskType.WaitForClockSync, // Ensure clock skew is low enough
           TaskType.AnsibleClusterServerCtl,
+          TaskType.MarkRollbackUnsafe, // before ChangeMasterConfig
           TaskType.ChangeMasterConfig, // master done
           TaskType.CheckFollowerLag, // master done
           TaskType.WaitForServer,
@@ -351,7 +416,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           TaskType.WaitForServer, // tServer
           TaskType.WaitForServer, // wait for postgres to be up
           TaskType.SwamperTargetsFileUpdate,
-          TaskType.ModifyBlackList,
+          TaskType.ModifyBlackList, // unblacklist (MarkRollbackUnsafe already done)
           TaskType.WaitForTServerHeartBeats,
           TaskType.AnsibleConfigureServers, // add Master
           TaskType.AnsibleConfigureServers,
@@ -366,7 +431,6 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of("state", "Adding")),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -380,10 +444,10 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // CheckDbNodePortConnectivity
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of("process", "master", "command", "start")),
+          Json.toJson(ImmutableMap.of()), // MarkRollbackUnsafe
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -393,7 +457,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
-          Json.toJson(ImmutableMap.of()),
+          Json.toJson(ImmutableMap.of()), // unblacklist
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
           Json.toJson(ImmutableMap.of()),
@@ -405,7 +469,18 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
   private void assertAddNodeSequence(
       Map<Integer, List<TaskInfo>> subTasksByPosition,
       boolean isNodeDecomissioned,
-      boolean masterUnderReplicated) {
+      boolean masterUnderReplicated,
+      boolean isOnPrem) {
+    assertAddNodeSequence(
+        subTasksByPosition, isNodeDecomissioned, masterUnderReplicated, isOnPrem, true);
+  }
+
+  private void assertAddNodeSequence(
+      Map<Integer, List<TaskInfo>> subTasksByPosition,
+      boolean isNodeDecomissioned,
+      boolean masterUnderReplicated,
+      boolean isOnPrem,
+      boolean hasConnectivityCheck) {
     int position = 0;
     List<TaskType> expectedTaskSequence = ADD_NODE_TASK_SEQUENCE;
     List<JsonNode> taskExpectedResults = ADD_NODE_TASK_EXPECTED_RESULTS;
@@ -415,6 +490,21 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
     } else if (masterUnderReplicated) {
       expectedTaskSequence = WITH_MASTER_UNDER_REPLICATED;
       taskExpectedResults = WITH_MASTER_UNDER_REPLICATED_RESULTS;
+    } else if (isOnPrem) {
+      expectedTaskSequence = ADD_NODE_TASK_SEQUENCE_ON_PREM;
+      taskExpectedResults = ADD_NODE_TASK_ON_PREM_EXPECTED_RESULTS;
+    }
+    if (!hasConnectivityCheck) {
+      List<TaskType> filtered = new ArrayList<>();
+      List<JsonNode> filteredResults = new ArrayList<>();
+      for (int i = 0; i < expectedTaskSequence.size(); i++) {
+        if (expectedTaskSequence.get(i) != TaskType.CheckDbNodePortConnectivity) {
+          filtered.add(expectedTaskSequence.get(i));
+          filteredResults.add(taskExpectedResults.get(i));
+        }
+      }
+      expectedTaskSequence = filtered;
+      taskExpectedResults = filteredResults;
     }
     for (TaskType expectedTaskType : expectedTaskSequence) {
       List<TaskInfo> tasks = subTasksByPosition.get(position);
@@ -466,22 +556,43 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
     TaskInfo taskInfo = submitTask(defaultUniverse.getUniverseUUID(), DEFAULT_NODE_NAME, 3);
     assertEquals(Success, taskInfo.getTaskState());
 
-    verify(mockNodeManager, times(10)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(7)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, false, false);
+    assertAddNodeSequence(subTasksByPosition, false, false, false);
+    // The universe serves node_exporter over plain HTTP, which the new node already does.
+    verify(mockNodeAgentClient, never()).runConfigureNodeExporter(any(), any(), any());
 
     if (isHAConfig) {
       // In HA config mode, we expect any save of universe details to result in
       // a bump on the cluster config version. The actual number depends on the
       // number of invocations of saveUniverseDetails, so it can vary but the
       // important thing is that it is much more than the other case.
-      // 7 version increments + 1 modify blacklist.
       verify(mockClient, times(14)).changeMasterClusterConfig(any());
     } else {
       verify(mockClient, times(1)).changeMasterClusterConfig(any());
     }
+  }
+
+  @Test
+  public void testAddNodeToNodeExporterTlsUniverse() {
+    mockWaits(mockClient, 3);
+    when(mockYBClient.getUniverseClient(any())).thenReturn(mockClient);
+    when(mockYBClient.getClient(any(), any())).thenReturn(mockClient);
+    when(mockYBClient.getClientWithConfig(any())).thenReturn(mockClient);
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> u.updateConfig(ImmutableMap.of(Universe.NODE_EXPORTER_HTTPS, "true")));
+    TaskInfo taskInfo = submitTask(defaultUniverse.getUniverseUUID(), DEFAULT_NODE_NAME, 4);
+    assertEquals(Success, taskInfo.getTaskState());
+    // The configure step points the new node's exporter at the certs it placed.
+    ArgumentCaptor<ConfigureNodeExporterInput> input =
+        ArgumentCaptor.forClass(ConfigureNodeExporterInput.class);
+    verify(mockNodeAgentClient, atLeastOnce())
+        .runConfigureNodeExporter(any(), input.capture(), any());
+    assertTrue(input.getValue().getTlsEnabled());
+    assertTrue(input.getValue().getCertFile().endsWith(".crt"));
   }
 
   @Test
@@ -491,11 +602,11 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
         submitTask(onPremUniverse.getUniverseUUID(), onPremProvider, DEFAULT_NODE_NAME, 3);
     assertEquals(Success, taskInfo.getTaskState());
 
-    verify(mockNodeManager, times(10)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(7)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, false, false);
+    assertAddNodeSequence(subTasksByPosition, false, false, true);
   }
 
   @Test
@@ -506,11 +617,11 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
         submitTask(onPremUniverse.getUniverseUUID(), onPremProvider, DEFAULT_NODE_NAME, 4);
     assertEquals(Success, taskInfo.getTaskState());
 
-    verify(mockNodeManager, times(9)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(8)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, true, false);
+    assertAddNodeSequence(subTasksByPosition, true, false, false);
   }
 
   @Test
@@ -555,12 +666,78 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
     assertEquals(Success, taskInfo.getTaskState());
 
     // 5 calls for setting up the server and then 6 calls for setting the conf files.
-    verify(mockNodeManager, times(18)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(7)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, false, true);
+    assertAddNodeSequence(subTasksByPosition, false, true, false);
     verifyMasterAddressUpdateAffectedNodes(subTasksByPosition, 3);
+  }
+
+  // PLAT-23125: a node that gains a master gets one fail-fast refresh, after the address updates.
+  @Test
+  public void testAddNodeWithUnderReplicatedMasterRewritesOtelCollector() {
+    UniverseModifyBaseTest.mockMasterAndPeerRoles(
+        mockClient, ImmutableList.of("10.0.0.1", "10.0.0.2", "10.0.0.3"));
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        getNodeUpdater(
+            DEFAULT_NODE_NAME,
+            node -> {
+              node.isMaster = false;
+              node.isTserver = false;
+            }));
+    Universe universe = enableMetricsExport(defaultUniverse.getUniverseUUID());
+
+    TaskInfo taskInfo =
+        submitTask(universe.getUniverseUUID(), DEFAULT_NODE_NAME, universe.getVersion());
+    assertEquals(Success, taskInfo.getTaskState());
+
+    List<TaskInfo> refreshes =
+        taskInfo.getSubTasks().stream()
+            .filter(t -> t.getTaskType() == TaskType.ManageOtelCollector)
+            .collect(Collectors.toList());
+    assertEquals(1, refreshes.size());
+    assertEquals(DEFAULT_NODE_NAME, refreshes.get(0).getTaskParams().get("nodeName").asText());
+    assertFalse(refreshes.get(0).getTaskParams().get("ignoreErrors").asBoolean());
+    int lastAddressUpdate =
+        taskInfo.getSubTasks().stream()
+            .filter(
+                t ->
+                    t.getTaskType() == TaskType.AnsibleConfigureServers
+                        && t.getTaskParams().path("updateMasterAddrsOnly").asBoolean())
+            .mapToInt(TaskInfo::getPosition)
+            .max()
+            .getAsInt();
+    assertTrue(refreshes.get(0).getPosition() > lastAddressUpdate);
+    assertOtelRewritesRunLast(taskInfo);
+  }
+
+  @Test
+  public void testAddDedicatedMasterNodeIsNotLoadBalancerTarget() {
+    // PLAT-23221: a master-only node must not be registered with the load balancer.
+    UniverseModifyBaseTest.mockMasterAndPeerRoles(
+        mockClient, ImmutableList.of("10.0.0.1", "10.0.0.2", "10.0.0.3"));
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        u -> {
+          Cluster primary = u.getUniverseDetails().getPrimaryCluster();
+          ApiUtils.configureDedicatedMasterFields(primary.userIntent);
+          primary.userIntent.enableLB = true;
+          primary.placementInfo.azStream().forEach(az -> az.lbName = "lb1");
+          NodeDetails node = u.getNode(DEFAULT_NODE_NAME);
+          node.dedicatedTo = ServerType.MASTER;
+          node.isMaster = false;
+          node.isTserver = false;
+        });
+
+    TaskInfo taskInfo = submitTask(defaultUniverse.getUniverseUUID(), DEFAULT_NODE_NAME, -1);
+    assertEquals(Success, taskInfo.getTaskState());
+
+    assertTrue(
+        taskInfo.getSubTasks().stream()
+            .noneMatch(t -> t.getTaskType() == TaskType.ManageLoadBalancerGroup));
+    verify(cloudAPI, never()).manageNodeGroup(any(), any(), any(), any(), any(), any());
   }
 
   @Test
@@ -576,6 +753,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
   @Test
   public void testAddNodeWithUnderReplicatedMaster_WithReadOnlyCluster_NodeFromPrimary() {
     Universe universe = createUniverse("Demo");
+    // No masters.
     universe =
         Universe.saveDetails(
             universe.getUniverseUUID(),
@@ -587,11 +765,12 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
 
     TaskInfo taskInfo = submitTask(universe.getUniverseUUID(), DEFAULT_NODE_NAME, 4);
     assertEquals(Failure, taskInfo.getTaskState());
-    verify(mockNodeManager, times(3)).nodeCommand(any(), any());
+    verify(mockNodeManager, times(7)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, false, true /* Master start is expected */);
+    assertAddNodeSequence(
+        subTasksByPosition, false, true, false, false /* no AZ setup, skip connectivity check */);
   }
 
   @Test
@@ -613,12 +792,13 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
     setDefaultNodeState(universe, NodeState.Removed, "yb-tserver-0");
 
     TaskInfo taskInfo = submitTask(universe.getUniverseUUID(), "yb-tserver-0", 5);
-    assertEquals(Failure, taskInfo.getTaskState());
-    verify(mockNodeManager, times(3)).nodeCommand(any(), any());
+    assertEquals(Success, taskInfo.getTaskState());
+    verify(mockNodeManager, times(7)).nodeCommand(any(), any());
     List<TaskInfo> subTasks = taskInfo.getSubTasks();
     Map<Integer, List<TaskInfo>> subTasksByPosition =
         subTasks.stream().collect(Collectors.groupingBy(TaskInfo::getPosition));
-    assertAddNodeSequence(subTasksByPosition, false, false /* Master start is unexpected */);
+    assertAddNodeSequence(
+        subTasksByPosition, false, false, false, false /* no AZ setup, skip connectivity check */);
   }
 
   private void setDefaultGFlags(Universe universe) {
@@ -671,6 +851,7 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
 
     NodeTaskParams taskParams = new NodeTaskParams();
     taskParams.clusters.addAll(universe.getUniverseDetails().clusters);
+    taskParams.nodeDetailsSet = new HashSet<>(universe.getUniverseDetails().nodeDetailsSet);
     taskParams.expectedUniverseVersion = universe.getVersion();
     taskParams.nodeName = DEFAULT_NODE_NAME;
     taskParams.setUniverseUUID(universe.getUniverseUUID());
@@ -685,5 +866,40 @@ public class AddNodeToUniverseTest extends UniverseModifyBaseTest {
         TaskType.AddNodeToUniverse,
         taskParams);
     checkUniverseNodesStates(taskParams.getUniverseUUID());
+  }
+
+  // A retry re-reads isMaster=true, so addMaster is false; the refresh must still be planned.
+  @Test
+  public void testAddNodeRetriesWithMetricsExport() {
+    UniverseModifyBaseTest.mockMasterAndPeerRoles(
+        mockClient, ImmutableList.of("10.0.0.1", "10.0.0.2", "10.0.0.3"));
+    Universe.saveDetails(
+        defaultUniverse.getUniverseUUID(),
+        getNodeUpdater(DEFAULT_NODE_NAME, node -> node.isMaster = false));
+    Universe universe = enableMetricsExport(defaultUniverse.getUniverseUUID());
+
+    NodeTaskParams taskParams = new NodeTaskParams();
+    taskParams.clusters.addAll(universe.getUniverseDetails().clusters);
+    taskParams.nodeDetailsSet = new HashSet<>(universe.getUniverseDetails().nodeDetailsSet);
+    taskParams.expectedUniverseVersion = universe.getVersion();
+    taskParams.nodeName = DEFAULT_NODE_NAME;
+    taskParams.setUniverseUUID(universe.getUniverseUUID());
+    taskParams.azUuid = AvailabilityZone.getByCode(defaultProvider, AZ_CODE).getUuid();
+    taskParams.creatingUser = defaultUser;
+    TestUtils.setFakeHttpContext(defaultUser);
+    super.verifyTaskRetries(
+        defaultCustomer,
+        CustomerTask.TaskType.Add,
+        CustomerTask.TargetType.Universe,
+        universe.getUniverseUUID(),
+        TaskType.AddNodeToUniverse,
+        taskParams);
+  }
+
+  @Test
+  public void testAddNodeIsAbortable() {
+    // The task list reports abortable from the @Abortable annotation, which gates the Abort button.
+    assertTrue(Commissioner.isTaskTypeAbortable(TaskType.AddNodeToUniverse));
+    assertTrue(Commissioner.isTaskTypeAbortable(TaskType.RollbackAddNodeToUniverse));
   }
 }

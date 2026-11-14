@@ -112,7 +112,7 @@ Status DBImpl::TEST_CompactRange(int level, const Slice* begin,
 }
 
 Status DBImpl::TEST_FlushMemTable(bool wait) {
-  FlushOptions fo;
+  FlushOptions fo(FlushReason::kTestOnly);
   fo.wait = wait;
   return FlushMemTable(default_cf_handle_->cfd(), fo);
 }
@@ -189,6 +189,20 @@ Status DBImpl::TEST_GetAllImmutableCFOptions(
   }
 
   return Status::OK();
+}
+
+CompactionFileExcluderPtr DBImpl::TEST_SetExcludeFromCompaction(
+    ColumnFamilyHandle* column_family, CompactionFileExcluderPtr exclude_from_compaction) {
+  auto* cfd = down_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    return cfd->TEST_SetExcludeFromCompaction(std::move(exclude_from_compaction));
+  }
+}
+
+yb::Result<TableReader*> DBImpl::TEST_GetLargestSstTableReader() {
+  InstrumentedMutexLock lock(&mutex_);
+  return default_cf_handle_->cfd()->current()->TEST_GetLargestSstTableReader();
 }
 
 }  // namespace rocksdb

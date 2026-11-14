@@ -40,7 +40,6 @@ DECLARE_int32(pgsql_proxy_webserver_port);
 DECLARE_bool(enable_ysql);
 DECLARE_bool(hide_pg_catalog_table_creation_logs);
 DECLARE_bool(master_auto_run_initdb);
-DECLARE_int32(pggate_rpc_timeout_secs);
 DECLARE_bool(cdc_populate_safepoint_record);
 DECLARE_uint32(max_replication_slots);
 DECLARE_bool(ysql_yb_enable_replication_commands);
@@ -56,10 +55,14 @@ DECLARE_bool(TEST_stop_committed_op_id_updation);
 DECLARE_bool(ysql_yb_allow_replication_slot_lsn_types);
 DECLARE_bool(ysql_yb_allow_replication_slot_ordering_modes);
 DECLARE_bool(cdc_send_null_before_image_if_not_exists);
+DECLARE_bool(cdc_enable_savepoint_rollback_filtering);
 DECLARE_bool(enable_tablet_split_of_replication_slot_streamed_tables);
 DECLARE_bool(TEST_simulate_load_txn_for_cdc);
-DECLARE_bool(TEST_dcheck_for_missing_schema_packing);
-DECLARE_bool(TEST_cdcsdk_fail_before_updating_cdc_state);
+DECLARE_bool(TEST_cdc_hit_deadline_on_wal_read);
+DECLARE_int32(min_segment_size_bytes_to_rollover_at_flush);
+DECLARE_uint64(initial_log_segment_size_bytes);
+DECLARE_bool(ysql_yb_cdcsdk_stream_tables_without_primary_key);
+DECLARE_bool(TEST_ysql_yb_enable_replication_slot_transactional_ddl);
 
 namespace yb {
 using client::YBClient;
@@ -74,8 +77,10 @@ namespace cdc {
 
 constexpr int kRpcTimeout = 60 * kTimeMultiplier;
 constexpr int kFlushTimeoutSecs = 60 * kTimeMultiplier;
+// Number of cdc_state entries a logical replication stream creates by default when the database has
+// no user tables: one for the sys_catalog tablet-stream entry and one slot entry for the stream.
+constexpr int kNumberOfBaseCdcStateEntriesForLogicalStream = 2;
 static const std::string kUniverseId = "test_universe";
-static const std::string kNamespaceName = "test_namespace";
 static const std::string kEnumTypeName = "coupon_discount_type";
 static const std::string kReplicationSlotName = "test_replication_slot";
 constexpr static const char* const kTableName = "test_table";
@@ -84,6 +89,10 @@ constexpr static const char* const kValueColumnName = "value_1";
 constexpr static const char* const kValue2ColumnName = "value_2";
 constexpr static const char* const kValue3ColumnName = "value_3";
 constexpr static const char* const kValue4ColumnName = "value_4";
+
+int NumberOfCatalogTablesBeingPolledByCDC();
+
+void AddCatalogTableIdsPolledByCDC(PgOid database_oid, std::unordered_set<TableId>* table_ids);
 
 struct CDCSDKTestParams {
   CDCSDKTestParams(int batch_size_, bool enable_replicate_intents_) :
@@ -95,6 +104,14 @@ struct CDCSDKTestParams {
 
 class CDCSDKTestBase : public YBTest {
  public:
+  // The namespace name the test fixture runs against. Uses the snapshot-baked "yugabyte"
+  // (kDefaultYsqlDatabaseName) namespace when no fresh DB is needed (the common case).
+  // SetUpWithParams() points this at "test_namespace" when the test passes colocated=true
+  // (a colocated DB has to be created) or requires_fresh_db=true (escape hatch for tests
+  // that race CDC cleanup tasks sensitive to the extra pg_catalog tablets in "yugabyte").
+  // Per-instance so each fixture owns its own state.
+  std::string test_namespace_name = kDefaultYsqlDatabaseName;
+
   class Cluster {
    public:
     std::unique_ptr<MiniCluster> mini_cluster_;
@@ -141,12 +158,7 @@ class CDCSDKTestBase : public YBTest {
 
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_cdcsdk_retention_barrier_no_revision_interval_secs) = 0;
 
-    // TODO(#23000) Rationalize the tests to run with consistent / non-consistent snapshot streams.
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_yb_enable_cdc_consistent_snapshot_streams) = false;
-
     ANNOTATE_UNPROTECTED_WRITE(FLAGS_ysql_enable_packed_row_for_colocated_table) = true;
-
-    ANNOTATE_UNPROTECTED_WRITE(FLAGS_TEST_dcheck_for_missing_schema_packing) = false;
   }
 
   void TearDown() override;
@@ -162,12 +174,12 @@ class CDCSDKTestBase : public YBTest {
   YBClient* test_client() { return test_cluster_.client_.get(); }
 
   Status CreateDatabase(
-      PostgresMiniCluster* cluster, const std::string& namespace_name = kNamespaceName,
-      bool colocated = false);
+      PostgresMiniCluster* cluster, const std::string& namespace_name, bool colocated = false);
 
   Status SetUpWithParams(
       uint32_t replication_factor, uint32_t num_masters = 1, bool colocated = false,
-      bool cdc_populate_safepoint_record = false, bool set_pgsql_proxy_bind_address = false);
+      bool cdc_populate_safepoint_record = false, bool set_pgsql_proxy_bind_address = false,
+      bool requires_fresh_db = false);
 
   Result<google::protobuf::RepeatedPtrField<master::TabletLocationsPB>> SetUpWithOneTablet(
       uint32_t replication_factor, uint32_t num_masters = 1, bool colocated = false);
@@ -212,20 +224,41 @@ class CDCSDKTestBase : public YBTest {
 
   void InitCreateStreamRequest(
       CreateCDCStreamRequestPB* create_req,
+      const CDCCheckpointType& checkpoint_type,
+      const CDCRecordType& record_type,
+      const std::string& namespace_name,
+      CDCSDKDynamicTablesOption dynamic_tables_option =
+          CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED,
+      const std::vector<TableId>& bound_table_ids = {});
+
+  // Delegating overload: uses test_namespace_name when caller omits namespace_name.
+  void InitCreateStreamRequest(
+      CreateCDCStreamRequestPB* create_req,
       const CDCCheckpointType& checkpoint_type = CDCCheckpointType::EXPLICIT,
       const CDCRecordType& record_type = CDCRecordType::CHANGE,
-      const std::string& namespace_name = kNamespaceName,
+      CDCSDKDynamicTablesOption dynamic_tables_option =
+          CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED) {
+    InitCreateStreamRequest(
+        create_req, checkpoint_type, record_type, test_namespace_name, dynamic_tables_option);
+  }
+
+  Result<xrepl::StreamId> CreateDBStream(
+      CDCCheckpointType checkpoint_type,
+      CDCRecordType record_type,
+      std::string namespace_name,
       CDCSDKDynamicTablesOption dynamic_tables_option =
           CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED);
 
+  // Delegating overload: uses test_namespace_name when caller omits namespace_name.
   Result<xrepl::StreamId> CreateDBStream(
       CDCCheckpointType checkpoint_type = CDCCheckpointType::EXPLICIT,
       CDCRecordType record_type = CDCRecordType::CHANGE,
-      std::string namespace_name = kNamespaceName,
       CDCSDKDynamicTablesOption dynamic_tables_option =
-          CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED);
+          CDCSDKDynamicTablesOption::DYNAMIC_TABLES_ENABLED) {
+    return CreateDBStream(checkpoint_type, record_type, test_namespace_name, dynamic_tables_option);
+  }
 
-  // Creates a DB stream on the database kNamespaceName using the Replication Slot syntax.
+  // Creates a DB stream on the database test_namespace_name using the Replication Slot syntax.
   // Only supports the CDCCheckpointType::EXPLICIT and CDCRecordType::CHANGE.
   // TODO(#19260): Support customizing the CDCRecordType.
   Result<xrepl::StreamId> CreateDBStreamWithReplicationSlot(
@@ -234,19 +267,39 @@ class CDCSDKTestBase : public YBTest {
       const std::string& replication_slot_name, CDCRecordType record_type = CDCRecordType::CHANGE);
 
   Result<xrepl::StreamId> CreateConsistentSnapshotStreamWithReplicationSlot(
+      const std::string& replication_slot_name, CDCSDKSnapshotOption snapshot_option,
+      bool verify_snapshot_name, std::string namespace_name,
+      const std::string& output_plugin_name = "pgoutput",
+      const std::string& bound_publication_name = "");
+
+  // Delegating overload: uses test_namespace_name when caller omits namespace_name.
+  Result<xrepl::StreamId> CreateConsistentSnapshotStreamWithReplicationSlot(
       const std::string& replication_slot_name,
-      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::USE_SNAPSHOT,
-      bool verify_snapshot_name = false,
-      std::string namespace_name = kNamespaceName);
+      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::EXPORT_SNAPSHOT,
+      bool verify_snapshot_name = false) {
+    return CreateConsistentSnapshotStreamWithReplicationSlot(
+        replication_slot_name, snapshot_option, verify_snapshot_name, test_namespace_name);
+  }
 
   Result<xrepl::StreamId> CreateConsistentSnapshotStreamWithReplicationSlot(
-      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::USE_SNAPSHOT,
+      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::EXPORT_SNAPSHOT,
       bool verify_snapshot_name = false);
+
   Result<xrepl::StreamId> CreateConsistentSnapshotStream(
-      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::USE_SNAPSHOT,
+      CDCSDKSnapshotOption snapshot_option,
+      CDCCheckpointType checkpoint_type,
+      CDCRecordType record_type,
+      std::string namespace_name,
+      const std::vector<TableId>& bound_table_ids = {});
+
+  // Delegating overload: uses test_namespace_name when caller omits namespace_name.
+  Result<xrepl::StreamId> CreateConsistentSnapshotStream(
+      CDCSDKSnapshotOption snapshot_option = CDCSDKSnapshotOption::EXPORT_SNAPSHOT,
       CDCCheckpointType checkpoint_type = CDCCheckpointType::EXPLICIT,
-      CDCRecordType record_type = CDCRecordType::CHANGE,
-      std::string namespace_name = kNamespaceName);
+      CDCRecordType record_type = CDCRecordType::CHANGE) {
+    return CreateConsistentSnapshotStream(
+        snapshot_option, checkpoint_type, record_type, test_namespace_name);
+  }
 
   Result<xrepl::StreamId> CreateDBStreamBasedOnCheckpointType(CDCCheckpointType checkpoint_type);
 
@@ -256,7 +309,15 @@ class CDCSDKTestBase : public YBTest {
 
   Result<std::string> HybridTimeToReadableString(uint64_t hybrid_time);
 
-  Result<GetChangesResponsePB> GetChangesFromMaster(const xrepl::StreamId& stream_id);
+  Result<GetChangesResponsePB> GetChangesFromMaster(
+      const xrepl::StreamId& stream_id, const CDCSDKCheckpointPB* explicit_checkpoint = nullptr);
+
+  // Repeats GetChangesFromMaster until the response has at least expected_records records.
+  // Needed because a committed DDL txn is applied to the sys catalog asynchronously.
+  Result<GetChangesResponsePB> GetChangesFromMasterUntilRecordCount(
+      const xrepl::StreamId& stream_id, int expected_records,
+      const CDCSDKCheckpointPB* explicit_checkpoint = nullptr,
+      MonoDelta timeout = MonoDelta::FromSeconds(30) * kTimeMultiplier);
 
  protected:
   // Every test needs to initialize this cdc_proxy_.
@@ -264,5 +325,5 @@ class CDCSDKTestBase : public YBTest {
 
   PostgresMiniCluster test_cluster_;
 };
-} // namespace cdc
-} // namespace yb
+}  // namespace cdc
+}  // namespace yb

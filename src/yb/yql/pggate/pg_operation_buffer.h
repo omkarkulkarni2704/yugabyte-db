@@ -31,12 +31,14 @@
 
 namespace yb::pggate {
 
+class PgFlushDebugContext;
 class PgTableDesc;
 
 class BufferableOperations {
  public:
   const PgsqlOps& operations() const { return operations_; }
   const PgObjectIds& relations() const { return relations_; }
+  PgOid single_relation_oid() const { return single_relation_oid_; }
   void Add(PgsqlOpPtr&& op, const PgTableDesc& table);
   void Swap(BufferableOperations* rhs);
   void Clear();
@@ -51,18 +53,21 @@ class BufferableOperations {
  private:
   PgsqlOps operations_;
   PgObjectIds relations_;
+
+  // If all ops belong to the same oid, this is set to a valid oid
+  PgOid single_relation_oid_ = kPgInvalidOid;
 };
 
 class PgOperationBuffer {
  public:
   using Flusher = std::function<Result<FlushFuture>(
-      BufferableOperations&&, bool, const YbcFlushDebugContext&)>;
+      BufferableOperations&&, bool, const PgFlushDebugContext&)>;
 
   PgOperationBuffer(Flusher&& flusher, const BufferingSettings& buffering_settings);
   ~PgOperationBuffer();
   Status Add(const PgTableDesc& table, PgsqlWriteOpPtr op, bool transactional);
-  Status Flush(const YbcFlushDebugContext& debug_context);
-  Result<BufferableOperations> Take(bool transactional, const YbcFlushDebugContext& debug_context);
+  Status Flush(const PgFlushDebugContext& dbg_ctx);
+  Result<BufferableOperations> Take(bool transactional, const PgFlushDebugContext& dbg_ctx);
   bool IsEmpty() const;
   size_t Size() const;
   void Clear();
