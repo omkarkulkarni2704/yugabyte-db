@@ -8,7 +8,7 @@ public class MiniYugabytedClusterParameters {
     // public static final int DEFAULT_NUM_TSERVERS = 3;
     public static final int DEFUALT_NUM_NODES = 1;
     public static final int DEFAULT_NUM_SHARDS_PER_TSERVER = 3;
-    public static final boolean DEFAULT_USE_IP_WITH_CERTIFICATE = false; // Usually constants are public static final.
+    public static boolean DEFAULT_USE_IP_WITH_CERTIFICATE = false;
 
     public static final int DEFAULT_ADMIN_OPERATION_TIMEOUT_MS = 90000;
 
@@ -133,7 +133,7 @@ public class MiniYugabytedClusterParameters {
         return yqlSystemPartitionsVtableRefreshSecsOpt.get();
     }
 
-    public boolean isEnableYugabytedUI() { // Standard JavaBeans convention expects isEnableYugabytedUI().
+    public boolean getEnableYugabytedUI() {
         return enableYugabytedUI;
     }
 
